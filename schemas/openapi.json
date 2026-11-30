@@ -119,7 +119,7 @@
               "webhook-timestamp": { "required": true, "schema": { "type": "integer", "format": "int64" } },
               "webhook-signature": { "required": true, "schema": { "type": "string" } }
             },
-            "content": { "application/cloudevents+json": { "schema": { "oneOf": [{ "$ref": "events/de.emob.cdr.issued.json" }, { "$ref": "events/de.emob.invoice.issued.json" }] } } }
+            "content": { "application/cloudevents+json": { "schema": { "oneOf": [{ "$ref": "#/components/schemas/chargeDetailRecordIssued" }, { "$ref": "#/components/schemas/invoiceIssued" }] } } }
           },
           "400": { "description": "Malformed recovery request." },
           "401": { "$ref": "#/components/responses/invalidSignature" },
@@ -150,7 +150,7 @@
         "summary": "Deliver the issued invoice to a subscriber or the configured ERP",
         "security": [{ "webhookSignature": [] }],
         "parameters": [{ "$ref": "#/components/parameters/webhookId" }, { "$ref": "#/components/parameters/webhookTimestamp" }],
-        "requestBody": { "required": true, "content": { "application/cloudevents+json": { "schema": { "$ref": "events/de.emob.invoice.issued.json" } } } },
+        "requestBody": { "required": true, "content": { "application/cloudevents+json": { "schema": { "$ref": "#/components/schemas/invoiceIssued" } } } },
         "responses": {
           "2XX": {
             "description": "Delivery accepted. An ERP may return a reference. A subscriber acknowledgment only clears that subscriber's delivery.",
@@ -159,9 +159,41 @@
           "default": { "$ref": "#/components/responses/deliveryFailed" }
         }
       }
+    },
+    "customerErased": {
+      "post": {
+        "operationId": "deliverCustomerErased",
+        "summary": "Announce that emob erased a customer (erasure@1)",
+        "security": [{ "webhookSignature": [] }],
+        "parameters": [{ "$ref": "#/components/parameters/webhookId" }, { "$ref": "#/components/parameters/webhookTimestamp" }],
+        "requestBody": { "required": true, "content": { "application/cloudevents+json": { "schema": { "$ref": "#/components/schemas/customerErased" } } } },
+        "responses": {
+          "2XX": { "description": "Subscriber acknowledged this id." },
+          "default": { "$ref": "#/components/responses/deliveryFailed" }
+        }
+      }
+    },
+    "erasureAnswered": {
+      "post": {
+        "operationId": "deliverErasureAnswer",
+        "summary": "Answer the sender of an erasure@1, at its own subscription",
+        "security": [{ "webhookSignature": [] }],
+        "parameters": [{ "$ref": "#/components/parameters/webhookId" }, { "$ref": "#/components/parameters/webhookTimestamp" }],
+        "requestBody": { "required": true, "content": { "application/cloudevents+json": { "schema": { "$ref": "#/components/schemas/erasureAnswered" } } } },
+        "responses": {
+          "2XX": { "description": "Subscriber acknowledged this id." },
+          "default": { "$ref": "#/components/responses/deliveryFailed" }
+        }
+      }
     }
   },
   "components": {
+    "schemas": {
+      "chargeDetailRecordIssued": {"allOf": [{"$ref": "events/v1/envelope.json"}, {"properties": {"type": {"const": "de.emob.cdr.issued"}, "dataschema": {"const": "https://hupe1980.github.io/emob/schemas/events/v1/de.emob.cdr.issued.json"}, "datacontenttype": {"const": "application/json"}, "data": {"$ref": "events/v1/de.emob.cdr.issued.json"}}}]},
+      "invoiceIssued": {"allOf": [{"$ref": "events/v1/envelope.json"}, {"properties": {"type": {"const": "de.emob.invoice.issued"}, "dataschema": {"const": "https://hupe1980.github.io/emob/schemas/events/v1/de.emob.invoice.issued.json"}, "datacontenttype": {"const": "application/xml"}, "data": {"$ref": "events/v1/de.emob.invoice.issued.json"}}}]},
+      "customerErased": {"allOf": [{"$ref": "events/v1/envelope.json"}, {"properties": {"type": {"const": "de.emob.customer.erased"}, "dataschema": {"const": "urn:open-utility-stack:erasure:1"}, "datacontenttype": {"const": "application/json"}, "data": {"type": "object", "description": "Validates against contracts/erasure@1.schema.json, the Open Utility Stack contract dataschema names, vendored unchanged."}}}]},
+      "erasureAnswered": {"allOf": [{"$ref": "events/v1/envelope.json"}, {"properties": {"type": {"const": "de.emob.erasure.answered"}, "dataschema": {"const": "urn:open-utility-stack:erasure:1#/$defs/Confirmation"}, "datacontenttype": {"const": "application/json"}, "data": {"type": "object", "description": "Validates against contracts/erasure@1.schema.json#/$defs/Confirmation, the Open Utility Stack contract dataschema names, vendored unchanged."}}}]}
+    },
     "securitySchemes": {
       "serviceBearer": { "type": "http", "scheme": "bearer", "description": "Token configured by services.service_token_env." },
       "webhookSignature": { "type": "apiKey", "in": "header", "name": "webhook-signature", "description": "Computed per request, never the secret itself. Sign the exact body and the two accompanying headers per Standard Webhooks." }
@@ -172,7 +204,7 @@
       "webhookTimestamp": { "in": "header", "name": "webhook-timestamp", "required": true, "description": "Unix seconds when this attempt was signed.", "schema": { "type": "integer", "format": "int64" } }
     },
     "requestBodies": {
-      "cdr": { "required": true, "content": { "application/cloudevents+json": { "schema": { "$ref": "events/de.emob.cdr.issued.json" } } } }
+      "cdr": { "required": true, "content": { "application/cloudevents+json": { "schema": { "$ref": "#/components/schemas/chargeDetailRecordIssued" } } } }
     },
     "responses": {
       "tariff": {

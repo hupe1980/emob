@@ -23,6 +23,7 @@ breaking one. Every publishable crate carries the one workspace version.
 - **Breaking:** the estate requires `[deployment]` (`origin`, `tenant`). Event `source` is `<origin>/tenants/<tenant>/emob/<daemon>` instead of `urn:emob:<daemon>`. Event ids are at most 256 characters.
 - **Breaking:** event schemas moved to `schemas/events/v1/` and describe `data`; the envelope has its own schema. The 0.8 schemas are removed.
 - `emob-service` is no longer published to crates.io; 0.8.0 stays available.
+- The CLI crate is `emob` (`crates/emob`, `cargo run -p emob`), like its binary; the image build takes `DAEMON=emob`.
 - Dependencies: `eebus` 0.16, `ocpp-kit` 0.9, `doubleentry` 0.10 (refuses a 0.9 ledger), `en16931` 0.11 (findings quote the authority's assert text).
 - Every library crate forbids `unsafe`; `emob-verify` denies it outside its wasm export module.
 

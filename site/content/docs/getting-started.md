@@ -48,7 +48,7 @@ On **Today**, **Open tasks** jumps straight to the shift queue when work is wait
 </figure>
 </div>
 
-`cargo run -q -p emob-cli -- demo --check` plays the same morning at full speed
+`cargo run -q -p emob -- demo --check` plays the same morning at full speed
 and asserts every outcome — CI runs it on every push, followed by `just a11y`,
 which checks every page a person reads for accessibility. What the demo starts, the
 estate file and how to run the daemons yourself are on

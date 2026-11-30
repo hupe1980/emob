@@ -17,7 +17,7 @@ members = [
     "crates/emob-roam",
     "crates/emob-service",
     "crates/emob-verify",
-    "crates/emob-cli",
+    "crates/emob",
     "services/accountingd",
     "services/agentd",
     "services/billd",

@@ -70,7 +70,7 @@ jobs:
       # records — and fails naming the first that differs (SR-078). The TLS
       # material is `just dev-ca`'s throwaway CA, minted here by openssl.
       - run: services/csmsd/tests/fixtures/tls/mint.sh target/dev-tls
-      - run: cargo run -q -p emob-cli -- demo --check
+      - run: cargo run -q -p emob -- demo --check
       # Every page a person reads, in light and dark at 320 and 1280 px,
       # through the accessibility tree of the Chrome the runner already has —
       # Node ≥ 22 for its built-in WebSocket, and no npm (spec 011). `CI` makes
@@ -124,12 +124,12 @@ jobs:
     timeout-minutes: 55
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: python3 crates/emob-cli/tests/recovery_launcher.py
+      - run: python3 crates/emob/tests/recovery_launcher.py
       - name: Build the same CLI image used for capture and recovery
-        run: docker build --build-arg DAEMON=emob-cli --build-arg BIN=emob -t emob-recovery:ci .
+        run: docker build --build-arg DAEMON=emob -t emob-recovery:ci .
       - name: Recover the same synthetic cut twice and refuse two damaged copies
         run: |
-          python3 crates/emob-cli/tests/recovery_isolated.py --image emob-recovery:ci \
+          python3 crates/emob/tests/recovery_isolated.py --image emob-recovery:ci \
             --report "$RUNNER_TEMP/recovery-report.json"
       - name: Retain the redacted verdict
         if: always()

@@ -42,6 +42,8 @@ BLOCKED = "04DEADBEEF0001"
 OTHER = "04C0FFEE000002"  # a second driver on the same contract
 CP1_KEY = "6d6f636b2d73746174696f6e2d736563726574"  # hex of "mock-station-secret"
 ESTATE_METER = {"seed": 2026, "stream": "estate", "meter": 1}
+# [deployment] in the example estate: records come from its own csmsd.
+ESTATE_ORIGIN = os.environ.get("EMOB_ORIGIN", "http://127.0.0.1/tenants/musterstadt/emob")
 
 pytestmark = pytest.mark.skipif(not TOKEN, reason="needs EMOB_OPERATOR_TOKEN for csmsd")
 
@@ -131,7 +133,9 @@ def test_published_integration_paths_answer_on_their_reference_services(capsys):
     for service, port in (("billd", 9584), ("roamd", 9583)):
         url = os.environ.get(f"EMOB_{service.upper()}", f"http://127.0.0.1:{port}")
         report = conformance.receiver(
-            url + paths["receiveChargeDetailRecord"], os.environ["EMOB_WEBHOOK_SECRET"]
+            url + paths["receiveChargeDetailRecord"],
+            os.environ["EMOB_WEBHOOK_SECRET"],
+            origin=ESTATE_ORIGIN,
         )
         reports.append((service, report))
     for owner, report in reports:

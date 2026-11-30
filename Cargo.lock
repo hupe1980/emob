@@ -978,49 +978,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "emob-billing"
-version = "0.9.0"
-dependencies = [
- "emob-cdr",
- "emob-core",
- "emob-eichrecht",
- "emob-session",
- "emob-tariff",
- "en16931",
- "en16931-formats",
- "hex",
- "ocmf",
- "p256",
- "rust_decimal",
- "sepa",
- "serde",
- "serde_json",
- "sha2",
- "thiserror",
- "time",
-]
-
-[[package]]
-name = "emob-cdr"
-version = "0.9.0"
-dependencies = [
- "emob-core",
- "emob-eichrecht",
- "emob-session",
- "emob-tariff",
- "hex",
- "ocmf",
- "p256",
- "rust_decimal",
- "serde",
- "serde_json",
- "sha2",
- "thiserror",
- "time",
-]
-
-[[package]]
-name = "emob-cli"
+name = "emob"
 version = "0.9.0"
 dependencies = [
  "accountingd",
@@ -1065,6 +1023,48 @@ dependencies = [
  "time",
  "tokio",
  "tower",
+]
+
+[[package]]
+name = "emob-billing"
+version = "0.9.0"
+dependencies = [
+ "emob-cdr",
+ "emob-core",
+ "emob-eichrecht",
+ "emob-session",
+ "emob-tariff",
+ "en16931",
+ "en16931-formats",
+ "hex",
+ "ocmf",
+ "p256",
+ "rust_decimal",
+ "sepa",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "time",
+]
+
+[[package]]
+name = "emob-cdr"
+version = "0.9.0"
+dependencies = [
+ "emob-core",
+ "emob-eichrecht",
+ "emob-session",
+ "emob-tariff",
+ "hex",
+ "ocmf",
+ "p256",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "time",
 ]
 
 [[package]]

@@ -101,6 +101,8 @@ emobtest conformance authorize https://emsp.example --token-env EMOB_SERVICE_TOK
   taken rather than an error, and a delivery signed with another secret,
   fifteen minutes old or unsigned is refused. Its samples are marked
   `emobtest` and are taken without being booked.
+  A receiver that takes records only from its own estate needs
+  `--origin <origin>/tenants/<tenant>/emob`.
 - **`authorize`** — for an eMSP backend in place of `empd`: no token or a wrong
   one is `401`, an unknown uid is `Invalid` with a reason, a known one
   `Accepted` naming its contract, a blocked one `Blocked`, and every answer

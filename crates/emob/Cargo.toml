@@ -1,5 +1,5 @@
 [package]
-name        = "emob-cli"
+name        = "emob"
 publish     = false
 description = "Run the standalone charging demo, validate an estate, verify meter records and witness signed journals."
 keywords    = ["ocmf", "eichrecht", "cli", "verification", "ev-charging"]

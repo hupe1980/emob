@@ -10,6 +10,11 @@
 !services/**
 !xtask/
 !xtask/**
+!schemas/
+!schemas/events/
+!schemas/events/**
+!schemas/contracts/
+!schemas/contracts/**
 !deploy/
 !deploy/estate.example.toml
 !deploy/recovery-drill.py

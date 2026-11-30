@@ -20,10 +20,29 @@ PROBED_SERVICES = {
     "tariff": {"tarifd"},
     "mcp": {"emob"},
 }
+SCHEMA_BASE = "https://hupe1980.github.io/emob/schemas/"
+ERASURE = "urn:open-utility-stack:erasure:1"
+# Webhook name: (operationId, event type, dataschema, published schema files).
 WEBHOOKS = {
-    "chargeDetailRecordIssued": ("deliverChargeDetailRecord", "de.emob.cdr.issued"),
-    "invoiceIssued": ("deliverInvoice", "de.emob.invoice.issued"),
+    "chargeDetailRecordIssued": (
+        "deliverChargeDetailRecord",
+        "de.emob.cdr.issued",
+        SCHEMA_BASE + "events/v1/de.emob.cdr.issued.json",
+    ),
+    "invoiceIssued": (
+        "deliverInvoice",
+        "de.emob.invoice.issued",
+        SCHEMA_BASE + "events/v1/de.emob.invoice.issued.json",
+    ),
+    "customerErased": ("deliverCustomerErased", "de.emob.customer.erased", ERASURE),
+    "erasureAnswered": (
+        "deliverErasureAnswer",
+        "de.emob.erasure.answered",
+        ERASURE + "#/$defs/Confirmation",
+    ),
 }
+ENVELOPE = "schemas/events/v1/envelope.json"
+CONTRACTS = {ERASURE: "schemas/contracts/erasure@1.schema.json"}
 METHODS = {"get", "put", "post", "delete", "options", "head", "patch", "trace"}
 EVENT_MEDIA = "application/cloudevents+json"
 
@@ -64,19 +83,32 @@ def check():
     paths = document["paths"]
     hooks = document["webhooks"]
 
-    events = {path.stem: path for path in Path("schemas/events").glob("*.json")}
+    own = {path.stem: path for path in Path("schemas/events/v1").glob("de.emob.*.json")}
     expect(
-        "published event types", set(events), {event for _, event in WEBHOOKS.values()}
+        "published event types",
+        set(own),
+        {
+            kind
+            for _, kind, schema in WEBHOOKS.values()
+            if schema.startswith(SCHEMA_BASE)
+        },
     )
+    published = [Path(ENVELOPE), *own.values(), *map(Path, CONTRACTS.values())]
+    for path in published:
+        schema = json.loads(path.read_text())
+        if path.parts[1] == "events":
+            expect(str(path), schema["$id"], SCHEMA_BASE + "/".join(path.parts[1:]))
     expect(
         "manifest event schemas",
         set(contracts["event_schemas"]),
-        {str(p) for p in events.values()},
+        {str(p) for p in published},
     )
-    for event, path in events.items():
-        schema = json.loads(path.read_text())
-        expect(str(path), schema["$id"], "https://hupe1980.github.io/emob/" + str(path))
-        expect(str(path), schema["properties"]["type"]["const"], event)
+    for kind, path in own.items():
+        expect(
+            f"{path} title",
+            json.loads(path.read_text())["title"],
+            f"{kind} data, v1",
+        )
 
     roles = {role for _, role in OPERATIONS.values()}
     expect(
@@ -107,25 +139,34 @@ def check():
     expect(
         "webhook probes", operation_keys(hooks), {("post", name) for name in WEBHOOKS}
     )
-    for name, (operation_id, event) in WEBHOOKS.items():
+    events = {}
+    for name, (operation_id, kind, dataschema) in WEBHOOKS.items():
         operation = hooks[name]["post"]
         expect(name, operation["operationId"], operation_id)
-        expect(
-            name, openapi.parent / request_schema(document, operation), events[event]
-        )
+        reference = request_schema(document, operation)
+        expect(name, reference, f"#/components/schemas/{name}")
+        envelope, fields = document["components"]["schemas"][name]["allOf"]
+        expect(f"{name} envelope", envelope["$ref"], "events/v1/envelope.json")
+        props = fields["properties"]
+        expect(f"{name} type", props["type"]["const"], kind)
+        expect(f"{name} dataschema", props["dataschema"]["const"], dataschema)
+        if dataschema.startswith(SCHEMA_BASE):
+            data = openapi.parent / props["data"]["$ref"]
+            expect(f"{name} data", data, own[kind])
+        events[kind] = reference
 
     receive = paths["/v1/deliveries"]["post"]
     expect(
         "CDR receiver schema",
-        openapi.parent / request_schema(document, receive),
+        request_schema(document, receive),
         events["de.emob.cdr.issued"],
     )
     recover = paths["/v1/subscriber-events/recover"]["post"]["responses"]["200"]
     choices = recover["content"][EVENT_MEDIA]["schema"]["oneOf"]
     expect(
         "recovery response schemas",
-        {openapi.parent / choice["$ref"] for choice in choices},
-        set(events.values()),
+        {choice["$ref"] for choice in choices},
+        {events["de.emob.cdr.issued"], events["de.emob.invoice.issued"]},
     )
     expect("release target", manifest["interface"], "L4")
     expect("MCP command", contracts["mcp"], ["emob", "mcp"])
@@ -134,7 +175,7 @@ def check():
     if not Path(contracts["images"]).is_file():
         raise ValueError(f"missing image definition {contracts['images']}")
     print(
-        f"{len(OPERATIONS)} HTTP operations across {len(roles)} roles, {len(events)} webhooks, MCP; target L4"
+        f"{len(OPERATIONS)} HTTP operations across {len(roles)} roles, {len(WEBHOOKS)} webhooks, MCP; target L4"
     )
 
 

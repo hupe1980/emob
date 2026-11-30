@@ -49,7 +49,7 @@ directory removed on exit.
 | `--check` | play the story at full speed and assert every outcome; exits `1` naming the first that differs |
 | `--listen IP` | a loopback address only; anything else is refused with exit `64` |
 
-CI runs `cargo run -q -p emob-cli -- demo --check` on every push, so the demo
+CI runs `cargo run -q -p emob -- demo --check` on every push, so the demo
 is also the end-to-end test. Beyond the sessions, the check fetches the invoice
 page and validates both of its files with `en16931`, asserts that `CP-3`
 received each of its receipt links and `CP-1`/`CP-2` none, fails if a head is
@@ -819,7 +819,7 @@ Rehearse a cold restore of the standalone estate with the included synthetic rec
 Run from a checkout with Python 3 and a local Linux Docker engine connected by Unix socket, including Docker Desktop on macOS. The launcher refuses remote Docker contexts. Use one CLI image for both capture and recovery. The build digest is part of the cut. The temporary directory below contains private synthetic material and the report is created exclusively.
 
 ```bash
-docker build --build-arg DAEMON=emob-cli --build-arg BIN=emob -t emob-recovery:pilot .
+docker build --build-arg DAEMON=emob -t emob-recovery:pilot .
 drill_dir=$(mktemp -d)
 drill_dir=$(cd "$drill_dir" && pwd -P)
 docker run --rm --read-only --network=none --user "$(id -u):$(id -g)" \

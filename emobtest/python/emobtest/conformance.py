@@ -97,7 +97,9 @@ def _fetch(request: urllib.request.Request, timeout: float):
 # ── receiver ──────────────────────────────────────────────────────────────────
 
 
-#: The `source` emobtest's samples name: a deployment no estate runs.
+#: The deployment emobtest's samples name by default, one no estate runs. A
+#: receiver that takes records only from its own estate needs that estate's
+#: `<origin>/tenants/<tenant>/emob` instead.
 SAMPLE_ORIGIN = "https://emobtest.invalid/tenants/emobtest/emob"
 
 _SCHEMAS = "https://hupe1980.github.io/emob/schemas/events/v1/"
@@ -108,14 +110,16 @@ def _now() -> str:
     return datetime.now(UTC).isoformat().replace("+00:00", "Z")
 
 
-def _sample(daemon: str, event_type: str, dataschema: str, subject: str, data) -> dict:
+def _sample(
+    daemon: str, event_type: str, dataschema: str, subject: str, data, origin: str = SAMPLE_ORIGIN
+) -> dict:
     """An envelope as emob builds one: classified, with its schema, marked
     `emobtest` so a receiver acknowledges it and books nothing."""
     key = subject.rsplit("/", 1)[-1]
     return {
         "specversion": "1.0",
         "id": key,
-        "source": f"{SAMPLE_ORIGIN}/{daemon}",
+        "source": f"{origin.rstrip('/')}/{daemon}",
         "type": event_type,
         "dataschema": dataschema,
         "subject": subject,
@@ -129,7 +133,7 @@ def _sample(daemon: str, event_type: str, dataschema: str, subject: str, data) -
     }
 
 
-def sample_cdr_event(meter: Meter | None = None) -> dict:
+def sample_cdr_event(meter: Meter | None = None, *, origin: str = SAMPLE_ORIGIN) -> dict:
     """A `de.emob.cdr.issued` CloudEvent as `csmsd` sends one, marked `emobtest`
     so a receiver never books it — its records really signed by a meter."""
     meter = meter or Meter(seed=1)
@@ -167,10 +171,11 @@ def sample_cdr_event(meter: Meter | None = None) -> dict:
                 "location": {"id": "EMOBTEST", "name": "emobtest", "time_zone": "Europe/Berlin"},
             },
         },
+        origin=origin,
     )
 
 
-def sample_invoice_event() -> dict:
+def sample_invoice_event(*, origin: str = SAMPLE_ORIGIN) -> dict:
     """Signed probe payload for an invoice receiver. Never submit it for payment."""
     key = f"test-{uuid.uuid4()}"
     return _sample(
@@ -179,10 +184,11 @@ def sample_invoice_event() -> dict:
         f"{_SCHEMAS}de.emob.invoice.issued.json",
         f"invoice/{key}",
         "<Invoice><!-- emobtest sample --></Invoice>",
+        origin=origin,
     )
 
 
-def sample_erasure_event() -> dict:
+def sample_erasure_event(*, origin: str = SAMPLE_ORIGIN) -> dict:
     """A `de.emob.customer.erased` as `empd` announces one: `erasure@1` naming
     only references a consumer holds. Names nobody."""
     key = f"test-{uuid.uuid4()}"
@@ -197,10 +203,11 @@ def sample_erasure_event() -> dict:
             "basis": "request",
             "erased_at": _now(),
         },
+        origin=origin,
     )
 
 
-def sample_answer_event() -> dict:
+def sample_answer_event(*, origin: str = SAMPLE_ORIGIN) -> dict:
     """A `de.emob.erasure.answered`: emob's answer to another platform's erasure."""
     key = f"test-{uuid.uuid4()}"
     return _sample(
@@ -216,6 +223,7 @@ def sample_answer_event() -> dict:
             "done_at": _now(),
             "outcome": "none-held",
         },
+        origin=origin,
     )
 
 
@@ -228,13 +236,20 @@ SAMPLES = {
 
 
 def receiver(
-    url: str, secret: str, *, budget: float = 10.0, event_type: str = "de.emob.cdr.issued"
+    url: str,
+    secret: str,
+    *,
+    budget: float = 10.0,
+    event_type: str = "de.emob.cdr.issued",
+    origin: str = SAMPLE_ORIGIN,
 ) -> Report:
-    """Hold a receiver of emob's events to Standard Webhooks and idempotence."""
+    """Hold a receiver of emob's events to Standard Webhooks and idempotence.
+
+    `origin` is the sending deployment, `<origin>/tenants/<tenant>/emob`."""
     report = Report("receiver", url)
     if event_type not in SAMPLES:
         raise ValueError(f"unknown receiver event type: {event_type}")
-    event = SAMPLES[event_type]()
+    event = SAMPLES[event_type](origin=origin)
     problems = event_problems(event)
     if problems:  # the kit's own sample is a test bug, not the receiver's
         raise ValueError("emobtest's sample does not match the schema: " + "; ".join(problems))

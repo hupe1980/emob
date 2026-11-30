@@ -14,7 +14,6 @@ images = "docker-bake.hcl"
 [ports]
 authorize = ["empd"]
 receiver = ["billd", "roamd"]
-erasure = ["empd"]
 tariff = ["tarifd"]
 recover = ["csmsd", "billd"]
 mcp = ["emob"]

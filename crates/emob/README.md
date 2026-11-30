@@ -1,4 +1,4 @@
-# emob-cli
+# emob
 
 The `emob` command line: `emob check` refuses an estate before a daemon reads
 it, `emob verify` checks a charging receipt's signed meter values offline,
@@ -56,7 +56,7 @@ emobtest conformance mcp emob mcp
 ## `emob demo`
 
 ```console
-$ just demo            # = just dev-ca (once) + cargo run -q -p emob-cli -- demo
+$ just demo            # = just dev-ca (once) + cargo run -q -p emob -- demo
 emob demo — Stadtwerke Musterstadt eMobility · seed 2026 · 60× · from 2026-06-01 10:00 Europe/Berlin
   ✓ empd billd roamd csmsd deskd portald accountingd up · CP-1 (1.6) CP-2 (2.0.1) CP-3 (2.1) on wss://127.0.0.1:9000 with profile 2 · partner DE*MSP registered
 

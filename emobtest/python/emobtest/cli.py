@@ -101,7 +101,9 @@ def _conformance(args: argparse.Namespace) -> int:
         if not secret:
             print("The receiver secret is empty or unset.", file=sys.stderr)
             return 2
-        report = conformance.receiver(args.url, secret, event_type=args.event_type)
+        report = conformance.receiver(
+            args.url, secret, event_type=args.event_type, origin=args.origin
+        )
     elif args.suite == "tariff":
         report = conformance.tariff(args.url, args.tariff_id)
     else:
@@ -178,6 +180,11 @@ def main(argv: list[str] | None = None) -> int:
         choices=EVENT_TYPES,
         default="de.emob.cdr.issued",
         help="event a replacement receiver accepts",
+    )
+    receiver.add_argument(
+        "--origin",
+        default=conformance.SAMPLE_ORIGIN,
+        help="the sending estate, <origin>/tenants/<tenant>/emob, for a receiver that checks it",
     )
     tariff = suites.add_parser("tariff", help="check current and versioned seller tariffs")
     tariff.add_argument("url")

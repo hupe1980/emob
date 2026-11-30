@@ -259,7 +259,7 @@ demo *ARGS:
     set -euo pipefail
     [ -f target/dev-tls/server.pem ] || just dev-ca
     if command -v cargo >/dev/null; then
-        exec cargo run -q -p emob-cli -- demo {{ ARGS }}
+        exec cargo run -q -p emob -- demo {{ ARGS }}
     fi
     command -v docker >/dev/null || { echo "❌ neither cargo nor docker — see just doctor" >&2; exit 69; }
     echo "🐳 no cargo — running ghcr.io/hupe1980/emob (Ctrl-C ends it)" >&2
@@ -315,7 +315,7 @@ screenshots:
     set -euo pipefail
     command -v node >/dev/null || { echo "❌ node is missing — see just doctor" >&2; exit 69; }
     [ -f target/dev-tls/server.pem ] || just dev-ca
-    cargo build -q -p emob-cli
+    cargo build -q -p emob
     links="$(mktemp -d)/links"
     target/debug/emob demo --clock 2026-06-01T08:00Z --speed max --links "$links" > /dev/null &
     demo=$!
@@ -350,7 +350,7 @@ a11y:
         fi
     done
     [ -f target/dev-tls/server.pem ] || just dev-ca
-    cargo build -q -p emob-cli
+    cargo build -q -p emob
     links="$(mktemp -d)/links"
     target/debug/emob demo --clock 2026-06-01T08:00Z --speed max --links "$links" > /dev/null &
     demo=$!
@@ -474,7 +474,7 @@ e2e:
     [ -n "${CI:-}" ] || just emobtest
     [ -f target/dev-tls/server.pem ] || just dev-ca
     cargo build -q --locked --bins
-    cargo build -q --locked -p emob-cli --example retail_fixture_clock
+    cargo build -q --locked -p emob --example retail_fixture_clock
     keys=$(mktemp)
     trap 'rm -f "$keys"' EXIT
     just dev-keys deploy/estate.example.toml > "$keys"

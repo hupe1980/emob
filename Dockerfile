@@ -8,6 +8,9 @@ COPY deploy/estate.example.toml deploy/recovery-drill.py ./deploy/
 COPY crates ./crates
 COPY services ./services
 COPY xtask ./xtask
+# empd validates erasure@1 against the vendored contract schemas.
+COPY schemas/events ./schemas/events
+COPY schemas/contracts ./schemas/contracts
 
 # Bake shares this layer across the whole estate. Cargo resolves one feature
 # graph and links each runtime executable once, including the CLI.

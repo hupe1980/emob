@@ -50,7 +50,7 @@ target "daemons" {
 target "emob" {
   dockerfile = "Dockerfile"
   context    = "."
-  args       = { DAEMON = "emob-cli", BIN = "emob" }
+  args       = { DAEMON = "emob" }
   tags       = [
     "${REGISTRY}/emob:${VERSION}",
     "${REGISTRY}/emob:latest",

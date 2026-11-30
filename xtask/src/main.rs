@@ -956,8 +956,8 @@ fn owner_of(target: &str, members: &[Member]) -> Option<usize> {
                 .position(|m| m.dir.join("tests").join(format!("{target}.rs")).exists())
         })
         .or_else(|| {
-            // A binary's own unit tests run under the binary's name (`emob` is
-            // `emob-cli`'s), which its manifest's `[[bin]]` states.
+            // A binary's own unit tests run under the binary's name, which
+            // its manifest's `[[bin]]` states.
             members.iter().position(|m| {
                 std::fs::read_to_string(m.dir.join("Cargo.toml")).is_ok_and(|manifest| {
                     manifest.split("[[bin]]").skip(1).any(|bin| {

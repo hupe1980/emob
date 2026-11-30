@@ -29,7 +29,7 @@ The demo runs seven services, three simulated OCPP stations and a local OCPI pee
 
 No Rust toolchain? `just demo` runs the published
 `ghcr.io/hupe1980/emob` image with Docker instead (host networking; on Docker
-Desktop enable it under Settings → Resources → Network). To run the CLI from source, use `cargo run -p emob-cli -- demo`.
+Desktop enable it under Settings → Resources → Network). To run the CLI from source, use `cargo run -p emob -- demo`.
 
 <picture><source media="(prefers-color-scheme: dark)" srcset="site/static/img/receipt-dark.webp"><img src="site/static/img/receipt-light.webp" alt="A driver receipt on a phone: measured, signed, verified — 26.984 kWh, 22 minutes, 13.22 euros, with the price line" width="390"></picture>
 <img src="site/static/img/receipt-checked.webp" alt="The same receipt after Selbst prüfen: both signed values checked on the phone and unchanged" width="390">
@@ -159,7 +159,7 @@ Three unpublished crates ship with the daemons:
 |---|---|---|
 | [`emob-service`](crates/emob-service) | The daemon shell: the estate file, health probes, OCPI-party authority, CloudEvents, webhook signatures, Cedar policies, data keys, the sealed hash-chained journal with actors, signed heads and the witness, JSON logs, and the server-rendered pages | ✅ |
 | [`emob-verify`](crates/emob-verify) | One OCMF record, one key, one verdict — natively and as the receipt page's WebAssembly module (C ABI, no `wasm-bindgen`, no npm) | ✅ |
-| [`emob-cli`](crates/emob-cli) | `emob verify <transparency-file>` (exit 0/1/2/64/66), `emob demo` and `emob witness` (exit 0/1/2/64) | ✅ |
+| [`emob`](crates/emob) | `emob verify <transparency-file>` (exit 0/1/2/64/66), `emob demo` and `emob witness` (exit 0/1/2/64) | ✅ |
 
 And one Python package, on PyPI:
 

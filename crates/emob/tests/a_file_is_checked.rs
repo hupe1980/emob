@@ -56,7 +56,7 @@ fn transparency_file() -> String {
 }
 
 fn write(name: &str, text: &str) -> PathBuf {
-    let path = std::env::temp_dir().join(format!("emob-cli-{}-{name}", std::process::id()));
+    let path = std::env::temp_dir().join(format!("emob-{}-{name}", std::process::id()));
     std::fs::write(&path, text).unwrap();
     path
 }
