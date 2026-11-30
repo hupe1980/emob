@@ -31,6 +31,7 @@
 //! record signed with one is [`Verdict::Unavailable`]: neither verified nor
 //! failed, and the driver is sent to the Transparenzsoftware.
 
+#![deny(unsafe_code)] // `deny`, not `forbid`: the wasm `cdylib` export needs `no_mangle`, allowed in one module.
 use ocmf::payload::TransactionMarker;
 use ocmf::{PublicKey, Record, VerifyError};
 

@@ -311,40 +311,69 @@ fn emaid(text: &str) -> PyResult<String> {
 
 // ── Events ──────────────────────────────────────────────────────────────────
 
-const SCHEMAS: [(&str, &str); 2] = [
+/// Every type emob emits and the `dataschema` its `data` follows.
+const TYPES: [(&str, &str); 4] = [
     (
         "de.emob.cdr.issued",
-        include_str!("../../schemas/events/de.emob.cdr.issued.json"),
+        "https://hupe1980.github.io/emob/schemas/events/v1/de.emob.cdr.issued.json",
     ),
     (
         "de.emob.invoice.issued",
-        include_str!("../../schemas/events/de.emob.invoice.issued.json"),
+        "https://hupe1980.github.io/emob/schemas/events/v1/de.emob.invoice.issued.json",
+    ),
+    ("de.emob.customer.erased", "urn:open-utility-stack:erasure:1"),
+    (
+        "de.emob.erasure.answered",
+        "urn:open-utility-stack:erasure:1#/$defs/Confirmation",
+    ),
+];
+
+const ENVELOPE: &str = "https://hupe1980.github.io/emob/schemas/events/v1/envelope.json";
+
+/// Every published schema, by `$id`: emob's own and the role contracts it emits.
+const DOCUMENTS: [(&str, &str); 6] = [
+    (ENVELOPE, include_str!("../../schemas/events/v1/envelope.json")),
+    (
+        "https://hupe1980.github.io/emob/schemas/events/v1/de.emob.cdr.issued.json",
+        include_str!("../../schemas/events/v1/de.emob.cdr.issued.json"),
+    ),
+    (
+        "https://hupe1980.github.io/emob/schemas/events/v1/de.emob.invoice.issued.json",
+        include_str!("../../schemas/events/v1/de.emob.invoice.issued.json"),
+    ),
+    (
+        "urn:open-utility-stack:erasure:1",
+        include_str!("../../schemas/contracts/erasure@1.schema.json"),
+    ),
+    (
+        "urn:open-utility-stack:common:time:1",
+        include_str!("../../schemas/contracts/common-time.schema.json"),
+    ),
+    (
+        "urn:open-utility-stack:common:reference:1",
+        include_str!("../../schemas/contracts/common-reference.schema.json"),
     ),
 ];
 
 /// The event types emob emits.
 #[pyfunction]
 fn event_types() -> Vec<&'static str> {
-    SCHEMAS.iter().map(|(name, _)| *name).collect()
+    TYPES.iter().map(|(name, _)| *name).collect()
 }
 
-/// A structured-mode CloudEvent against its published schema: every way it
-/// misses, with where.
-#[pyfunction]
-fn event_errors(text: &str) -> PyResult<Vec<String>> {
-    let event: serde_json::Value =
-        serde_json::from_str(text).map_err(|e| refused(format!("not JSON: {e}")))?;
-    let kind = event["type"].as_str().unwrap_or_default();
-    let Some((_, schema)) = SCHEMAS.iter().find(|(name, _)| *name == kind) else {
-        return Ok(vec![format!(
-            "type {kind:?} is none emob emits — {}",
-            event_types().join(", ")
-        )]);
-    };
-    let schema: serde_json::Value = serde_json::from_str(schema).map_err(refused)?;
-    let validator = jsonschema::validator_for(&schema).map_err(refused)?;
+fn errors_against(uri: &str, document: &serde_json::Value) -> PyResult<Vec<String>> {
+    let mut registry = jsonschema::Registry::new();
+    for (id, text) in DOCUMENTS {
+        let schema: serde_json::Value = serde_json::from_str(text).map_err(refused)?;
+        registry = registry.add(id, schema).map_err(refused)?;
+    }
+    let registry = registry.prepare().map_err(refused)?;
+    let validator = jsonschema::options()
+        .with_registry(&registry)
+        .build(&serde_json::json!({ "$ref": uri }))
+        .map_err(refused)?;
     Ok(validator
-        .iter_errors(&event)
+        .iter_errors(document)
         .map(|error| {
             let at = error.instance_path().to_string();
             format!(
@@ -353,6 +382,33 @@ fn event_errors(text: &str) -> PyResult<Vec<String>> {
             )
         })
         .collect())
+}
+
+/// A structured-mode CloudEvent against its published schemas — the envelope
+/// (classification, `dataschema`, `source`) and its `data` against the schema
+/// `dataschema` names: every way it misses, with where.
+#[pyfunction]
+fn event_errors(text: &str) -> PyResult<Vec<String>> {
+    let event: serde_json::Value =
+        serde_json::from_str(text).map_err(|e| refused(format!("not JSON: {e}")))?;
+    let kind = event["type"].as_str().unwrap_or_default();
+    let Some((_, dataschema)) = TYPES.iter().find(|(name, _)| *name == kind) else {
+        return Ok(vec![format!(
+            "type {kind:?} is none emob emits — {}",
+            event_types().join(", ")
+        )]);
+    };
+    let mut errors = errors_against(ENVELOPE, &event)?;
+    if event["dataschema"].as_str() != Some(dataschema) {
+        errors.push(format!("/dataschema is not {dataschema}"));
+        return Ok(errors);
+    }
+    errors.extend(
+        errors_against(dataschema, &event["data"])?
+            .into_iter()
+            .map(|e| format!("/data{e}")),
+    );
+    Ok(errors)
 }
 
 /// Whether a provider response matches the schema referenced by the public OpenAPI document.

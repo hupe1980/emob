@@ -128,7 +128,7 @@ pub fn text(
     let mut out = String::from(
         "# The demonstration estate `emob demo` writes — Stadtwerke Musterstadt eMobility.\n\
          # Throwaway: every *_env names a variable that lives only in the demo's process.\n\n\
-         [parties]\noperator = \"DE*MUS\"\nprovider = \"DE*MSP\"\n\n",
+         [deployment]\norigin = \"http://127.0.0.1\"\ntenant = \"musterstadt\"\n\n[parties]\noperator = \"DE*MUS\"\nprovider = \"DE*MSP\"\n\n",
     );
     for ((point, meter), hash) in CHARGE_POINTS.iter().zip(&meters).zip(hashes) {
         out.push_str(&format!(

@@ -14,7 +14,8 @@ rust-version.workspace = true
 emob-billing = { workspace = true }
 emob-core    = { workspace = true }
 emob-roam    = { workspace = true }
-emob-service = { workspace = true }
+emob-service = { workspace = true, features = ["webhook-client", "contracts"] }
+jsonschema   = { workspace = true }
 emob-session = { workspace = true }
 emob-tariff  = { workspace = true }
 

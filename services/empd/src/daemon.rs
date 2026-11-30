@@ -22,6 +22,9 @@ pub const CONTRACTS: &str = "contracts";
 /// every UID the journal holds without breaking the chain.
 pub const DATA_KEY: &str = "EMPD_DATA_KEY";
 
+/// How often owed erasure events and answers are sent, in seconds.
+const OUTBOX_SECS: u64 = 30;
+
 /// Directory holding the current per-customer keys and erasure receipts.
 pub fn custody_directory() -> PathBuf {
     std::env::var_os("EMPD_CUSTODY_DIR")
@@ -31,6 +34,8 @@ pub fn custody_directory() -> PathBuf {
 /// What `empd` reads of the estate.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Estate {
+    /// Where this estate runs: the `source` of every event.
+    pub deployment: emob_service::estate::Deployment,
     /// Whom tokens are issued by.
     pub parties: Parties,
     /// The contracts to seed.
@@ -55,6 +60,12 @@ pub struct Estate {
     pub operators: Vec<Operator>,
     /// The service token `csmsd` presents.
     pub services: Services,
+    /// Systems outside the estate that receive events.
+    #[serde(default)]
+    pub subscribers: Vec<emob_service::estate::Subscriber>,
+    /// Systems outside the estate that send `erasure@1`.
+    #[serde(default)]
+    pub senders: Vec<emob_service::estate::Sender>,
 }
 
 /// Validate native stock and its configured point selections before starting the owner.
@@ -96,12 +107,15 @@ pub struct Running {
     pub book: Arc<Mutex<Book<Journal>>>,
     shutdown: Shutdown,
     task: tokio::task::JoinHandle<()>,
+    outbox: tokio::task::JoinHandle<()>,
 }
 
 impl Running {
-    /// Stop as a crash would.
+    /// Stop as a crash would: nothing more is served or sent.
     pub async fn kill(self) {
+        self.outbox.abort();
         self.task.abort();
+        let _ = self.outbox.await;
         let _ = self.task.await;
     }
 
@@ -109,6 +123,7 @@ impl Running {
     pub async fn wait(self) {
         self.shutdown.wait().await;
         let _ = self.task.await;
+        let _ = self.outbox.await;
     }
 }
 
@@ -142,6 +157,12 @@ pub async fn run_with_clock(options: Options, clock: emob_service::Clock) -> Res
     let service = emob_service::estate::service_credential(&estate.services, &env, &operators)?;
 
     let catalog = Arc::new(crate::enrol::Catalog::from_estate(&estate)?);
+    let Erasures {
+        senders,
+        announce,
+        dispatcher,
+    } = erasures(&estate, &env)?;
+    let owed = Arc::new(tokio::sync::Notify::new());
     let readiness = Readiness::new().expecting(CONTRACTS);
     let signing = SigningKey::for_daemon("empd", &env)?;
     let file = Signing::open(
@@ -188,6 +209,13 @@ pub async fn run_with_clock(options: Options, clock: emob_service::Clock) -> Res
             customers: Arc::new(Mutex::new(crate::customer::Identity::new(credentials))),
             catalog,
             clock,
+            senders: Arc::new(senders),
+            emitter: emob_service::cloudevent::Emitter::new(&estate.deployment, "empd"),
+            notify: Arc::new(crate::customer::erasure::Notify {
+                emitter: emob_service::cloudevent::Emitter::new(&estate.deployment, "empd"),
+                announce,
+            }),
+            owed: Arc::clone(&owed),
         },
         operators.clone(),
     )
@@ -202,6 +230,7 @@ pub async fn run_with_clock(options: Options, clock: emob_service::Clock) -> Res
     let server = Server::new(identity, readiness, shutdown.clone())
         .with(routes)
         .draining_for(std::time::Duration::from_secs(3));
+    let outbox = spawn_outbox(dispatcher, Arc::clone(&book), owed, shutdown.clone());
     let task = tokio::spawn(async move {
         if let Err(error) = server.serve_on(listener).await {
             tracing::error!(%error, "empd stopped");
@@ -212,6 +241,58 @@ pub async fn run_with_clock(options: Options, clock: emob_service::Clock) -> Res
         book,
         shutdown,
         task,
+        outbox,
+    })
+}
+
+/// What the erasure seam needs from the estate (spec 045).
+struct Erasures {
+    senders: Vec<emob_service::estate::Sending>,
+    announce: Vec<String>,
+    dispatcher: crate::outbox::Dispatcher,
+}
+
+/// The senders `empd` takes `erasure@1` from, the subscribers it announces an
+/// erasure to, and the dispatcher for both.
+fn erasures(estate: &Estate, env: &emob_service::estate::Env) -> Result<Erasures> {
+    use emob_service::events::{customer, erasure};
+    let subscriptions = emob_service::estate::subscriptions(&estate.subscribers, env)?;
+    let senders = emob_service::estate::senders(&estate.senders, &subscriptions, env)?;
+    let announce = subscriptions
+        .iter()
+        .filter(|s| s.takes(customer::ERASED.kind))
+        .map(|s| s.name.clone())
+        .collect();
+    let dispatcher = crate::outbox::Dispatcher::new(
+        subscriptions
+            .into_iter()
+            .filter(|s| s.takes(customer::ERASED.kind) || s.takes(erasure::ANSWERED.kind))
+            .collect(),
+        std::time::Duration::from_secs(10),
+    )?;
+    Ok(Erasures {
+        senders,
+        announce,
+        dispatcher,
+    })
+}
+
+/// Send what is owed every [`OUTBOX_SECS`], and at once when something new is.
+fn spawn_outbox(
+    dispatcher: crate::outbox::Dispatcher,
+    book: Arc<Mutex<Book<Journal>>>,
+    owed: Arc<tokio::sync::Notify>,
+    stopping: Shutdown,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(OUTBOX_SECS));
+        loop {
+            tokio::select! {
+                _ = ticker.tick() => { dispatcher.drain(&book).await; }
+                () = owed.notified() => { dispatcher.drain(&book).await; }
+                () = stopping.wait() => break,
+            }
+        }
     })
 }
 

@@ -69,6 +69,8 @@ pub struct Shared<J: Journal> {
     pub secret: webhook::Secret,
     /// The accepted issuers, including the standalone retail provider.
     pub partners: Vec<PartyId>,
+    /// The `source` of this deployment's `csmsd`, the only issuer of CDRs.
+    pub csmsd: String,
     /// Deliveries refused before the journal.
     pub refused: Arc<AtomicU64>,
 }
@@ -79,6 +81,7 @@ impl<J: Journal> Clone for Shared<J> {
             books: Arc::clone(&self.books),
             secret: self.secret.clone(),
             partners: self.partners.clone(),
+            csmsd: self.csmsd.clone(),
             refused: Arc::clone(&self.refused),
         }
     }
@@ -127,7 +130,7 @@ async fn deliveries<J: Journal>(
             return refuse(StatusCode::UNAUTHORIZED, refusal.to_string());
         }
     };
-    let body: Body = match emob_service::cloudevent::open_cdr(&body, &id) {
+    let body: Body = match emob_service::cloudevent::open_cdr(&body, &id, &shared.csmsd) {
         Ok(Some(data)) => data,
         Ok(None) => {
             tracing::info!(%id, "a test delivery was taken and not booked");

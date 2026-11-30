@@ -54,7 +54,7 @@ pub fn router(
                 } = serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
                 if id.is_empty()
                     || subscriber.is_empty()
-                    || !crate::events::ALL.contains(&requested.as_str())
+                    || crate::events::find(requested.as_str()).is_none()
                 {
                     return Err(StatusCode::BAD_REQUEST);
                 }
@@ -107,7 +107,7 @@ mod tests {
     use axum::http::Request;
     use tower_service::Service as _;
 
-    const KIND: &str = crate::events::cdr::ISSUED;
+    const KIND: &str = crate::events::cdr::ISSUED.kind;
 
     fn key(name: &str) -> webhook::Secret {
         webhook::Secret::raw(name.as_bytes()).unwrap()

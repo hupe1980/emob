@@ -4,7 +4,7 @@ name: Release
 # accepted, and a wrong one is fixed only by burning the next. So the tag is the
 # trigger, and everything before the upload is a gate.
 #
-# What a tag produces: the fifteen crates on crates.io (trusted publishing — no
+# What a tag produces: the fourteen crates on crates.io (trusted publishing — no
 # stored token), a GitHub release carrying every `.crate`, one CycloneDX SBOM of
 # the workspace and `SHA256SUMS`, all three under a build-provenance
 # attestation, and the eleven daemon images plus the `emob` CLI image (what
@@ -175,9 +175,6 @@ jobs:
 
       - name: Publish emob-roam
         run: ./.github/publish.sh emob-roam
-
-      - name: Publish emob-service
-        run: ./.github/publish.sh emob-service
 
       - name: Publish emob-thg
         run: ./.github/publish.sh emob-thg

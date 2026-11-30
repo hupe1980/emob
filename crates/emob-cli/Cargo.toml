@@ -56,7 +56,7 @@ base64         = { workspace = true }
 getrandom      = "0.4"
 hex            = { workspace = true }
 rust_decimal   = { workspace = true }
-rmcp           = { version = "3.11", default-features = false, features = ["macros", "server", "transport-io"] }
+rmcp           = { version = "3.12", default-features = false, features = ["macros", "server", "transport-io"] }
 schemars       = { workspace = true }
 serde          = { workspace = true }
 serde_json     = { workspace = true }
@@ -67,6 +67,7 @@ tower          = { version = "0.5", features = ["util"] }
 sha2           = { workspace = true }
 
 [dev-dependencies]
+emob-service = { workspace = true, features = ["contracts"] }
 http-cache-semantics = { version = "3", default-features = false }
 emob-poi       = { workspace = true }
 jsonschema     = { workspace = true }

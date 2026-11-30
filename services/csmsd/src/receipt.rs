@@ -1047,6 +1047,10 @@ mod tests {
                 Arc::new(Nobody),
                 Memory::new(),
                 emob_core::TimeZone::utc(),
+                emob_service::cloudevent::Emitter::new(
+                    &emob_service::estate::Deployment::new("http://localhost", "test").unwrap(),
+                    "csmsd",
+                ),
             )
             .unwrap()
             .issuing_receipts(Receipts::ephemeral("https://csms.example/").unwrap()),

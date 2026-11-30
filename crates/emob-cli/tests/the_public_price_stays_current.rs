@@ -142,6 +142,7 @@ valid_from = "2026-11-25T12:00:00Z""#
             Arc::new(NoAuthorisation),
             source,
             emob_core::TimeZone::utc(),
+            emob_service::cloudevent::Emitter::new(&estate.deployment, "csmsd"),
         )
         .unwrap()
         .with_clock(Arc::clone(&clock))

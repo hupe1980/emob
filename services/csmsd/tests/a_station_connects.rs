@@ -92,6 +92,10 @@ fn csmsd_over<J: Journal>(registry: KeyRegistry, journal: J) -> Arc<Csmsd<J>> {
             Arc::new(Provider),
             journal,
             emob_core::TimeZone::utc(),
+            emob_service::cloudevent::Emitter::new(
+                &emob_service::estate::Deployment::new("http://localhost", "test").unwrap(),
+                "csmsd",
+            ),
         )
         .expect("the journal folds"),
     )
@@ -756,7 +760,7 @@ async fn a_station_is_told_the_time_and_not_the_epoch() {
     let before = time::OffsetDateTime::now_utc().unix_timestamp();
     let booted = handle.call(boot()).await.expect("the CSMS answers a boot");
     let after = time::OffsetDateTime::now_utc().unix_timestamp();
-    let told = booted.current_time.timestamp().as_second();
+    let told = emob_ocpp::kit::instant(booted.current_time).unix_timestamp();
     assert!(
         (before - 1..=after + 1).contains(&told),
         "the boot answered {told}, which is not now ({before}..={after})"
@@ -767,7 +771,7 @@ async fn a_station_is_told_the_time_and_not_the_epoch() {
         .call(v1_6::HeartbeatRequest::new())
         .await
         .expect("the CSMS answers a heartbeat");
-    let told = beat.current_time.timestamp().as_second();
+    let told = emob_ocpp::kit::instant(beat.current_time).unix_timestamp();
     assert!(
         (before - 1..=time::OffsetDateTime::now_utc().unix_timestamp() + 1).contains(&told),
         "the heartbeat answered {told}, which is not now"

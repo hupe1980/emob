@@ -82,6 +82,8 @@ pub type Journal = Signing<Sealing<File>>;
 /// What `roamd` reads of the estate.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Estate {
+    /// Where this estate runs: the `source` of every event.
+    pub deployment: emob_service::estate::Deployment,
     /// The operator.
     pub parties: Parties,
     /// Where the stations stand, for the CDR's location.
@@ -370,6 +372,7 @@ pub async fn run(options: Options) -> Result<Running> {
             node: Arc::clone(&node),
             secret,
             locations: Arc::new(locations),
+            csmsd: estate.deployment.source("csmsd"),
             refused: Arc::new(AtomicU64::new(0)),
         },
         operators.clone(),

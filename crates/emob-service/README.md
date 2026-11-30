@@ -2,7 +2,7 @@
 
 The shared shell for emob's daemons — HTTP health and readiness endpoints, graceful shutdown, the one estate file, JSON logs with request ids, a hash-chained journal sealed under a data key whose every record names its actor and whose end is signed for a witness, the server-rendered pages — plus an OCPI-party authority model, the CloudEvents catalogue and Standard Webhooks signing.
 
-[![crates.io](https://img.shields.io/crates/v/emob-service.svg)](https://crates.io/crates/emob-service) [![docs.rs](https://img.shields.io/docsrs/emob-service)](https://docs.rs/emob-service) [![MSRV 1.96](https://img.shields.io/badge/MSRV-1.96-blue)](#) [![License](https://img.shields.io/crates/l/emob-service.svg)](#license)
+[![MSRV 1.96](https://img.shields.io/badge/MSRV-1.96-blue)](#) [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](#license)
 
 Every emob domain crate is sans-I/O: it takes instants and keys as arguments and
 opens no socket, so a two-year-old dispute can be replayed exactly. This crate
@@ -12,9 +12,7 @@ records, a readiness probe that reports what is missing, a shutdown that drains
 in-flight work, and a journal from which a daemon's state is rebuilt after a
 restart.
 
-```console
-cargo add emob-service
-```
+It is not published: it serves emob's own daemons, and its API follows them.
 
 ## Example
 
@@ -133,20 +131,32 @@ gate.verdict(&peer, caps::CDR_READ, &record, at);   // the instant is an argumen
 
 ### CloudEvents: the catalogue and the envelope
 
-One `pub const` per event type, and only types a daemon emits — a test holds
-every constant to being named in a daemon's source. `de.emob.cdr.issued` and
-`de.emob.invoice.issued`. Every type ends in a past participle, enforced
-by a test — an imperative type is a command posing as an event.
+One `EventType` per type emob emits, and only those: its `type`, the schema
+its `data` follows (`dataschema`: emob's own v1 schema, or an Open Utility
+Stack role contract by URN) and its classification. A test holds every entry
+to its emitter's source; another holds every own schema to being published
+and closed. Every type ends in a past participle.
+
+An envelope is built only by an `Emitter` from a catalogue entry, so an
+undeclared type does not compile. The emitter stamps `source`
+(`<origin>/tenants/<tenant>/emob/<daemon>`, from `[deployment]`), `dataschema`
+and the classification; `raise` moves the level up and never down. `open`
+routes by `dataschema` and refuses an event without a known classification,
+naming the attribute.
 
 ```rust
-events::cdr::ISSUED;                                   // "de.emob.cdr.issued"
-events::matches("de.emob.cdr.*", events::cdr::ISSUED)  // true
-
-let event = cloudevent::CloudEvent::new(key, "csmsd", events::cdr::ISSUED, data)
+let csmsd = cloudevent::Emitter::new(&estate.deployment, "csmsd");
+let event = csmsd
+    .event(key, &events::cdr::ISSUED, data)?   // confidential · GDPR · standard
     .about(format!("cdr/{key}"))
-    .at(now);                                          // structured mode, signed as a whole
-let read = cloudevent::open::<Data>(&body, events::cdr::ISSUED)?; // any other type is refused
+    .at(now);                                  // structured mode, signed as a whole
+let read = cloudevent::open_as::<Data>(&body, &events::cdr::ISSUED)?;
+let peer = cloudevent::open::<Value>(&body, events::ERASURE)?; // a peer's own type
 ```
+
+With the `contracts` feature, `contracts::validator(dataschema)` validates a
+document against any schema an event can name, the umbrella's `erasure@1`
+included.
 
 `estate::subscriptions` checks `[[subscribers]]`: a name that is an actor, an
 `https` (or loopback `http`) URL, its own `whsec_` secret, and type patterns

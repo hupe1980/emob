@@ -1044,9 +1044,13 @@ async fn a_subscriber_outside_the_estate_receives_the_issued_record_as_a_cloudev
         assert_eq!(seen.len(), 1, "once");
         let (id, body) = &seen[0];
         let event: emob_service::cloudevent::CloudEvent<serde_json::Value> =
-            emob_service::cloudevent::open(body, emob_service::events::cdr::ISSUED).unwrap();
+            emob_service::cloudevent::open_as(body, &emob_service::events::cdr::ISSUED).unwrap();
         assert_eq!(&event.id, id, "the event id is the webhook id");
-        assert_eq!(event.source, "urn:emob:csmsd");
+        assert_eq!(
+            event.source,
+            "http://127.0.0.1/tenants/musterstadt/emob/csmsd"
+        );
+        assert_eq!(event.dataclassification.as_deref(), Some("confidential"));
         assert_eq!(event.subject.as_deref(), Some(format!("cdr/{id}").as_str()));
         assert!(event.time.is_some());
         assert!(event.data["cdr"].is_object() && event.data["signed"].is_array());
@@ -1067,17 +1071,15 @@ async fn a_subscriber_outside_the_estate_receives_the_issued_record_as_a_cloudev
         assert_eq!(recovered.as_ref(), body);
         assert_eq!(emob_service::webhook::receive(&headers, &recovered, &[key], now, time::Duration::minutes(5)).unwrap(), *id);
         assert!(delivered(&csmsd, Target::Subscriber("warehouse".into())));
-        // Spec 012: the published schema describes what was sent.
-        let schema: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../schemas/events/de.emob.cdr.issued.json"
-        ))
-        .unwrap();
+        // Spec 012, 045: the published schemas describe what was sent.
         let sent: serde_json::Value = serde_json::from_slice(body).unwrap();
-        let validator = jsonschema::validator_for(&schema).unwrap();
-        let errors: Vec<String> = validator
-            .iter_errors(&sent)
-            .map(|e| e.to_string())
-            .collect();
+        let errors = emob_service::contracts::errors(
+            "https://hupe1980.github.io/emob/schemas/events/v1/envelope.json",
+            &sent,
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+        let errors =
+            emob_service::contracts::errors(sent["dataschema"].as_str().unwrap(), &sent["data"]);
         assert!(errors.is_empty(), "{errors:?}");
         assert!(
             event.data["receipt"].is_string(),

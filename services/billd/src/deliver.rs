@@ -35,7 +35,7 @@
 use std::sync::{Arc, Mutex, PoisonError};
 
 use emob_service::Actor;
-use emob_service::cloudevent::CloudEvent;
+use emob_service::cloudevent::Emitter;
 use emob_service::estate::Subscription;
 use emob_service::journal::Journal;
 use emob_service::webhook::{self, transport};
@@ -53,19 +53,25 @@ pub const PAGE_EXTENSION: &str = "invoiceurl";
 /// # Errors
 ///
 /// The envelope could not be encoded.
-pub fn event(number: &str, file: &str, page: Option<&str>) -> serde_json::Result<String> {
-    let mut event = CloudEvent::new(
-        number,
-        "billd",
-        emob_service::events::invoice::ISSUED,
-        file.to_owned(),
-    )
-    .about(format!("invoice/{number}"))
-    .content_type("application/xml");
+pub fn event(
+    emitter: &Emitter,
+    number: &str,
+    file: &str,
+    page: Option<&str>,
+) -> Result<String, String> {
+    let mut event = emitter
+        .event(
+            number,
+            &emob_service::events::invoice::ISSUED,
+            file.to_owned(),
+        )
+        .map_err(|error| error.to_string())?
+        .about(format!("invoice/{number}"))
+        .content_type("application/xml");
     if let Some(page) = page {
         event = event.with_extension(PAGE_EXTENSION, page);
     }
-    serde_json::to_string(&event)
+    serde_json::to_string(&event).map_err(|error| error.to_string())
 }
 
 /// The most of a refusal's body kept as its reason (SR-121).
@@ -89,6 +95,7 @@ pub struct Dispatcher {
     client: transport::Client,
     url: String,
     secret: webhook::Secret,
+    emitter: Emitter,
 }
 
 impl core::fmt::Debug for Dispatcher {
@@ -134,6 +141,7 @@ impl Dispatcher {
     pub fn new(
         url: &str,
         secret: webhook::Secret,
+        emitter: Emitter,
         timeout: std::time::Duration,
     ) -> anyhow::Result<Self> {
         if !secure(url) {
@@ -146,6 +154,7 @@ impl Dispatcher {
             client: transport::Client::new(timeout)?,
             url: url.to_owned(),
             secret,
+            emitter,
         })
     }
 
@@ -157,9 +166,9 @@ impl Dispatcher {
         page: Option<&str>,
         at: time::OffsetDateTime,
     ) -> Attempt {
-        let body = match event(number, body, page) {
+        let body = match event(&self.emitter, number, body, page) {
             Ok(body) => body,
-            Err(error) => return Attempt::Again(error.to_string()),
+            Err(error) => return Attempt::Again(error),
         };
         let response = match self
             .client
@@ -247,6 +256,7 @@ impl Dispatcher {
 pub struct Subscribers {
     client: transport::Client,
     list: Vec<Subscription>,
+    emitter: Emitter,
 }
 
 impl core::fmt::Debug for Subscribers {
@@ -265,14 +275,16 @@ impl Subscribers {
     /// The HTTP client could not be built.
     pub fn new(
         subscriptions: Vec<Subscription>,
+        emitter: Emitter,
         timeout: std::time::Duration,
     ) -> Result<Self, reqwest::Error> {
         Ok(Self {
             client: transport::Client::new(timeout)?,
             list: subscriptions
                 .into_iter()
-                .filter(|s| s.takes(emob_service::events::invoice::ISSUED))
+                .filter(|s| s.takes(emob_service::events::invoice::ISSUED.kind))
                 .collect(),
+            emitter,
         })
     }
 
@@ -282,9 +294,10 @@ impl Subscribers {
         books: Arc<Mutex<Books<J>>>,
         invoices: Arc<Invoices>,
     ) -> axum::Router {
+        let emitter = self.emitter.clone();
         emob_service::recovery::router(
             self.list.clone(),
-            emob_service::events::invoice::ISSUED,
+            emob_service::events::invoice::ISSUED.kind,
             move |subscriber, number| {
                 let issued = {
                     let books = books.lock().unwrap_or_else(PoisonError::into_inner);
@@ -298,7 +311,7 @@ impl Subscribers {
                     .map(|d| {
                         let file = file(&d, d.delivery_syntax)
                             .map_err(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR)?;
-                        event(number, &file, invoices.url(number).as_deref())
+                        event(&emitter, number, &file, invoices.url(number).as_deref())
                             .map_err(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR)
                     })
                     .transpose()
@@ -338,7 +351,12 @@ impl Subscribers {
                 continue; // no longer in the estate: stays owed
             };
             let body = match file.and_then(|file| {
-                event(&number, &file, invoices.url(&number).as_deref()).map_err(|e| e.to_string())
+                event(
+                    &self.emitter,
+                    &number,
+                    &file,
+                    invoices.url(&number).as_deref(),
+                )
             }) {
                 Ok(body) => body,
                 Err(error) => {

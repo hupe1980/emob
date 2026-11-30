@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "accountingd"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -20,7 +20,7 @@ dependencies = [
 
 [[package]]
 name = "agentd"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "agentplane",
  "anyhow",
@@ -298,7 +298,7 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
 name = "billd"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -685,7 +685,7 @@ dependencies = [
 
 [[package]]
 name = "csmsd"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "argon2",
@@ -806,7 +806,7 @@ dependencies = [
 
 [[package]]
 name = "deskd"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "accountingd",
  "anyhow",
@@ -824,8 +824,10 @@ dependencies = [
  "form_urlencoded",
  "ocpp-kit",
  "reqwest",
+ "rmcp",
  "roamd",
  "rust_decimal",
+ "schemars 1.2.3",
  "serde",
  "serde_json",
  "time",
@@ -879,12 +881,11 @@ dependencies = [
 
 [[package]]
 name = "doubleentry"
-version = "0.9.0"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "77586dcdcff3ec1c1dbd34b90e14b00fd66924d525a86bb090377fd18fd52deb"
+checksum = "9cd36668422f8b76d6cdb186906a64fa71e42f3d81d3429476bfd39b905aea13"
 dependencies = [
  "document-features",
- "getrandom 0.3.4",
  "sha2",
  "thiserror",
  "time",
@@ -932,9 +933,9 @@ dependencies = [
 
 [[package]]
 name = "eebus"
-version = "0.14.0"
+version = "0.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "15adbcd8f5dbef000be67f8bfa9c8d189c357423690b0af9d1a3f17ed2c1f63a"
+checksum = "5eeda47d22e1d132b43fb3f9b6a6c7ece50ffdd1b014e9fc63cbff9ed61eeaf8"
 dependencies = [
  "serde",
  "serde_json",
@@ -978,7 +979,7 @@ dependencies = [
 
 [[package]]
 name = "emob-billing"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "emob-cdr",
  "emob-core",
@@ -1001,7 +1002,7 @@ dependencies = [
 
 [[package]]
 name = "emob-cdr"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "emob-core",
  "emob-eichrecht",
@@ -1020,7 +1021,7 @@ dependencies = [
 
 [[package]]
 name = "emob-cli"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "accountingd",
  "anyhow",
@@ -1068,7 +1069,7 @@ dependencies = [
 
 [[package]]
 name = "emob-core"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "iso15118",
  "jiff 1.0.1",
@@ -1081,7 +1082,7 @@ dependencies = [
 
 [[package]]
 name = "emob-eebus"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "eebus",
  "emob-core",
@@ -1095,7 +1096,7 @@ dependencies = [
 
 [[package]]
 name = "emob-eichrecht"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "emob-core",
  "hex",
@@ -1111,7 +1112,7 @@ dependencies = [
 
 [[package]]
 name = "emob-ocpp"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "emob-cdr",
  "emob-core",
@@ -1130,7 +1131,7 @@ dependencies = [
 
 [[package]]
 name = "emob-pnc"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "base64 0.23.1",
  "emob-cdr",
@@ -1153,7 +1154,7 @@ dependencies = [
 
 [[package]]
 name = "emob-poi"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "datex2",
  "emob-core",
@@ -1167,7 +1168,7 @@ dependencies = [
 
 [[package]]
 name = "emob-roam"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "emob-billing",
  "emob-cdr",
@@ -1192,7 +1193,7 @@ dependencies = [
 
 [[package]]
 name = "emob-service"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "aws-lc-rs",
  "axum",
@@ -1202,6 +1203,7 @@ dependencies = [
  "emob-tariff",
  "hex",
  "hmac",
+ "jsonschema 0.61.2",
  "reqwest",
  "rust_decimal",
  "schemars 1.2.3",
@@ -1223,7 +1225,7 @@ dependencies = [
 
 [[package]]
 name = "emob-session"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "emob-core",
  "rust_decimal",
@@ -1235,7 +1237,7 @@ dependencies = [
 
 [[package]]
 name = "emob-sim"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "emob-cdr",
  "emob-core",
@@ -1254,7 +1256,7 @@ dependencies = [
 
 [[package]]
 name = "emob-smart"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "emob-core",
  "rust_decimal",
@@ -1266,7 +1268,7 @@ dependencies = [
 
 [[package]]
 name = "emob-tariff"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "emob-core",
  "rust_decimal",
@@ -1279,7 +1281,7 @@ dependencies = [
 
 [[package]]
 name = "emob-thg"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "emob-cdr",
  "emob-core",
@@ -1299,7 +1301,7 @@ dependencies = [
 
 [[package]]
 name = "emob-verify"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "emob-eichrecht",
  "ocmf",
@@ -1309,7 +1311,7 @@ dependencies = [
 
 [[package]]
 name = "empd"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
@@ -1321,6 +1323,7 @@ dependencies = [
  "emob-session",
  "emob-tariff",
  "hex",
+ "jsonschema 0.61.2",
  "reqwest",
  "rust_decimal",
  "serde",
@@ -1334,9 +1337,9 @@ dependencies = [
 
 [[package]]
 name = "en16931"
-version = "0.10.1"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ac19283da2226906644fb66e76488c51fe017e059ad6c5a81438bd2f8da9e0cd"
+checksum = "a42397294e79781901a608277205c34d43014b558dea9bb1841ad027d40392a3"
 dependencies = [
  "rust_decimal",
  "serde",
@@ -1346,9 +1349,9 @@ dependencies = [
 
 [[package]]
 name = "en16931-formats"
-version = "0.10.1"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fb94dbcca0f0e5c9ea6857d8fc73e7b1658cad4dd8a8c9d1f4f1b5fbe41f25aa"
+checksum = "a11e052234d5af41f8ba05701ab831cfe4dfd03826867f567315384f22f0cef9"
 dependencies = [
  "en16931",
  "roxmltree",
@@ -1421,7 +1424,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2750,16 +2753,16 @@ dependencies = [
 
 [[package]]
 name = "ocpp-kit"
-version = "0.8.0"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f101fb4b3049d7c9135b3ff7ecf42391e690aadaf8b74509437099260e5a348c"
+checksum = "786d54f9970fddfaa8127ef53d13996219462503af10d8d7bb1d35eb942bd6de"
 dependencies = [
  "base64 0.22.1",
  "bytes",
  "futures-util",
  "getrandom 0.4.3",
  "http",
- "jiff 0.2.46",
+ "jiff 1.0.1",
  "rustls-pki-types",
  "rustls-webpki",
  "serde",
@@ -2954,7 +2957,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "poid"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -2990,7 +2993,7 @@ dependencies = [
 
 [[package]]
 name = "portald"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -3188,7 +3191,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3465,25 +3468,35 @@ dependencies = [
 
 [[package]]
 name = "rmcp"
-version = "3.11.0"
+version = "3.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "391f153431ab68664d946513ea0cb3edbca78eaf99c5a983036cacab6220d85b"
+checksum = "fc4fa9a7558c480e1817c0f02e9a73782001ac1f47fb9d26cc073915963282ea"
 dependencies = [
- "chrono",
+ "async-trait",
+ "base64 0.23.1",
+ "bytes",
  "futures",
+ "http",
+ "http-body",
+ "http-body-util",
  "indexmap 2.14.2",
+ "jiff 1.0.1",
  "libc",
  "pastey",
  "percent-encoding",
  "pin-project-lite",
+ "rand 0.10.4",
  "rmcp-macros",
  "schemars 1.2.3",
  "serde",
  "serde_json",
  "sha2",
+ "sse-stream",
  "thiserror",
  "tokio",
+ "tokio-stream",
  "tokio-util",
+ "tower-service",
  "tracing",
  "unicode-general-category",
  "unicode-normalization",
@@ -3492,9 +3505,9 @@ dependencies = [
 
 [[package]]
 name = "rmcp-macros"
-version = "3.11.0"
+version = "3.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3598e3f36f4af2b5219b133baf7d97a2197039225adc3d4acf3dd8805b5a2aef"
+checksum = "43c1bf063ba32333267a8bc282ec33ae0edf56bf74890118cb0c7bf910a7a1c0"
 dependencies = [
  "darling",
  "proc-macro2",
@@ -3505,7 +3518,7 @@ dependencies = [
 
 [[package]]
 name = "roamd"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -3648,7 +3661,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3717,7 +3730,6 @@ version = "1.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ab508826f74a77ca9d5aba6ff19b522583ee3eaf28a19384ff3d0e5835fadf6e"
 dependencies = [
- "chrono",
  "dyn-clone",
  "ref-cast",
  "schemars_derive",
@@ -3814,7 +3826,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "969cde0349344dbbf58b5f9badbfb8f806db13969364eb8007c057ef687007d9"
 dependencies = [
  "annotate-snippets",
- "base64 0.23.1",
+ "base64 0.22.1",
  "encoding_rs_io",
  "granit-parser",
  "nohash-hasher",
@@ -4036,7 +4048,7 @@ checksum = "33f4fe9184a62d842c9ef383018f3306d8ba224fd9d836f56d7288308847c256"
 
 [[package]]
 name = "sited"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -4102,6 +4114,19 @@ checksum = "7ef958a98b9d5da290cfc78946e9f3e61e1e62a18db0d92cac0b83cc161491a9"
 dependencies = [
  "base64ct",
  "der",
+]
+
+[[package]]
+name = "sse-stream"
+version = "0.2.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c25ac7aff0abd1dbc474536e40416e1102c7dd9bfba0b9861c6d357f835dcfb4"
+dependencies = [
+ "bytes",
+ "futures-util",
+ "http-body",
+ "http-body-util",
+ "pin-project-lite",
 ]
 
 [[package]]
@@ -4225,7 +4250,7 @@ dependencies = [
 
 [[package]]
 name = "tarifd"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -4365,6 +4390,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c9cc2678c2cdd569ef8215e2afd7954ada2ae20b4fdd2c5fe6139a3b02d105db"
 dependencies = [
  "rustls",
+ "tokio",
+]
+
+[[package]]
+name = "tokio-stream"
+version = "0.1.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a3d06f0b082ba57c26b79407372e57cf2a1e28124f78e9479fe80322cf53420b"
+dependencies = [
+ "futures-core",
+ "pin-project-lite",
  "tokio",
 ]
 
@@ -4821,7 +4857,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]

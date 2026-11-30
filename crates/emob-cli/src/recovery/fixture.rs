@@ -162,13 +162,13 @@ pub(super) fn create(root: &Path) -> Result<()> {
     let estate: emob_service::estate::Estate = emob_service::estate::from_str(EXAMPLE)?;
     let bill: billd::daemon::Estate = emob_service::estate::from_str(EXAMPLE)?;
     let partner = bill.partners.first().context("fixture partner")?;
-    let body = emob_service::cloudevent::CloudEvent::new(
-        &id,
-        "csmsd",
-        emob_service::events::cdr::ISSUED,
-        serde_json::json!({"cdr":cdr,"token":{"issuer":partner.party}}),
-    )
-    .about(format!("cdr/{id}"));
+    let body = emob_service::cloudevent::Emitter::new(&estate.deployment, "csmsd")
+        .event(
+            id.as_str(),
+            &emob_service::events::cdr::ISSUED,
+            serde_json::json!({"cdr":cdr,"token":{"issuer":partner.party}}),
+        )?
+        .about(format!("cdr/{id}"));
     {
         let j = Sealing::new(
             writer.journal("csmsd")?,

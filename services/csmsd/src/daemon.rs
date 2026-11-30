@@ -129,7 +129,7 @@ pub async fn run(options: Options) -> Result<Running> {
     estate::separate_subscriber_keys(&subscriptions, &secret)?;
     let issued_to: Vec<String> = subscriptions
         .iter()
-        .filter(|s| s.takes(emob_service::events::cdr::ISSUED))
+        .filter(|s| s.takes(emob_service::events::cdr::ISSUED.kind))
         .map(|s| s.name.clone())
         .collect();
     let service_token = estate::service_credential(&estate.services, &env, &operators)?;
@@ -179,6 +179,7 @@ pub async fn run(options: Options) -> Result<Running> {
             authority,
             file,
             zone,
+            emob_service::cloudevent::Emitter::new(&estate.deployment, "csmsd"),
         )
         .context("folding csmsd's journal")?
         .with_clock(clock)
@@ -336,7 +337,7 @@ pub async fn run(options: Options) -> Result<Running> {
     let archive = Arc::clone(&csmsd);
     let recovery = emob_service::recovery::router(
         subscriptions.clone(),
-        emob_service::events::cdr::ISSUED,
+        emob_service::events::cdr::ISSUED.kind,
         move |subscriber, id| {
             let key = (
                 id.to_owned(),

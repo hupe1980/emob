@@ -76,6 +76,19 @@ async def probe(command: Sequence[str]) -> Report:
             and set(schema.get("required", [])) == {"record", "public_key"}
             and schema.get("additionalProperties") is False,
         )
+        report.check(
+            "every tool declares its level (umbrella AUT-1), and a read tool says so",
+            bool(catalog)
+            and all(
+                entry.get("_meta", {}).get("x-mcp", {}).get("level")
+                in {"read", "propose", "act-with-approval", "act"}
+                and (
+                    entry["_meta"]["x-mcp"]["level"] != "read"
+                    or entry.get("annotations", {}).get("readOnlyHint") is True
+                )
+                for entry in catalog
+            ),
+        )
         meter = Meter(seed=41)
         record = meter.sign("22.5", at="2026-01-01T12:00:00Z")
         arguments = {"record": record, "public_key": meter.public_key}

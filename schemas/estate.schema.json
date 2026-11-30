@@ -4,6 +4,10 @@
   "description": "The whole estate: every section any daemon reads (spec 012).\n\nThe daemons keep their own narrower views — a malformed tariff does not\nstop `empd` — and this one is what `emob check` and the published JSON\nSchema describe. A section no daemon reads is refused here, so\n`[[subscriber]]` for `[[subscribers]]` is a refusal and not a silence.",
   "type": "object",
   "properties": {
+    "deployment": {
+      "description": "Where this estate runs: every event's `source` names it.",
+      "$ref": "#/$defs/Deployment"
+    },
     "parties": {
       "description": "Whom the platform acts as.",
       "$ref": "#/$defs/Parties"
@@ -169,6 +173,13 @@
         "$ref": "#/$defs/Subscriber"
       }
     },
+    "senders": {
+      "description": "Systems outside the estate that send events to it.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Sender"
+      }
+    },
     "mobilithek": {
       "description": "Registered Mobilithek offers for the static DATEX II table and dynamic updates.",
       "anyOf": [
@@ -183,9 +194,30 @@
   },
   "additionalProperties": false,
   "required": [
+    "deployment",
     "parties"
   ],
   "$defs": {
+    "Deployment": {
+      "type": "object",
+      "properties": {
+        "origin": {
+          "description": "The estate's public origin: `https://…`, or `http://` on loopback. No path.",
+          "type": "string",
+          "pattern": "^https?://[^/]+/?$"
+        },
+        "tenant": {
+          "description": "The tenant this estate serves: lowercase letters, digits and `-`.",
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{0,62}$"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "origin",
+        "tenant"
+      ]
+    },
     "Parties": {
       "description": "`[parties]` — whom this estate acts as.",
       "type": "object",
@@ -1218,6 +1250,14 @@
             "null"
           ],
           "default": null
+        },
+        "public_url": {
+          "description": "The origin operators and their assistants reach the desk at\n(`https://desk.example.com`). The desk's MCP endpoint answers only\nrequests for this host or loopback, against DNS rebinding (spec 046).",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
         }
       },
       "additionalProperties": false,
@@ -1377,6 +1417,33 @@
         "url",
         "secret_env",
         "types"
+      ]
+    },
+    "Sender": {
+      "description": "`[[senders]]` — a system outside the estate that sends it events.\n\nEach sender signs with its own Standard Webhooks secret, and may send only\nthe `dataschemas` listed. Today that is `erasure@1`\n([`crate::events::ERASURE`]): `empd` answers each sender only through the\nsubscriber of the same name.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "description": "Its name; the journal attributes what it sent to `subscriber:<name>`.",
+          "type": "string"
+        },
+        "secret_env": {
+          "description": "The variable holding its Standard Webhooks secret (`whsec_…`).",
+          "$ref": "#/$defs/EnvRef"
+        },
+        "dataschemas": {
+          "description": "The `dataschema` URIs it may send.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "secret_env",
+        "dataschemas"
       ]
     },
     "Mobilithek": {

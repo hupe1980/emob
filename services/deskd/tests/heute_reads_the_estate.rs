@@ -374,6 +374,7 @@ async fn erasure_is_reviewed_by_a_named_privacy_operator(page: &str) {
             );
         }
     }
+    // 045-classified-events-erasure/SR-114: the page that lists requested erasures is the privacy operator's.
     for role in [READER, OPERATOR, FINANCE] {
         assert!(
             !get(&home, Some(&basic(role)))
@@ -545,6 +546,149 @@ async fn finance_file_import(page: &str) {
     assert_eq!(status, 200);
     assert!(balance.contains("ENTRY-1") && balance.contains("5.00 EUR"));
     assert!(!balance.contains("action=\"/receivables/review"));
+}
+
+/// One MCP call to the desk, as an assistant makes it: bearer, JSON-RPC.
+async fn mcp(
+    page: &str,
+    token: Option<&str>,
+    host: Option<&str>,
+    method: &str,
+    params: serde_json::Value,
+) -> (u16, serde_json::Value) {
+    let mut request = reqwest::Client::new()
+        .post(format!("{page}mcp"))
+        .header("accept", "application/json, text/event-stream")
+        .header("mcp-protocol-version", "2025-06-18")
+        .json(&serde_json::json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}));
+    if let Some(token) = token {
+        request = request.bearer_auth(token);
+    }
+    if let Some(host) = host {
+        request = request.header("host", host);
+    }
+    let response = request.send().await.unwrap();
+    let status = response.status().as_u16();
+    let text = response.text().await.unwrap();
+    (
+        status,
+        serde_json::from_str(&text).unwrap_or(serde_json::Value::Null),
+    )
+}
+
+async fn call(page: &str, tool: &str, arguments: serde_json::Value) -> serde_json::Value {
+    let (status, answer) = mcp(
+        page,
+        Some(READER),
+        None,
+        "tools/call",
+        serde_json::json!({"name":tool,"arguments":arguments}),
+    )
+    .await;
+    assert_eq!(status, 200, "{tool}: {answer}");
+    let result = &answer["result"];
+    assert_ne!(result["isError"], true, "{tool}: {answer}");
+    result["structuredContent"].clone()
+}
+
+/// Spec 046: an operator's assistant reads what the operator reads, with the
+/// operator's own credential, and every tool is `read` (SR-116 to SR-119).
+// 046-agent-read-tools/SR-116 046-agent-read-tools/SR-117 046-agent-read-tools/SR-118 046-agent-read-tools/SR-119
+async fn an_assistant_reads_sessions_faults_and_disputes(page: &str) {
+    // SR-116: no bearer, an unknown one: refused before any tool.
+    assert_eq!(
+        mcp(page, None, None, "tools/list", serde_json::json!({}))
+            .await
+            .0,
+        401
+    );
+    assert_eq!(
+        mcp(
+            page,
+            Some("not-the-token"),
+            None,
+            "tools/list",
+            serde_json::json!({})
+        )
+        .await
+        .0,
+        401
+    );
+    // SR-117: a rebound host is refused.
+    assert_ne!(
+        mcp(
+            page,
+            Some(READER),
+            Some("attacker.example"),
+            "tools/list",
+            serde_json::json!({})
+        )
+        .await
+        .0,
+        200
+    );
+    // SR-119: every tool is read, and says so.
+    let (status, listed) = mcp(
+        page,
+        Some(READER),
+        None,
+        "tools/list",
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(status, 200, "{listed}");
+    let tools = listed["result"]["tools"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{listed}"));
+    let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(names.len(), deskd::mcp::LEVELS.len(), "{names:?}");
+    for tool in tools {
+        assert_eq!(tool["_meta"]["x-mcp"]["level"], "read", "{tool}");
+        assert_eq!(tool["annotations"]["readOnlyHint"], true, "{tool}");
+    }
+    // US1: why did a session fail, from faults to the evidence.
+    let faults = call(page, "faults", serde_json::json!({"limit": 5})).await;
+    let refused = &faults["refused"]["sessions"][0];
+    assert!(
+        refused["why"]["what"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{faults}"))
+            .contains("signature"),
+        "{faults}"
+    );
+    assert_eq!(refused["why"]["citation"], "[MessEG §33]");
+    let found = call(
+        page,
+        "find_sessions",
+        serde_json::json!({"transaction": refused["transaction"]}),
+    )
+    .await;
+    assert_eq!(
+        found["sessions"][0]["position"], refused["position"],
+        "{found}"
+    );
+    let session = call(
+        page,
+        "session",
+        serde_json::json!({"position": refused["position"]}),
+    )
+    .await;
+    assert_eq!(session["billed"], false);
+    assert!(session["why"]["fix"].is_string(), "{session}");
+    // SR-118: nothing that identifies a card, and no bearer link.
+    for absent in ["card_reference", "receipt"] {
+        assert!(session.get(absent).is_none(), "{absent}: {session}");
+    }
+    let everything = format!("{faults}{found}{session}");
+    for absent in [GOOD_CARD, BLOCKED_CARD] {
+        assert!(
+            !everything.contains(absent),
+            "{absent} reached the assistant"
+        );
+    }
+    // US2: what partners have not accepted.
+    let disputes = call(page, "disputes", serde_json::json!({})).await;
+    assert!(disputes["records"].is_array(), "{disputes}");
 }
 
 async fn desk_post(page: &str, path: &str, token: &str, site: &str, body: &str) -> (u16, String) {
@@ -1112,6 +1256,7 @@ async fn the_rate_heute_shows_is_the_count_billd_received() {
         let enrolment = enrol_card(&page).await;
         review_private_withdrawal(&page).await;
         edit_publication_settings(&page, estate.csmsd).await;
+        an_assistant_reads_sessions_faults_and_disputes(&page).await;
         serving.abort();
         assert!(
             heute.contains("2026-11-25T09:10:31Z")
@@ -1134,6 +1279,7 @@ async fn the_rate_heute_shows_is_the_count_billd_received() {
         ))
         .unwrap();
         blind.services.empd = format!("http://{nobody}");
+        blind.services.roamd = format!("http://{nobody}");
         blind.services.accountingd = Some(format!("http://{}", accounting.http));
         let blind = deskd::run(deskd::Options {
             http: "127.0.0.1:0".parse().unwrap(),
@@ -1168,6 +1314,11 @@ async fn the_rate_heute_shows_is_the_count_billd_received() {
         assert_eq!(code,502);
         assert!(unknown.contains("may already exist") && unknown.contains("Check agreement") && unknown.contains("Retry this confirmation"));
         assert_eq!(hidden(&unknown,"operation"),hidden(&unknown,"agreement"));
+        // An owner that does not answer is named, never an empty answer.
+        let blind_page = format!("http://{}/", blind.http);
+        let (_, down) = mcp(&blind_page, Some(READER), None, "tools/call", serde_json::json!({"name":"disputes","arguments":{}})).await;
+        assert_eq!(down["result"]["isError"], true, "{down}");
+        assert!(down.to_string().contains("roamd is unavailable"), "{down}");
         blind.kill().await;
         station.shutdown(Duration::from_secs(1)).await;
         empd.kill().await;

@@ -72,6 +72,8 @@ pub mod authority;
 #[cfg(feature = "serde")]
 pub mod cloudevent;
 pub mod config;
+#[cfg(feature = "contracts")]
+pub mod contracts;
 #[cfg(feature = "serde")]
 pub mod estate;
 pub mod events;

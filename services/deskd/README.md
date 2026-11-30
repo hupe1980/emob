@@ -97,6 +97,10 @@ moves `witness.ndjson` aside, and while it stands the "nothing to do" sentence
 is not shown. The publication card reads a delivery summary from `poid`. Use
 `emob witness` for the signed head of its journal.
 
+## An assistant's tools (MCP)
+
+`POST /mcp` serves MCP over Streamable HTTP to an operator's AI assistant, under that operator's bearer token. `find_sessions`, `session`, `faults` and `disputes` read the same owners the pages do, bounded to 50 rows, without card references or receipt links. Every tool declares `"x-mcp": {"level": "read"}` and is annotated read-only; there is no tool that writes. Without a valid bearer the endpoint answers 401. A request for a host other than `[desk] public_url` or loopback is refused. When an owner does not answer, the tool says which one, rather than returning an empty list.
+
 ## Run it
 
 ```sh

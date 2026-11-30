@@ -1,4 +1,5 @@
 //! Retail open items, booked payments and named allocations for the local eMSP.
+#![forbid(unsafe_code)]
 #![warn(missing_docs, clippy::pedantic)]
 mod api;
 mod customer;

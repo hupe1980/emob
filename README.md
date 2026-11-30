@@ -13,6 +13,8 @@
 [The Eichrecht chain](https://hupe1980.github.io/emob/docs/eichrecht/) ·
 [Architecture](https://hupe1980.github.io/emob/docs/architecture/)
 
+> **Experimental.** These are pre-1.0 releases. APIs can change. Test with your counterparties before production use.
+
 <picture><source media="(prefers-color-scheme: dark)" srcset="site/static/img/heute-dark.webp"><img src="site/static/img/heute-light.webp" alt="Heute: the charging success rate, a refused session with the paragraph that refused it, and an invoice awaiting acceptance" width="1280"></picture>
 
 ## Try it
@@ -41,7 +43,7 @@ OCMF verifier that checks every signed value on the phone, offline once loaded.
 
 ## Running services
 
-Eleven daemons share one estate configuration. The workspace has **1495 tests**. In the operator desk, use **Stations** to investigate a charge point, **Search** to find a session or card, and **Retail invoices** to review a billing month. In the customer portal, payers can open an invoice, check its balance and download UBL. [Operator and payer walkthroughs](https://hupe1980.github.io/emob/docs/run-the-estate/)
+Eleven daemons share one estate configuration. The workspace has **1514 tests**. In the operator desk, use **Stations** to investigate a charge point, **Search** to find a session or card, and **Retail invoices** to review a billing month. In the customer portal, payers can open an invoice, check its balance and download UBL. [Operator and payer walkthroughs](https://hupe1980.github.io/emob/docs/run-the-estate/)
 
 ## Quick start
 
@@ -130,7 +132,7 @@ true. Each row links to the page that explains it.
 
 ## Crates
 
-Fifteen published domain crates (✅ built, MSRV 1.96). None of them reads a
+Fourteen published domain crates (✅ built, MSRV 1.96). None of them reads a
 clock or opens a socket, so a two-year-old dispute replays exactly; `just purity`
 enforces it.
 
@@ -150,12 +152,12 @@ enforces it.
 | [`emob-pnc`](crates/emob-pnc) | ISO 15118 Plug & Charge from the platform side: pool membership, ISO 15118-2 and -20 chains under named roots, revocation, the eMAID read off the certificate | ✅ |
 | [`emob-thg`](crates/emob-thg) | The THG-Quote: `[38k §6(3)]` eligibility per point and a notification built only from signed energy | ✅ |
 | [`emob-billing`](crates/emob-billing) | Rated CDRs → EN 16931 e-invoice and its validation, SEPA collection, double-entry postings | ✅ |
-| [`emob-service`](crates/emob-service) | The daemon shell: the estate file, health probes, OCPI-party authority, CloudEvents, webhook signatures, Cedar policies, data keys, the sealed hash-chained journal with actors, signed heads and the witness, JSON logs, and the server-rendered pages | ✅ |
 
-Two unpublished crates ship with the daemons:
+Three unpublished crates ship with the daemons:
 
 | Crate | What it holds | State |
 |---|---|---|
+| [`emob-service`](crates/emob-service) | The daemon shell: the estate file, health probes, OCPI-party authority, CloudEvents, webhook signatures, Cedar policies, data keys, the sealed hash-chained journal with actors, signed heads and the witness, JSON logs, and the server-rendered pages | ✅ |
 | [`emob-verify`](crates/emob-verify) | One OCMF record, one key, one verdict — natively and as the receipt page's WebAssembly module (C ABI, no `wasm-bindgen`, no npm) | ✅ |
 | [`emob-cli`](crates/emob-cli) | `emob verify <transparency-file>` (exit 0/1/2/64/66), `emob demo` and `emob witness` (exit 0/1/2/64) | ✅ |
 

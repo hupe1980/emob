@@ -101,18 +101,20 @@ pub enum Specification {
 }
 
 impl Specification {
+    /// The profile in `en16931` this specification is: BT-24 and the rules it runs.
+    #[must_use]
+    pub fn profile(self) -> &'static en16931::Profile {
+        match self {
+            Self::Core => &en16931::profiles::EN16931,
+            Self::XRechnung => &en16931::profiles::XRECHNUNG,
+            Self::PeppolBis3 => &en16931::profiles::PEPPOL_BIS_3,
+        }
+    }
+
     /// The identifier BT-24 states.
     #[must_use]
-    pub const fn identifier(self) -> &'static str {
-        match self {
-            Self::Core => "urn:cen.eu:en16931:2017",
-            Self::XRechnung => {
-                "urn:cen.eu:en16931:2017#compliant#urn:xoev-de:kosit:standard:xrechnung_3.0"
-            }
-            Self::PeppolBis3 => {
-                "urn:cen.eu:en16931:2017#compliant#urn:fdc:peppol.eu:2017:poacc:billing:3.0"
-            }
-        }
+    pub fn identifier(self) -> &'static str {
+        self.profile().specification_id
     }
 }
 
@@ -154,12 +156,6 @@ impl core::fmt::Display for Syntax {
 
 /// UNCL 1001 code 380 — a commercial invoice.
 const COMMERCIAL_INVOICE: &str = "380";
-/// The business process BT-23 states.
-///
-/// `PEPPOL-EN16931-R001` makes it mandatory and `XRechnung` inherits the rule.
-/// `01:1.0` is billing, which is what an invoice for delivered energy is.
-const BILLING_PROCESS: &str = "urn:fdc:peppol.eu:2017:poacc:billing:01:1.0";
-
 /// The semantic invoice and the verdict on it.
 #[derive(Debug)]
 pub struct Crossed {
@@ -220,13 +216,16 @@ pub fn to_en16931(
     );
 
     let mut builder = en16931::Invoice::builder(
-        specification.identifier(),
+        specification.profile(),
         number,
         date_of(issued_on, "issue date (BT-2)")?,
         COMMERCIAL_INVOICE,
         invoice.currency.as_str(),
     )
-    .business_process(BILLING_PROCESS)
+    // BT-23: billing, which is what an invoice for delivered energy is. The
+    // builder sets it for the profiles that run `PEPPOL-EN16931-R001`; the core
+    // states it too, so one document reads the same under every profile.
+    .business_process(en16931::profiles::PEPPOL_BILLING_PROCESS)
     .seller(party(&invoice.seller, invoice.exclusive_category))
     .buyer(party(&invoice.buyer, invoice.exclusive_category));
 

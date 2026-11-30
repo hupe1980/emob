@@ -323,7 +323,7 @@ dependencies = [
 
 [[package]]
 name = "emob-cdr"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "emob-core",
  "emob-eichrecht",
@@ -337,9 +337,9 @@ dependencies = [
 
 [[package]]
 name = "emob-core"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
- "jiff 1.0.1",
+ "jiff",
  "rust_decimal",
  "serde",
  "thiserror",
@@ -348,7 +348,7 @@ dependencies = [
 
 [[package]]
 name = "emob-eichrecht"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "emob-core",
  "hex",
@@ -361,7 +361,7 @@ dependencies = [
 
 [[package]]
 name = "emob-ocpp"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "emob-core",
  "emob-eichrecht",
@@ -378,7 +378,7 @@ dependencies = [
 
 [[package]]
 name = "emob-session"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "emob-core",
  "rust_decimal",
@@ -389,7 +389,7 @@ dependencies = [
 
 [[package]]
 name = "emob-sim"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "emob-cdr",
  "emob-core",
@@ -408,7 +408,7 @@ dependencies = [
 
 [[package]]
 name = "emob-smart"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "emob-core",
  "rust_decimal",
@@ -419,7 +419,7 @@ dependencies = [
 
 [[package]]
 name = "emob-tariff"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "emob-core",
  "rust_decimal",
@@ -431,14 +431,14 @@ dependencies = [
 
 [[package]]
 name = "emob-verify"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "ocmf",
 ]
 
 [[package]]
 name = "emobtest-native"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "base64 0.23.1",
  "datex2",
@@ -675,40 +675,17 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "jiff"
-version = "0.2.46"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "175dc66334db3b9ab9985bf8b61cfed50dc16d20964bb47f9e479adcae984a7f"
-dependencies = [
- "jiff-core 0.1.8",
- "jiff-static 0.2.46",
- "log",
- "portable-atomic",
- "portable-atomic-util",
- "serde_core",
-]
-
-[[package]]
-name = "jiff"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed5d126d72eb017f10b302e73bdeca446bea405ee449af4d9e7866d6b082d83e"
 dependencies = [
- "jiff-core 1.0.1",
- "jiff-static 1.0.1",
+ "jiff-core",
+ "jiff-static",
  "jiff-tzdb",
  "log",
  "portable-atomic",
  "portable-atomic-util",
  "serde_core",
-]
-
-[[package]]
-name = "jiff-core"
-version = "0.1.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e599b80292e597019b8b3e392de3f4bea2959ddfb8c7dff60e035e9e311a2c1b"
-dependencies = [
- "log",
 ]
 
 [[package]]
@@ -722,23 +699,11 @@ dependencies = [
 
 [[package]]
 name = "jiff-static"
-version = "0.2.46"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c7b1af7547d47354bc438d797e3854601bde8f8d185780c5ba4ab27afa54f1ba"
-dependencies = [
- "jiff-core 0.1.8",
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
-name = "jiff-static"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c0127e9bde3c6130d6169e7d8d68676e4be69c4bf7573c308b6f960a5089c428"
 dependencies = [
- "jiff-core 1.0.1",
+ "jiff-core",
  "proc-macro2",
  "quote",
  "syn 3.0.10",
@@ -976,16 +941,16 @@ dependencies = [
 
 [[package]]
 name = "ocpp-kit"
-version = "0.8.0"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f101fb4b3049d7c9135b3ff7ecf42391e690aadaf8b74509437099260e5a348c"
+checksum = "786d54f9970fddfaa8127ef53d13996219462503af10d8d7bb1d35eb942bd6de"
 dependencies = [
  "base64 0.22.1",
  "bytes",
  "futures-util",
  "getrandom 0.4.3",
  "http",
- "jiff 0.2.46",
+ "jiff",
  "rustls-pki-types",
  "rustls-webpki",
  "serde",

@@ -144,6 +144,14 @@ pub struct Shared<J: Journal> {
     pub(crate) customers: Arc<Mutex<crate::customer::Identity>>,
     pub(crate) catalog: Arc<crate::enrol::Catalog>,
     pub(crate) clock: emob_service::Clock,
+    /// The systems that may send `erasure@1`, each with its own key.
+    pub(crate) senders: Arc<Vec<emob_service::estate::Sending>>,
+    /// This deployment's `empd`, which every answer is emitted as.
+    pub(crate) emitter: emob_service::cloudevent::Emitter,
+    /// Where confirmed erasures are announced.
+    pub(crate) notify: Arc<crate::customer::erasure::Notify>,
+    /// Wakes the outbox when something new is owed.
+    pub(crate) owed: Arc<tokio::sync::Notify>,
 }
 
 impl<J: Journal> Clone for Shared<J> {
@@ -154,6 +162,10 @@ impl<J: Journal> Clone for Shared<J> {
             catalog: Arc::clone(&self.catalog),
             customers: Arc::clone(&self.customers),
             clock: Arc::clone(&self.clock),
+            senders: Arc::clone(&self.senders),
+            emitter: self.emitter.clone(),
+            notify: Arc::clone(&self.notify),
+            owed: Arc::clone(&self.owed),
         }
     }
 }
@@ -191,6 +203,8 @@ pub struct View {
     pub contracts: Vec<ContractView>,
     /// The tokens, by reference — never by uid.
     pub tokens: Vec<TokenView>,
+    /// Erasure events and answers not yet taken by their subscriber.
+    pub owed: usize,
 }
 
 /// One contract.
@@ -240,6 +254,7 @@ impl View {
                     blocked: token.blocked,
                 })
                 .collect(),
+            owed: book.state().outbox.len(),
         }
     }
 }
@@ -530,6 +545,12 @@ pub fn router<J: Journal>(shared: Shared<J>, operators: Operators) -> axum::Rout
         .route(
             "/v1/authorize",
             post(authorize::<J>).layer(DefaultBodyLimit::max(2048)),
+        )
+        // Signed by a configured sender; no operator credential (SR-106).
+        .route(
+            "/v1/empd/erasures",
+            post(crate::customer::request::intake::<J>)
+                .layer(DefaultBodyLimit::max(crate::customer::request::BODY_LIMIT)),
         )
         .with_state(shared)
         .merge(customer)

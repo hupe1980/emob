@@ -34,6 +34,7 @@
 //! carries it back. 2.x has the station allocate it instead. That asymmetry has
 //! to live somewhere with state, which is here.
 
+#![forbid(unsafe_code)]
 use emob_service::cloudevent::CloudEvent;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -256,6 +257,8 @@ pub struct Csmsd<J: Journal> {
     clock: emob_service::Clock,
     /// The `[[subscribers]]` that take `de.emob.cdr.issued`, by name.
     subscribers: Vec<String>,
+    /// What every record is emitted as: this deployment's `csmsd`.
+    emitter: emob_service::cloudevent::Emitter,
     /// The estate's tariffs, which a registered station names (spec 021).
     tariffs: std::collections::BTreeMap<String, emob_tariff::TariffHistory>,
 }
@@ -284,9 +287,11 @@ impl<J: Journal> Csmsd<J> {
         authority: Arc<dyn Authorize>,
         journal: J,
         zone: emob_core::TimeZone,
+        emitter: emob_service::cloudevent::Emitter,
     ) -> Result<Self, JournalError> {
         let started = time::OffsetDateTime::now_utc();
         Ok(Self {
+            emitter,
             party,
             registry,
             authority,
@@ -1623,15 +1628,14 @@ impl<J: Journal> Csmsd<J> {
                         location: station.location,
                     }),
                 };
-                let event = CloudEvent::new(
-                    record_key.clone(),
-                    "csmsd",
-                    emob_service::events::cdr::ISSUED,
-                    data,
-                )
-                .about(format!("cdr/{record_key}"))
-                .at(self.now());
-                match encode_deliveries(event, retail.as_ref(), &self.subscribers) {
+                let event = self
+                    .emitter
+                    .event(record_key.clone(), &emob_service::events::cdr::ISSUED, data)
+                    .map(|event| event.about(format!("cdr/{record_key}")).at(self.now()));
+                match event.map_err(|error| error.to_string()).and_then(|event| {
+                    encode_deliveries(event, retail.as_ref(), &self.subscribers)
+                        .map_err(|error| error.to_string())
+                }) {
                     Ok(deliveries) => deliveries,
                     Err(error) => {
                         facts.push(refuse(

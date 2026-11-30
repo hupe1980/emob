@@ -97,24 +97,67 @@ def _fetch(request: urllib.request.Request, timeout: float):
 # ── receiver ──────────────────────────────────────────────────────────────────
 
 
+#: The `source` emobtest's samples name: a deployment no estate runs.
+SAMPLE_ORIGIN = "https://emobtest.invalid/tenants/emobtest/emob"
+
+_SCHEMAS = "https://hupe1980.github.io/emob/schemas/events/v1/"
+_ERASURE = "urn:open-utility-stack:erasure:1"
+
+
+def _now() -> str:
+    return datetime.now(UTC).isoformat().replace("+00:00", "Z")
+
+
+def _sample(daemon: str, event_type: str, dataschema: str, subject: str, data) -> dict:
+    """An envelope as emob builds one: classified, with its schema, marked
+    `emobtest` so a receiver acknowledges it and books nothing."""
+    key = subject.rsplit("/", 1)[-1]
+    return {
+        "specversion": "1.0",
+        "id": key,
+        "source": f"{SAMPLE_ORIGIN}/{daemon}",
+        "type": event_type,
+        "dataschema": dataschema,
+        "subject": subject,
+        "time": _now(),
+        "datacontenttype": "application/xml" if isinstance(data, str) else "application/json",
+        "dataclassification": "confidential",
+        "dataregulation": "GDPR",
+        "datacategory": "standard",
+        "emobtest": True,
+        "data": data,
+    }
+
+
 def sample_cdr_event(meter: Meter | None = None) -> dict:
     """A `de.emob.cdr.issued` CloudEvent as `csmsd` sends one, marked `emobtest`
     so a receiver never books it — its records really signed by a meter."""
     meter = meter or Meter(seed=1)
     records = meter.charge("22.5", start="2026-12-01T10:00:00+01:00", minutes=45)
     key = f"test-{uuid.uuid4()}"
-    return {
-        "specversion": "1.0",
-        "id": key,
-        "source": "urn:emob:csmsd",
-        "type": "de.emob.cdr.issued",
-        "subject": f"cdr/{key}",
-        "time": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
-        "datacontenttype": "application/json",
-        "emobtest": True,
-        "data": {
-            "cdr": {"key": key, "energy": "22.5"},
-            "token": {"uid": "EMOBTEST", "contract_id": "DE-EMT-C00000001-0"},
+    return _sample(
+        "csmsd",
+        "de.emob.cdr.issued",
+        f"{_SCHEMAS}de.emob.cdr.issued.json",
+        f"cdr/{key}",
+        {
+            "cdr": {
+                "key": {"party": "DE*EMT", "id": key},
+                "session_id": key,
+                "evse_id": meter.evse,
+                "started_at": "2026-12-01T09:00:00Z",
+                "ended_at": "2026-12-01T09:45:00Z",
+                "periods": [],
+                "total_energy": "22.5",
+                "direction": "import",
+                "auth_path": "emobtest sample: not a record",
+            },
+            "token": {
+                "uid": "EMOBTEST",
+                "token_type": "Rfid",
+                "contract_id": "DE-EMT-C00000001-0",
+                "issuer": "DE*EMT",
+            },
             "signed": records,
             "station": "EMOBTEST-1",
             "point": {
@@ -124,22 +167,64 @@ def sample_cdr_event(meter: Meter | None = None) -> dict:
                 "location": {"id": "EMOBTEST", "name": "emobtest", "time_zone": "Europe/Berlin"},
             },
         },
-    }
+    )
 
 
 def sample_invoice_event() -> dict:
     """Signed probe payload for an invoice receiver. Never submit it for payment."""
     key = f"test-{uuid.uuid4()}"
-    return {
-        "specversion": "1.0",
-        "id": key,
-        "source": "urn:emob:billd",
-        "type": "de.emob.invoice.issued",
-        "subject": f"invoice/{key}",
-        "datacontenttype": "application/xml",
-        "emobtest": True,
-        "data": "<Invoice><!-- emobtest sample --></Invoice>",
-    }
+    return _sample(
+        "billd",
+        "de.emob.invoice.issued",
+        f"{_SCHEMAS}de.emob.invoice.issued.json",
+        f"invoice/{key}",
+        "<Invoice><!-- emobtest sample --></Invoice>",
+    )
+
+
+def sample_erasure_event() -> dict:
+    """A `de.emob.customer.erased` as `empd` announces one: `erasure@1` naming
+    only references a consumer holds. Names nobody."""
+    key = f"test-{uuid.uuid4()}"
+    return _sample(
+        "empd",
+        "de.emob.customer.erased",
+        _ERASURE,
+        f"account/{key}",
+        {
+            "profile": "erasure@1",
+            "subject": {"kind": "account", "id": key, "scheme": "emob"},
+            "basis": "request",
+            "erased_at": _now(),
+        },
+    )
+
+
+def sample_answer_event() -> dict:
+    """A `de.emob.erasure.answered`: emob's answer to another platform's erasure."""
+    key = f"test-{uuid.uuid4()}"
+    return _sample(
+        "empd",
+        "de.emob.erasure.answered",
+        f"{_ERASURE}#/$defs/Confirmation",
+        f"erasure/{key}",
+        {
+            "profile": "erasure@1",
+            "subject": {"kind": "account", "id": key},
+            "erasure": key,
+            "consumer": "emob",
+            "done_at": _now(),
+            "outcome": "none-held",
+        },
+    )
+
+
+SAMPLES = {
+    "de.emob.cdr.issued": sample_cdr_event,
+    "de.emob.invoice.issued": sample_invoice_event,
+    "de.emob.customer.erased": sample_erasure_event,
+    "de.emob.erasure.answered": sample_answer_event,
+}
 
 
 def receiver(
@@ -147,12 +232,9 @@ def receiver(
 ) -> Report:
     """Hold a receiver of emob's events to Standard Webhooks and idempotence."""
     report = Report("receiver", url)
-    if event_type == "de.emob.cdr.issued":
-        event = sample_cdr_event()
-    elif event_type == "de.emob.invoice.issued":
-        event = sample_invoice_event()
-    else:
+    if event_type not in SAMPLES:
         raise ValueError(f"unknown receiver event type: {event_type}")
+    event = SAMPLES[event_type]()
     problems = event_problems(event)
     if problems:  # the kit's own sample is a test bug, not the receiver's
         raise ValueError("emobtest's sample does not match the schema: " + "; ".join(problems))

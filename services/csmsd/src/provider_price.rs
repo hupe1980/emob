@@ -549,6 +549,7 @@ mod tests {
                 Arc::new(TestAuthority),
                 File::open(path).unwrap(),
                 emob_core::TimeZone::utc(),
+                emob_service::cloudevent::Emitter::new(&estate.deployment, "csmsd"),
             )
             .unwrap()
             .with_clock(Arc::new(move || at))

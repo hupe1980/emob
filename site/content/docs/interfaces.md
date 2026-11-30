@@ -12,8 +12,11 @@ Download the [OpenAPI document](../../schemas/openapi.json) to inspect the endpo
 | Supply a public driver tariff | `GET /v1/driver-tariffs/{id}`, optionally followed by its version fingerprint | `tarifd` |
 | Receive a settled charge detail record | Signed `de.emob.cdr.issued` at the configured callback URL | `csmsd` sends to subscribers, `billd` and `roamd` |
 | Receive an issued invoice | Signed `de.emob.invoice.issued`, with the XML document in `data` | `billd` sends to subscribers |
+| Erase a person you sent emob | Signed `erasure@1` to `POST /v1/empd/erasures`; the answer is `de.emob.erasure.answered` at your own subscription | `empd` |
+| Learn that emob erased a customer | Signed `de.emob.customer.erased` (`erasure@1`) | `empd` sends to subscribers |
 | Recover one missed delivery | Signed `POST /v1/subscriber-events/recover` with its original event ID | `csmsd` for charge records, `billd` for invoices |
-| Verify a meter signature offline | MCP tool `verify_meter_record`, over local stdio | `emob mcp` |
+| Verify a meter signature offline | MCP tool `verify_meter_record` (`read`), over local stdio | `emob mcp` |
+| Let an operator's assistant read sessions, faults and disputes | MCP over Streamable HTTP at `/mcp`, operator bearer, every tool `read` | `deskd` |
 
 The authorization, tariff and delivery contracts allow another implementation to serve the same clients. Browser pages use their own staff or customer credentials. Stations and roaming partners use their respective OCPP and OCPI protocol interfaces.
 
@@ -29,7 +32,7 @@ emobtest conformance receiver "$INVOICE_CALLBACK" --secret-env INVOICE_SECRET --
 emobtest conformance mcp emob mcp
 ```
 
-Check the signature and timestamp over the exact request bytes before processing an event. Use the CloudEvent source and ID for deduplication. Book a genuine delivery once. A signed sample carries the `emobtest` extension and should be acknowledged without booking. The event schemas describe both formats. [Charge detail record](../../schemas/events/de.emob.cdr.issued.json) · [Issued invoice](../../schemas/events/de.emob.invoice.issued.json)
+Check the signature and timestamp over the exact request bytes before processing an event. Use the CloudEvent source and ID for deduplication, and route by `dataschema`. Refuse an event without `dataclassification`; every emob event is `confidential` under GDPR. Book a genuine delivery once. A signed sample carries the `emobtest` extension and should be acknowledged without booking. [Envelope](../../schemas/events/v1/envelope.json) · [Charge detail record](../../schemas/events/v1/de.emob.cdr.issued.json) · [Issued invoice](../../schemas/events/v1/de.emob.invoice.issued.json) · [`erasure@1`](../../schemas/contracts/erasure@1.schema.json), copied unchanged from the Open Utility Stack
 
 ## Recover an event by ID
 
@@ -54,7 +57,23 @@ Give each subscriber a distinct secret and stable name. Rotate its key when cred
 
 ## Connect an MCP client
 
-Set the server command to `emob` and its arguments to `["mcp"]`. Supply a signed OCMF record and an independently trusted meter public key. The tool returns a structured verification result. It reads its arguments over stdio and needs no estate credentials. [CLI configuration](https://github.com/hupe1980/emob/tree/main/crates/emob-cli#emob-mcp)
+emob serves two MCP servers. Every tool declares its level in `_meta["x-mcp"]`, and every tool is `read`. No tool moves money, changes a contract or card, or switches a station, so an assistant cannot do any of that whatever it is told. emob runs no language model itself. Whoever puts an assistant in front of a person owes them the AI notice.
+
+**The desk**, for an operator's assistant: Streamable HTTP at `https://<desk>/mcp`, with `Authorization: Bearer <operator token>`, the operator's own credential. The assistant sees what that operator sees on the desk, and nothing that identifies a card. Set `[desk] public_url` to the address operators use; requests for any other host are refused (DNS rebinding).
+
+| Tool | Level | Answers |
+|---|---|---|
+| `find_sessions` | `read` | sessions with a station transaction id, newest first, with the position for `session` |
+| `session` | `read` | one session's evidence: times, meter frames seen and missing, billed or not, and why it failed in plain words with the paragraph it breaks |
+| `faults` | `read` | stations that stopped reporting, with their note and reservation, and sessions refused today with why |
+| `disputes` | `read` | charge records a roaming partner has not accepted, with the partner's reason |
+
+```json
+{ "mcpServers": { "emob-desk": { "type": "http", "url": "https://desk.example.com/mcp",
+  "headers": { "Authorization": "Bearer ${EMOB_OPERATOR_TOKEN}" } } } }
+```
+
+**The CLI**, offline: set the server command to `emob` and its arguments to `["mcp"]`. Its one tool, `verify_meter_record` (`read`), checks a signed OCMF record against an independently trusted meter public key. It reads its arguments over stdio and needs no estate credentials. [CLI configuration](https://github.com/hupe1980/emob/tree/main/crates/emob-cli#emob-mcp)
 
 ## Verify the source checkout
 

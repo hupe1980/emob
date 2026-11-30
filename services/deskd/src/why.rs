@@ -170,6 +170,24 @@ pub fn headline(
     (escape(line), None)
 }
 
+/// Why a session was refused, in plain English and without markup, for an
+/// operator's assistant (spec 046): what went wrong, what would have made it
+/// billable, and the paragraph, when the evidence names one.
+#[must_use]
+pub fn plain(findings: &[Finding], reasons: &[String]) -> serde_json::Value {
+    if let Some(first) = findings.first() {
+        let w = words(first.kind);
+        return serde_json::json!({
+            "what": w.what.1,
+            "fix": w.fix.1,
+            "citation": first.kind.citation(),
+        });
+    }
+    serde_json::json!({
+        "what": reasons.first().map_or("Refused, with no reason given.", String::as_str),
+    })
+}
+
 /// Counts of diagnostic entries the owner excluded from the bounded view.
 pub(crate) fn omitted(lang: Lang, findings: usize, reasons: usize) -> String {
     if findings == 0 && reasons == 0 {

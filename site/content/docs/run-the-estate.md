@@ -650,15 +650,29 @@ secret_env = "WAREHOUSE_WEBHOOK_SECRET"
 types = ["de.emob.cdr.issued", "de.emob.invoice.*"]
 ```
 
-| Type | From | Subject | `data` |
-|---|---|---|---|
-| `de.emob.cdr.issued` | `csmsd` | `cdr/<key>` | the record, the token it bills, the signed meter values, the station, the receipt link (JSON) |
-| `de.emob.invoice.issued` | `billd` | `invoice/<number>` | the invoice file (`application/xml`); the page link as `invoiceurl` |
+| Type | From | Subject | `dataschema` | `data` |
+|---|---|---|---|---|
+| `de.emob.cdr.issued` | `csmsd` | `cdr/<key>` | [`…/v1/de.emob.cdr.issued.json`](https://hupe1980.github.io/emob/schemas/events/v1/de.emob.cdr.issued.json) | the record, the token it bills, the signed meter values, the station, the receipt link (JSON) |
+| `de.emob.invoice.issued` | `billd` | `invoice/<number>` | [`…/v1/de.emob.invoice.issued.json`](https://hupe1980.github.io/emob/schemas/events/v1/de.emob.invoice.issued.json) | the invoice file (`application/xml`); the page link as `invoiceurl` |
+| `de.emob.customer.erased` | `empd` | `account/<id>` or `contract/<id>` | `urn:open-utility-stack:erasure:1` | the [`erasure@1`](https://hupe1980.github.io/emob/schemas/contracts/erasure@1.schema.json) document: the customer's accounts, agreements and eMAIDs, why, and what emob keeps until when |
+| `de.emob.erasure.answered` | `empd` | `erasure/<id>` | `urn:open-utility-stack:erasure:1#/$defs/Confirmation` | emob's answer to another platform's erasure |
 
-Each event is a structured-mode CloudEvent 1.0 (`application/cloudevents+json`)
-with source `urn:emob:<daemon>`. Deduplicate on the source and event id. Each
-attempt carries that same id as `webhook-id` and a fresh signature with the
-attempt's timestamp. [Standard Webhooks specification](https://github.com/standard-webhooks/standard-webhooks/blob/main/spec/standard-webhooks.md)
+Every event is a structured-mode CloudEvent 1.0 (`application/cloudevents+json`)
+whose `source` names the deployment: `<origin>/tenants/<tenant>/emob/<daemon>`,
+from the estate's `[deployment]`. Deduplicate on `source` and `id`. Route by
+`dataschema`, not by `type`. Every event names a person or their contract, so
+every one carries `dataclassification: confidential`, `dataregulation: GDPR`
+and `datacategory: standard`. An emitter may raise that, never lower it, and
+emob's own receivers refuse an event without it. The envelope has its own
+schema, [`envelope.json`](https://hupe1980.github.io/emob/schemas/events/v1/envelope.json).
+Each attempt carries the event's `id` as `webhook-id` and a fresh signature
+with the attempt's timestamp. [Standard Webhooks specification](https://github.com/standard-webhooks/standard-webhooks/blob/main/spec/standard-webhooks.md)
+
+```toml
+[deployment]
+origin = "https://emob.example.com"  # https, or http on loopback; no path
+tenant = "swm"                       # lowercase letters, digits and -
+```
 
 A `2xx` acknowledges the delivery. A `401`, `408`, `429`, server error or
 missing answer leaves it pending for the next `retry_secs` interval. Configure
@@ -667,11 +681,9 @@ destination. Other `4xx` answers record a final refusal with bounded diagnostic
 text. The journal records who answered. A subscriber receives events issued
 while it is named in the estate.
 A pattern that matches no type emob emits refuses the start, so a typo does not
-subscribe to nothing. Each type has a published JSON Schema —
-[`de.emob.cdr.issued`](https://hupe1980.github.io/emob/schemas/events/de.emob.cdr.issued.json),
-[`de.emob.invoice.issued`](https://hupe1980.github.io/emob/schemas/events/de.emob.invoice.issued.json)
-— that the daemons' tests hold to what they send. To prove a receiver before the
-first real record reaches it:
+subscribe to nothing. The daemons' tests hold every event they send to its
+envelope schema and to the schema its `dataschema` names. To prove a receiver
+before the first real record reaches it:
 
 ```console
 $ emob subscribers test warehouse
@@ -690,7 +702,47 @@ invoice facts lack the delivery syntax requires a fresh estate with this version
 
 `de.emob.cdr.issued` carries the card UID and the station's location: a
 subscriber receives personal data, and the estate file is where that decision
-is reviewed.
+is reviewed. `emob check` warns when an estate with a public origin sends it
+over plain `http`.
+
+### Answering another platform's erasure
+
+A platform that sent emob personal data — the sales platform that handed over a
+contract, the account platform that owns a bill-to account — tells emob when it
+erases a person, with an `erasure@1` event. Name it in `[[senders]]` with its
+own key, and give it a `[[subscribers]]` entry **of the same name** that takes
+`de.emob.erasure.answered`: answers go there and nowhere else, never to the
+event's `confirm_to`.
+
+```toml
+[[senders]]
+name = "konto"
+secret_env = "KONTO_ERASURE_SECRET"     # whsec_…, its own key
+dataschemas = ["urn:open-utility-stack:erasure:1"]
+
+[[subscribers]]
+name = "konto"
+url = "https://konto.example.com/events"
+secret_env = "KONTO_EVENTS_SECRET"
+types = ["de.emob.erasure.answered", "de.emob.customer.erased"]
+```
+
+The sender posts to `POST /v1/empd/erasures`. `empd` checks the signature and
+the document against the profile, looks the person up by every reference it
+can hold (a portal sign-in subject, an agreement by id or eMAID, a bill-to
+account), and answers in the same request:
+
+| emob holds | Answer | Then |
+|---|---|---|
+| nothing | `none-held` | — |
+| agreements or accounts, no portal access | `retained`: invoices and charge records, 8 years | — |
+| portal access | `pending`, due one month later (Art. 12(3) GDPR) | the request waits in the desk's **Customer erasure** page, overdue first; a privacy operator reviews and confirms; the final answer leaves on its own |
+
+A repeated delivery gets the same answer and changes nothing. Confirming an
+erasure also announces it: every subscriber of `de.emob.customer.erased`
+receives an `erasure@1` naming the customer by the accounts and agreements it
+was bound to, never by its sign-in subject. Answers and announcements go
+through `empd`'s journalled outbox, so a restart loses neither.
 
 ### Handing the invoice to the operator system
 

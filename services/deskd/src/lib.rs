@@ -66,6 +66,7 @@ mod finance;
 pub mod heute;
 mod investigation;
 pub mod map;
+pub mod mcp;
 pub mod model;
 mod navigation;
 mod retail;
@@ -242,6 +243,8 @@ struct Page {
     clock: Clock,
     receipts: String,
     ocpp_url: Option<String>,
+    /// The host operators reach the desk at, besides loopback (spec 046).
+    host: Option<String>,
 }
 
 /// What the page reads from its own URL: the language and, per list, the
@@ -258,6 +261,7 @@ struct Params {
 
 /// Operator pages share the access boundary. Assets remain accessible without credentials.
 fn router(desk: Arc<Page>, operators: emob_service::Operators) -> axum::Router {
+    let agent = mcp::routes(Arc::clone(&desk));
     let page = axum::Router::new()
         .route("/", get(heute_page))
         .route("/sessions/{position}", get(investigation::session))
@@ -313,7 +317,8 @@ fn router(desk: Arc<Page>, operators: emob_service::Operators) -> axum::Router {
             navigation::scope,
         ))
         .with_state(desk);
-    ui::operator_page(page, operators)
+    ui::operator_page(page, operators.clone())
+        .merge(emob_service::serve::operator_only(agent, operators))
         .merge(ui::assets())
         .merge(ui::script(heute::SCRIPT_PATH, SCRIPT))
 }
@@ -1017,6 +1022,12 @@ pub async fn run(options: Options) -> Result<Running> {
             .map(|r| r.public_url.clone())
             .unwrap_or_default(),
         ocpp_url: estate.desk.ocpp_url.clone(),
+        host: estate
+            .desk
+            .public_url
+            .as_deref()
+            .and_then(|url| url.split_once("://"))
+            .map(|(_, rest)| rest.split('/').next().unwrap_or_default().to_owned()),
     });
 
     // deskd keeps no state and reads what it shows when asked: once it can

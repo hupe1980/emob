@@ -42,6 +42,8 @@ const TICK: std::time::Duration = std::time::Duration::from_hours(1);
 /// What `billd` reads of the estate.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Estate {
+    /// Where this estate runs: the `source` of every event.
+    pub deployment: emob_service::estate::Deployment,
     /// The operator.
     pub parties: Parties,
     /// Whom invoices go to.
@@ -258,6 +260,7 @@ fn dispatcher(
     Ok(Some(crate::deliver::Dispatcher::new(
         &delivery.url,
         secret,
+        emob_service::cloudevent::Emitter::new(&estate.deployment, "billd"),
         std::time::Duration::from_secs(10),
     )?))
 }
@@ -416,7 +419,11 @@ pub async fn run_with_clock(options: Options, clock: emob_service::Clock) -> Res
     let list = emob_service::estate::subscriptions(&estate.subscribers, &env)?;
     emob_service::estate::separate_subscriber_keys(&list, &secret)?;
     let dispatcher = dispatcher(&estate, &env, &list, &secret)?;
-    let subscribers = crate::deliver::Subscribers::new(list, std::time::Duration::from_secs(10))?;
+    let subscribers = crate::deliver::Subscribers::new(
+        list,
+        emob_service::cloudevent::Emitter::new(&estate.deployment, "billd"),
+        std::time::Duration::from_secs(10),
+    )?;
     let readiness = Readiness::new().expecting(NUMBERING);
     let key = Arc::new(DataKey::from_env(DATA_KEY, &env)?);
     let books = open_books(&journal, &estate, &env, Arc::clone(&key))?
@@ -440,6 +447,7 @@ pub async fn run_with_clock(options: Options, clock: emob_service::Clock) -> Res
             books: Arc::clone(&books),
             secret,
             partners: estate.billing_issuers(),
+            csmsd: estate.deployment.source("csmsd"),
             refused: Arc::new(AtomicU64::new(0)),
         },
         latest,

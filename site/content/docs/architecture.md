@@ -106,14 +106,18 @@ The edges between them:
 | `deskd` → `empd` | private card and agreement lookup with a reader, enrolment and card changes with the signed-in writer |
 | `deskd` → `csmsd`, `billd`, `roamd`, `empd` and configured `accountingd` | Signed journal heads at `GET /v1/<daemon>/head`, every 30 s. An independent witness can also track `poid`. |
 | `deskd` → `billd` | account/month review for staff, issue with a named writer and retail UBL download with a finance grant |
+| peer platform → `empd` | an `erasure@1` from a configured `[[senders]]` entry, signed with its own key, `POST /v1/empd/erasures`; answered at once, finally after a privacy operator confirms |
+| `empd` → subscribers | `de.emob.erasure.answered` to the sender's own subscription, `de.emob.customer.erased` to every subscriber of it; journalled outbox, retried until a `2xx` |
 | `billd` → operator system | each issued partner invoice as a `de.emob.invoice.issued` CloudEvent carrying the UBL or CII file, signed, retried until answered |
 | `csmsd`, `billd` → subscribers | eligible events without private retail attribution to each `[[subscribers]]` entry whose `types` take them, each signed with its own secret, retried until a `2xx`, journalled |
 
 Between emob and anything else there are two ways in or out: an HTTP API or a
-CloudEvent. emob emits two event types, both
-in its own namespace — `de.emob.cdr.issued` (subject `cdr/<key>`) and
-`de.emob.invoice.issued` (subject `invoice/<number>`) — and reads no other
-system's types; where two systems meet, an adapter renames.
+CloudEvent. emob emits four event types, all in its own namespace:
+`de.emob.cdr.issued`, `de.emob.invoice.issued`, `de.emob.customer.erased` and
+`de.emob.erasure.answered`. One catalogue in `emob-service` gives each its
+`dataschema` and classification, and an envelope can only be built from it.
+emob reads no other system's types: it routes what it receives by
+`dataschema`, so a peer's `erasure@1` arrives under the peer's own `type`.
 
 Every daemon serves `/health/live`, `/health/ready` and `/about`, and its read
 model behind the operator token. `emob demo` runs the daemons' own
@@ -121,7 +125,7 @@ model behind the operator token. `emob demo` runs the daemons' own
 configured rather than forked — and `deskd` takes its clock as a parameter, so
 the demo can play a morning at 60×. See [Run the estate](@/docs/run-the-estate.md).
 
-**1495 tests** cover the workspace.
+**1514 tests** cover the workspace.
 
 An end-to-end test drives the full chain: OCMF records signed with a real key at
 test time, verified, matched against a session, split into quarter hours, built

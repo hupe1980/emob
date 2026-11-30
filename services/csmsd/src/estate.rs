@@ -20,6 +20,8 @@ use crate::{ChargePoint, Provisioning};
 /// What `csmsd` reads of the estate.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Estate {
+    /// Where this estate runs: the `source` of every event.
+    pub deployment: emob_service::estate::Deployment,
     /// Whom the CDRs are issued under.
     pub parties: Parties,
     /// The fleet.

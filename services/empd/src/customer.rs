@@ -1,6 +1,7 @@
 //! Customer sign-in and explicit, journalled access to agreements or billing accounts.
 pub(crate) mod erasure;
 mod identity;
+pub mod request;
 pub(crate) use identity::Identity;
 
 use std::collections::BTreeMap;

@@ -4,7 +4,7 @@ use emob_verify::Verdict;
 use rmcp::{
     Json, ServerHandler, ServiceExt as _,
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
-    model::{Implementation, ServerCapabilities, ServerConfig},
+    model::{Implementation, MetaObject, ServerCapabilities, ServerConfig},
     tool, tool_handler, tool_router,
     transport::{async_rw::AsyncRwTransport, stdio},
 };
@@ -38,6 +38,16 @@ struct SignatureCheck {
     explanation: &'static str,
 }
 
+/// `_meta["x-mcp"]` for the one tool: it reads, offline (umbrella AUT-1).
+fn level() -> MetaObject {
+    let mut meta = rmcp::model::JsonObject::new();
+    meta.insert(
+        "x-mcp".into(),
+        serde_json::json!({ "tool": "verify_meter_record", "level": "read" }),
+    );
+    MetaObject::from(meta)
+}
+
 struct Verifier {
     tool_router: ToolRouter<Self>,
 }
@@ -51,7 +61,8 @@ impl Verifier {
             destructive_hint = false,
             idempotent_hint = true,
             open_world_hint = false
-        )
+        ),
+        meta = level()
     )]
     fn verify_meter_record(
         &self,
@@ -102,4 +113,23 @@ pub(super) async fn serve() -> anyhow::Result<()> {
         return Err(error.into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // 046-agent-read-tools/SR-119
+    /// SR-119: the one tool declares `read` and its annotations agree.
+    #[test]
+    fn sr_119_the_verifier_declares_its_level() {
+        let tools = Verifier::tool_router().list_all();
+        assert_eq!(tools.len(), 1);
+        let meta = tools[0].meta.as_ref().expect("x-mcp is declared");
+        assert_eq!(meta["x-mcp"]["level"], "read");
+        assert_eq!(
+            tools[0].annotations.as_ref().and_then(|a| a.read_only_hint),
+            Some(true)
+        );
+    }
 }

@@ -1,4 +1,5 @@
 //! A privacy operator reviews a single portal identity and reopens the provider's durable receipt.
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 use axum::extract::{DefaultBodyLimit, Form, Query, Request, State};
@@ -73,17 +74,132 @@ fn open_link(lang: Lang) -> String {
     )
 }
 
-async fn index(Extension(privacy): Extension<Privacy>) -> Response {
+async fn index(State(desk): State<Arc<Page>>, Extension(privacy): Extension<Privacy>) -> Response {
     let lang = privacy.lang;
+    let url = format!(
+        "{}/v1/empd/customer/erasure/requests",
+        desk.empd.trim_end_matches('/')
+    );
+    let requested = desk
+        .reader
+        .operator_action::<Vec<Requested>>(&url, &privacy.token, &json!({}))
+        .await;
     let body = format!(
-        r#"<form class="card" method="post" action="{PATH}/status?lang={}" autocomplete="off">
+        r#"{requested}<form class="card" method="post" action="{PATH}/status?lang={}" autocomplete="off">
 <p><label>{}<br><input type="text" name="subject" maxlength="64" required spellcheck="false" autocapitalize="none"></label></p>
 <button class="btn">{}</button></form>"#,
         lang.tag(),
         lang.pick("Portal-Kennung", "Customer sign-in ID"),
-        lang.pick("Kundenkonto öffnen", "Open customer")
+        lang.pick("Kundenkonto öffnen", "Open customer"),
+        requested = requests(lang, requested.as_deref()),
     );
     shell(lang, title(lang), &body)
+}
+
+/// An erasure another platform asked for, as `empd` lists it.
+#[derive(Deserialize)]
+struct Requested {
+    sender: String,
+    erasure: String,
+    client_reference: Option<String>,
+    reference: Option<Reference>,
+    #[serde(with = "iso_date")]
+    expected_by: time::Date,
+    days_left: i64,
+    subjects: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct Reference {
+    kind: String,
+    id: String,
+    scheme: Option<String>,
+}
+
+time::serde::format_description!(iso_date, Date, "[year]-[month]-[day]");
+
+/// The requests other platforms sent, due first, each a review away. Every
+/// value came from another system and is escaped as text (SR-112).
+fn requests(lang: Lang, requested: Result<&[Requested], &Why>) -> String {
+    let heading = lang.pick(
+        "Von anderen Systemen angefragt",
+        "Requested by other platforms",
+    );
+    let requested = match requested {
+        Err(_) => {
+            return format!(
+                r#"<section class="card"><h2>{heading}</h2><p class="muted">{}</p></section>"#,
+                lang.pick(
+                    "Die Liste der Anfragen ist gerade nicht erreichbar.",
+                    "The list of requests is unavailable right now."
+                )
+            );
+        }
+        Ok([]) => {
+            return format!(
+                r#"<section class="card"><h2>{heading}</h2><p class="muted">{}</p></section>"#,
+                lang.pick(
+                    "Keine offenen Anfragen. Neue Anfragen erscheinen hier mit ihrer Frist.",
+                    "No open requests. New ones appear here with their due date."
+                )
+            );
+        }
+        Ok(list) => list,
+    };
+    let tag = lang.tag();
+    let mut rows = String::new();
+    for r in requested {
+        let left = match lang {
+            Lang::De => format!("noch {} Tage", r.days_left),
+            Lang::En => format!("{} days left", r.days_left),
+        };
+        let due = match r.days_left {
+            ..0 => format!(
+                r#"<span class="badge tone-bad">{}</span>"#,
+                lang.pick("überfällig", "overdue")
+            ),
+            0..=7 => format!(r#"<span class="badge tone-warn">{left}</span>"#),
+            _ => format!(r#"<span class="muted">{left}</span>"#),
+        };
+        let reference = r.reference.as_ref().map_or_else(String::new, |reference| {
+            format!(
+                "{} {}{}",
+                escape(&reference.kind),
+                escape(&reference.id),
+                reference
+                    .scheme
+                    .as_ref()
+                    .map_or_else(String::new, |s| format!(" ({})", escape(s)))
+            )
+        });
+        let mut reviews = String::new();
+        for subject in &r.subjects {
+            let _ = write!(
+                reviews,
+                r#"<form method="post" action="{PATH}/review?lang={tag}"><input type="hidden" name="subject" value="{subject}"><button class="btn">{review} <span class="mono">{subject}</span></button></form>"#,
+                subject = escape(subject),
+                review = lang.pick("Prüfen:", "Review:"),
+            );
+        }
+        let _ = write!(
+            rows,
+            r#"<tr><td>{expected}<br>{due}</td><td>{sender}</td><td>{reference}<br><span class="muted mono">{client}</span></td><td>{reviews}</td></tr>"#,
+            expected = r.expected_by,
+            sender = escape(&r.sender),
+            client = escape(r.client_reference.as_deref().unwrap_or(&r.erasure)),
+        );
+    }
+    format!(
+        r#"<section class="card"><h2>{heading}</h2><p class="muted">{explain}</p><div class="scroll"><table><thead><tr><th>{due}</th><th>{from}</th><th>{about}</th><th>{act}</th></tr></thead><tbody>{rows}</tbody></table></div></section>"#,
+        explain = lang.pick(
+            "Das anfragende System hat eine vorläufige Antwort erhalten. Die endgültige Antwort geht automatisch hinaus, sobald alle Portalzugänge gelöscht sind (Art. 12 Abs. 3 DSGVO: ein Monat).",
+            "The requesting platform has a provisional answer. The final answer leaves automatically once every portal access is erased (GDPR Art. 12(3): one month)."
+        ),
+        due = lang.pick("Frist", "Due"),
+        from = lang.pick("Von", "From"),
+        about = lang.pick("Betrifft", "About"),
+        act = lang.pick("Portalzugang", "Portal access"),
+    )
 }
 
 #[derive(Deserialize, Serialize)]
@@ -344,6 +460,31 @@ fn retention(lang: Lang) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// SR-112: every value another platform sent is text, and an overdue
+    /// request says so.
+    // 045-classified-events-erasure/SR-112
+    #[test]
+    fn sr_112_a_requested_erasure_renders_as_text_and_names_its_due_date() {
+        let hostile = "<script>alert(1)</script>";
+        let list: Vec<Requested> = serde_json::from_value(json!([{
+            "sender": hostile, "erasure": "e-1", "client_reference": hostile,
+            "reference": {"kind": "account", "id": hostile, "scheme": "konto"},
+            "received_at": "2026-10-01T08:00:00Z", "expected_by": "2026-11-01",
+            "days_left": -3, "remaining": 1, "subjects": [hostile]
+        }]))
+        .unwrap();
+        for lang in [Lang::De, Lang::En] {
+            let html = requests(lang, Ok(&list));
+            assert!(!html.contains("<script>"), "{html}");
+            assert!(html.contains("&lt;script&gt;"));
+            assert!(html.contains("tone-bad"));
+            assert!(html.contains("2026-11-01"));
+            assert!(html.contains(r#"action="/customer-erasure/review?lang="#));
+        }
+        assert!(requests(Lang::En, Ok(&[])).contains("No open requests"));
+        assert!(requests(Lang::En, Err(&Why::Unreadable)).contains("unavailable"));
+    }
 
     #[test]
     fn a_changed_erasure_policy_or_unrelated_receipt_cannot_authorize_the_form() {

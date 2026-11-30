@@ -4,6 +4,8 @@ description = "The shell every emob daemon shares — configuration, structured 
 keywords    = ["ev-charging", "ocpi", "cloudevents", "webhooks", "daemon"]
 categories  = ["web-programming", "api-bindings"]
 readme      = "README.md"
+# The daemon shell is for emob's own daemons only; it is not published (umbrella D-018).
+publish     = false
 version.workspace      = true
 authors.workspace      = true
 edition.workspace      = true
@@ -25,6 +27,7 @@ cedar-policy = { workspace = true, optional = true }
 # The estate's JSON Schema (spec 012), off by default: only `emob check` and
 # the schema test need it.
 schemars = { workspace = true, optional = true }
+jsonschema = { workspace = true, optional = true }
 
 aws-lc-rs          = { workspace = true }
 axum               = { workspace = true }
@@ -55,6 +58,8 @@ webhook-client = ["dep:reqwest", "serde"]
 serde = ["dep:serde_json", "dep:emob-tariff", "emob-core/serde", "emob-tariff/serde", "time/serde-well-known"]
 ## Operator-authored Cedar policies over the authority model's own entity types.
 policy = ["dep:cedar-policy"]
+## Validators for every schema an event's `dataschema` names (tests).
+contracts = ["serde", "dep:jsonschema"]
 ## The estate's JSON Schema, derived from the section types.
 schema = ["serde", "dep:schemars"]
 

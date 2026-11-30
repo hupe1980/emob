@@ -7,6 +7,30 @@ breaking one. Every publishable crate carries the one workspace version.
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-11-30
+
+### Added
+
+- Every event carries its `dataschema` and classification from one catalogue; an event of an undeclared type cannot be built. emob's events are `confidential`, `GDPR`, `standard`; an emitter may raise that, never lower it. `billd` and `roamd` refuse a record without it and name the attribute.
+- Other platforms can report an erasure. A `[[senders]]` entry posts a signed `erasure@1` to `POST /v1/empd/erasures`; `empd` answers `none-held`, `retained` (invoices and charge records, eight years) or `pending`, due in one month. Pending requests wait on the desk's customer-erasure page, overdue first, and the final answer leaves once a privacy operator confirms. Answers go only to the sender's own subscription, never to `confirm_to`.
+- A confirmed portal erasure is announced as `de.emob.customer.erased` (`erasure@1`), naming accounts, agreements and eMAIDs, never the sign-in subject. `empd`'s journalled outbox delivers answers and announcements across restarts.
+- Schemas: `schemas/events/v1/` (the envelope and each type's `data`) and `schemas/contracts/erasure@1.schema.json`, vendored from the Open Utility Stack. `emob subscribers test` and `emobtest` cover all four types.
+- The desk serves MCP at `/mcp` under the operator's bearer: `find_sessions`, `session`, `faults` and `disputes`, each `"x-mcp": {"level": "read"}`; none writes. Hosts other than `[desk] public_url` and loopback are refused.
+- `emob mcp`'s `verify_meter_record` declares level `read`. `emob check` refuses a sender without its own subscription or key, and warns when personal data leaves a public estate over plain `http`.
+
+### Changed
+
+- **Breaking:** the estate requires `[deployment]` (`origin`, `tenant`). Event `source` is `<origin>/tenants/<tenant>/emob/<daemon>` instead of `urn:emob:<daemon>`. Event ids are at most 256 characters.
+- **Breaking:** event schemas moved to `schemas/events/v1/` and describe `data`; the envelope has its own schema. The 0.8 schemas are removed.
+- `emob-service` is no longer published to crates.io; 0.8.0 stays available.
+- Dependencies: `eebus` 0.16, `ocpp-kit` 0.9, `doubleentry` 0.10 (refuses a 0.9 ledger), `en16931` 0.11 (findings quote the authority's assert text).
+- Every library crate forbids `unsafe`; `emob-verify` denies it outside its wasm export module.
+
+### Upgrading
+
+- Add `[deployment]` to the estate and provision a fresh accounting ledger.
+- Consumers: route by `dataschema`, deduplicate on the new `source` and `id`, and read the classification attributes.
+
 ## [0.8.0] - 2026-11-28
 
 ### Added
@@ -494,7 +518,8 @@ could not.
 First release: fifteen crates from the signed meter value to the ledger posting,
 and eight daemons.
 
-[Unreleased]: https://github.com/hupe1980/emob/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/hupe1980/emob/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/hupe1980/emob/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/hupe1980/emob/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/hupe1980/emob/compare/v0.6.1...v0.7.0
 [0.6.1]: https://github.com/hupe1980/emob/compare/v0.6.0...v0.6.1

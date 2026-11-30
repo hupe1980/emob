@@ -1,4 +1,5 @@
 //! The standalone customer portal. The provider owns sign-in and grants, and billing owns each issued document.
+#![forbid(unsafe_code)]
 #![warn(missing_docs, clippy::pedantic)]
 mod browser;
 mod client;

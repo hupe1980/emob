@@ -35,6 +35,10 @@ fn env() -> Env {
         ("EMOB_DESK_READ_TOKEN", "reader-token"),
         ("PRIVACY_TEST", "privacy-token"),
         ("PRIVACY_SECOND", "second-privacy"),
+        ("KONTO_SEND", "whsec_GvZKN+qcJ8DGI6w4AYhHNuBUAJyoxcXr"),
+        ("ESALES_SEND", "whsec_WG6FzUJcaV9z6Y+T+PxbTpKBPKd1oPsK"),
+        ("KONTO_SUB", "whsec_cfKbaU6uYLXt8zu93un87LYNtdNPECiT"),
+        ("ESALES_SUB", "whsec_VkMu3R3O7KOZTMe4xZLB+F9+xflIF51p"),
     ]
     .into_iter()
     .collect();
@@ -972,3 +976,6 @@ mod withdrawal_case;
 
 #[path = "customer/erasure.rs"]
 mod customer_erasure;
+
+#[path = "customer/requested_erasure.rs"]
+mod requested_erasure;

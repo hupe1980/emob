@@ -2,7 +2,7 @@
 name         = "emobtest-native"
 # Held to the workspace's version by `tests/test_version.py`: the wheel and the
 # crates it binds never disagree.
-version      = "0.8.0"
+version      = "0.9.0"
 edition      = "2024"
 rust-version = "1.96"
 license      = "MIT OR Apache-2.0"
@@ -35,7 +35,7 @@ serde_json     = "1"
 time           = { version = "0.3", features = ["parsing", "formatting"] }
 # The station: `ocpp-kit`'s wallbox and vehicle for the physics and the
 # protocol, its station transport for the wire.
-ocpp-kit       = { version = "0.8", default-features = false, features = ["std", "tokio", "station", "testkit", "rustls", "v1_6", "v2_0_1", "v2_1"] }
+ocpp-kit       = { version = "0.9", default-features = false, features = ["std", "tokio", "station", "testkit", "rustls", "v1_6", "v2_0_1", "v2_1"] }
 tokio          = { version = "1", default-features = false, features = ["rt-multi-thread", "time", "net"] }
 base64         = "0.23"
 

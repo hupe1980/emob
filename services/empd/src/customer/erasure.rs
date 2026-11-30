@@ -34,6 +34,15 @@ pub(crate) struct Receipt {
     pub(crate) agreements: usize,
 }
 
+/// Whom an erasure is announced to, and as what.
+#[derive(Clone, Debug)]
+pub(crate) struct Notify {
+    /// This deployment's `empd`.
+    pub(crate) emitter: emob_service::cloudevent::Emitter,
+    /// The subscribers that take `de.emob.customer.erased`.
+    pub(crate) announce: Vec<String>,
+}
+
 #[derive(Clone)]
 pub(crate) struct Pending {
     tag: String,
@@ -147,6 +156,7 @@ impl<J: Journal> Book<J> {
         actor: &Actor,
         input: Confirmation,
         customers: &mut Identity,
+        notify: &Notify,
         now: OffsetDateTime,
     ) -> Result<Report, StatusCode> {
         self.customer_ready()?;
@@ -184,15 +194,30 @@ impl<J: Journal> Book<J> {
                 .erase(&tag, &receipt)
                 .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
         };
+        let witnessed = self.state().grants.witnessed.contains(&tag);
+        let settlement = if witnessed {
+            None
+        } else {
+            Some(self.settle_erasure(
+                actor,
+                notify,
+                &input.subject,
+                &tag,
+                &receipt.operation,
+                receipt.erased_at,
+            )?)
+        };
         customers.forget(&input.subject);
         self.erasure_reviews.retain(|_, r| r.tag != tag);
         self.forget_customer_grants(&input.subject);
-        if !self.state().grants.witnessed.contains(&tag) {
+        if let Some(settlement) = settlement {
             self.record_fact(
                 actor,
                 crate::Event::CustomerErased {
                     subject_tag: tag.clone(),
                     operation: receipt.operation.clone(),
+                    owed: settlement.owed,
+                    answered: settlement.answered,
                 },
             )
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
@@ -236,8 +261,15 @@ async fn confirm<J: Journal>(
     let input = payload(input)?;
     let mut book = lock(&shared.book);
     let mut customers = lock(&shared.customers);
-    book.erase_customer(&actor, input, &mut customers, (shared.clock)())
-        .map(Json)
+    let report = book.erase_customer(
+        &actor,
+        input,
+        &mut customers,
+        &shared.notify,
+        (shared.clock)(),
+    );
+    shared.owed.notify_one();
+    report.map(Json)
 }
 
 pub(super) fn routes<J: Journal>(shared: Shared<J>, operators: Operators) -> Router {
@@ -245,6 +277,10 @@ pub(super) fn routes<J: Journal>(shared: Shared<J>, operators: Operators) -> Rou
         .route("/v1/empd/customer/erasure/status", post(status::<J>))
         .route("/v1/empd/customer/erasure/review", post(review::<J>))
         .route("/v1/empd/customer/erasure/confirm", post(confirm::<J>))
+        .route(
+            "/v1/empd/customer/erasure/requests",
+            post(super::request::requests::<J>),
+        )
         .with_state(shared);
     emob_service::serve::privacy_only(router, operators)
 }

@@ -1718,6 +1718,10 @@ mod an_invoice_reaches_its_recipient {
         Dispatcher::new(
             url,
             webhook::Secret::standard(SECRET).unwrap(),
+            emob_service::cloudevent::Emitter::new(
+                &emob_service::estate::Deployment::new("http://127.0.0.1", "musterstadt").unwrap(),
+                "billd",
+            ),
             std::time::Duration::from_secs(5),
         )
         .unwrap()
@@ -1751,11 +1755,12 @@ mod an_invoice_reaches_its_recipient {
         let state = books.lock().unwrap();
         let issued = state.state().documents().next().unwrap();
         assert_eq!(seen[1].0, issued.invoice.number, "webhook-id is the number");
-        let event: emob_service::cloudevent::CloudEvent<String> = emob_service::cloudevent::open(
-            seen[1].1.as_bytes(),
-            emob_service::events::invoice::ISSUED,
-        )
-        .expect("a de.emob.invoice.issued CloudEvent");
+        let event: emob_service::cloudevent::CloudEvent<String> =
+            emob_service::cloudevent::open_as(
+                seen[1].1.as_bytes(),
+                &emob_service::events::invoice::ISSUED,
+            )
+            .expect("a de.emob.invoice.issued CloudEvent");
         assert_eq!(
             event.data,
             invoice_page::file(issued, Syntax::Ubl).unwrap(),
@@ -1911,6 +1916,11 @@ mod an_invoice_reaches_its_recipient {
             (
                 d.invoice.number.clone(),
                 billd::deliver::event(
+                    &emob_service::cloudevent::Emitter::new(
+                        &emob_service::estate::Deployment::new("http://127.0.0.1", "musterstadt")
+                            .unwrap(),
+                        "billd",
+                    ),
                     &d.invoice.number,
                     &xml,
                     original.invoices.url(&d.invoice.number).as_deref(),
@@ -1955,6 +1965,10 @@ mod an_invoice_reaches_its_recipient {
                 secret: webhook::Secret::standard(SECRET).unwrap(),
                 types: vec!["de.emob.invoice.*".to_owned()],
             }],
+            emob_service::cloudevent::Emitter::new(
+                &emob_service::estate::Deployment::new("http://127.0.0.1", "musterstadt").unwrap(),
+                "billd",
+            ),
             std::time::Duration::from_secs(5),
         )
         .unwrap()
@@ -1983,26 +1997,30 @@ mod an_invoice_reaches_its_recipient {
 
         let state = books.lock().unwrap();
         let issued = state.state().documents().next().unwrap();
-        let event: emob_service::cloudevent::CloudEvent<String> = emob_service::cloudevent::open(
-            seen[1].1.as_bytes(),
-            emob_service::events::invoice::ISSUED,
-        )
-        .unwrap();
-        assert_eq!(event.source, "urn:emob:billd");
+        let event: emob_service::cloudevent::CloudEvent<String> =
+            emob_service::cloudevent::open_as(
+                seen[1].1.as_bytes(),
+                &emob_service::events::invoice::ISSUED,
+            )
+            .unwrap();
+        assert_eq!(
+            event.source,
+            "http://127.0.0.1/tenants/musterstadt/emob/billd"
+        );
         assert_eq!(event.id, issued.invoice.number);
         assert_eq!(issued.answered.get("dwh"), Some(&None), "taken");
-        // Spec 012: the published schema describes what was sent.
-        let schema: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../schemas/events/de.emob.invoice.issued.json"
-        ))
-        .unwrap();
+        // Spec 012, 045: the published schemas describe what was sent.
         let sent: serde_json::Value = serde_json::from_str(&seen[1].1).unwrap();
-        let validator = jsonschema::validator_for(&schema).unwrap();
-        let errors: Vec<String> = validator
-            .iter_errors(&sent)
-            .map(|e| e.to_string())
-            .collect();
-        assert!(errors.is_empty(), "{errors:?}");
+        for (schema, document) in [
+            (
+                "https://hupe1980.github.io/emob/schemas/events/v1/envelope.json",
+                &sent,
+            ),
+            (sent["dataschema"].as_str().unwrap(), &sent["data"]),
+        ] {
+            let errors = emob_service::contracts::errors(schema, document);
+            assert!(errors.is_empty(), "{schema}: {errors:?}");
+        }
         assert_eq!(
             issued.submission,
             billd::Submission::Issued,
@@ -2058,6 +2076,10 @@ mod an_invoice_reaches_its_recipient {
         let refused = Dispatcher::new(
             "http://erp.example/in",
             webhook::Secret::standard(SECRET).unwrap(),
+            emob_service::cloudevent::Emitter::new(
+                &emob_service::estate::Deployment::new("http://127.0.0.1", "musterstadt").unwrap(),
+                "billd",
+            ),
             std::time::Duration::from_secs(5),
         );
         assert!(refused.is_err());

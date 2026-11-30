@@ -207,13 +207,28 @@ async fn deliver(
 }
 
 async fn signed_delivery(running: &billd::daemon::Running, key: &str, data: Value) -> StatusCode {
-    let payload = serde_json::to_vec(&emob_service::cloudevent::CloudEvent::new(
-        key,
+    signed_envelope(running, key, data, |_| {}).await.0
+}
+
+/// Post a CDR as `csmsd` would, after `change` has edited the envelope.
+async fn signed_envelope(
+    running: &billd::daemon::Running,
+    key: &str,
+    data: Value,
+    change: impl FnOnce(&mut Value),
+) -> (StatusCode, String) {
+    let csmsd = emob_service::cloudevent::Emitter::new(
+        &emob_service::estate::Deployment::new("http://127.0.0.1", "musterstadt").unwrap(),
         "csmsd",
-        emob_service::events::cdr::ISSUED,
-        data,
-    ))
+    );
+    let mut event = serde_json::to_value(
+        csmsd
+            .event(key, &emob_service::events::cdr::ISSUED, data)
+            .unwrap(),
+    )
     .unwrap();
+    change(&mut event);
+    let payload = serde_json::to_vec(&event).unwrap();
     let now = time::OffsetDateTime::now_utc().unix_timestamp();
     let sig = webhook::sign(
         &webhook::Delivery {
@@ -224,7 +239,7 @@ async fn signed_delivery(running: &billd::daemon::Running, key: &str, data: Valu
         &webhook::Secret::standard(SECRET).unwrap(),
     )
     .unwrap();
-    reqwest::Client::new()
+    let response = reqwest::Client::new()
         .post(format!("http://{}/v1/deliveries", running.http))
         .header(webhook::ID_HEADER, key)
         .header(webhook::TIMESTAMP_HEADER, now.to_string())
@@ -232,8 +247,61 @@ async fn signed_delivery(running: &billd::daemon::Running, key: &str, data: Valu
         .body(payload)
         .send()
         .await
-        .unwrap()
-        .status()
+        .unwrap();
+    (response.status(), response.text().await.unwrap())
+}
+
+/// SR-108: a signed CDR without a known classification, or from another
+/// deployment's `csmsd`, is refused by name and books nothing.
+// 045-classified-events-erasure/SR-108
+#[tokio::test]
+async fn sr_108_an_unclassified_or_foreign_record_is_refused_by_name() {
+    let (profile, offer) = fixture();
+    let url = provider(Arc::new(Mutex::new(profile))).await;
+    let dir = Scratch::new("retail-classification");
+    let running = run(&dir, &url, env()).await;
+    let initial = json_call(&running, "review", &june()).await;
+    let record = cdr(&offer, 1);
+    let data = json!({"cdr": record, "token": {"issuer": offer.terms.provider, "contract_id":"ordinary-seed"}});
+    let key = record.key.to_string();
+    for (change, names) in [
+        (
+            Box::new(|e: &mut Value| {
+                e.as_object_mut().unwrap().remove("dataclassification");
+            }) as Box<dyn FnOnce(&mut Value)>,
+            "dataclassification",
+        ),
+        (
+            Box::new(|e: &mut Value| e["dataclassification"] = json!("secret")),
+            "dataclassification",
+        ),
+        (
+            Box::new(|e: &mut Value| {
+                e.as_object_mut().unwrap().remove("datacategory");
+            }),
+            "datacategory",
+        ),
+        (
+            Box::new(|e: &mut Value| e["dataclassification"] = json!("internal")),
+            "below confidential",
+        ),
+        (
+            Box::new(|e: &mut Value| e["dataschema"] = json!("urn:example:cdr:1")),
+            "dataschema",
+        ),
+        (
+            Box::new(|e: &mut Value| {
+                e["source"] = json!("http://127.0.0.1/tenants/elsewhere/emob/csmsd");
+            }),
+            "source",
+        ),
+    ] {
+        let (status, body) = signed_envelope(&running, &key, data.clone(), change).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{names}: {body}");
+        assert!(body.contains(names), "{body} does not name {names}");
+    }
+    assert_eq!(json_call(&running, "review", &june()).await, initial);
+    running.kill().await;
 }
 
 fn june() -> Value {

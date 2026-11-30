@@ -175,7 +175,7 @@ def main(argv: list[str] | None = None) -> int:
     key.add_argument("--secret", help="the subscriber's whsec_… secret")
     receiver.add_argument(
         "--event-type",
-        choices=["de.emob.cdr.issued", "de.emob.invoice.issued"],
+        choices=EVENT_TYPES,
         default="de.emob.cdr.issued",
         help="event a replacement receiver accepts",
     )

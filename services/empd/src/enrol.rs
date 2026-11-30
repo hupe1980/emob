@@ -294,6 +294,10 @@ pub(crate) struct Agreements {
 }
 
 impl Agreements {
+    pub(crate) fn all(&self) -> impl Iterator<Item = &Agreement> {
+        self.receipts.values().map(Arc::as_ref)
+    }
+
     pub(crate) fn receipt(&self, agreement: &str) -> Option<&Agreement> {
         self.receipts.get(agreement).map(Arc::as_ref)
     }

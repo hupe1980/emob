@@ -63,6 +63,13 @@ pub fn main(args: &[String], out: &mut impl Write, err: &mut impl Write) -> u8 {
     };
     match check(&text, &path, &env) {
         Ok(whole) => {
+            let subscriptions = estate::subscriptions(&whole.subscribers, &env).unwrap_or_default();
+            for name in estate::plain_personal(&subscriptions, &whole.deployment) {
+                let _ = writeln!(
+                    err,
+                    "warning: subscriber `{name}` takes personal data over plain http\n  = help: the estate's origin is public; give it an https url"
+                );
+            }
             let _ = writeln!(
                 out,
                 "✓ {path}: {stations} {s_word}, {tariffs} {t_word}, {partners} {p_word}, {operators} {o_word} — every daemon would start{secrets}",
@@ -177,6 +184,7 @@ pub fn check(text: &str, path: &str, env: &Env) -> Result<Estate, EstateError> {
     // subscribe to something that is emitted, the secrets are named.
     let operators = estate::operator_tokens(&whole.operators, env)?;
     let subscribers = estate::subscriptions(&whole.subscribers, env)?;
+    estate::senders(&whole.senders, &subscribers, env)?;
     let internal = whole
         .services
         .as_ref()
@@ -313,6 +321,21 @@ mod tests {
         assert!(err.starts_with("error: unknown field `evse_id`"), "{err}");
         assert!(err.contains("= help: did you mean `evse`?"), "{err}");
         assert!(err.contains("^^^^^^^"), "{err}");
+    }
+
+    /// FR-011: a sender of `erasure@1` needs a subscriber of its own name for
+    /// its answers, and its own key.
+    #[test]
+    fn a_sender_without_its_own_subscription_is_refused_by_name() {
+        let sender = "\n[[senders]]\nname = \"konto\"\nsecret_env = \"KONTO_SEND\"\ndataschemas = [\"urn:open-utility-stack:erasure:1\"]\n";
+        let (code, _, err) = run(&format!("{}{sender}", example()), false);
+        assert_eq!(code, 1, "{err}");
+        assert!(err.contains("senders[0].name"), "{err}");
+        assert!(err.contains("de.emob.erasure.answered"), "{err}");
+        let subscriber = "\n[[subscribers]]\nname = \"konto\"\nurl = \"https://konto.example/events\"\nsecret_env = \"KONTO_SUB\"\ntypes = [\"de.emob.erasure.answered\"]\n";
+        let (code, out, err) = run(&format!("{}{sender}{subscriber}", example()), false);
+        assert_eq!(code, 0, "{err}");
+        assert!(out.starts_with('✓'));
     }
 
     #[test]

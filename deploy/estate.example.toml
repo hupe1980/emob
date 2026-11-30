@@ -5,6 +5,12 @@
 # identifiers and station password are fixtures. Validate with emob check.
 # The roaming peer on loopback uses HTTP only in this example.
 
+# Where this estate runs. Every event's source is
+# <origin>/tenants/<tenant>/emob/<daemon>, unique across estates.
+[deployment]
+origin = "http://127.0.0.1"
+tenant = "musterstadt"
+
 [parties]
 operator = "DE*ABC"   # the CPO: stations, CDRs and invoices are issued under it
 provider = "DE*MSP"   # the e-mobility provider empd runs
@@ -274,3 +280,17 @@ reach_back_allow = ["127.0.0.1", "localhost"]
 # Heute says which.
 [witness]
 keys = {}   # e.g. { csmsd = "emob/csmsd+1a2b3c4d+AXJ…" }
+
+# Platforms that sent emob personal data and tell it when they erase a person
+# (erasure@1). Each signs with its own key; its answers go only to
+# the [[subscribers]] entry of the same name, never to the event's confirm_to.
+# [[senders]]
+# name = "konto"
+# secret_env = "KONTO_ERASURE_SECRET"   # whsec_<base64>, its own key
+# dataschemas = ["urn:open-utility-stack:erasure:1"]
+#
+# [[subscribers]]
+# name = "konto"
+# url = "https://konto.example.com/events"
+# secret_env = "KONTO_EVENTS_SECRET"
+# types = ["de.emob.erasure.answered", "de.emob.customer.erased"]

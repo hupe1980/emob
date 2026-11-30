@@ -99,6 +99,10 @@ fn with_journal(registry: KeyRegistry, journal: Memory) -> Arc<Csmsd<Memory>> {
             Arc::new(Provider),
             journal,
             emob_core::TimeZone::utc(),
+            emob_service::cloudevent::Emitter::new(
+                &emob_service::estate::Deployment::new("http://localhost", "test").unwrap(),
+                "csmsd",
+            ),
         )
         .expect("the journal folds")
         .issuing_receipts(Receipts::ephemeral("https://csms.example").expect("randomness")),

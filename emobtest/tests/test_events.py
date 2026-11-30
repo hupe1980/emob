@@ -19,9 +19,20 @@ def test_the_sample_event_is_what_the_schema_says_and_a_broken_one_is_named():
     with pytest.raises(AssertionError, match="schema"):
         et.assert_event(broken)
     assert "de.emob.invoice.issued" in et.EVENT_TYPES
-    production = dict(event)
-    del production["emobtest"]
-    assert et.event_problems(production), "a dry-run record cannot satisfy the production schema"
+    # Spec 045: the envelope's classification is part of the contract.
+    unclassified = dict(event)
+    del unclassified["dataclassification"]
+    assert any("dataclassification" in p for p in et.event_problems(unclassified))
+    downgraded = dict(event, dataclassification="internal")
+    assert et.event_problems(downgraded), "personal data is never below confidential"
+    elsewhere = dict(event, dataschema="urn:example:cdr:1")
+    assert any("dataschema" in p for p in et.event_problems(elsewhere))
+    assert set(et.EVENT_TYPES) == {
+        "de.emob.cdr.issued",
+        "de.emob.invoice.issued",
+        "de.emob.customer.erased",
+        "de.emob.erasure.answered",
+    }
 
 
 def test_a_signature_holds_only_for_its_secret_body_and_time():

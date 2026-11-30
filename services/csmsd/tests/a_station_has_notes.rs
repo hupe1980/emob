@@ -66,6 +66,10 @@ fn sr_154_twelve_notes_leave_the_newest_ten_and_numbers_are_never_reused() {
         Arc::new(Nobody),
         Memory::new(),
         emob_core::TimeZone::new("Europe/Berlin").unwrap(),
+        emob_service::cloudevent::Emitter::new(
+            &emob_service::estate::Deployment::new("http://localhost", "test").unwrap(),
+            "csmsd",
+        ),
     )
     .unwrap()
     .pricing(BTreeMap::from([("ad-hoc".to_owned(), tariff)]));

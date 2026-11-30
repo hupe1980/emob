@@ -271,12 +271,12 @@ pub(super) fn run(
         .received()
         .find(|r| r.cdr.key.to_string() == e.settled)
         .ok_or_else(|| failed("receiver_precommit_missing"))?;
-    let envelope = ok(cloudevent::open::<billd::receive::Body>(
+    let envelope = ok(cloudevent::open_as::<billd::receive::Body>(
         delivery.body.as_bytes(),
-        emob_service::events::cdr::ISSUED,
+        &emob_service::events::cdr::ISSUED,
     ))?;
     if envelope.id != e.settled
-        || envelope.source != cloudevent::source("csmsd")
+        || envelope.source != bill.deployment.source("csmsd")
         || envelope.data.cdr != cached.cdr
         || envelope.data.token.issuer != cached.partner
     {
@@ -291,6 +291,7 @@ pub(super) fn run(
         books: Arc::clone(&books),
         secret: secret.clone(),
         partners: bill.billing_issuers(),
+        csmsd: bill.deployment.source("csmsd"),
         refused: Arc::new(AtomicU64::new(0)),
     });
     let rt = tokio::runtime::Builder::new_current_thread()

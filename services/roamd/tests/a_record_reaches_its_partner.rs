@@ -1908,6 +1908,10 @@ fn sr_096_a_journal_cut_by_one_record_does_not_start() {
         r#"
         stations = []
 
+        [deployment]
+        origin = "http://localhost"
+        tenant = "test"
+
         [parties]
         operator = "DE*ABC"
         provider = "DE*EMP"

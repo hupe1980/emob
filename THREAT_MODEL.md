@@ -47,6 +47,14 @@ Private same-origin forms carry account and payment references. The owner binds 
 
 `portald` holds no ledger or service credential. Its forms check their configured origin, and authenticated pages disable caching. Deploy on a dedicated HTTPS host because browser cookies have no port boundary. Customer and staff origins on loopback are for a trusted local estate. [Portal boundary tests](services/portald/tests/customer_views.rs) · [Standalone isolation and replay](emobtest/tests/test_customer_portal.py)
 
+## Classified events and erasure across platforms
+
+Every event leaves from one catalogue with its `dataschema` and a classification no emitter can lower. `source` names the deployment, so two estates never collide in a shared consumer. emob's receivers refuse an unclassified or downgraded record by attribute name (SR-108, SR-115). [Envelope tests](crates/emob-service/src/cloudevent.rs) · [billd refusal](services/billd/tests/retail/invoice.rs)
+
+A peer's `erasure@1` is accepted only from a configured sender whose own key verifies the body. A named privacy operator still confirms every erasure of portal access, so a sender cannot lock a driver out on its word alone. Answers go only to the sender's own subscription and never to `confirm_to`. A repeat is answered from the journal. Requests are bounded per body, per reference and per sender. The journal holds a request sealed with its subjects blinded. The announcement names accounts and agreements, never the sign-in subject. Request, erasure and owed deliveries are each one journal record, so a crash loses none (SR-106 to SR-114). [End-to-end test](services/empd/tests/customer/requested_erasure.rs)
+
+Open: the sealed request (the sender's reference to the person) stays in `empd`'s journal as evidence of the answer. Destroying it would need per-request keys in custody, and the reference is the sender's own pseudonym.
+
 ## Operator investigations, public pricing, publication and recovery
 
 | Boundary | Control and evidence |
@@ -212,3 +220,5 @@ implement. Its `SR-###` requirements carry evidence in tests that name them.
 A recovery request crosses from a subscriber into the issuing daemon. Both the subscription in the current estate and the recipient on the original event must authorize it. The daemon authenticates the exact bounded request and issues a fresh signature on a private, non-cacheable response. Subscriber identities have distinct keys. Reusing a name for a different organization would transfer that name’s historical access.
 
 The CLI’s MCP verifier runs over local stdio and accepts inline evidence and an independently trusted public key. Input limits apply to both the transport frame and tool arguments. The tool has no estate credentials, filesystem lookup, network call or state-changing operation. The release exercises it in a network-disabled container.
+
+The desk's MCP endpoint answers only under an operator's bearer and sees what that operator sees. Every tool is `read`; none writes, so a manipulated assistant cannot move money or change a card. Answers carry no card reference or receipt link, rows are bounded, and the body is capped at 64 KiB. A Host outside `[desk] public_url` and loopback is refused, which defeats DNS rebinding from a browser (SR-116 to SR-119). [Desk MCP tests](services/deskd/tests/heute_reads_the_estate.rs)

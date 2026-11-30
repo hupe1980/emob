@@ -92,6 +92,29 @@ pub enum Event {
         subject_tag: String,
         /// Original immutable erasure operation.
         operation: String,
+        /// The `erasure@1` events and final answers this erasure owes, decided
+        /// in the same fact so no restart can separate them (SR-113).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        owed: Vec<crate::outbox::Owed>,
+        /// The requests this erasure answered for good.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        answered: Vec<crate::customer::request::Answered>,
+    },
+    /// Another platform asked emob to erase a person, and was answered at once.
+    ErasureRequested {
+        /// The request, its blinded matches and its first answer.
+        request: Box<crate::customer::request::Recorded>,
+        /// That answer, owed to the sender's own subscription.
+        owed: crate::outbox::Owed,
+    },
+    /// A subscriber answered a delivery for good.
+    Settled {
+        /// The event id.
+        id: String,
+        /// The subscriber.
+        to: String,
+        /// Why it refused, when it did; `None` when it took it.
+        refused: Option<String>,
     },
     /// A named operator changed one customer access assignment.
     CustomerGrant {
@@ -127,6 +150,8 @@ impl Kinded for Event {
             Self::CustodyBound { .. } => "custody_bound",
             Self::CustomerGrant { .. } => "customer_grant",
             Self::CustomerErased { .. } => "customer_erased",
+            Self::ErasureRequested { .. } => "erasure_requested",
+            Self::Settled { .. } => "settled",
             Self::Issued { .. } => "issued",
             Self::AgreementChanged { .. } => "agreement_changed",
             Self::Enrolled { .. } => "enrolled",
@@ -510,7 +535,18 @@ impl Empd {
             Event::CustomerErased {
                 subject_tag,
                 operation,
-            } => self.apply_erasure_witness(subject_tag, &operation),
+                owed,
+                answered,
+            } => {
+                self.apply_erasure_witness(subject_tag, &operation);
+                self.outbox.owe(owed);
+                self.requests.answer(&answered);
+            }
+            Event::ErasureRequested { request, owed } => {
+                self.requests.record(*request);
+                self.outbox.owe(vec![owed]);
+            }
+            Event::Settled { id, to, .. } => self.outbox.settle(&id, &to),
             Event::CustomerGrant {
                 subject_tag,
                 change,

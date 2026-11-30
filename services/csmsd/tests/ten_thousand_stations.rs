@@ -73,6 +73,10 @@ fn ten_thousand_stations_are_searched_in_one_pass() {
             Arc::new(Nobody),
             Memory::new(),
             emob_core::TimeZone::new("Europe/Berlin").unwrap(),
+            emob_service::cloudevent::Emitter::new(
+                &emob_service::estate::Deployment::new("http://localhost", "test").unwrap(),
+                "csmsd",
+            ),
         )
         .unwrap()
         .pricing(BTreeMap::from([("ad-hoc".to_owned(), tariff)])),

@@ -149,6 +149,8 @@ Or `just demo`, or `just up` for the whole estate (`empd`'s shell on
 | `POST /v1/empd/cards/lookup` | operator token. Find cards by a printed number, eMAID or exact keyed reference. Results are private and bounded to 20 cards. |
 | `POST /v1/empd/cards/preview` | Named writer. Review a change to one card and obtain its five-minute operation ID. |
 | `POST /v1/empd/cards/confirm` | Same named writer. Confirm the reviewed operation and return its journalled receipt. |
+| `POST /v1/empd/erasures` | A configured `[[senders]]` entry, Standard Webhooks signature under its own key. An `erasure@1` CloudEvent routed by `dataschema`, at most 64 KiB and 64 references. `202` with the first answer (`none-held`, `retained` or `pending` with `expected_by`); `200` with the same answer for a repeat; `401` unknown key; `422` names what is wrong; `429` at 1,000 open requests from one sender. |
+| `POST /v1/empd/customer/erasure/requests` | Named privacy operator. Open requests from other platforms, due first: sender, reference, due date, days left and the matched sign-in IDs to review. |
 | `POST /v1/empd/customer/erasure/{status,review,confirm}` | Named privacy operator. Status and review accept the customer sign-in ID in `subject`. Confirm also requires the returned `operation`. Reopen the subject for the original receipt. |
 | `GET /v1/empd/head` | operator token: the journal's signed head, `text/plain`, verifier key in `Emob-Verifier-Key` |
 | `GET /v1/empd` | operator token: contracts and tokens **by reference, never by UID** |
@@ -178,6 +180,8 @@ A writer gets one pending enrolment at a time. A later review replaces it, and r
 ### Erase customer portal access
 
 Use a named privacy operator to review a customer’s current agreement and payer grant counts. Confirmation destroys the independent key for all that subject’s historical portal grants, drops their live sessions and disables future sign-in and regrant. The status receipt retains counts, the reviewer and confirmation time. Card authorization, original contracts, charging records, invoices and payment allocations continue under their respective owners. Remove the obsolete sign-in credential from deployment configuration.
+
+Confirming an erasure owes, in the same journal record, the `de.emob.customer.erased` announcement to every subscriber of it and the final answer to every request whose last matched subject this was. The outbox sends them at once and every 30 seconds until each subscriber answers `2xx`; `/v1/empd` shows how many are still `owed`. Announcements name accounts, agreements and eMAIDs, never the sign-in ID, and the journal keeps a request sealed with its subjects blinded.
 
 The privacy API accepts POST requests at `/v1/empd/customer/erasure/review` and `/v1/empd/customer/erasure/status` with `{"subject":"driver-one"}`. To confirm, submit the subject and the review’s `operation` to `/v1/empd/customer/erasure/confirm`. The review expires after five minutes or when the grants change. A retry of the confirmed operation by its original reviewer returns the recorded receipt.
 

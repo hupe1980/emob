@@ -9,6 +9,12 @@
 # No reach-back allowlist: a partner registering with this node has to be
 # reachable over https at a public address.
 
+# Where this estate runs. Every event's source is
+# <origin>/tenants/<tenant>/emob/<daemon>, unique across estates.
+[deployment]
+origin = "http://localhost"
+tenant = "musterstadt"
+
 [parties]
 operator = "DE*ABC"   # the CPO: stations, CDRs and invoices are issued under it
 provider = "DE*MSP"   # the e-mobility provider empd runs

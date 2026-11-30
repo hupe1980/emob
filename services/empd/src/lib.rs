@@ -63,6 +63,7 @@ pub mod custody;
 mod customer;
 mod enrol;
 mod lifecycle;
+pub mod outbox;
 mod withdrawal;
 pub use enrol::{Agreement, RetailBinding};
 pub use lifecycle::{AgreementChange, ChangeKind};
@@ -556,6 +557,8 @@ pub struct Empd {
     changes: lifecycle::Changes,
     withdrawals: withdrawal::Cases,
     grants: customer::Grants,
+    requests: customer::request::Requests,
+    outbox: outbox::Outbox,
     custody: custody::Custody,
     issued_rfids: BTreeSet<TokenRef>,
     foreign_uid_key: bool,
@@ -612,6 +615,8 @@ impl Empd {
             changes: lifecycle::Changes::default(),
             withdrawals: withdrawal::Cases::default(),
             grants: customer::Grants::default(),
+            requests: customer::request::Requests::default(),
+            outbox: outbox::Outbox::default(),
             custody: custody::Custody::memory(),
             issued_rfids: BTreeSet::new(),
             foreign_uid_key: false,

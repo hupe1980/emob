@@ -47,6 +47,7 @@ tokio          = { workspace = true, features = ["rt-multi-thread", "macros", "s
 tracing        = { workspace = true }
 
 [dev-dependencies]
+emob-service = { workspace = true, features = ["contracts"] }
 # The published event schemas, held to what is sent (spec 012).
 jsonschema     = { workspace = true }
 tower-service      = "0.3"

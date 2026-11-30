@@ -75,6 +75,8 @@ pub struct Shared<J: Journal> {
     pub secret: webhook::Secret,
     /// Each estate station's OCPI location, by identity.
     pub locations: Arc<BTreeMap<String, ocpi_kit::v2_3_0::cdrs::CdrLocation>>,
+    /// The `source` of this deployment's `csmsd`, the only issuer of CDRs.
+    pub csmsd: String,
     /// Deliveries refused before the journal.
     pub refused: Arc<AtomicU64>,
 }
@@ -85,6 +87,7 @@ impl<J: Journal> Clone for Shared<J> {
             node: Arc::clone(&self.node),
             secret: self.secret.clone(),
             locations: Arc::clone(&self.locations),
+            csmsd: self.csmsd.clone(),
             refused: Arc::clone(&self.refused),
         }
     }
@@ -146,7 +149,7 @@ async fn deliveries<J: Journal>(
             return refuse(StatusCode::UNAUTHORIZED, refusal.to_string());
         }
     };
-    let body: Body = match emob_service::cloudevent::open_cdr(&body, &id) {
+    let body: Body = match emob_service::cloudevent::open_cdr(&body, &id, &shared.csmsd) {
         Ok(Some(data)) => data,
         Ok(None) => {
             tracing::info!(%id, "a test delivery was taken and not booked");

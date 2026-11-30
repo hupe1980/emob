@@ -42,6 +42,7 @@ tokio        = { workspace = true, features = ["rt-multi-thread", "macros", "sig
 tracing      = { workspace = true }
 
 [dev-dependencies]
+emob-service = { workspace = true, features = ["contracts"] }
 # The published event schemas, held to what is sent (spec 012).
 jsonschema     = { workspace = true }
 # The consumer side of the invoice files (spec 010): read back and validated.

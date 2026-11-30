@@ -78,13 +78,13 @@ Each crate answers one question, and its dependencies come with it:
 | File the greenhouse-gas quota (THG-Quote) | `emob-thg` |
 | Share a site's power under a § 14a grid setpoint | `emob-smart`, `emob-eebus` |
 | Check a Plug & Charge contract certificate | `emob-pnc` |
-| Build a daemon: settings, health probes, graceful shutdown | `emob-service` |
 | Test against a simulated fleet that signs real records | `emob-sim` |
 
 The domain crates do no I/O and never read the clock: every instant and every
 key is an argument. That makes any past check reproducible — you can replay a
 two-year-old disputed session exactly as it ran. `emob-service` is the one
-shared crate that does I/O, and it is what the daemons build on.
+shared crate that does I/O; it is what emob's own daemons build on and is not
+published.
 
 ```mermaid
 flowchart LR

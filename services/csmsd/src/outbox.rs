@@ -96,7 +96,7 @@ impl Dispatcher {
             Target::Subscriber(name) => self
                 .subscribers
                 .iter()
-                .find(|s| &s.name == name && s.takes(emob_service::events::cdr::ISSUED))
+                .find(|s| &s.name == name && s.takes(emob_service::events::cdr::ISSUED.kind))
                 .map(|s| (s.url.clone(), &s.secret)),
         }
     }

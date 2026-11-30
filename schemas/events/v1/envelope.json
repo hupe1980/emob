@@ -1,0 +1,34 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://hupe1980.github.io/emob/schemas/events/v1/envelope.json",
+  "title": "emob event envelope, v1",
+  "description": "Every event emob emits: a structured-mode CloudEvent 1.0, signed per Standard Webhooks (webhook-id equals id). Route by dataschema, deduplicate on source and id, and refuse an event without a known classification. data follows the schema dataschema names: emob's own under /schemas/events/v1/, or an Open Utility Stack role contract by URN.",
+  "type": "object",
+  "required": ["specversion", "id", "source", "type", "dataschema", "datacontenttype", "dataclassification", "data"],
+  "properties": {
+    "specversion": { "const": "1.0" },
+    "id": { "type": "string", "minLength": 1, "maxLength": 256 },
+    "source": {
+      "type": "string",
+      "pattern": "^https?://[^/]+/tenants/[a-z0-9][a-z0-9-]{0,62}/emob/[a-z]+$",
+      "description": "<origin>/tenants/<tenant>/emob/<daemon>: names the deployment, so source and id are unique across estates."
+    },
+    "type": { "type": "string", "pattern": "^de\\.emob\\.[a-z-]+(\\.[a-z-]+)+$" },
+    "dataschema": { "type": "string", "format": "uri" },
+    "subject": { "type": "string", "minLength": 1 },
+    "time": { "type": "string", "format": "date-time" },
+    "datacontenttype": { "enum": ["application/json", "application/xml"] },
+    "dataclassification": { "enum": ["public", "internal", "confidential", "restricted"] },
+    "dataregulation": { "const": "GDPR" },
+    "datacategory": { "enum": ["standard", "sensitive", "special-category"] },
+    "emobtest": { "type": "boolean", "description": "true on a signed sample: acknowledge it and book nothing." },
+    "invoiceurl": { "type": "string", "format": "uri" },
+    "data": {}
+  },
+  "dependentRequired": {
+    "dataregulation": ["datacategory"],
+    "datacategory": ["dataregulation"]
+  },
+  "if": { "required": ["dataregulation"] },
+  "then": { "properties": { "dataclassification": { "enum": ["confidential", "restricted"] } } }
+}

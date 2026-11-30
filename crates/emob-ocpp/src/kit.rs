@@ -35,17 +35,13 @@ use crate::transaction::{SignedReading, TransactionEvent};
 
 /// An OCPP timestamp as an instant.
 ///
-/// `ocpp-kit` carries time as a `jiff::Timestamp`, which is UTC by
-/// construction; `time::OffsetDateTime` is what the rest of this workspace
+/// `ocpp-kit` carries time as Unix nanoseconds, UTC by construction; `time::OffsetDateTime` is what the rest of this workspace
 /// speaks. Nanoseconds survive, and the offset is UTC because that is what the
 /// source actually knows — a station's local offset is not on the wire.
 #[must_use]
 pub fn instant(at: DateTime) -> time::OffsetDateTime {
-    let timestamp = at.timestamp();
-    let nanos = i64::from(timestamp.subsec_nanosecond());
-    time::OffsetDateTime::from_unix_timestamp(timestamp.as_second())
+    time::OffsetDateTime::from_unix_timestamp_nanos(at.as_unix_nanos())
         .unwrap_or(time::OffsetDateTime::UNIX_EPOCH)
-        + time::Duration::nanoseconds(nanos)
 }
 
 /// A `ReadingContext` from its wire spelling.

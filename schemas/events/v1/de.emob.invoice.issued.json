@@ -1,0 +1,8 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://hupe1980.github.io/emob/schemas/events/v1/de.emob.invoice.issued.json",
+  "title": "de.emob.invoice.issued data, v1",
+  "description": "The data of a de.emob.invoice.issued event: the invoice file billd issued, EN 16931 in UBL or CII syntax as configured (datacontenttype application/xml). It names the buyer: every envelope carries dataclassification confidential, dataregulation GDPR, datacategory standard. The optional invoiceurl extension links the invoice page.",
+  "type": "string",
+  "minLength": 1
+}

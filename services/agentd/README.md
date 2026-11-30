@@ -117,9 +117,8 @@ not used.
 
 ### What triggers a run
 
-Nothing in the estate does. `agentd` subscribes to no event: neither type emob
-emits (`de.emob.cdr.issued`, `de.emob.invoice.issued`) is what a specialist
-reads.
+Nothing in the estate does. `agentd` subscribes to no event: none of the types
+emob emits (records, invoices, erasures) is what a specialist reads.
 
 ## Configuration
 

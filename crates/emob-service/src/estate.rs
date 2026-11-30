@@ -146,6 +146,8 @@ pub mod report;
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct Estate {
+    /// Where this estate runs: every event's `source` names it.
+    pub deployment: Deployment,
     /// Whom the platform acts as.
     pub parties: Parties,
     /// The fleet.
@@ -205,6 +207,9 @@ pub struct Estate {
     /// Systems outside the estate that receive events.
     #[serde(default)]
     pub subscribers: Vec<Subscriber>,
+    /// Systems outside the estate that send events to it.
+    #[serde(default)]
+    pub senders: Vec<Sender>,
     /// Registered Mobilithek offers for the static DATEX II table and dynamic updates.
     #[serde(default)]
     pub mobilithek: Option<Mobilithek>,
@@ -376,6 +381,111 @@ impl EnvRef {
 impl fmt::Debug for EnvRef {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "${}", self.0)
+    }
+}
+
+/// `[deployment]` — where this estate runs.
+///
+/// Every event's `source` is `<origin>/tenants/<tenant>/emob/<daemon>`, so two
+/// estates feeding one consumer never share a `source`, and `source` plus
+/// `id` stays the unique key consumers deduplicate on (`CloudEvents` §3.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Deployment {
+    /// The estate's public origin: `https://…`, or `http://` on loopback.
+    origin: String,
+    /// The tenant this estate serves: lowercase letters, digits and `-`.
+    tenant: String,
+}
+
+#[derive(Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+struct RawDeployment {
+    /// The estate's public origin: `https://…`, or `http://` on loopback. No path.
+    #[cfg_attr(feature = "schema", schemars(regex(pattern = r"^https?://[^/]+/?$")))]
+    origin: String,
+    /// The tenant this estate serves: lowercase letters, digits and `-`.
+    #[cfg_attr(
+        feature = "schema",
+        schemars(regex(pattern = r"^[a-z0-9][a-z0-9-]{0,62}$"))
+    )]
+    tenant: String,
+}
+
+impl<'de> Deserialize<'de> for Deployment {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error as _;
+        // Through `new`, so an origin with a path or a malformed tenant is
+        // refused on the way in, wherever the value comes from.
+        let raw = RawDeployment::deserialize(deserializer)?;
+        Self::new(&raw.origin, &raw.tenant).map_err(D::Error::custom)
+    }
+}
+
+#[cfg(feature = "schema")]
+impl schemars::JsonSchema for Deployment {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "Deployment".into()
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        RawDeployment::json_schema(generator)
+    }
+}
+
+impl Deployment {
+    /// A deployment at `origin` for `tenant`.
+    ///
+    /// # Errors
+    ///
+    /// [`EstateError::Invalid`] for an origin that is not `https` (or `http`
+    /// on loopback) or carries a path, and for a tenant outside
+    /// `^[a-z0-9][a-z0-9-]{0,62}$`.
+    pub fn new(origin: &str, tenant: &str) -> Result<Self, EstateError> {
+        let origin = origin.trim_end_matches('/');
+        let invalid = |field: &str, reason: String| EstateError::Invalid {
+            key: format!("deployment.{field}"),
+            reason,
+        };
+        let path = origin
+            .split_once("://")
+            .map_or("", |(_, rest)| rest.split_once('/').map_or("", |(_, p)| p));
+        if !crate::webhook::secure_target(origin) || !path.is_empty() {
+            return Err(invalid(
+                "origin",
+                format!(
+                    "{origin} must be an https origin, or http on a loopback host, with no path"
+                ),
+            ));
+        }
+        let well_formed = !tenant.is_empty()
+            && tenant.len() <= 63
+            && tenant
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            && !tenant.starts_with('-');
+        if !well_formed {
+            return Err(invalid(
+                "tenant",
+                format!("{tenant:?} must be lowercase letters, digits and -, at most 63"),
+            ));
+        }
+        Ok(Self {
+            origin: origin.to_owned(),
+            tenant: tenant.to_owned(),
+        })
+    }
+
+    /// The `source` of every event `daemon` emits.
+    #[must_use]
+    pub fn source(&self, daemon: &str) -> String {
+        format!("{}/tenants/{}/emob/{daemon}", self.origin, self.tenant)
+    }
+
+    /// Whether this deployment runs on a loopback host.
+    #[must_use]
+    pub fn is_local(&self) -> bool {
+        self.origin.starts_with("http://")
     }
 }
 
@@ -939,6 +1049,141 @@ impl InvoiceDelivery {
     }
 }
 
+/// `[[senders]]` — a system outside the estate that sends it events.
+///
+/// Each sender signs with its own Standard Webhooks secret, and may send only
+/// the `dataschemas` listed. Today that is `erasure@1`
+/// ([`crate::events::ERASURE`]): `empd` answers each sender only through the
+/// subscriber of the same name.
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct Sender {
+    /// Its name; the journal attributes what it sent to `subscriber:<name>`.
+    pub name: String,
+    /// The variable holding its Standard Webhooks secret (`whsec_…`).
+    pub secret_env: EnvRef,
+    /// The `dataschema` URIs it may send.
+    pub dataschemas: Vec<String>,
+}
+
+/// A sender, checked and with its own secret.
+#[derive(Debug, Clone)]
+pub struct Sending {
+    /// Its name.
+    pub name: String,
+    /// What it signs with.
+    pub secret: crate::webhook::Secret,
+    /// What it may send.
+    pub dataschemas: Vec<String>,
+}
+
+/// The `dataschema` URIs a sender may send.
+pub const RECEIVED: &[&str] = &[crate::events::ERASURE];
+
+/// Check every sender against the subscribers and resolve its secret.
+///
+/// # Errors
+///
+/// [`EstateError::Invalid`] for a name outside the actor alphabet or used
+/// twice, a `dataschema` emob does not receive, a secret shared with a
+/// subscriber or another sender, and a sender of `erasure@1` without a
+/// subscriber of its name taking `de.emob.erasure.answered` — its answers
+/// would have nowhere to go; [`EstateError::Unset`] for a missing secret.
+pub fn senders(
+    senders: &[Sender],
+    subscriptions: &[Subscription],
+    env: &Env,
+) -> Result<Vec<Sending>, EstateError> {
+    let mut out: Vec<Sending> = Vec::with_capacity(senders.len());
+    for (index, sender) in senders.iter().enumerate() {
+        let invalid = |field: &str, reason: String| EstateError::Invalid {
+            key: format!("senders[{index}].{field}"),
+            reason,
+        };
+        crate::Actor::subscriber(&sender.name)
+            .map_err(|error| invalid("name", error.to_string()))?;
+        if out.iter().any(|seen| seen.name == sender.name) {
+            return Err(invalid("name", format!("{} is named twice", sender.name)));
+        }
+        if sender.dataschemas.is_empty() {
+            return Err(invalid("dataschemas", "names no schema".to_owned()));
+        }
+        for schema in &sender.dataschemas {
+            if !RECEIVED.contains(&schema.as_str()) {
+                return Err(invalid(
+                    "dataschemas",
+                    format!(
+                        "{schema} is not one emob receives ({})",
+                        RECEIVED.join(", ")
+                    ),
+                ));
+            }
+        }
+        let answered = crate::events::erasure::ANSWERED.kind;
+        if sender
+            .dataschemas
+            .iter()
+            .any(|s| s == crate::events::ERASURE)
+            && !subscriptions
+                .iter()
+                .any(|s| s.name == sender.name && s.takes(answered))
+        {
+            return Err(invalid(
+                "name",
+                format!(
+                    "{} sends erasure@1, so a [[subscribers]] entry named {} must take {answered} for its answers",
+                    sender.name, sender.name
+                ),
+            ));
+        }
+        let key = format!("senders[{index}].secret_env");
+        let secret = sender.secret_env.resolve_in(&key, env)?;
+        let secret = crate::webhook::Secret::standard(secret.expose()).map_err(|error| {
+            EstateError::Invalid {
+                key: key.clone(),
+                reason: format!("{} holds {error}", sender.secret_env.variable()),
+            }
+        })?;
+        if out.iter().any(|prior| prior.secret == secret)
+            || subscriptions.iter().any(|s| s.secret == secret)
+        {
+            return Err(invalid(
+                "secret_env",
+                "each sender needs its own key, shared with no subscriber".to_owned(),
+            ));
+        }
+        out.push(Sending {
+            name: sender.name.clone(),
+            secret,
+            dataschemas: sender.dataschemas.clone(),
+        });
+    }
+    Ok(out)
+}
+
+/// Subscriptions that take personal data over plain `http`.
+///
+/// Loopback `http` is allowed for a local estate; for one with a public
+/// origin it carries GDPR data unencrypted between processes, which `emob
+/// check` reports.
+#[must_use]
+pub fn plain_personal(subscriptions: &[Subscription], deployment: &Deployment) -> Vec<String> {
+    if deployment.is_local() {
+        return Vec::new();
+    }
+    subscriptions
+        .iter()
+        .filter(|s| s.url.starts_with("http://"))
+        .filter(|s| {
+            crate::events::ALL
+                .iter()
+                .any(|e| e.classification.personal.is_some() && s.takes(e.kind))
+        })
+        .map(|s| s.name.clone())
+        .collect()
+}
+
 /// `[[subscribers]]` — a system outside the estate that receives events.
 ///
 /// Each event a daemon emits whose type one of `types` admits
@@ -1025,14 +1270,12 @@ pub fn subscriptions(
         for pattern in &subscriber.types {
             if !crate::events::ALL
                 .iter()
-                .any(|event_type| crate::events::matches(pattern, event_type))
+                .any(|entry| crate::events::matches(pattern, entry.kind))
             {
+                let known: Vec<&str> = crate::events::ALL.iter().map(|e| e.kind).collect();
                 return Err(invalid(
                     "types",
-                    format!(
-                        "{pattern} admits no type emob emits ({})",
-                        crate::events::ALL.join(", ")
-                    ),
+                    format!("{pattern} admits no type emob emits ({})", known.join(", ")),
                 ));
             }
         }
@@ -1357,6 +1600,11 @@ pub struct Desk {
     /// (`wss://csms.example.com/ocpp`) — printed on the onboarding sheet.
     #[serde(default)]
     pub ocpp_url: Option<String>,
+    /// The origin operators and their assistants reach the desk at
+    /// (`https://desk.example.com`). The desk's MCP endpoint answers only
+    /// requests for this host or loopback, against DNS rebinding (spec 046).
+    #[serde(default)]
+    pub public_url: Option<String>,
 }
 
 /// `[roaming]` — `roamd`'s face to its partners.
@@ -1741,8 +1989,8 @@ service_token_env = "EMOB_SERVICE_TOKEN"
             &env,
         )
         .unwrap();
-        assert!(fine[0].takes(crate::events::cdr::ISSUED));
-        assert!(fine[0].takes(crate::events::invoice::ISSUED));
+        assert!(fine[0].takes(crate::events::cdr::ISSUED.kind));
+        assert!(fine[0].takes(crate::events::invoice::ISSUED.kind));
 
         // platform-interfaces/SR-030: distinct names cannot share authority.
         assert!(separate_subscriber_keys(&fine, &fine[0].secret).is_err());

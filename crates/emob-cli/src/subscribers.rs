@@ -15,7 +15,7 @@
 use std::io::Write;
 use std::time::{Duration, Instant};
 
-use emob_service::cloudevent::CloudEvent;
+use emob_service::cloudevent::Emitter;
 use emob_service::estate::{self, Estate};
 use emob_service::events;
 use emob_service::webhook::transport;
@@ -75,18 +75,19 @@ pub fn main(args: &[String], out: &mut impl Write, err: &mut impl Write) -> u8 {
         }
     };
     let mut failed = false;
-    for kind in events::ALL
+    for entry in events::ALL
         .iter()
         .copied()
-        .filter(|kind| subscription.takes(kind))
+        .filter(|entry| subscription.takes(entry.kind))
     {
+        let kind = entry.kind;
         let mut nonce = [0_u8; 16];
         if let Err(error) = getrandom::fill(&mut nonce) {
             let _ = writeln!(err, "could not generate a test event id: {error}");
             return 2;
         }
         let id = format!("test-{}", hex::encode(nonce));
-        let body = sample(kind, &id);
+        let body = sample(&Emitter::new(&whole.deployment, entry.emitter), entry, &id);
         let at = time::OffsetDateTime::now_utc();
         let started = Instant::now();
         let answer = runtime.block_on(async {
@@ -122,35 +123,76 @@ pub fn main(args: &[String], out: &mut impl Write, err: &mut impl Write) -> u8 {
     u8::from(failed)
 }
 
-/// A sample of `kind`, as a daemon would send it, marked as a test.
-fn sample(kind: &'static str, id: &str) -> String {
-    let mut event = if kind == events::invoice::ISSUED {
-        CloudEvent::new(
-            id,
-            "billd",
-            kind,
+/// A sample of `entry`, as its daemon would send it, marked as a test. Its
+/// `data` is valid against the type's published schema and names nobody.
+fn sample(emitter: &Emitter, entry: &'static events::EventType, id: &str) -> String {
+    let now = time::OffsetDateTime::now_utc();
+    let stamp = now
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_default();
+    let reference = serde_json::json!({"kind": "account", "id": id, "scheme": "emob"});
+    let (subject, data, xml) = if entry == &events::invoice::ISSUED {
+        (
+            format!("invoice/{id}"),
             serde_json::Value::String(
                 "<?xml version=\"1.0\"?><Invoice><!-- emob subscribers test: not an invoice --></Invoice>"
                     .to_owned(),
             ),
+            true,
         )
-        .about(format!("invoice/{id}"))
-        .content_type("application/xml")
-    } else {
-        CloudEvent::new(
-            id,
-            "csmsd",
-            kind,
+    } else if entry == &events::customer::ERASED {
+        (
+            format!("account/{id}"),
             serde_json::json!({
-                "cdr": { "key": id, "note": "emob subscribers test: not a record" },
-                "token": {},
+                "profile": "erasure@1",
+                "subject": reference,
+                "basis": "request",
+                "erased_at": stamp,
+            }),
+            false,
+        )
+    } else if entry == &events::erasure::ANSWERED {
+        (
+            format!("account/{id}"),
+            serde_json::json!({
+                "profile": "erasure@1",
+                "subject": reference,
+                "erasure": id,
+                "consumer": "emob",
+                "done_at": stamp,
+                "outcome": "none-held",
+            }),
+            false,
+        )
+    } else {
+        (
+            format!("cdr/{id}"),
+            serde_json::json!({
+                "cdr": {
+                    "key": {"party": "DE*TST", "id": id},
+                    "session_id": id,
+                    "evse_id": "DE*TST*E0000",
+                    "started_at": stamp,
+                    "ended_at": stamp,
+                    "periods": [],
+                    "total_energy": "0",
+                    "direction": "import",
+                    "auth_path": "emob subscribers test: not a record"
+                },
+                "token": {"uid": "", "token_type": "Other", "contract_id": id, "issuer": "DE*TST"},
                 "signed": [],
                 "station": "TEST"
             }),
+            false,
         )
-        .about(format!("cdr/{id}"))
+    };
+    let Ok(event) = emitter.event(id, entry, data) else {
+        return String::new();
+    };
+    let mut event = event.about(subject).at(now);
+    if xml {
+        event = event.content_type("application/xml");
     }
-    .at(time::OffsetDateTime::now_utc());
     event
         .extensions
         .insert("emobtest".to_owned(), serde_json::Value::Bool(true));
@@ -161,29 +203,33 @@ fn sample(kind: &'static str, id: &str) -> String {
 mod tests {
     use super::*;
 
+    /// SR-143, SR-108: every sample is marked, carries its classification and
+    /// schema, and both its envelope and its data validate against what is
+    /// published for it.
     #[test]
-    fn sr_143_a_sample_is_marked_and_matches_its_published_schema() {
-        for (kind, schema) in [
-            (
-                events::cdr::ISSUED,
-                include_str!("../../../schemas/events/de.emob.cdr.issued.json"),
-            ),
-            (
-                events::invoice::ISSUED,
-                include_str!("../../../schemas/events/de.emob.invoice.issued.json"),
-            ),
-        ] {
+    fn sr_143_a_sample_is_marked_and_matches_its_published_schemas() {
+        let emitter = |daemon| {
+            Emitter::new(
+                &estate::Deployment::new("https://emob.example", "swm").unwrap(),
+                daemon,
+            )
+        };
+        let envelope = emob_service::contracts::validator(
+            "https://hupe1980.github.io/emob/schemas/events/v1/envelope.json",
+        );
+        for entry in events::ALL {
             let body: serde_json::Value =
-                serde_json::from_str(&sample(kind, "test-example")).unwrap();
-            assert_eq!(body["emobtest"], true, "{kind}");
-            assert!(body["id"].as_str().unwrap().starts_with("test-"));
-            let schema: serde_json::Value = serde_json::from_str(schema).unwrap();
-            let validator = jsonschema::validator_for(&schema).unwrap();
-            let errors: Vec<String> = validator
-                .iter_errors(&body)
-                .map(|e| e.to_string())
-                .collect();
-            assert!(errors.is_empty(), "{kind}: {errors:?}");
+                serde_json::from_str(&sample(&emitter(entry.emitter), entry, "test-example"))
+                    .unwrap();
+            assert_eq!(body["emobtest"], true, "{}", entry.kind);
+            assert_eq!(body["dataclassification"], "confidential", "{}", entry.kind);
+            let errors: Vec<String> = envelope.iter_errors(&body).map(|e| e.to_string()).collect();
+            assert!(errors.is_empty(), "{} envelope: {errors:?}", entry.kind);
+            let errors = emob_service::contracts::errors(
+                body["dataschema"].as_str().unwrap(),
+                &body["data"],
+            );
+            assert!(errors.is_empty(), "{} data: {errors:?}", entry.kind);
         }
     }
 }

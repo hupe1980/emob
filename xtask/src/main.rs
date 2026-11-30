@@ -1698,6 +1698,13 @@ const CITATION_SOURCES: &[(&str, &str, &str)] = &[
     ("[REA ", "REA Dokument 6-A", "rea-dokument-6-a"),
     ("[38k", "38. BImSchV", "bimschv-38"),
     ("[UStG ", "UStG", "ustg.pdf"),
+    (
+        "[DSGVO ",
+        "Regulation (EU) 2016/679 (GDPR)",
+        "gdpr-2016-679",
+    ),
+    ("[AO ", "Abgabenordnung", "ao.pdf"),
+    ("[HGB ", "Handelsgesetzbuch", "hgb.pdf"),
     ("[PAngV", "PAngV", "pangv.pdf"),
     // The statute above the Verordnung: since 01.01.2027 its § 3 is where a
     // breach of AFIR Article 5's price duties becomes a fine.
