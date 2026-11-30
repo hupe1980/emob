@@ -90,7 +90,7 @@ fn origin(
     // literal gross occupancy rate per minute that an operator can enter.
     let config = format!(
         "{}\n{}",
-        include_str!("../../../deploy/estate.example.toml").replacen(
+        include_str!("../../deploy/estate.example.toml").replacen(
             "energy = \"0.49\"",
             "occupancy_per_minute = \"0.10\"\nenergy = \"0.49\"",
             1

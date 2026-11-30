@@ -1,4 +1,4 @@
-//! Workspace guards.
+//! Workspace guards, and the estate tools ([`tools`]).
 //!
 //! Checks that are cheap to run and expensive to skip. Each one exists because
 //! the failure it catches is silent: nothing crashes, nothing logs, the system
@@ -12,7 +12,28 @@ use anyhow::{Context, Result, bail};
 mod actions;
 use actions::check_actions;
 
-fn main() -> Result<()> {
+mod check;
+mod check_feed;
+mod demo;
+mod qr;
+mod recovery;
+mod subscribers;
+mod tools;
+mod witness;
+
+fn main() -> Result<std::process::ExitCode> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some((command, rest)) = args.split_first()
+        && let Some(code) = tools::run(command, rest)
+    {
+        return Ok(code);
+    }
+    guards()?;
+    Ok(std::process::ExitCode::SUCCESS)
+}
+
+/// The workspace guards: `cargo xtask check-all` and each check on its own.
+fn guards() -> Result<()> {
     let root = workspace_root()?;
     match std::env::args().nth(1).as_deref() {
         Some("no-floats") => no_floats(&root),
@@ -110,6 +131,7 @@ cargo xtask <task>
   check-all         all of the above
 "
     );
+    print!("\n{}", tools::USAGE);
 }
 
 /// Every count `concepts/` states about itself is the count it holds.

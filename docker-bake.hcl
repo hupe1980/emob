@@ -22,7 +22,7 @@ variable "DAEMONS" {
 }
 
 group "default" {
-  targets = ["daemons", "emob"]
+  targets = ["daemons", "emob", "tools"]
 }
 
 target "daemons" {
@@ -44,9 +44,9 @@ target "daemons" {
   }
 }
 
-# `emob` — the CLI, so `just demo` runs without a Rust toolchain (spec 011):
-# `docker run ghcr.io/hupe1980/emob demo`. Same Dockerfile, same pinned bases,
-# same release job and provenance as the daemons (SR-133).
+# `emob` — the published CLI: `emob verify`, `emob mcp` (the release probes
+# its MCP server with no network). Same Dockerfile, same pinned bases, same
+# release job and provenance as the daemons (SR-133).
 target "emob" {
   dockerfile = "Dockerfile"
   context    = "."
@@ -60,6 +60,25 @@ target "emob" {
     "org.opencontainers.image.source"      = "https://github.com/hupe1980/emob"
     "org.opencontainers.image.licenses"    = "MIT OR Apache-2.0"
     "org.opencontainers.image.title"       = "emob"
-    "org.opencontainers.image.description" = "emob — the e-mobility operating stack: the emob CLI (emob demo)"
+    "org.opencontainers.image.description" = "emob — check a charging session's signed meter values offline"
+  }
+}
+
+# `emob-tools` — the estate tools (`cargo xtask`), so `just demo` runs without
+# a Rust toolchain (spec 011): `docker run ghcr.io/hupe1980/emob-tools demo`.
+target "tools" {
+  dockerfile = "Dockerfile"
+  context    = "."
+  args       = { DAEMON = "xtask" }
+  tags       = [
+    "${REGISTRY}/emob-tools:${VERSION}",
+    "${REGISTRY}/emob-tools:latest",
+  ]
+  platforms  = ["linux/amd64"]
+  labels = {
+    "org.opencontainers.image.source"      = "https://github.com/hupe1980/emob"
+    "org.opencontainers.image.licenses"    = "MIT OR Apache-2.0"
+    "org.opencontainers.image.title"       = "emob-tools"
+    "org.opencontainers.image.description" = "emob — the estate tools: demo, check, witness, recovery drill"
   }
 }

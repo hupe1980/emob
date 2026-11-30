@@ -28,8 +28,8 @@ just a11y        # every page a person reads, checked for accessibility
 The demo runs seven services, three simulated OCPP stations and a local OCPI peer. Open the printed links to inspect a refusal in Heute, verify a driver's receipt or sign in to the customer portal as `mika` with the key in the printed local file. Ctrl-C removes the disposable estate.
 
 No Rust toolchain? `just demo` runs the published
-`ghcr.io/hupe1980/emob` image with Docker instead (host networking; on Docker
-Desktop enable it under Settings → Resources → Network). To run the CLI from source, use `cargo run -p emob -- demo`.
+`ghcr.io/hupe1980/emob-tools` image with Docker instead (host networking; on Docker
+Desktop enable it under Settings → Resources → Network). From source it is `cargo xtask demo`.
 
 <picture><source media="(prefers-color-scheme: dark)" srcset="site/static/img/receipt-dark.webp"><img src="site/static/img/receipt-light.webp" alt="A driver receipt on a phone: measured, signed, verified — 26.984 kWh, 22 minutes, 13.22 euros, with the price line" width="390"></picture>
 <img src="site/static/img/receipt-checked.webp" alt="The same receipt after Selbst prüfen: both signed values checked on the phone and unchanged" width="390">
@@ -92,7 +92,7 @@ flowchart LR
 
 ## Running the estate
 
-Start with the [example estate](deploy/estate.example.toml). Validate it with `emob check` and keep private keys and journal data outside version control. The operator guide covers configuration, Docker Compose, credentials, monitoring and recovery. [Run the estate](site/content/docs/run-the-estate.md)
+Start with the [example estate](deploy/estate.example.toml). Validate it with `cargo xtask check` and keep private keys and journal data outside version control. The operator guide covers configuration, Docker Compose, credentials, monitoring and recovery. [Run the estate](site/content/docs/run-the-estate.md)
 
 ## The twenty-eight properties that decide quality
 
@@ -153,13 +153,19 @@ enforces it.
 | [`emob-thg`](crates/emob-thg) | The THG-Quote: `[38k §6(3)]` eligibility per point and a notification built only from signed energy | ✅ |
 | [`emob-billing`](crates/emob-billing) | Rated CDRs → EN 16931 e-invoice and its validation, SEPA collection, double-entry postings | ✅ |
 
-Three unpublished crates ship with the daemons:
+Two published crates check a meter value, for drivers, auditors and assistants:
+
+| Crate | What it holds | State |
+|---|---|---|
+| [`emob-verify`](crates/emob-verify) | One OCMF record, one key, one verdict — natively and as the receipt page's WebAssembly module (C ABI, no `wasm-bindgen`, no npm) | ✅ |
+| [`emob`](crates/emob) | `cargo install emob`: `emob verify <transparency-file>` (exit 0/1/2/64/66) and `emob mcp`, the same check for an MCP host | ✅ |
+
+The daemons share one unpublished crate, and the estate tools live in [`xtask`](xtask):
 
 | Crate | What it holds | State |
 |---|---|---|
 | [`emob-service`](crates/emob-service) | The daemon shell: the estate file, health probes, OCPI-party authority, CloudEvents, webhook signatures, Cedar policies, data keys, the sealed hash-chained journal with actors, signed heads and the witness, JSON logs, and the server-rendered pages | ✅ |
-| [`emob-verify`](crates/emob-verify) | One OCMF record, one key, one verdict — natively and as the receipt page's WebAssembly module (C ABI, no `wasm-bindgen`, no npm) | ✅ |
-| [`emob`](crates/emob) | `emob verify <transparency-file>` (exit 0/1/2/64/66), `emob demo` and `emob witness` (exit 0/1/2/64) | ✅ |
+| [`xtask`](xtask) | `cargo xtask demo`, `check`, `witness`, `subscribers test`, `check-feed`, `qr`, the recovery drill, and the workspace guards | ✅ |
 
 And one Python package, on PyPI:
 

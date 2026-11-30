@@ -1,4 +1,4 @@
-"""Time the station search/detail/return journey against a loopback emob demo."""
+"""Time the station search/detail/return journey against a loopback cargo xtask demo."""
 
 import argparse
 import base64
@@ -60,7 +60,7 @@ def measure(estate, headers):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("links", type=Path, help="file written by emob demo --links")
+    parser.add_argument("links", type=Path, help="file written by cargo xtask demo --links")
     args = parser.parse_args()
     values = dict(line.split("=", 1) for line in args.links.read_text().splitlines())
     estate = urlsplit(values["heute"])

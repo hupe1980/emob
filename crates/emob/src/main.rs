@@ -1,21 +1,12 @@
-//! `emob` — the command line.
+//! `emob` — check a charging session's signed meter values, offline.
 //!
-//! `emob check <estate.toml>` refuses an estate before a daemon reads it — see
-//! [`check`].
+//! `emob verify <transparency-file>` reads the S.A.F.E. container a receipt
+//! page hands out (`[MessEG §33]`: the driver must be able to check the value)
+//! and checks every value against the key it carries, with
+//! [`emob_verify::check`] — the same function the receipt page runs in the
+//! browser, so the two cannot say different things about one file.
 //!
-//! `emob subscribers test <name>` sends a subscriber one signed sample of
-//! each type it takes — see [`subscribers`].
-//!
-//! `emob demo` runs seven demo services on loopback — see [`demo`].
-//!
-//! `emob witness <url>...` reads each daemon's signed journal head and alarms
-//! on one that went backwards — see [`witness`].
-//!
-//! `emob verify <transparency-file>` reads the S.A.F.E.
-//! container a receipt page hands out (`[MessEG §33]`: the driver must be able
-//! to check the value) and checks every value against the key it carries,
-//! offline, with [`emob_verify::check`] — the same function the receipt page
-//! runs in the browser, so the two cannot say different things about one file.
+//! `emob mcp` serves the same check to an MCP host over stdio — see [`mcp`].
 //!
 //! Exit status: `0` every value verified · `1` at least one did not ·
 //! `2` none failed but one could not be checked · `64` usage · `66` the file is
@@ -26,38 +17,13 @@ use std::process::ExitCode;
 
 use emob_verify::Verdict;
 
-mod check;
-mod check_feed;
-mod demo;
 mod mcp;
-mod qr;
-mod recovery;
-mod subscribers;
-mod witness;
 
-const USAGE: &str = "usage: emob check [--secrets] [--schema] <estate.toml>\n       emob subscribers test <name> [--estate PATH]\n       emob mcp\n       emob verify <transparency-file>\n       emob demo [--check] [--seed N] [--clock RFC3339] [--speed N|max] [--listen IP] [--tls DIR] [--links FILE]\n       emob witness [--file PATH] <url>...\n\n\
-    mcp     Serves the offline meter signature check to an MCP host over stdio.\n\
-    recovery-drill   Checks a synthetic cold cut inside the isolated recovery launcher.\n\
-    recovery-fixture Generates a fresh synthetic recovery fixture from the example estate.\n\
-    check   Checks an estate before a daemon reads it: every section, every\n\
-            daemon's own checks, and with --secrets every *_env is set.\n\
-            Errors point at the file, the line and the key.\n\
-    subscribers test\n\
-            Sends one signed sample of every event type a [[subscribers]]\n\
-            entry takes, marked emobtest, and prints each answer.\n\
-    check-feed <file>\n\
-            Reads a DATEX II AFIR file (XML or JSON), lists what the reader\n\
-            tolerated and holds every publication to the Mobilithek profile.\n\
-    qr      Writes the QR code of a charge point's price page as SVG, for print:\n\
-            emob qr estate.toml DE*ABC*E00001 > sticker.svg\n\
+const USAGE: &str = "usage: emob verify <transparency-file>\n       emob mcp\n\n\
     verify  Checks every signed meter value in a S.A.F.E. transparency file against\n\
             the key it carries, offline. Exit 0 = all verified, 1 = one did not\n\
             verify, 2 = one could not be checked here.\n\
-    demo    Runs seven services on loopback: three simulated stations, a roaming\n\
-            partner, a seeded morning. --check plays it at full speed and asserts\n\
-            what it prints.\n\
-    witness Reads each daemon's signed journal head (EMOB_OPERATOR_TOKEN) and\n\
-            alarms when one went backwards, forked or changed key.\n";
+    mcp     Serves the same check to an MCP host over stdio.\n";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -74,27 +40,7 @@ fn main() -> ExitCode {
                 }
             };
         }
-        [command, rest @ ..] if command == "recovery-drill" => recovery::main(rest, &mut out),
-        [command, rest @ ..] if command == "recovery-fixture" => {
-            recovery::fixture::main(rest, &mut out)
-        }
         [command, path] if command == "verify" => verify(path, &mut out, &mut err),
-        [command, rest @ ..] if command == "witness" => {
-            drop((out, err));
-            return witness::main(rest);
-        }
-        [command, rest @ ..] if command == "check" => check::main(rest, &mut out, &mut err),
-        [command, rest @ ..] if command == "qr" => qr::main(rest, &mut out, &mut err),
-        [command, rest @ ..] if command == "check-feed" => {
-            check_feed::main(rest, &mut out, &mut err)
-        }
-        [command, rest @ ..] if command == "subscribers" => {
-            subscribers::main(rest, &mut out, &mut err)
-        }
-        [command, rest @ ..] if command == "demo" => {
-            drop((out, err));
-            return demo::main(rest);
-        }
         [flag] if flag == "-h" || flag == "--help" => {
             let _ = out.write_all(USAGE.as_bytes());
             0

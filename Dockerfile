@@ -1,8 +1,8 @@
-# Build one daemon or the emob CLI per target. CI verifies the base image digests.
+# Build one daemon or the estate tools per target. CI verifies the base image digests.
 FROM rust:1.96-bookworm@sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663 AS build
 WORKDIR /src
 
-# Copy the workspace and the fixtures embedded by the CLI.
+# Copy the workspace and the fixtures the estate tools embed.
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY deploy/estate.example.toml deploy/recovery-drill.py ./deploy/
 COPY crates ./crates
@@ -13,12 +13,12 @@ COPY schemas/events ./schemas/events
 COPY schemas/contracts ./schemas/contracts
 
 # Bake shares this layer across the whole estate. Cargo resolves one feature
-# graph and links each runtime executable once, including the CLI.
+# graph and links each runtime executable once, including the estate tools.
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/src/target \
-    cargo build --release --locked --workspace --bins --exclude xtask \
+    cargo build --release --locked --workspace --bins \
  && mkdir -p /out/bin \
- && install target/release/emob /out/bin/ \
+ && install target/release/emob target/release/xtask /out/bin/ \
  && for service in services/*; do install "target/release/${service##*/}" /out/bin/; done
 
 # New named volumes inherit this ownership for the nonroot runtime.

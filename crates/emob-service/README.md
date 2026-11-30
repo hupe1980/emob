@@ -243,7 +243,7 @@ others a refusal to start.
   `webhook::Refusal`. `serve::read_bounded` caps a request body before it is
   read.
 - `Server::serve_on` serves the shell on a listener the caller bound — how a
-  test, or `emob demo`, runs a daemon on port 0.
+  test, or `cargo xtask demo`, runs a daemon on port 0.
 
 ### Server-rendered pages: `ui`
 
@@ -355,7 +355,7 @@ reads each head, checks the signature against the key the estate's
 observation in its own chained file. A head that comes back **lower** is
 `regressed`, the same position with another hash is a **fork**, another key is a
 **rekey** — each an alarm that stays in the file's history until the file is
-moved aside. `deskd` runs one every 30 seconds; `emob witness` runs one from
+moved aside. `deskd` runs one every 30 seconds; `cargo xtask witness` runs one from
 the command line.
 
 What it cannot see: a history rewritten **and** extended past the witnessed
@@ -375,7 +375,7 @@ gives every HTTP request a span with:
 - `actor`, set by the handler that authenticated the caller (`serve::acting`).
 
 No token, secret, key, password or card UID is logged; `telemetry::Captured`
-holds a process's lines so a test (and `emob demo --check`) can search them.
+holds a process's lines so a test (and `cargo xtask demo --check`) can search them.
 
 ## API at a glance
 

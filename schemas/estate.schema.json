@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "emob estate",
-  "description": "The whole estate: every section any daemon reads (spec 012).\n\nThe daemons keep their own narrower views — a malformed tariff does not\nstop `empd` — and this one is what `emob check` and the published JSON\nSchema describe. A section no daemon reads is refused here, so\n`[[subscriber]]` for `[[subscribers]]` is a refusal and not a silence.",
+  "description": "The whole estate: every section any daemon reads (spec 012).\n\nThe daemons keep their own narrower views — a malformed tariff does not\nstop `empd` — and this one is what `cargo xtask check` and the published JSON\nSchema describe. A section no daemon reads is refused here, so\n`[[subscriber]]` for `[[subscribers]]` is a refusal and not a silence.",
   "type": "object",
   "properties": {
     "deployment": {

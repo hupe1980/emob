@@ -120,7 +120,7 @@ emob reads no other system's types: it routes what it receives by
 `dataschema`, so a peer's `erasure@1` arrives under the peer's own `type`.
 
 Every daemon serves `/health/live`, `/health/ready` and `/about`, and its read
-model behind the operator token. `emob demo` runs the daemons' own
+model behind the operator token. `cargo xtask demo` runs the daemons' own
 `daemon::run` functions in one process — the same code path as their `main`,
 configured rather than forked — and `deskd` takes its clock as a parameter, so
 the demo can play a morning at 60×. See [Run the estate](@/docs/run-the-estate.md).
@@ -262,7 +262,7 @@ instant and key is an argument, the fold gives the same answer every time.
   `<journal>.head`, and refuses to start from a journal shorter than that head
   or diverging from it.
 - **Somebody else remembers.** The `.head` file can be deleted with the
-  journal, so a **witness** (`deskd`, or `emob witness`) reads each head from
+  journal, so a **witness** (`deskd`, or `cargo xtask witness`) reads each head from
   `GET /v1/<daemon>/head` and alarms on a regression, a fork or a new key. A
   history rewritten *and* extended past the witnessed position is beyond it: the
   journal is a chain, not a Merkle tree.

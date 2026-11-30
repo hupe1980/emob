@@ -24,7 +24,7 @@ emob-tariff = { workspace = true, optional = true }
 # value should not carry them.
 cedar-policy = { workspace = true, optional = true }
 
-# The estate's JSON Schema (spec 012), off by default: only `emob check` and
+# The estate's JSON Schema (spec 012), off by default: only `cargo xtask check` and
 # the schema test need it.
 schemars = { workspace = true, optional = true }
 jsonschema = { workspace = true, optional = true }

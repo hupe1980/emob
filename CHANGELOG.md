@@ -7,6 +7,17 @@ breaking one. Every publishable crate carries the one workspace version.
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-11-30
+
+### Added
+
+- `emob` and `emob-verify` are on crates.io: `cargo install emob` gives `emob verify <transparency-file>` and `emob mcp`.
+- The `ghcr.io/hupe1980/emob-tools` image runs the estate tools without Rust.
+
+### Changed
+
+- **Breaking:** the estate tools are `cargo xtask demo`, `check`, `witness`, `subscribers test`, `check-feed`, `qr`, `recovery-drill` and `recovery-fixture`. `emob` keeps only `verify` and `mcp`; the `emob` image is that CLI, and `just demo` without Rust runs `emob-tools`.
+
 ## [0.9.0] - 2026-11-30
 
 ### Added
@@ -519,7 +530,8 @@ could not.
 First release: fifteen crates from the signed meter value to the ledger posting,
 and eight daemons.
 
-[Unreleased]: https://github.com/hupe1980/emob/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/hupe1980/emob/compare/v0.9.1...HEAD
+[0.9.1]: https://github.com/hupe1980/emob/compare/v0.9.0...v0.9.1
 [0.9.0]: https://github.com/hupe1980/emob/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/hupe1980/emob/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/hupe1980/emob/compare/v0.6.1...v0.7.0

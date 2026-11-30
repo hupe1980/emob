@@ -1,4 +1,4 @@
-//! `emob demo` — seven services, simulated stations and a roaming peer on loopback.
+//! `cargo xtask demo` — seven services, simulated stations and a roaming peer on loopback.
 //!
 //! One process runs the charging estate, staff desk, customer portal and receivables ledger.
 //! It writes a seeded `estate.toml` for **Stadtwerke
@@ -48,7 +48,7 @@ use estate::{CHARGE_POINTS, Ports};
 use station::{Started, Wire};
 use story::{Clock, Speed};
 
-/// What `emob demo` was asked for.
+/// What `cargo xtask demo` was asked for.
 #[derive(Debug, Clone)]
 struct Options {
     seed: u64,
@@ -102,7 +102,7 @@ fn parse(args: &[String]) -> Result<Options, Refusal> {
             }
             "--tls" => options.tls = PathBuf::from(value),
             "--links" => options.links = Some(PathBuf::from(value)),
-            other => return Err(usage(format!("{other}: not an option of emob demo"))),
+            other => return Err(usage(format!("{other}: not an option of cargo xtask demo"))),
         }
     }
     // SR-070: refused before anything binds.
@@ -387,17 +387,17 @@ fn berlin(at: time::OffsetDateTime) -> String {
 
 // ── the run ─────────────────────────────────────────────────────────────────
 
-/// `emob demo …`.
+/// `cargo xtask demo …`.
 pub fn main(args: &[String]) -> ExitCode {
     let options = match parse(args) {
         Ok(options) => options,
         Err(Refusal(code, why)) => {
-            eprintln!("emob demo: {why}");
+            eprintln!("xtask demo: {why}");
             return ExitCode::from(code);
         }
     };
     if let Err(Refusal(code, why)) = tls_material(&options.tls) {
-        eprintln!("emob demo: {why}");
+        eprintln!("xtask demo: {why}");
         return ExitCode::from(code);
     }
     let runtime = match tokio::runtime::Builder::new_multi_thread()
@@ -406,7 +406,7 @@ pub fn main(args: &[String]) -> ExitCode {
     {
         Ok(runtime) => runtime,
         Err(error) => {
-            eprintln!("emob demo: {error}");
+            eprintln!("xtask demo: {error}");
             return ExitCode::from(UNAVAILABLE);
         }
     };
@@ -448,14 +448,14 @@ async fn run(options: Options) -> ExitCode {
     let (ports, partner_listener) = match ports(options.listen, !options.check) {
         Ok(found) => found,
         Err(Refusal(code, why)) => {
-            eprintln!("emob demo: {why}");
+            eprintln!("xtask demo: {why}");
             return ExitCode::from(code);
         }
     };
     let scratch = match Scratch::new() {
         Ok(scratch) => scratch,
         Err(error) => {
-            eprintln!("emob demo: a scratch directory: {error}");
+            eprintln!("xtask demo: a scratch directory: {error}");
             return ExitCode::from(UNAVAILABLE);
         }
     };
@@ -514,7 +514,7 @@ async fn run(options: Options) -> ExitCode {
             }
         }
         Err(error) => {
-            eprintln!("emob demo: {error:#}");
+            eprintln!("xtask demo: {error:#}");
             ExitCode::from(1)
         }
     }
@@ -568,11 +568,11 @@ async fn demo(
         .context("the day the demo's price changes")?;
     let text = estate::text(options.seed, &ports, &hashes, &tls, price_change);
     std::fs::write(scratch.0.join("estate.toml"), &text).context("writing the estate")?;
-    // Spec 012: the estate the demo runs is one `emob check` passes — the
+    // Spec 012: the estate the demo runs is one `cargo xtask check` passes — the
     // demo is the first estate anybody reads.
     anyhow::ensure!(
         crate::check::passes(&scratch.0.join("estate.toml")),
-        "the demo's own estate does not pass `emob check`"
+        "the demo's own estate does not pass `cargo xtask check`"
     );
     let env = secrets.env();
     let journals = scratch.0.join("journals");

@@ -9,7 +9,7 @@ meter values, so the bar is "a test can fail", not "it looks right".
 just doctor                     # what is missing on this machine
 just demo                       # the whole estate in one process, seeded
 just dev-keys > .env && just run   # the eleven daemons from source, no demo
-emob check estate.toml          # an estate checked before a daemon reads it
+cargo xtask check estate.toml          # an estate checked before a daemon reads it
 ```
 
 ## Before a pull request

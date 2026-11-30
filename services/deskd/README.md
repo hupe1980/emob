@@ -95,7 +95,7 @@ another key is a red row naming both positions. It **stays** — the witness fil
 is a chained history, not a flag the next good head clears — until somebody
 moves `witness.ndjson` aside, and while it stands the "nothing to do" sentence
 is not shown. The publication card reads a delivery summary from `poid`. Use
-`emob witness` for the signed head of its journal.
+`cargo xtask witness` for the signed head of its journal.
 
 ## An assistant's tools (MCP)
 

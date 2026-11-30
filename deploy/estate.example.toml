@@ -2,7 +2,7 @@
 
 # Shared configuration for the local demo. Set EMOB_ESTATE to use another file.
 # Credential fields ending in _env name environment variables. The example card
-# identifiers and station password are fixtures. Validate with emob check.
+# identifiers and station password are fixtures. Validate with cargo xtask check.
 # The roaming peer on loopback uses HTTP only in this example.
 
 # Where this estate runs. Every event's source is

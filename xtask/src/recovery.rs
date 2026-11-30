@@ -456,11 +456,7 @@ pub(crate) fn main(args: &[String], stdout: &mut impl Write) -> u8 {
         // Ship the same host-side launcher with installed CLIs as with a
         // checkout. Python isolated mode excludes user packages and PYTHONPATH.
         return std::process::Command::new("python3")
-            .args([
-                "-I",
-                "-c",
-                include_str!("../../../deploy/recovery-drill.py"),
-            ])
+            .args(["-I", "-c", include_str!("../../deploy/recovery-drill.py")])
             .args(args)
             .status()
             .map_or_else(

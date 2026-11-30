@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-SCRIPT = Path(__file__).resolve().parents[3] / "deploy" / "recovery-drill.py"
+SCRIPT = Path(__file__).resolve().parents[2] / "deploy" / "recovery-drill.py"
 SPEC = importlib.util.spec_from_file_location("recovery_drill", SCRIPT)
 launcher = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(launcher)

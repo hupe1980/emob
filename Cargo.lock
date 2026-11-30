@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "accountingd"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -20,7 +20,7 @@ dependencies = [
 
 [[package]]
 name = "agentd"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "agentplane",
  "anyhow",
@@ -298,7 +298,7 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
 name = "billd"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -685,7 +685,7 @@ dependencies = [
 
 [[package]]
 name = "csmsd"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "anyhow",
  "argon2",
@@ -806,7 +806,7 @@ dependencies = [
 
 [[package]]
 name = "deskd"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "accountingd",
  "anyhow",
@@ -979,55 +979,26 @@ dependencies = [
 
 [[package]]
 name = "emob"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
- "accountingd",
  "anyhow",
- "axum",
- "base64 0.23.1",
- "billd",
- "csmsd",
- "datex2",
- "deskd",
- "emob-core",
  "emob-eichrecht",
- "emob-ocpp",
- "emob-poi",
- "emob-roam",
- "emob-service",
- "emob-sim",
  "emob-verify",
- "empd",
- "en16931",
- "en16931-formats",
- "getrandom 0.4.3",
  "hex",
- "http-cache-semantics",
- "jsonschema 0.61.2",
  "ocmf",
- "ocpi-kit",
- "ocpp-kit",
  "p256",
- "poid",
- "portald",
- "qrcode",
- "reqwest",
  "rmcp",
- "roamd",
- "rust_decimal",
  "schemars 1.2.3",
  "serde",
  "serde_json",
  "sha2",
- "tarifd",
  "time",
  "tokio",
- "tower",
 ]
 
 [[package]]
 name = "emob-billing"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "emob-cdr",
  "emob-core",
@@ -1050,7 +1021,7 @@ dependencies = [
 
 [[package]]
 name = "emob-cdr"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "emob-core",
  "emob-eichrecht",
@@ -1069,7 +1040,7 @@ dependencies = [
 
 [[package]]
 name = "emob-core"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "iso15118",
  "jiff 1.0.1",
@@ -1082,7 +1053,7 @@ dependencies = [
 
 [[package]]
 name = "emob-eebus"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "eebus",
  "emob-core",
@@ -1096,7 +1067,7 @@ dependencies = [
 
 [[package]]
 name = "emob-eichrecht"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "emob-core",
  "hex",
@@ -1112,7 +1083,7 @@ dependencies = [
 
 [[package]]
 name = "emob-ocpp"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "emob-cdr",
  "emob-core",
@@ -1131,7 +1102,7 @@ dependencies = [
 
 [[package]]
 name = "emob-pnc"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "base64 0.23.1",
  "emob-cdr",
@@ -1154,7 +1125,7 @@ dependencies = [
 
 [[package]]
 name = "emob-poi"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "datex2",
  "emob-core",
@@ -1168,7 +1139,7 @@ dependencies = [
 
 [[package]]
 name = "emob-roam"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "emob-billing",
  "emob-cdr",
@@ -1193,7 +1164,7 @@ dependencies = [
 
 [[package]]
 name = "emob-service"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "aws-lc-rs",
  "axum",
@@ -1225,7 +1196,7 @@ dependencies = [
 
 [[package]]
 name = "emob-session"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "emob-core",
  "rust_decimal",
@@ -1237,7 +1208,7 @@ dependencies = [
 
 [[package]]
 name = "emob-sim"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "emob-cdr",
  "emob-core",
@@ -1256,7 +1227,7 @@ dependencies = [
 
 [[package]]
 name = "emob-smart"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "emob-core",
  "rust_decimal",
@@ -1268,7 +1239,7 @@ dependencies = [
 
 [[package]]
 name = "emob-tariff"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "emob-core",
  "rust_decimal",
@@ -1281,7 +1252,7 @@ dependencies = [
 
 [[package]]
 name = "emob-thg"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "emob-cdr",
  "emob-core",
@@ -1301,7 +1272,7 @@ dependencies = [
 
 [[package]]
 name = "emob-verify"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "emob-eichrecht",
  "ocmf",
@@ -1311,7 +1282,7 @@ dependencies = [
 
 [[package]]
 name = "empd"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
@@ -1424,7 +1395,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2957,7 +2928,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "poid"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -2993,7 +2964,7 @@ dependencies = [
 
 [[package]]
 name = "portald"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -3191,7 +3162,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3518,7 +3489,7 @@ dependencies = [
 
 [[package]]
 name = "roamd"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -3661,7 +3632,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3826,7 +3797,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "969cde0349344dbbf58b5f9badbfb8f806db13969364eb8007c057ef687007d9"
 dependencies = [
  "annotate-snippets",
- "base64 0.22.1",
+ "base64 0.23.1",
  "encoding_rs_io",
  "granit-parser",
  "nohash-hasher",
@@ -4048,7 +4019,7 @@ checksum = "33f4fe9184a62d842c9ef383018f3306d8ba224fd9d836f56d7288308847c256"
 
 [[package]]
 name = "sited"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -4250,7 +4221,7 @@ dependencies = [
 
 [[package]]
 name = "tarifd"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -4857,7 +4828,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5038,8 +5009,45 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 name = "xtask"
 version = "0.0.0"
 dependencies = [
+ "accountingd",
  "anyhow",
+ "axum",
+ "base64 0.23.1",
+ "billd",
+ "csmsd",
+ "datex2",
+ "deskd",
+ "emob-core",
+ "emob-eichrecht",
+ "emob-ocpp",
+ "emob-poi",
+ "emob-roam",
+ "emob-service",
+ "emob-sim",
+ "empd",
+ "en16931",
+ "en16931-formats",
+ "getrandom 0.4.3",
+ "hex",
+ "http-cache-semantics",
+ "jsonschema 0.61.2",
+ "ocpi-kit",
+ "ocpp-kit",
+ "poid",
+ "portald",
+ "qrcode",
+ "reqwest",
+ "roamd",
+ "rust_decimal",
+ "schemars 1.2.3",
+ "serde",
+ "serde_json",
+ "sha2",
  "syn 2.0.119",
+ "tarifd",
+ "time",
+ "tokio",
+ "tower",
 ]
 
 [[package]]

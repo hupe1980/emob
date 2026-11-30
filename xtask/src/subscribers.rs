@@ -1,4 +1,4 @@
-//! `emob subscribers test <name>` — the "send test webhook" button, as a
+//! `cargo xtask subscribers test <name>` — the "send test webhook" button, as a
 //! command (spec 012).
 //!
 //! One signed sample of every type the subscriber takes, sent exactly the way
@@ -23,9 +23,9 @@ use emob_service::webhook::transport;
 /// How far the receiver's own answer is indented under its line.
 const INDENT: &str = "    ";
 
-const USAGE: &str = "usage: emob subscribers test <name> [--estate PATH]";
+const USAGE: &str = "usage: cargo xtask subscribers test <name> [--estate PATH]";
 
-/// `emob subscribers test <name> [--estate PATH]`.
+/// `cargo xtask subscribers test <name> [--estate PATH]`.
 pub fn main(args: &[String], out: &mut impl Write, err: &mut impl Write) -> u8 {
     let (name, path) = match args {
         [verb, name] if verb == "test" => (name.clone(), estate::path()),
@@ -135,7 +135,7 @@ fn sample(emitter: &Emitter, entry: &'static events::EventType, id: &str) -> Str
         (
             format!("invoice/{id}"),
             serde_json::Value::String(
-                "<?xml version=\"1.0\"?><Invoice><!-- emob subscribers test: not an invoice --></Invoice>"
+                "<?xml version=\"1.0\"?><Invoice><!-- cargo xtask subscribers test: not an invoice --></Invoice>"
                     .to_owned(),
             ),
             true,
@@ -177,7 +177,7 @@ fn sample(emitter: &Emitter, entry: &'static events::EventType, id: &str) -> Str
                     "periods": [],
                     "total_energy": "0",
                     "direction": "import",
-                    "auth_path": "emob subscribers test: not a record"
+                    "auth_path": "cargo xtask subscribers test: not a record"
                 },
                 "token": {"uid": "", "token_type": "Other", "contract_id": id, "issuer": "DE*TST"},
                 "signed": [],

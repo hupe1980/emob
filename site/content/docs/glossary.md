@@ -184,7 +184,7 @@ signed-note verifier can check.
 
 ### Witness
 A copy of the signed heads that no daemon's volume holds — kept by `deskd` and
-`emob witness`. It alarms when a head goes backwards, forks or comes under
+`cargo xtask witness`. It alarms when a head goes backwards, forks or comes under
 another key, and the alarm stays until its file is moved aside.
 
 ### Security profile

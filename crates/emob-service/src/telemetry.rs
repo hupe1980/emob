@@ -72,7 +72,7 @@ where
 }
 
 /// Every log line of this process, as JSON, kept in memory — what
-/// `emob demo --check` searches for a secret, a token or a card UID (SR-102).
+/// `cargo xtask demo --check` searches for a secret, a token or a card UID (SR-102).
 #[derive(Clone, Default)]
 pub struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
 

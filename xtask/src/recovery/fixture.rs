@@ -16,7 +16,7 @@ use super::replay::Expected;
 use super::{Entry, Manifest, SERVICES, VERSION, digest};
 
 const EXAMPLE: &str = concat!(
-    include_str!("../../../../deploy/estate.example.toml"),
+    include_str!("../../../deploy/estate.example.toml"),
     "\n[[subscribers]]\nname = \"pilot-archive\"\nurl = \"https://archive.invalid/pilot\"\nsecret_env = \"PILOT_ARCHIVE_SECRET\"\ntypes = [\"de.emob.invoice.issued\"]\n",
 );
 
@@ -392,7 +392,7 @@ pub(super) fn create(root: &Path) -> Result<()> {
 
 pub(crate) fn main(args: &[String], out: &mut impl Write) -> u8 {
     let [root] = args else {
-        let _ = writeln!(out, "usage: emob recovery-fixture NEW_DIRECTORY");
+        let _ = writeln!(out, "usage: cargo xtask recovery-fixture NEW_DIRECTORY");
         return 64;
     };
     match create(Path::new(root)) {

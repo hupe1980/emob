@@ -1,4 +1,4 @@
-//! `emob qr <estate.toml> <evse>` — the price page's code, for print (spec 015).
+//! `cargo xtask qr <estate.toml> <evse>` — the price page's code, for print (spec 015).
 //!
 //! An SVG of the QR code for `<receipts.public_url>/p/<evse>`, with the address
 //! in plain text beneath it, because a code a person cannot read is the one a
@@ -17,12 +17,12 @@ use emob_service::estate::Estate;
 /// The quiet zone the standard asks for, in modules.
 const QUIET: usize = 4;
 
-/// `emob qr <estate.toml> <evse>`.
+/// `cargo xtask qr <estate.toml> <evse>`.
 pub fn main(args: &[String], out: &mut impl Write, err: &mut impl Write) -> u8 {
     let [path, evse] = args else {
         let _ = writeln!(
             err,
-            "usage: emob qr <estate.toml> <evse> (writes SVG to stdout)"
+            "usage: cargo xtask qr <estate.toml> <evse> (writes SVG to stdout)"
         );
         return 2;
     };
@@ -112,10 +112,7 @@ mod tests {
     fn usage_and_a_bad_evse_are_refused() {
         let (mut out, mut err) = (Vec::new(), Vec::new());
         assert_eq!(main(&[], &mut out, &mut err), 2);
-        let estate = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../deploy/estate.example.toml"
-        );
+        let estate = concat!(env!("CARGO_MANIFEST_DIR"), "/../deploy/estate.example.toml");
         let args = [estate.to_owned(), "not an evse".to_owned()];
         assert_eq!(main(&args, &mut out, &mut err), 1);
         let args = [estate.to_owned(), "DE*ABC*E00001".to_owned()];

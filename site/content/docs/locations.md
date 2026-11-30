@@ -178,7 +178,7 @@ Mark each public station with `publicly_accessible = true`. When publication is 
 
 Register two linked offers with the Mobilithek. Set `[mobilithek].url` to the static endpoint and `dynamic_url` to the dynamic endpoint. Configure the client certificate and key. The worker delivers the static table before referencing it, then sends complete dynamic snapshots and changes. It preserves the station's reported time and the tariff's effective time. Set `status_max_age_secs` to the maximum age your operator accepts for a connector observation (default 86,400 seconds). A price-only update retains the current status and its original observation time. A missing or expired observation produces the profile’s explicit `unknown` status. Declare `fully_renewable` per station when you know the electricity supply. An absent declaration leaves the static attribute unspecified. Inspect attempts, receiver acknowledgements, missed deadlines and missing data at the operator-authenticated `GET /v1/poid/dynamic`. A real subscriber and a physical inspection are required to document what reached a driver. [German publication guide](https://github.com/MobilithekDE/AFIR-DATEX-II-Recharging-Profil)
 
-`emob check-feed <file>` reads any DATEX II AFIR file — XML or JSON, emob's or
+`cargo xtask check-feed <file>` reads any DATEX II AFIR file — XML or JSON, emob's or
 anyone's — lists what the reader tolerated, and holds every publication to the
 Mobilithek profile with the writer `poid` uses. See
 [Run the estate](@/docs/run-the-estate.md).

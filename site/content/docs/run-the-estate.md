@@ -17,7 +17,7 @@ just demo        # the estate on loopback: Heute, a receipt and the partner's in
 ```
 
 `just demo` mints throwaway TLS certificates on first use (`just dev-ca`) and
-runs `emob demo`. It generates an estate for *Stadtwerke Musterstadt
+runs `cargo xtask demo`. It generates an estate for *Stadtwerke Musterstadt
 eMobility* — one site, three stations on OCPP 1.6, 2.0.1 and 2.1 connecting
 over `wss://` with security profile 2, each with a simulated calibrated meter
 signing genuine OCMF — registers an OCPI partner, and plays a morning at 60×:
@@ -49,12 +49,12 @@ directory removed on exit.
 | `--check` | play the story at full speed and assert every outcome; exits `1` naming the first that differs |
 | `--listen IP` | a loopback address only; anything else is refused with exit `64` |
 
-CI runs `cargo run -q -p emob -- demo --check` on every push, so the demo
+CI runs `cargo xtask demo --check` on every push, so the demo
 is also the end-to-end test. Beyond the sessions, the check fetches the invoice
 page and validates both of its files with `en16931`, asserts that `CP-3`
 received each of its receipt links and `CP-1`/`CP-2` none, fails if a head is
 not witnessed or a journal record names no actor, and scans every log line for
-a token, key, password, card UID or receipt token. `emob demo` starts each daemon through the same
+a token, key, password, card UID or receipt token. `cargo xtask demo` starts each daemon through the same
 `daemon::run` function its own `main` calls — configured, not forked — so the
 demo exercises the code you deploy.
 
@@ -118,7 +118,7 @@ the TLS directory from `just dev-ca` mounted read-only:
 mkdir -p -m 700 "$PWD/target/demo-tmp"
 docker run --rm -it --network host --user "$(id -u):$(id -g)" \
   -e TMPDIR="$PWD/target/demo-tmp" -v "$PWD/target/demo-tmp:$PWD/target/demo-tmp" \
-  -v "$PWD/target/dev-tls:/tls:ro" ghcr.io/hupe1980/emob demo --tls /tls
+  -v "$PWD/target/dev-tls:/tls:ro" ghcr.io/hupe1980/emob-tools demo --tls /tls
 ```
 
 On Docker Desktop, `--network host` needs host networking
@@ -246,8 +246,8 @@ on a key it cannot parse or a variable that is unset, naming it — and `emob
 check` finds the same mistakes before any daemon reads the file:
 
 ```console
-emob check estate.toml             # every section, then each daemon's own checks
-emob check --secrets estate.toml   # …and every *_env variable is set (named, never printed)
+cargo xtask check estate.toml             # every section, then each daemon's own checks
+cargo xtask check --secrets estate.toml   # …and every *_env variable is set (named, never printed)
 ```
 
 A mistake is reported the way `rustc` reports one — the file, the line, the
@@ -368,7 +368,7 @@ Anyone else can run one from their own machine — including for `poid`, which
 `deskd` does not read:
 
 ```console
-EMOB_OPERATOR_TOKEN=… emob witness [--file PATH] http://127.0.0.1:9001 http://127.0.0.1:9584
+EMOB_OPERATOR_TOKEN=… cargo xtask witness [--file PATH] http://127.0.0.1:9001 http://127.0.0.1:9584
 ```
 
 It reads `/about` and `/v1/<name>/head`, records into `./witness.ndjson` by
@@ -543,7 +543,7 @@ A price change is a second `[[tariffs]]` entry with the same id and a
 when it started. With `show_price = true` on a 2.x station, `csmsd` keeps the
 price and its Preisstand on the display — one message per version, each over
 its window, so the screen changes on its own at the minute the price does;
-on OCPP 2.1 with the page's own QR code. `emob qr estate.toml <evse> >
+on OCPP 2.1 with the page's own QR code. `cargo xtask qr estate.toml <evse> >
 sticker.svg` prints the code for a sign.
 
 ## The driver receipt
@@ -686,7 +686,7 @@ envelope schema and to the schema its `dataschema` names. To prove a receiver
 before the first real record reaches it:
 
 ```console
-$ emob subscribers test warehouse
+$ cargo xtask subscribers test warehouse
 ✓ → https://dwh.example.com/emob/events de.emob.cdr.issued … 204 No Content (83 ms)
 ```
 
@@ -702,7 +702,7 @@ invoice facts lack the delivery syntax requires a fresh estate with this version
 
 `de.emob.cdr.issued` carries the card UID and the station's location: a
 subscriber receives personal data, and the estate file is where that decision
-is reviewed. `emob check` warns when an estate with a public origin sends it
+is reviewed. `cargo xtask check` warns when an estate with a public origin sends it
 over plain `http`.
 
 ### Answering another platform's erasure
@@ -819,7 +819,7 @@ Rehearse a cold restore of the standalone estate with the included synthetic rec
 Run from a checkout with Python 3 and a local Linux Docker engine connected by Unix socket, including Docker Desktop on macOS. The launcher refuses remote Docker contexts. Use one CLI image for both capture and recovery. The build digest is part of the cut. The temporary directory below contains private synthetic material and the report is created exclusively.
 
 ```bash
-docker build --build-arg DAEMON=emob -t emob-recovery:pilot .
+docker build --build-arg DAEMON=xtask -t emob-recovery:pilot .
 drill_dir=$(mktemp -d)
 drill_dir=$(cd "$drill_dir" && pwd -P)
 docker run --rm --read-only --network=none --user "$(id -u):$(id -g)" \
@@ -830,7 +830,7 @@ python3 deploy/recovery-drill.py --image emob-recovery:pilot \
   --keys "$drill_dir/capture/keys" --report "$drill_dir/run.json"
 ```
 
-An installed host CLI accepts the same arguments with `emob recovery-drill`. It includes the launcher. Use `--scratch` to supply a fresh private scratch directory, or let the launcher allocate a disposable memory filesystem.
+From a checkout, `cargo xtask recovery-drill` accepts the same arguments. Use `--scratch` to supply a fresh private scratch directory, or let the launcher allocate a disposable memory filesystem.
 
 The fixture writer stops all six writers before capturing the cut. For the custody rehearsal, place the copy, independent witness and expectations, and escrowed keys in separately controlled locations and supply their real directory paths to the launcher. Three sibling folders on a single disk only exercise the mechanics. The launcher mounts inputs read-only and uses a private, network-isolated container. The replay and both retries run entirely in memory. A receipt-link key, invoice-page key, external partner state, station TLS configuration and access to real card or payment systems are outside the six-journal result. Portal grant erasure has a separate cold-restore test in `just e2e`.
 

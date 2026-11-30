@@ -167,7 +167,7 @@ flowchart LR
 
 | Threat | Severity | Status | Evidence |
 |---|---|---|---|
-| A journal is truncated and the service folds a shorter history | medium | **Control** | every append signs the head (Ed25519, C2SP signed note); a restart refuses a journal shorter than its signed head; `emob witness` and Heute keep heads somebody else saw and raise a lasting alarm on a regression, fork or key change |
+| A journal is truncated and the service folds a shorter history | medium | **Control** | every append signs the head (Ed25519, C2SP signed note); a restart refuses a journal shorter than its signed head; `cargo xtask witness` and Heute keep heads somebody else saw and raise a lasting alarm on a regression, fork or key change |
 | No record names the principal behind a decision | medium | **Control** | every fact carries its actor (station, partner, operator by name, service, timer, estate) under the chain digest; JSON logs carry the same actor and a request id, and a test proves they hold no token or card UID |
 | `agentd`'s read-only principal is built but not handed to its runtime | low | **Control** | specialists run under the advisory delegation chain; the runtime refuses a capability outside it |
 | Someone holding a daemon's signing key rewrites history and extends it past the witnessed position | medium | **Partial** | accepted residual: the journal is a chain, not a Merkle tree, so a forward head is accepted without a consistency proof |

@@ -125,7 +125,7 @@ A record is appended after the decision and before the caller is told. If the
 journal refuses a write the service halts (`Books::is_halted`). A journal edited
 in the middle fails to open; one cut at the end is refused against the head
 `billd` signed into `billd.ndjson.head`, and a witness (`deskd`, or
-`emob witness`) catches a restore from an older backup. After an intended reset,
+`cargo xtask witness`) catches a restore from an older backup. After an intended reset,
 move the `.head` file aside.
 
 ### The invoice page: `/i/{token}`

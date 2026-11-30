@@ -9,7 +9,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-LAUNCHER = Path(__file__).resolve().parents[3] / "deploy" / "recovery-drill.py"
+LAUNCHER = Path(__file__).resolve().parents[2] / "deploy" / "recovery-drill.py"
 
 
 def snapshot(inputs):

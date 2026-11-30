@@ -438,7 +438,7 @@ fn matches_schema(text: &str, schema: &str) -> PyResult<bool> {
 
 // ── DATEX II ────────────────────────────────────────────────────────────────
 
-/// A DATEX II AFIR file held to the Mobilithek profile, as `emob check-feed`
+/// A DATEX II AFIR file held to the Mobilithek profile, as `cargo xtask check-feed`
 /// holds it: the reader's tolerated deviations, and per publication `None`
 /// when the profile takes it or why not.
 #[pyfunction]

@@ -1,4 +1,4 @@
-//! `emob check` — an estate refused before a daemon reads it (spec 012).
+//! `cargo xtask check` — an estate refused before a daemon reads it (spec 012).
 //!
 //! First the whole file against [`Estate`], which knows every section and
 //! refuses one no daemon reads; a refusal is reported the way `rustc` reports
@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use emob_service::estate::{self, Env, Estate, EstateError};
 
-/// `emob check [--secrets] [--schema] <path>`.
+/// `cargo xtask check [--secrets] [--schema] <path>`.
 pub fn main(args: &[String], out: &mut impl Write, err: &mut impl Write) -> u8 {
     let mut secrets = false;
     let mut path = None;
@@ -36,7 +36,7 @@ pub fn main(args: &[String], out: &mut impl Write, err: &mut impl Write) -> u8 {
             _ => {
                 let _ = writeln!(
                     err,
-                    "usage: emob check [--secrets] [--schema] <estate.toml>"
+                    "usage: cargo xtask check [--secrets] [--schema] <estate.toml>"
                 );
                 return 2;
             }
@@ -45,7 +45,7 @@ pub fn main(args: &[String], out: &mut impl Write, err: &mut impl Write) -> u8 {
     let Some(path) = path else {
         let _ = writeln!(
             err,
-            "usage: emob check [--secrets] [--schema] <estate.toml>"
+            "usage: cargo xtask check [--secrets] [--schema] <estate.toml>"
         );
         return 2;
     };
@@ -262,7 +262,7 @@ mod tests {
     fn example() -> String {
         std::fs::read_to_string(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../deploy/estate.example.toml"
+            "/../deploy/estate.example.toml"
         ))
         .unwrap()
     }

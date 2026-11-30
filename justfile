@@ -223,7 +223,7 @@ run estate="":
     [ -z "{{ estate }}" ] || export EMOB_ESTATE="{{ estate }}"
     [ -f target/dev-tls/server.pem ] || just dev-ca
     cargo build -q --bins
-    target/debug/emob check --secrets "$EMOB_ESTATE"
+    target/debug/xtask check --secrets "$EMOB_ESTATE"
     export EMOB_JOURNAL_DIR="${EMOB_JOURNAL_DIR:-var}" EMOB_LOG_FORMAT="${EMOB_LOG_FORMAT:-text}" SITED_FAILSAFE_KW="${SITED_FAILSAFE_KW:-11}"
     mkdir -p "$EMOB_JOURNAL_DIR"
     pids=()
@@ -248,7 +248,7 @@ run estate="":
 # Every secret is minted for the run and gone with it. `just demo --check`
 # plays it at full speed and asserts what it printed — CI does, on every push.
 #
-# No Rust toolchain? Then it runs the released `ghcr.io/hupe1980/emob` image
+# No Rust toolchain? Then it runs the released `ghcr.io/hupe1980/emob-tools` image
 # instead (spec 011): on the host's network, because the demo binds loopback
 # only and the links it prints are the host's; as you, so the TLS key `just
 # dev-ca` wrote stays yours and is mounted read-only.
@@ -259,15 +259,15 @@ demo *ARGS:
     set -euo pipefail
     [ -f target/dev-tls/server.pem ] || just dev-ca
     if command -v cargo >/dev/null; then
-        exec cargo run -q -p emob -- demo {{ ARGS }}
+        exec cargo xtask demo {{ ARGS }}
     fi
     command -v docker >/dev/null || { echo "❌ neither cargo nor docker — see just doctor" >&2; exit 69; }
-    echo "🐳 no cargo — running ghcr.io/hupe1980/emob (Ctrl-C ends it)" >&2
+    echo "🐳 no cargo — running ghcr.io/hupe1980/emob-tools (Ctrl-C ends it)" >&2
     tty=(); [ -t 0 ] && tty=(-it)
     mkdir -p -m 700 "$PWD/target/demo-tmp"
     exec docker run --rm ${tty[@]+"${tty[@]}"} --network host --user "$(id -u):$(id -g)" \
         -e TMPDIR="$PWD/target/demo-tmp" -v "$PWD/target/demo-tmp:$PWD/target/demo-tmp" \
-        -v "$PWD/target/dev-tls:/tls:ro" ghcr.io/hupe1980/emob demo --tls /tls {{ ARGS }}
+        -v "$PWD/target/dev-tls:/tls:ro" ghcr.io/hupe1980/emob-tools demo --tls /tls {{ ARGS }}
 
 # What this workspace needs, checked before something fails halfway: each
 # missing tool on one line with the command that installs it. Exits non-zero
@@ -315,9 +315,9 @@ screenshots:
     set -euo pipefail
     command -v node >/dev/null || { echo "❌ node is missing — see just doctor" >&2; exit 69; }
     [ -f target/dev-tls/server.pem ] || just dev-ca
-    cargo build -q -p emob
+    cargo build -q -p xtask
     links="$(mktemp -d)/links"
-    target/debug/emob demo --clock 2026-06-01T08:00Z --speed max --links "$links" > /dev/null &
+    target/debug/xtask demo --clock 2026-06-01T08:00Z --speed max --links "$links" > /dev/null &
     demo=$!
     trap 'kill -INT "$demo" 2>/dev/null; wait "$demo" 2>/dev/null; rm -rf "$(dirname "$links")"' EXIT
     for _ in $(seq 1 240); do
@@ -350,9 +350,9 @@ a11y:
         fi
     done
     [ -f target/dev-tls/server.pem ] || just dev-ca
-    cargo build -q -p emob
+    cargo build -q -p xtask
     links="$(mktemp -d)/links"
-    target/debug/emob demo --clock 2026-06-01T08:00Z --speed max --links "$links" > /dev/null &
+    target/debug/xtask demo --clock 2026-06-01T08:00Z --speed max --links "$links" > /dev/null &
     demo=$!
     trap 'kill -INT "$demo" 2>/dev/null; wait "$demo" 2>/dev/null; rm -rf "$(dirname "$links")"' EXIT
     for _ in $(seq 1 240); do
@@ -450,6 +450,7 @@ interfaces:
     python3 xtask/interface_contracts.py
     openapi-spec-validator schemas/openapi.json
     CI=1 just e2e
+    cargo build -q --locked -p emob
     emobtest conformance mcp target/debug/emob mcp
     # Cargo exits successfully when a renamed filter selects zero tests.
     report=$(mktemp)
@@ -474,7 +475,7 @@ e2e:
     [ -n "${CI:-}" ] || just emobtest
     [ -f target/dev-tls/server.pem ] || just dev-ca
     cargo build -q --locked --bins
-    cargo build -q --locked -p emob --example retail_fixture_clock
+    cargo build -q --locked -p xtask --example retail_fixture_clock
     keys=$(mktemp)
     trap 'rm -f "$keys"' EXIT
     just dev-keys deploy/estate.example.toml > "$keys"

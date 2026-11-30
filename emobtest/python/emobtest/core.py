@@ -245,7 +245,7 @@ class Event:
 
     @property
     def is_test(self) -> bool:
-        """A sample `emob subscribers test` or `emobtest` sent — never book it."""
+        """A sample `cargo xtask subscribers test` or `emobtest` sent — never book it."""
         return bool(json.loads(self.raw).get("emobtest"))
 
 

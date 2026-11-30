@@ -139,7 +139,7 @@ pub mod report;
 /// The whole estate: every section any daemon reads (spec 012).
 ///
 /// The daemons keep their own narrower views — a malformed tariff does not
-/// stop `empd` — and this one is what `emob check` and the published JSON
+/// stop `empd` — and this one is what `cargo xtask check` and the published JSON
 /// Schema describe. A section no daemon reads is refused here, so
 /// `[[subscriber]]` for `[[subscribers]]` is a refusal and not a silence.
 #[derive(Debug, Clone, Deserialize)]

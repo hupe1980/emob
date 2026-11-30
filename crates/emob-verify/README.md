@@ -4,6 +4,8 @@ The check a driver runs on a signed meter value: one OCMF record, one key, one
 verdict. It is `ocmf::verify` — the function `emob-eichrecht` runs before a
 session may bill — plus the words a person reads.
 
+[![crates.io](https://img.shields.io/crates/v/emob-verify.svg)](https://crates.io/crates/emob-verify) [![docs.rs](https://img.shields.io/docsrs/emob-verify)](https://docs.rs/emob-verify) [![MSRV 1.96](https://img.shields.io/badge/MSRV-1.96-blue)](#) [![License](https://img.shields.io/crates/l/emob-verify.svg)](#license)
+
 - **Natively**, `emob_verify::check(record, key)` is what `emob verify <file>`
   runs over a S.A.F.E. transparency file.
 - **As WebAssembly** (`just wasm`), the same function behind a C ABI that the
@@ -22,8 +24,6 @@ signed with one is reported as not checkable here, never as passed or failed.
 The tests run all 256 records of the S.A.F.E. reference corpus (Apache-2.0, see
 `tests/corpus/NOTICE`) and require the verdict to equal OpenSSL's and
 `emob-eichrecht`'s.
-
-`publish = false`: the module is an asset of `csmsd`, not a library.
 
 ## License
 

@@ -1,4 +1,4 @@
-//! `emob witness <url>...` — a witness on the operator's own machine.
+//! `cargo xtask witness <url>...` — a witness on the operator's own machine.
 //!
 //! Reads each daemon's signed journal head (`GET /v1/<name>/head`, with
 //! `EMOB_OPERATOR_TOKEN`), checks it against the key pinned at first sight,
@@ -15,7 +15,7 @@ use std::process::ExitCode;
 
 use emob_service::witness::{Verdict, Witness};
 
-const USAGE: &str = "usage: emob witness [--file PATH] <url>...\n\n\
+const USAGE: &str = "usage: cargo xtask witness [--file PATH] <url>...\n\n\
     Reads each daemon's signed journal head with EMOB_OPERATOR_TOKEN and records\n\
     it in PATH (default ./witness.ndjson). Exit 0 = all witnessed, 1 = a head went\n\
     backwards, forked or changed key (now or earlier), 2 = a daemon could not be read.\n";
@@ -45,7 +45,7 @@ pub fn main(args: &[String]) -> ExitCode {
         .ok()
         .filter(|token| !token.is_empty())
     else {
-        eprintln!("emob witness: EMOB_OPERATOR_TOKEN is not set — a head is an operator's read");
+        eprintln!("xtask witness: EMOB_OPERATOR_TOKEN is not set — a head is an operator's read");
         return ExitCode::from(64);
     };
     let runtime = match tokio::runtime::Builder::new_current_thread()
@@ -54,7 +54,7 @@ pub fn main(args: &[String]) -> ExitCode {
     {
         Ok(runtime) => runtime,
         Err(error) => {
-            eprintln!("emob witness: {error}");
+            eprintln!("xtask witness: {error}");
             return ExitCode::from(2);
         }
     };
@@ -70,14 +70,14 @@ async fn run(file: &std::path::Path, urls: &[String], token: String) -> u8 {
     let witness = match Witness::open(file, &std::collections::BTreeMap::new()) {
         Ok(witness) => witness,
         Err(error) => {
-            eprintln!("emob witness: {}: {error}", file.display());
+            eprintln!("xtask witness: {}: {error}", file.display());
             return 2;
         }
     };
     let reader = match deskd::fetch::Reader::new(emob_service::config::Secret::new(token)) {
         Ok(reader) => reader,
         Err(error) => {
-            eprintln!("emob witness: {error}");
+            eprintln!("xtask witness: {error}");
             return 2;
         }
     };

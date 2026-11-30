@@ -4,11 +4,12 @@ name: Release
 # accepted, and a wrong one is fixed only by burning the next. So the tag is the
 # trigger, and everything before the upload is a gate.
 #
-# What a tag produces: the fourteen crates on crates.io (trusted publishing — no
+# What a tag produces: the sixteen crates on crates.io (trusted publishing — no
 # stored token), a GitHub release carrying every `.crate`, one CycloneDX SBOM of
 # the workspace and `SHA256SUMS`, all three under a build-provenance
-# attestation, and the eleven daemon images plus the `emob` CLI image (what
-# `just demo` runs without Rust) on ghcr.io with BuildKit provenance.
+# attestation, and the eleven daemon images plus the `emob` CLI image and the
+# `emob-tools` image (what `just demo` runs without Rust) on ghcr.io with
+# BuildKit provenance.
 on:
   push:
     tags: ["v*"]
@@ -179,6 +180,12 @@ jobs:
       - name: Publish emob-thg
         run: ./.github/publish.sh emob-thg
 
+      - name: Publish emob-verify
+        run: ./.github/publish.sh emob-verify
+
+      - name: Publish emob
+        run: ./.github/publish.sh emob
+
   # The GitHub release, and what a consumer checks a release against: every
   # `.crate` as packaged here, the workspace SBOM, `SHA256SUMS` over both, and a
   # build-provenance attestation over all of it in the public transparency log
@@ -311,7 +318,7 @@ jobs:
             --notes-file "$RUNNER_TEMP/release-notes.md" \
             --verify-tag
 
-  # The eleven daemons and the `emob` CLI, from `docker-bake.hcl` — the list
+  # The eleven daemons, the `emob` CLI and the estate tools, from `docker-bake.hcl` — the list
   # lives there and only there. Pushed only for a tag; BuildKit attaches its SLSA provenance to each
   # image manifest. The base images are pinned by digest in the Dockerfile, so
   # what this builds on cannot move between two runs of the same tag.

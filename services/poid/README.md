@@ -88,7 +88,7 @@ Or `just up` for the whole estate (`poid`'s shell on `localhost:8084`).
 | Path | Answers |
 |---|---|
 | `GET /v1/poid/dynamic` | operator token: source change time, latest attempt, outstanding age, receiver acknowledgement and cumulative missed deadlines |
-| `GET /v1/poid/head` | operator token: the journal's signed head, `text/plain`, verifier key in `Emob-Verifier-Key`. deskd does not read it; witness it with `emob witness` |
+| `GET /v1/poid/head` | operator token: the journal's signed head, `text/plain`, verifier key in `Emob-Verifier-Key`. deskd does not read it; witness it with `cargo xtask witness` |
 | `GET /v1/poid` | operator token: the points (EVSE, location) and the last accepted snapshot |
 | `GET /health/live` | `200` while the process runs |
 | `GET /health/ready` | `200` once the last accepted snapshot is restored; `503` listing `inventory` until then |

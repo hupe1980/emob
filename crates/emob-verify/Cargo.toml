@@ -1,8 +1,8 @@
 [package]
 name        = "emob-verify"
-publish     = false
-description = "The check a driver runs on a signed meter value: one OCMF record, one key, one verdict — natively for the emob CLI and as a C-ABI WebAssembly module for the receipt page"
+description = "The check a driver runs on a signed meter value: one OCMF record, one key, one verdict, natively and as a C-ABI WebAssembly module for a receipt page"
 keywords    = ["ocmf", "eichrecht", "wasm", "verification", "ev-charging"]
+categories  = ["cryptography", "wasm"]
 readme      = "README.md"
 version.workspace      = true
 authors.workspace      = true

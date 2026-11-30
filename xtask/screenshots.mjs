@@ -1,14 +1,14 @@
 // The README's and the site's screenshots, taken from the running demo.
 //
 // Drives the Chrome installed on this machine over its DevTools protocol — no
-// npm package, no browser download — against `emob demo` at a fixed clock and
+// npm package, no browser download — against `cargo xtask demo` at a fixed clock and
 // seed, so every image is the real page as an operator or a driver sees it.
 // `just screenshots` starts the demo, runs this, and stops it.
 //
 //   node xtask/screenshots.mjs <links-file> [out-dir]     # default site/static/img
 //   node xtask/screenshots.mjs <links-file> --a11y        # `just a11y`: checks, no images
 //
-// The links file is the one `emob demo --links` writes (heute, token, receipt,
+// The links file is the one `cargo xtask demo --links` writes (heute, token, receipt,
 // refused, inbox, and invoice once billd serves one). Fails if any page scrolls
 // sideways at 320 or 390 px, if an image is 200 kB or more, or if a page shows
 // the operator token or a receipt token (SR-079).

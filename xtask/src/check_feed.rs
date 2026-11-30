@@ -1,4 +1,4 @@
-//! `emob check-feed <file>` — a DATEX II AFIR file, held to what the
+//! `cargo xtask check-feed <file>` — a DATEX II AFIR file, held to what the
 //! Mobilithek takes (spec 016).
 //!
 //! Any operator's file, not only emob's: XML or JSON is read by `datex2`,
@@ -13,10 +13,10 @@
 
 use std::io::Write;
 
-/// `emob check-feed <file>`.
+/// `cargo xtask check-feed <file>`.
 pub fn main(args: &[String], out: &mut impl Write, err: &mut impl Write) -> u8 {
     let [path] = args else {
-        let _ = writeln!(err, "usage: emob check-feed <file.json|file.xml>");
+        let _ = writeln!(err, "usage: cargo xtask check-feed <file.json|file.xml>");
         return 2;
     };
     let bytes = match std::fs::read(path) {
@@ -115,7 +115,7 @@ mod tests {
     fn emobs_own_table_passes_and_garbage_is_named() {
         // The table `poid` writes for the example estate.
         let estate: poid::http::Estate =
-            emob_service::estate::from_str(include_str!("../../../deploy/estate.example.toml"))
+            emob_service::estate::from_str(include_str!("../../deploy/estate.example.toml"))
                 .unwrap();
         let now = time::macros::datetime!(2026-12-01 10:00 UTC);
         let rates = poid::rates(&estate, now).unwrap();

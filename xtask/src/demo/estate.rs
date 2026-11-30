@@ -126,7 +126,7 @@ pub fn text(
 ) -> String {
     let meters = meters(seed);
     let mut out = String::from(
-        "# The demonstration estate `emob demo` writes — Stadtwerke Musterstadt eMobility.\n\
+        "# The demonstration estate `cargo xtask demo` writes — Stadtwerke Musterstadt eMobility.\n\
          # Throwaway: every *_env names a variable that lives only in the demo's process.\n\n\
          [deployment]\norigin = \"http://127.0.0.1\"\ntenant = \"musterstadt\"\n\n[parties]\noperator = \"DE*MUS\"\nprovider = \"DE*MSP\"\n\n",
     );
@@ -394,7 +394,7 @@ mod tests {
     #[test]
     fn meter_one_of_seed_2026_is_the_key_the_example_estate_lists() {
         // The demo and `deploy/estate.example.toml` stand on the same meter.
-        let example = include_str!("../../../../deploy/estate.example.toml");
+        let example = include_str!("../../../deploy/estate.example.toml");
         let key = hex::encode(meters(2026)[0].public_key().sec1_bytes());
         assert!(example.contains(&key), "{key}");
         assert!(demo().contains(&key));
