@@ -16,6 +16,17 @@ variable "VERSION" {
   default = "dev"
 }
 
+# The release pushes each architecture by digest, which takes untagged names;
+# the merge tags the manifest list.
+variable "BY_DIGEST" {
+  default = false
+}
+
+function "names" {
+  params = [repository]
+  result = BY_DIGEST ? [repository] : ["${repository}:${VERSION}", "${repository}:latest"]
+}
+
 variable "DAEMONS" {
   default = ["csmsd", "roamd", "billd", "empd", "poid", "tariffd", "sited", "agentd", "deskd", "portald", "accountingd"]
 }
@@ -30,10 +41,7 @@ target "daemons" {
   dockerfile = "deploy/Dockerfile"
   context    = "."
   args       = { DAEMON = item }
-  tags       = [
-    "${REGISTRY}/emob-${item}:${VERSION}",
-    "${REGISTRY}/emob-${item}:latest",
-  ]
+  tags       = names("${REGISTRY}/emob-${item}")
   labels = {
     "org.opencontainers.image.source"      = "https://github.com/hupe1980/emob"
     "org.opencontainers.image.licenses"    = "MIT OR Apache-2.0"
@@ -49,10 +57,7 @@ target "emob" {
   dockerfile = "deploy/Dockerfile"
   context    = "."
   args       = { DAEMON = "emob" }
-  tags       = [
-    "${REGISTRY}/emob:${VERSION}",
-    "${REGISTRY}/emob:latest",
-  ]
+  tags       = names("${REGISTRY}/emob")
   labels = {
     "org.opencontainers.image.source"      = "https://github.com/hupe1980/emob"
     "org.opencontainers.image.licenses"    = "MIT OR Apache-2.0"
@@ -67,10 +72,7 @@ target "tools" {
   dockerfile = "deploy/Dockerfile"
   context    = "."
   args       = { DAEMON = "xtask" }
-  tags       = [
-    "${REGISTRY}/emob-tools:${VERSION}",
-    "${REGISTRY}/emob-tools:latest",
-  ]
+  tags       = names("${REGISTRY}/emob-tools")
   labels = {
     "org.opencontainers.image.source"      = "https://github.com/hupe1980/emob"
     "org.opencontainers.image.licenses"    = "MIT OR Apache-2.0"
