@@ -422,10 +422,10 @@ pub(crate) fn main(args: &[String], out: &mut impl Write) -> u8 {
             );
             0
         }
-        Err(_) => {
+        Err(error) => {
             let _ = writeln!(
                 out,
-                "Could not create a complete synthetic cut in a new directory."
+                "Could not create a complete synthetic cut in a new directory: {error}"
             );
             2
         }

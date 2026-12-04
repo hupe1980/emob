@@ -626,6 +626,117 @@
           }
         }
       }
+    },
+    "sessionChanged": {
+      "post": {
+        "operationId": "deliverSessionChanged",
+        "summary": "Announce a partner card's session at this estate",
+        "security": [
+          {
+            "webhookSignature": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/webhookId"
+          },
+          {
+            "$ref": "#/components/parameters/webhookTimestamp"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/cloudevents+json": {
+              "schema": {
+                "$ref": "#/components/schemas/sessionChanged"
+              }
+            }
+          }
+        },
+        "responses": {
+          "2XX": {
+            "description": "Subscriber acknowledged this id."
+          },
+          "default": {
+            "$ref": "#/components/responses/deliveryFailed"
+          }
+        }
+      }
+    },
+    "pointChanged": {
+      "post": {
+        "operationId": "deliverPointChanged",
+        "summary": "Announce a charging point's status",
+        "security": [
+          {
+            "webhookSignature": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/webhookId"
+          },
+          {
+            "$ref": "#/components/parameters/webhookTimestamp"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/cloudevents+json": {
+              "schema": {
+                "$ref": "#/components/schemas/pointChanged"
+              }
+            }
+          }
+        },
+        "responses": {
+          "2XX": {
+            "description": "Subscriber acknowledged this id."
+          },
+          "default": {
+            "$ref": "#/components/responses/deliveryFailed"
+          }
+        }
+      }
+    },
+    "chargeDetailRecordReceived": {
+      "post": {
+        "operationId": "deliverChargeDetailRecordReceived",
+        "summary": "Hand over a partner CPO's record for this provider's driver",
+        "security": [
+          {
+            "webhookSignature": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/webhookId"
+          },
+          {
+            "$ref": "#/components/parameters/webhookTimestamp"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/cloudevents+json": {
+              "schema": {
+                "$ref": "#/components/schemas/chargeDetailRecordReceived"
+              }
+            }
+          }
+        },
+        "responses": {
+          "2XX": {
+            "description": "Subscriber acknowledged this id."
+          },
+          "default": {
+            "$ref": "#/components/responses/deliveryFailed"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -790,6 +901,75 @@
               },
               "data": {
                 "$ref": "events/v1/de.emob.card.changed.json"
+              }
+            }
+          }
+        ]
+      },
+      "sessionChanged": {
+        "allOf": [
+          {
+            "$ref": "events/v1/envelope.json"
+          },
+          {
+            "properties": {
+              "type": {
+                "const": "de.emob.session.changed"
+              },
+              "dataschema": {
+                "const": "https://hupe1980.github.io/emob/schemas/events/v1/de.emob.session.changed.json"
+              },
+              "datacontenttype": {
+                "const": "application/json"
+              },
+              "data": {
+                "$ref": "events/v1/de.emob.session.changed.json"
+              }
+            }
+          }
+        ]
+      },
+      "pointChanged": {
+        "allOf": [
+          {
+            "$ref": "events/v1/envelope.json"
+          },
+          {
+            "properties": {
+              "type": {
+                "const": "de.emob.point.changed"
+              },
+              "dataschema": {
+                "const": "https://hupe1980.github.io/emob/schemas/events/v1/de.emob.point.changed.json"
+              },
+              "datacontenttype": {
+                "const": "application/json"
+              },
+              "data": {
+                "$ref": "events/v1/de.emob.point.changed.json"
+              }
+            }
+          }
+        ]
+      },
+      "chargeDetailRecordReceived": {
+        "allOf": [
+          {
+            "$ref": "events/v1/envelope.json"
+          },
+          {
+            "properties": {
+              "type": {
+                "const": "de.emob.cdr.received"
+              },
+              "dataschema": {
+                "const": "https://hupe1980.github.io/emob/schemas/events/v1/de.emob.cdr.received.json"
+              },
+              "datacontenttype": {
+                "const": "application/json"
+              },
+              "data": {
+                "$ref": "events/v1/de.emob.cdr.received.json"
               }
             }
           }

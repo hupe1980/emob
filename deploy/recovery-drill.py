@@ -147,6 +147,9 @@ def run(args):
             f"{os.getuid()}:{os.getgid()}",
             "--tmpfs",
             "/var/lib/emob:ro,noexec,nosuid,nodev,size=4k",
+            # A cold cut is verified in a disposable copy.
+            "--env",
+            "TMPDIR=/scratch",
             "--entrypoint",
             "/usr/local/bin/daemon",
         ]

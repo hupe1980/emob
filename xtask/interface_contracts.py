@@ -53,6 +53,21 @@ WEBHOOKS = {
         "de.emob.card.changed",
         SCHEMA_BASE + "events/v1/de.emob.card.changed.json",
     ),
+    "sessionChanged": (
+        "deliverSessionChanged",
+        "de.emob.session.changed",
+        SCHEMA_BASE + "events/v1/de.emob.session.changed.json",
+    ),
+    "pointChanged": (
+        "deliverPointChanged",
+        "de.emob.point.changed",
+        SCHEMA_BASE + "events/v1/de.emob.point.changed.json",
+    ),
+    "chargeDetailRecordReceived": (
+        "deliverChargeDetailRecordReceived",
+        "de.emob.cdr.received",
+        SCHEMA_BASE + "events/v1/de.emob.cdr.received.json",
+    ),
 }
 ENVELOPE = "schemas/events/v1/envelope.json"
 CONTRACTS = {

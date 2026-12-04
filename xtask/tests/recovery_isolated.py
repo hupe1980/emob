@@ -44,6 +44,8 @@ def qualify(image, report_file, root):
             f"{os.getuid()}:{os.getgid()}",
             "--mount",
             f"type=bind,src={root},dst=/fixture",
+            "--env",
+            "TMPDIR=/fixture",
             image,
             "recovery-fixture",
             "/fixture/generated",
