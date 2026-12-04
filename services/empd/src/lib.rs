@@ -56,6 +56,7 @@
 #![warn(missing_docs, clippy::pedantic)]
 
 mod actions;
+mod announce;
 pub use actions::CardChange;
 pub mod book;
 mod cards;
@@ -63,6 +64,7 @@ pub mod custody;
 mod customer;
 mod enrol;
 mod lifecycle;
+pub mod order;
 pub mod outbox;
 mod withdrawal;
 pub use enrol::{Agreement, RetailBinding};
@@ -559,6 +561,9 @@ pub struct Empd {
     grants: customer::Grants,
     requests: customer::request::Requests,
     outbox: outbox::Outbox,
+    /// What every delivery is settled for and may now be erased from the spool.
+    forgettable: Vec<String>,
+    orders: order::Orders,
     custody: custody::Custody,
     issued_rfids: BTreeSet<TokenRef>,
     foreign_uid_key: bool,
@@ -617,6 +622,8 @@ impl Empd {
             grants: customer::Grants::default(),
             requests: customer::request::Requests::default(),
             outbox: outbox::Outbox::default(),
+            forgettable: Vec::new(),
+            orders: order::Orders::default(),
             custody: custody::Custody::memory(),
             issued_rfids: BTreeSet::new(),
             foreign_uid_key: false,
@@ -819,6 +826,14 @@ impl Empd {
         if self.changes.retired(token) {
             return Ok(Allowed::Blocked);
         }
+        // An account system suspended the agreement (order@1 `suspend`).
+        if self
+            .agreements
+            .for_card(token)
+            .is_some_and(|agreement| self.orders.is_suspended(&agreement.agreement))
+        {
+            return Ok(Allowed::Blocked);
+        }
         let standing = self.decide(stored, at.date());
         if standing.is_allowed()
             && let Some(agreement) = self.agreements.for_card(token)
@@ -827,6 +842,39 @@ impl Empd {
             return Ok(Allowed::NotAllowed);
         }
         Ok(standing)
+    }
+
+    /// Every token as the OCPI Tokens module sends it to a roaming partner:
+    /// the UID opened, `valid` false for a blocked, retired, suspended or
+    /// ended card. Ordered by reference, one page of `limit` after `offset`.
+    #[must_use]
+    pub fn roaming_tokens(&self, offset: usize, limit: usize) -> (usize, Vec<OcpiToken>) {
+        let total = self.tokens.len();
+        let page = self
+            .tokens
+            .iter()
+            .skip(offset)
+            .take(limit)
+            .filter_map(|(reference, token)| {
+                let uid = self.key.open_str(UID, &token.uid).ok()?;
+                let reference = TokenRef::new(reference.as_str()).ok()?;
+                let agreement = self.agreements.for_card(&reference);
+                let suspended = agreement.is_some_and(|a| self.orders.is_suspended(&a.agreement));
+                let ended = agreement.is_some_and(|a| self.changes.active(a).is_err());
+                Some(OcpiToken {
+                    uid,
+                    token_type: token.token_type.as_str().to_owned(),
+                    contract_id: token.contract.to_string(),
+                    whitelist: token.whitelist.as_str(),
+                    valid: !token.blocked
+                        && !self.changes.retired(&reference)
+                        && !suspended
+                        && !ended,
+                    last_updated: agreement.map_or(time::OffsetDateTime::UNIX_EPOCH, |a| a.at),
+                })
+            })
+            .collect();
+        (total, page)
     }
 
     /// Answer for a session an operator started from its own list.
@@ -1209,3 +1257,21 @@ fn describe_dimension(dimension: emob_tariff::Dimension) -> &'static str {
 
 /// Evaluate the public pass-through terms also used by the point's provider-price page.
 pub use emob_tariff::retail::{Fees as PublicPlanFees, public_retail_tariff};
+
+/// A token as the OCPI Tokens module sends it.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct OcpiToken {
+    /// The UID the card carries.
+    pub uid: String,
+    /// What it is: `RFID`, `APP_USER`, `AD_HOC_USER`, `OTHER`.
+    pub token_type: String,
+    /// The contract it bills against.
+    pub contract_id: String,
+    /// `ALWAYS`, `ALLOWED`, `ALLOWED_OFFLINE` or `NEVER`.
+    pub whitelist: &'static str,
+    /// Whether it may charge.
+    pub valid: bool,
+    /// When it last changed.
+    #[serde(with = "time::serde::rfc3339")]
+    pub last_updated: time::OffsetDateTime,
+}

@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://hupe1980.github.io/emob/schemas/events/v1/de.emob.card.changed.json",
+  "title": "de.emob.card.changed data, v1",
+  "description": "A charging card's state changed. The card is named by its printed label, never by its UID; the agreement by its id. Shown to a customer as it is, not interpreted.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "card",
+    "agreement",
+    "state",
+    "at"
+  ],
+  "properties": {
+    "card": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "description": "The card's printed label, masked as on the card."
+    },
+    "agreement": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "client_reference": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "description": "The order that caused it, when one did."
+    },
+    "state": {
+      "enum": [
+        "activated",
+        "first-used",
+        "blocked",
+        "unblocked",
+        "ended"
+      ]
+    },
+    "at": {
+      "type": "string",
+      "format": "date-time"
+    }
+  }
+}

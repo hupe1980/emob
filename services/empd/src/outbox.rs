@@ -5,8 +5,9 @@
 //! an erasure or a received request, also owes its deliveries, and a
 //! [`Event::Settled`](crate::Event::Settled) fact ends each one. No restart can
 //! leave an erasure decided and owed nowhere (SR-113). Bodies are sealed under
-//! the provider's data key: the journal never holds an event's references in
-//! clear.
+//! the provider's data key and kept in the journal's spool under the erasure
+//! they belong to; once the last delivery of it is settled, the bodies are
+//! erased — an answer that names a person does not outlive its delivery.
 //!
 //! The answer rules are `csmsd`'s:
 //!
@@ -20,7 +21,7 @@ use std::collections::BTreeMap;
 
 use emob_service::Actor;
 use emob_service::estate::Subscription;
-use emob_service::journal::Journal;
+use emob_service::journal::{Journal, Personal};
 use emob_service::vault::{DataKey, Sealed};
 use emob_service::webhook::transport::{self, Disposition};
 
@@ -38,36 +39,44 @@ pub struct Owed {
     pub id: String,
     /// The subscriber's name.
     pub to: String,
-    /// The encoded event, sealed under the provider's key.
-    pub body: Sealed,
+    /// The encoded event, sealed under the provider's key, in the spool under
+    /// the erasure it belongs to.
+    pub body: Personal<Sealed>,
 }
 
 impl Owed {
-    /// An event owed to `to`, sealed under `key`.
-    pub(crate) fn seal(key: &DataKey, id: String, to: String, body: &str) -> Self {
+    /// An event about `about` (an erasure, `erasure/<sender>/<id>`, or an
+    /// announcement, `customer/<operation>`) owed to `to`, sealed under `key`.
+    pub(crate) fn seal(key: &DataKey, about: &str, id: String, to: String, body: &str) -> Self {
         Self {
-            body: key.seal_str(PURPOSE, body),
+            body: Personal::new(about, key.seal_str(PURPOSE, body)),
             id,
             to,
         }
     }
 }
 
-/// What is still owed, by `(id, subscriber)`.
+/// What is still owed, by `(id, subscriber)`: the body and what it is about.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct Outbox {
-    pending: BTreeMap<(String, String), Sealed>,
+    pending: BTreeMap<(String, String), (String, Sealed)>,
 }
 
 impl Outbox {
     pub(crate) fn owe(&mut self, owed: Vec<Owed>) {
         for owed in owed {
-            self.pending.insert((owed.id, owed.to), owed.body);
+            let Personal::Held { subject, value, .. } = owed.body else {
+                continue; // erased: settled long ago
+            };
+            self.pending.insert((owed.id, owed.to), (subject, value));
         }
     }
 
-    pub(crate) fn settle(&mut self, id: &str, to: &str) {
-        self.pending.remove(&(id.to_owned(), to.to_owned()));
+    /// Settle one delivery, and return what it was about when nothing else
+    /// about it is owed.
+    pub(crate) fn settle(&mut self, id: &str, to: &str) -> Option<String> {
+        let (about, _) = self.pending.remove(&(id.to_owned(), to.to_owned()))?;
+        (!self.pending.values().any(|(other, _)| *other == about)).then_some(about)
     }
 
     /// How many deliveries are owed.
@@ -118,9 +127,12 @@ impl Dispatcher {
                 .outbox
                 .pending
                 .iter()
-                .map(|((id, to), body)| (id.clone(), to.clone(), key.open_str(PURPOSE, body).ok()))
+                .map(|((id, to), (_, body))| {
+                    (id.clone(), to.clone(), key.open_str(PURPOSE, body).ok())
+                })
                 .collect()
         };
+        emob_service::metrics::owed("empd", owed.len());
         let mut settled = 0;
         for (id, to, body) in owed {
             let Some(body) = body else {
@@ -173,6 +185,9 @@ impl Dispatcher {
                 tracing::error!(%error, %id, "the answer could not be recorded");
             } else {
                 settled += 1;
+                if let Err(error) = book.forget(&by) {
+                    tracing::error!(%error, %id, "a settled erasure could not be erased");
+                }
             }
         }
         settled

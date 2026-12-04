@@ -1050,7 +1050,8 @@ async fn the_rate_heute_shows_is_the_count_billd_received() {
         let estate = Estate::new();
         let empd = empd::daemon::run(empd::daemon::Options {
             http: estate.empd,
-            journal: estate.dir.join("journals/empd.ndjson"),
+            ops: "127.0.0.1:0".parse().unwrap(),
+            journal: estate.dir.join("journals/empd"),
             custody: estate.dir.join("custody"),
             estate: estate.sections(),
             env: env(),
@@ -1061,7 +1062,8 @@ async fn the_rate_heute_shows_is_the_count_billd_received() {
         .expect("empd starts");
         let billd = billd::daemon::run(billd::daemon::Options {
             http: estate.billd,
-            journal: estate.dir.join("journals/billd.ndjson"),
+            ops: "127.0.0.1:0".parse().unwrap(),
+            journal: estate.dir.join("journals/billd"),
             estate: estate.sections(),
             env: env(),
             shutdown: Shutdown::new(),
@@ -1071,7 +1073,8 @@ async fn the_rate_heute_shows_is_the_count_billd_received() {
         .expect("billd starts");
         let accounting = accountingd::run(accountingd::Options {
             http: "127.0.0.1:0".parse().unwrap(),
-            journal: estate.dir.join("journals/accountingd.ndjson"),
+            ops: "127.0.0.1:0".parse().unwrap(),
+            journal: estate.dir.join("journals/accountingd"),
             estate: estate.sections(),
             env: env(),
             shutdown: Shutdown::new(),
@@ -1079,7 +1082,8 @@ async fn the_rate_heute_shows_is_the_count_billd_received() {
         }).await.expect("accountingd starts");
         let roamd = roamd::daemon::run(roamd::daemon::Options {
             http: estate.roamd,
-            journal: estate.dir.join("journals/roamd.ndjson"),
+            ops: "127.0.0.1:0".parse().unwrap(),
+            journal: estate.dir.join("journals/roamd"),
             estate: estate.sections(),
             env: env(),
             shutdown: Shutdown::new(),
@@ -1090,7 +1094,8 @@ async fn the_rate_heute_shows_is_the_count_billd_received() {
         let csmsd = csmsd::daemon::run(csmsd::daemon::Options {
             ocpp: "127.0.0.1:0".parse().unwrap(),
             http: estate.csmsd,
-            journal: estate.dir.join("journals/csmsd.ndjson"),
+            ops: "127.0.0.1:0".parse().unwrap(),
+            journal: estate.dir.join("journals/csmsd"),
             estate: estate.sections(),
             env: env(),
             shutdown: Shutdown::new(),
@@ -1121,12 +1126,13 @@ async fn the_rate_heute_shows_is_the_count_billd_received() {
         desk_estate.services.accountingd = Some(format!("http://{}", accounting.http));
         let desk = deskd::run(deskd::Options {
             http: "127.0.0.1:0".parse().unwrap(),
+            ops: "127.0.0.1:0".parse().unwrap(),
             estate: desk_estate,
             env: env(),
             shutdown: Shutdown::new(),
             identity: Identity::new("deskd", "test"),
             clock: deskd::system_clock(),
-            witness: estate.dir.join("witness.ndjson"),
+            witness: estate.dir.join("witness"),
         })
         .await
         .expect("deskd starts");
@@ -1283,13 +1289,14 @@ async fn the_rate_heute_shows_is_the_count_billd_received() {
         blind.services.accountingd = Some(format!("http://{}", accounting.http));
         let blind = deskd::run(deskd::Options {
             http: "127.0.0.1:0".parse().unwrap(),
+            ops: "127.0.0.1:0".parse().unwrap(),
             estate: blind,
             env: env(),
             shutdown: Shutdown::new(),
             identity: Identity::new("deskd", "test"),
             // A page's "today" is the clock it was given, not the host's.
             clock: std::sync::Arc::new(|| time::macros::datetime!(2026-06-01 08:00 UTC)),
-            witness: estate.dir.join("witness-blind.ndjson"),
+            witness: estate.dir.join("witness-blind"),
         })
         .await
         .expect("a second deskd starts");
@@ -1376,12 +1383,13 @@ async fn a_finance_writer_can_review_recover_and_reopen_a_credit_offset_from_the
     let server = tokio::spawn(async move { axum::serve(listener, owner).await.unwrap() });
     let desk = deskd::run(deskd::Options {
         http: "127.0.0.1:0".parse().unwrap(),
+        ops: "127.0.0.1:0".parse().unwrap(),
         estate: config,
         env: env(),
         shutdown: Shutdown::new(),
         identity: Identity::new("deskd", "test"),
         clock: deskd::system_clock(),
-        witness: estate.dir.join("witness.ndjson"),
+        witness: estate.dir.join("witness"),
     })
     .await
     .unwrap();

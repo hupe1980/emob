@@ -1,6 +1,6 @@
 [package]
 name        = "emob-core"
-description = "Domain model of the e-mobility charging market — text-preserving EVSE and contract identifiers in both grammars, exact decimal energy and money, and the AFIR/Eichrecht obligation calendar as dated, cited, executable rules"
+description = "E-mobility domain model: verbatim EVSE and contract identifiers, exact decimal energy and money, and the AFIR/Eichrecht obligation calendar as dated, cited rules"
 keywords    = ["ev", "charging", "afir", "emobility", "ocpi"]
 categories  = ["science", "data-structures"]
 readme      = "README.md"

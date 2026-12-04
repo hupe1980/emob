@@ -2,9 +2,9 @@
 //! journal is closed before capture. No HTTP listeners, timers or senders run.
 use anyhow::{Context, Result, ensure};
 use emob_service::Actor;
-use emob_service::head::{self, Signing, SigningKey};
-use emob_service::journal::{File, Journal, Kinded};
-use emob_service::vault::{DataKey, Sealing};
+use emob_service::head::SigningKey;
+use emob_service::journal::{Journal, Kinded, Store};
+use emob_service::vault::DataKey;
 use emob_service::witness::Witness;
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -36,18 +36,30 @@ fn append<J: Journal, E: Kinded + Serialize>(journal: &J, event: &E) -> Result<(
 }
 
 struct Writer<'a> {
-    cold: &'a Path,
+    work: &'a Path,
     keys: BTreeMap<String, String>,
     signers: BTreeMap<String, String>,
 }
 impl Writer<'_> {
-    fn journal(&mut self, name: &str) -> Result<Signing<File>> {
-        let path = self.cold.join(format!("{name}.ndjson"));
+    fn signing(&mut self, name: &str) -> Result<SigningKey> {
         let mut seed = [0u8; 32];
         getrandom::fill(&mut seed).map_err(|_| anyhow::anyhow!("random unavailable"))?;
         let key = SigningKey::from_seed(&seed, name);
         self.signers.insert(name.into(), key.verifier().to_string());
-        Ok(Signing::open(File::open(&path)?, key, head::beside(&path))?)
+        Ok(key)
+    }
+    fn journal(&mut self, name: &str) -> Result<Store> {
+        let key = self.signing(name)?;
+        Ok(Store::options().signed(key).file(self.work.join(name))?)
+    }
+    fn sealed(&mut self, name: &str, purpose: &'static str) -> Result<(Store, Arc<DataKey>)> {
+        let key = self.signing(name)?;
+        let data = Arc::new(self.key(name)?);
+        let store = Store::options()
+            .signed(key)
+            .sealed(Arc::clone(&data), purpose)
+            .file(self.work.join(name))?;
+        Ok((store, data))
     }
     fn key(&mut self, name: &str) -> Result<DataKey> {
         use base64::Engine as _;
@@ -62,12 +74,7 @@ impl Writer<'_> {
 }
 
 fn receivables_fixture(writer: &mut Writer<'_>, issuer: &emob_core::PartyId) -> Result<String> {
-    let key = Arc::new(writer.key("accountingd")?);
-    let journal = Sealing::new(
-        writer.journal("accountingd")?,
-        Arc::clone(&key),
-        "accountingd/receivables/v1",
-    );
+    let (journal, key) = writer.sealed("accountingd", "accountingd/receivables/v1")?;
     let actor = Actor::operator("pilot-finance")?;
     let number = "MSP-DE*MSP-00000001";
     let scope = "PAYER-PRIVATE";
@@ -106,8 +113,8 @@ fn receivables_fixture(writer: &mut Writer<'_>, issuer: &emob_core::PartyId) -> 
         journal.append(kind, &origin, &serde_json::to_string(&fact)?)?;
     }
     drop(journal);
-    let reopened = File::open(writer.cold.join("accountingd.ndjson"))?;
-    let proof = accountingd::recovery_proof(reopened, key, issuer)?;
+    let reopened = std::fs::read(writer.work.join("accountingd").join("journal.jsonl"))?;
+    let proof = accountingd::recovery_proof(&reopened, key, issuer)?;
     ensure!(
         proof["cursor"] == 1 && proof["payments"] == 1 && proof["allocations"] == 1,
         "fixture cash ledger incomplete"
@@ -128,8 +135,13 @@ pub(super) fn create(root: &Path) -> Result<()> {
     for path in [&cold, &evidence, &keys] {
         directory(path)?;
     }
+    // The writers' journal directories, outside the cut: only each journal's
+    // records and signed head are captured into it.
+    let work = root.join("work");
+    directory(&work)?;
+    let work = work.as_path();
     let mut writer = Writer {
-        cold: &cold,
+        work,
         keys: BTreeMap::new(),
         signers: BTreeMap::new(),
     };
@@ -166,15 +178,13 @@ pub(super) fn create(root: &Path) -> Result<()> {
         .event(
             id.as_str(),
             &emob_service::events::cdr::ISSUED,
+            format!("session/{id}"),
+            &emob_service::cloudevent::Cause::by(&emob_service::Actor::Timer),
             serde_json::json!({"cdr":cdr,"token":{"issuer":partner.party}}),
         )?
         .about(format!("cdr/{id}"));
     {
-        let j = Sealing::new(
-            writer.journal("csmsd")?,
-            Arc::new(writer.key("csmsd")?),
-            "csmsd/journal",
-        );
+        let (j, _) = writer.sealed("csmsd", "csmsd/journal")?;
         append(
             &j,
             &csmsd::journal::Event::Settled {
@@ -190,6 +200,7 @@ pub(super) fn create(root: &Path) -> Result<()> {
                 deliveries: vec![Delivery {
                     id: id.clone(),
                     to: Target::Billd,
+                    kind: emob_service::events::cdr::ISSUED.kind.to_owned(),
                     body: serde_json::to_string(&body)?,
                 }],
                 at,
@@ -210,11 +221,7 @@ pub(super) fn create(root: &Path) -> Result<()> {
         )?;
     }
     let (invoice, invoice_total) = {
-        let j = Sealing::new(
-            writer.journal("billd")?,
-            Arc::new(writer.key("billd")?),
-            "billd/journal",
-        );
+        let (j, _) = writer.sealed("billd", "billd/journal")?;
         let books = billd::Books::open(
             "emob",
             billd::Numbering::series(&bill.billing.series, at.year()),
@@ -251,11 +258,7 @@ pub(super) fn create(root: &Path) -> Result<()> {
         (number, amount.amount().to_string())
     };
     {
-        let j = Sealing::new(
-            writer.journal("roamd")?,
-            Arc::new(writer.key("roamd")?),
-            "roamd/journal",
-        );
+        let (j, _) = writer.sealed("roamd", "roamd/journal")?;
         let consignment = roamd::Consignment {
             key: cdr.key.clone(),
             reach: emob_roam::Reach::Direct(partner.party.clone()),
@@ -348,13 +351,23 @@ pub(super) fn create(root: &Path) -> Result<()> {
     std::fs::write(cold.join("estate.toml"), EXAMPLE)?;
     std::fs::write(keys.join("data.json"), serde_json::to_vec(&writer.keys)?)?;
     let captured = time::OffsetDateTime::now_utc();
-    let witness_path = evidence.join("witness.ndjson");
-    let witness = Witness::open(&witness_path, &writer.signers)?;
+    let witness_dir = work.join("witness");
+    let witness = Witness::open(&witness_dir, &writer.signers)?;
     let mut services = BTreeMap::new();
     for name in SERVICES {
-        let jp = cold.join(format!("{name}.ndjson"));
-        let note = std::fs::read_to_string(head::beside(&jp))?;
-        let journal = std::fs::read(&jp)?;
+        let note = std::fs::read_to_string(work.join(name).join("head.note"))?;
+        let journal = std::fs::read(work.join(name).join("journal.jsonl"))?;
+        std::fs::write(cold.join(format!("{name}.jsonl")), &journal)?;
+        std::fs::write(cold.join(format!("{name}.head")), &note)?;
+        let spool = work.join(name).join("spool");
+        if spool.is_dir() {
+            let into = cold.join(format!("{name}.spool"));
+            directory(&into)?;
+            for entry in std::fs::read_dir(spool)? {
+                let entry = entry?;
+                std::fs::copy(entry.path(), into.join(entry.file_name()))?;
+            }
+        }
         let signer = writer.signers.get(name).context("fixture signer")?;
         witness.observe(
             name,
@@ -380,7 +393,13 @@ pub(super) fn create(root: &Path) -> Result<()> {
         build_sha256: super::build_digest()
             .map_err(|_| anyhow::anyhow!("build digest unavailable"))?,
         config_sha256: digest(EXAMPLE.as_bytes()),
-        witness_sha256: digest(&std::fs::read(witness_path)?),
+        witness_sha256: {
+            drop(witness);
+            let bytes = std::fs::read(witness_dir.join("journal.jsonl"))?;
+            std::fs::write(evidence.join("witness.jsonl"), &bytes)?;
+            std::fs::remove_dir_all(work)?;
+            digest(&bytes)
+        },
         outcomes_sha256: digest(&oracle),
         captured,
         assessed: at,

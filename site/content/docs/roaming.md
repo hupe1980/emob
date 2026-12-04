@@ -13,7 +13,7 @@ point operator (CPO) issues a CDR — a charge detail record — and the driver'
 e-mobility service provider (eMSP) pays it. The two companies must agree on a
 number neither can re-measure. `emob-roam` keeps one canonical `Cdr` and
 translates it to each wire — [OCPI](https://evroaming.org/) 2.3.0 and 2.2.1 in
-both directions (via `ocpi-kit` 0.5), OICP 2.3 to Hubject (via `oicp-kit` 0.1) —
+both directions (via `ocpi-kit` 0.7), OICP 2.3 to Hubject (via `oicp-kit` 0.1) —
 and every translation states what it lost.
 
 ## One canonical CDR, every roaming protocol native
@@ -190,10 +190,10 @@ rating, so the sum is exact. It returns four separate answers:
 > *The Credentials module is symmetric and has to be implemented by all OCPI
 > implementations.* `[OCPI 2.3.0 §credentials]`
 
-The `roamd` library implements the receiving side — `versions`, `credentials`
-and the CDRs receiver — and its tests run the handshake through `ocpi-kit`'s
-client, reading every URL from this node's own version-details document. Four
-rules:
+`roamd` takes a registration from a partner and starts one with a partner, and
+serves `versions`, `credentials`, the CDRs receiver, the eMSP's Tokens sender
+and the Sessions receiver. Its tests run both handshakes through `ocpi-kit`'s
+client, reading every URL from the version-details documents. Four rules:
 
 - **Reach back before answering.** A `POST credentials` is not answered until
   this node has read the client's versions *with the token it was just handed*,
@@ -205,20 +205,162 @@ rules:
 - **One computation** yields the served path, the advertised URL and the
   returned `Location`, so they cannot disagree.
 
-The estate advertises its operator as CPO and its provider as eMSP. An authenticated credentials GET returns the caller’s own token and the estate’s versions URL. A registered peer rotates with PUT. Repeating POST after registration, or sending PUT or DELETE before registration, returns HTTP 405.
+The estate advertises its operator as CPO and its provider as eMSP. An
+authenticated credentials `GET` returns the caller's own token and the estate's
+versions URL; a registered peer rotates with `PUT`. A second `POST` after
+registration, or `PUT`/`DELETE` before it, returns HTTP 405.
 
-For inbound charge records, list the CPOs a platform may represent in its estate entry, for example `cdr_owners = ["NL*TNM", "BE*ALT"]`. The receiver checks those grants against the business roles exchanged in Credentials. Follow the returned `Location` to reopen the original. Two CPOs may use the same local ID. Exact retries return the same receipt, and a removed role loses access on the next read. [OCPI specifications](https://evroaming.org/ocpi-downloads/)
+For inbound CDRs, a partner's estate entry lists the CPOs it may represent
+(`cdr_owners = ["NL*TNM", "BE*ALT"]`), checked against the roles exchanged in
+Credentials. Two CPOs may use the same local id; the returned `Location` reopens
+the original. An exact retry returns the same receipt, and a removed role loses
+access on the next read. [OCPI specifications](https://evroaming.org/ocpi-downloads/)
 
 Registering is what makes a partner reachable: the handshake keeps the endpoints
 it reads from the peer, and the outbound client holds no separate peer list.
-The `roamd` daemon mounts these endpoints at `/ocpi` ✅. Partners and their
+The `roamd` daemon mounts these endpoints at `/ocpi`, beside the CPO
+modules a partner eMSP reads (see [Onboarding an eMSP partner](#onboarding-an-emsp-partner)). Partners and their
 Token A come from the estate, and each CDR `csmsd` delivers is consigned to the
 contract's issuer with the station's location and the verbatim OCMF records,
 then pushed. During registration a partner names a URL `roamd` will call back;
 a **reach-back guard** admits only `https`, and `http` or private, loopback and
 link-local addresses only for hosts the estate allows, so a registering partner
-cannot aim the node at an internal service. ⏳ OICP transport to Hubject is not
-wired. See [Run the estate](@/docs/run-the-estate.md).
+cannot aim the node at an internal service. `roamd` has no OICP transport: the
+Hubject translation below is a library call. See
+[Run the estate](@/docs/run-the-estate.md).
+
+## Onboarding a CPO partner
+
+A CPO partner's platform needs three things from emob as its eMSP: a
+registration, the cards it may let charge, and somewhere to report its
+sessions and CDRs.
+
+1. **A reachable test instance.** Put `roamd` behind a TLS terminator on a
+   public host and set `[roaming] public_url` to it (`https://emob-test.example.com/ocpi`).
+   Nothing else of the estate has to be public.
+2. **The estate entry.** Either side may start the registration:
+
+   ```toml
+   [[partners]]
+   party = "NL*TNM"
+   cdr_owners = ["NL*TNM"]                  # the CPOs it may speak for
+   token_a_env = "PARTNER_NL_TNM_TOKEN_A"   # the Token A emob hands it
+   register = { versions = "https://ocpi.partner.example/versions", token_env = "PARTNER_NL_TNM_THEIR_TOKEN_A" }
+   ```
+
+   Without `register`, hand the partner `token_a_env`'s value and the versions
+   URL, and it registers with emob. With it, `roamd` registers at start and
+   retries with backoff until it holds; `GET /v1/roamd/registrations` shows the
+   last attempt and the clause that failed. A partner whose version details
+   point outside its own origin, or at `http` off loopback, is refused before
+   Token B leaves.
+3. **What the partner then does.** It pulls emob's tokens
+   (`GET …/tokens`, paged; blocked, suspended and ended cards are `valid: false`),
+   asks `POST …/tokens/{uid}/authorize` for a card it does not know yet (20 a
+   second per partner), and reports each session with `PUT` and `PATCH
+   …/sessions/{cc}/{party}/{id}` — only for a CPO it declared. The operator sees
+   them on the desk under **More → Roaming partners**, with each registration's
+   last attempt, or at `GET /v1/roamd/sessions`, the card masked in both. The
+   CDR follows on the CDRs receiver.
+
+Rehearse all of it before the partner connects, with `emobtest`:
+
+```console
+emobtest ocpi cpo http://127.0.0.1:9583/ocpi/versions --token-a "$PARTNER_NL_TNM_TOKEN_A" \
+  --party NL*TNM --allowed 04A1B2C3D4E5F6 --blocked 04DEADBEEF0001
+emobtest ocpi emsp https://ocpi.partner.example/versions --token-a "$THEIR_TOKEN_A" \
+  --public-url https://emsp.test.example --card 04A1B2C3D4E5F6 --wait 900
+```
+
+The first plays the CPO against emob: registration, token list, both
+authorisations, a session PUT and PATCH. The second plays emob's side against
+the partner, so the partner can test its platform before an emob test instance
+exists. It registers, reads the locations and tariffs, takes the sessions and
+CDRs from a charge with the given card, then unregisters. Each failed step names
+the OCPI clause.
+
+## Your drivers at a partner's station
+
+A provider plan can be offered at a partner CPO's point. Name the point once,
+with the partner's published ad-hoc tariff, and list it in the plan:
+
+```toml
+[[external_points]]
+evse = "DE*PRT*E0001"
+operator = "DE*PRT"
+uid = "EVSE-0001"        # the partner's OCPI evse_uid, when it differs
+tariff = "prt-adhoc"     # the partner's ad-hoc price, in [[tariffs]]
+location = { id = "PRT-1", name = "Partner Hub", street = "Ring", house_number = "2", postal_code = "80331", city = "München", country = "DE", latitude = "48.137", longitude = "11.575", time_zone = "Europe/Berlin" }
+```
+
+The offer passes the partner's price through and adds the plan's fees, its
+`roaming` fee among them; the driver sees it at `/p/offers/<reference>` and
+enrols as at an own point. When the partner asks to authorise the card at that
+point, emob answers with the agreement's reference (`A` and 35 hex digits),
+which the partner echoes in its CDR. `roamd` checks the CDR's signed values
+against `[[meter_keys]]` and hands it to `billd` as `de.emob.cdr.received`.
+The retail line is rated from the accepted offer; the partner's own amount is
+shown beside it on the desk. A record without verifiable values, naming
+another reference, or restating a measurement already billed is not billed and
+does not hold the month.
+
+## Onboarding an eMSP partner
+
+The other direction: a partner eMSP's drivers charge at emob's stations, and
+its app finds them, shows the price, starts the charge and follows it. emob is
+the CPO; `roamd` serves the CPO modules beside the eMSP ones, on one versions
+document.
+
+| Module | What the partner gets | Built from |
+|---|---|---|
+| Locations | one Location per site, an EVSE per station, its live status; PUT when it registers, a status PATCH within seconds of a change | `csmsd`'s public points, through the same site register the national access point feed uses |
+| Tariffs | the tariffs that rate the session, PUT when it registers | the estate's `[[tariffs]]` |
+| Tokens (receiver) | emob holds its cards: pushed with PUT/PATCH, and pulled hourly by `date_from` | the partner's Tokens sender |
+| Sessions | a PUT at start, every five minutes while energy rises, at the end | `de.emob.session.changed` |
+| CDRs | the record, pushed on settlement; readable back with GET | the consignment ledger |
+| Commands | `START_SESSION`, `STOP_SESSION`, `RESERVE_NOW`, `CANCEL_RESERVATION`; the station's result posted to `response_url` | `csmsd`'s remote start, stop and hold |
+
+1. **The estate entry.** A partner eMSP is a `[[partners]]` entry under its
+   party, like any partner; its invoices go to `billing`:
+
+   ```toml
+   [[partners]]
+   party = "DE*EMT"
+   token_a_env = "PARTNER_DE_EMT_TOKEN_A"
+   [partners.billing]
+   name = "EMT Mobility GmbH"
+   # …street, post_code, city, country, vat_id
+   ```
+
+   Hand the partner the variable's value and emob's versions URL. A station
+   is in its Locations when it is `publicly_accessible`; one whose address
+   OCPI cannot carry without cutting it is left out, and the desk says why.
+2. **How a tap is decided.** `csmsd` asks `empd` first. Only for a card `empd`
+   never issued (`Unknown`) does it ask `roamd`, within the same
+   `authorize_timeout_ms`:
+   - `ALWAYS`: the held card list answers, nobody is asked;
+   - `ALLOWED`, `ALLOWED_OFFLINE`: the issuer is asked in real time, and if it
+     does not answer within 1.5 s the held list answers;
+   - `NEVER`: only the issuer decides; no answer is `Invalid`;
+   - a card no partner holds, or two partners hold: `Invalid`.
+
+   A card a `START_SESSION` named is let start at that EVSE for five minutes.
+   The record routes to the card's issuer by its contract id, and `billd`
+   invoices it.
+3. **What the operator sees.** The desk's **Roaming partners** page lists each
+   partner's roles, how many of its cards are held and when they were read,
+   the last push to it and any failure, and what was left out of the
+   Locations. A partner that unregistered can be let in again with **Re-open
+   registration**: its Token A works once more, without a restart.
+
+Rehearse it with `emobtest` playing the eMSP against emob. It registers, reads
+and checks every Location and Tariff, pushes its cards, and with `--start`
+starts a charge by command:
+
+```console
+emobtest ocpi emsp http://127.0.0.1:9583/ocpi/versions --token-a "$PARTNER_DE_EMT_TOKEN_A" \
+  --party DE*EMT --card 04EE0000000001 --whitelist ALWAYS --start DE*ABC*E00001 --wait 120
+```
 
 The testing rule for inbound formats: a document you **receive** needs a test
 that starts from a string, not from a Rust value — otherwise a serialisation

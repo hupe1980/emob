@@ -121,8 +121,10 @@ fn a_token_in_force_is_accepted_with_whom_it_bills() {
 #[test]
 fn a_uid_nobody_issued_and_a_contract_not_yet_in_force_are_refusals_with_reasons() {
     let book = book();
+    // `Unknown`, not `Invalid`: the card is not this provider's, so csmsd may
+    // ask a roaming partner (spec 051); a station still hears `Invalid`.
     let unknown = decide(&book, "nobody", today());
-    assert_eq!(unknown.status, Status::Invalid);
+    assert_eq!(unknown.status, Status::Unknown);
     assert!(unknown.reason.contains("no token"), "{unknown:?}");
 
     let early = decide(&book, "04A1B2C3D4E5F6", time::macros::date!(2025 - 06 - 01));
@@ -136,11 +138,11 @@ fn journal_path(name: &str) -> std::path::PathBuf {
             std::process::id(),
             time::OffsetDateTime::now_utc().unix_timestamp_nanos()
         ))
-        .join("journals/empd.ndjson")
+        .join("journals/empd")
 }
 
 fn fixture_root(journal: &std::path::Path) -> &std::path::Path {
-    assert!(journal.ends_with("journals/empd.ndjson"));
+    assert!(journal.ends_with("journals/empd"));
     journal.ancestors().nth(2).unwrap()
 }
 
@@ -164,6 +166,7 @@ async fn start_with_clock(
     empd::daemon::run_with_clock(
         Options {
             http: "127.0.0.1:0".parse().unwrap(),
+            ops: "127.0.0.1:0".parse().unwrap(),
             journal: path.to_owned(),
             custody: fixture_root(path).join("custody"),
             estate,
@@ -266,8 +269,8 @@ async fn sr_034_the_operators_view_of_the_store_shows_no_uid() {
 
 #[test]
 fn sr_096_a_journal_cut_by_one_record_does_not_start() {
-    use emob_service::head::{Signing, SigningKey, beside};
-    use emob_service::journal::{File, JournalError};
+    use emob_service::head::SigningKey;
+    use emob_service::journal::{JournalError, Store};
 
     let dir = std::env::temp_dir().join(format!(
         "empd-cut-{}-{}",
@@ -275,9 +278,9 @@ fn sr_096_a_journal_cut_by_one_record_does_not_start() {
         time::OffsetDateTime::now_utc().unix_timestamp_nanos()
     ));
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("empd.ndjson");
+    let path = dir.join("empd");
     let key = || SigningKey::from_seed(&[2; 32], "empd");
-    let open = || Signing::open(File::open(&path).unwrap(), key(), beside(&path));
+    let open = || Store::options().signed(key()).file(&path);
     let provider = || {
         Empd::new(
             "DE*MSP".parse().unwrap(),
@@ -291,26 +294,25 @@ fn sr_096_a_journal_cut_by_one_record_does_not_start() {
     };
     assert!(written >= 2, "the seed wrote facts to cut: {written}");
 
-    // Cut the last record, as a restore of yesterday's copy would.
-    let text = std::fs::read_to_string(&path).unwrap();
+    // Cut the last fact and its signature, as a restore of yesterday's copy would.
+    let text = std::fs::read_to_string(path.join("journal.jsonl")).unwrap();
     let kept: Vec<&str> = text.lines().collect();
-    let cut = kept[..kept.len() - 1].join("\n") + "\n";
-    std::fs::write(&path, cut).unwrap();
+    let cut = kept[..kept.len() - 2].join("\n") + "\n";
+    std::fs::write(path.join("journal.jsonl"), cut).unwrap();
 
     let refused = open().expect_err("a journal shorter than its signed head does not open");
-    let held = kept.len() as u64 - 1;
+    let held = kept.len() as u64;
     assert!(
         matches!(
             refused,
-            JournalError::Truncated { journal, signed, missing: 1 }
-                if journal == held && signed == held + 1
+            JournalError::Truncated { journal, signed }
+                if journal == held - 2 && signed == held
         ),
         "{refused:?}"
     );
     let said = refused.to_string();
     assert!(
-        said.contains(&format!("holds {held} records"))
-            && said.contains(&format!("at {}", held + 1)),
+        said.contains(&format!("ends at {}", held - 2)) && said.contains(&format!("at {held}")),
         "the refusal names both positions: {said}"
     );
     let _ = std::fs::remove_dir_all(&dir);
@@ -634,7 +636,7 @@ async fn current_terms_and_one_physical_card_are_committed_once() {
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut estate = demo();
-    estate.desk.as_mut().unwrap().csmsd = format!("http://{}", listener.local_addr().unwrap());
+    estate.services.csmsd = format!("http://{}", listener.local_addr().unwrap());
     let price_task = tokio::spawn(async move {
         axum::serve(listener, routes).await.unwrap();
     });
@@ -750,7 +752,8 @@ async fn current_terms_and_one_physical_card_are_committed_once() {
             .head()
             .unwrap()
             .position,
-        original + 1
+        original + 2,
+        "one fact and its signature"
     );
     running.kill().await;
     price_task.abort();
@@ -771,7 +774,8 @@ async fn current_terms_and_one_physical_card_are_committed_once() {
             .head()
             .unwrap()
             .position,
-        original + 1
+        original + 2,
+        "one fact and its signature"
     );
     // retail billing roster: the price and payer survive replay, without card or operator details.
     let fleet = json!({"account":"PAYER-FLEET"});
@@ -881,9 +885,10 @@ async fn current_terms_and_one_physical_card_are_committed_once() {
             .head()
             .unwrap()
             .position,
-        original + 3
+        original + 6,
+        "three facts, each signed"
     );
-    let file = std::fs::read_to_string(&path).unwrap();
+    let file = std::fs::read_to_string(path.join("journal.jsonl")).unwrap();
     assert!(!file.contains("04AB0000000004") && !file.contains("STOCK-1004"));
     assert!(!file.contains("04AB0000000006") && !file.contains("STOCK-1006"));
     assert!(!file.contains("Musterflotte") && !file.contains("Beispielweg"));
@@ -979,3 +984,6 @@ mod customer_erasure;
 
 #[path = "customer/requested_erasure.rs"]
 mod requested_erasure;
+
+#[path = "order/fulfilled.rs"]
+mod order_fulfilled;

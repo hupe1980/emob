@@ -35,15 +35,17 @@
       "description": "What identifies one market transaction: never a MaLo or a document number alone (REF-7).",
       "type": "object",
       "additionalProperties": false,
-      "required": ["document", "transaction", "sender", "receiver", "direction"],
+      "required": ["document", "sender", "receiver", "direction"],
       "properties": {
         "document": { "description": "BGM document number of the original message.", "type": "string", "minLength": 1, "maxLength": 35 },
-        "transaction": { "description": "The transaction number of the original (the CNI or IDE segment, as the message type puts it).", "type": "string", "minLength": 1, "maxLength": 35 },
+        "transaction": { "description": "The transaction number of the original (the CNI or IDE segment, as the message type puts it). Absent only for ORDERS and ORDRSP (check ids 17xxx and 19xxx), which carry one transaction per message and no such segment; there the document number identifies it.", "type": "string", "minLength": 1, "maxLength": 35 },
         "sender": { "$ref": "#/$defs/MarketParty" },
         "receiver": { "$ref": "#/$defs/MarketParty" },
         "direction": { "enum": ["inbound", "outbound"] },
         "pruefidentifikator": { "description": "The EDI@Energy check id, where the message type has one.", "type": "string", "pattern": "^[0-9]{5}$" }
-      }
+      },
+      "if": { "required": ["pruefidentifikator"], "properties": { "pruefidentifikator": { "pattern": "^(17|19)[0-9]{3}$" } } },
+      "else": { "required": ["transaction"] }
     }
   }
 }

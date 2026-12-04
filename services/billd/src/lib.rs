@@ -525,6 +525,9 @@ impl ChartOfAccounts {
 pub struct Received {
     /// Commercial authorization attached to the signed private delivery.
     pub retail: Option<retail::Binding>,
+    /// For a charge at a partner CPO's point: who ran it and what it says the
+    /// charge came to (spec 043).
+    pub roamed: Option<Roamed>,
     /// The record.
     pub cdr: emob_cdr::Cdr,
     /// Who pays it.
@@ -533,6 +536,20 @@ pub struct Received {
     pub period: String,
     /// The driver's receipt link, when `csmsd` sent one (spec 003).
     pub receipt: Option<String>,
+}
+
+/// A partner CPO's record of a charge by this provider's driver, as `roamd`
+/// handed it over (spec 043): the retail line is rated from emob's own offer,
+/// and the partner's stated gross is kept beside it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Roamed {
+    /// The CPO whose record it is.
+    pub cpo: emob_core::PartyId,
+    /// What its record says the charge came to, gross.
+    #[serde(with = "rust_decimal::serde::str")]
+    pub stated_gross: rust_decimal::Decimal,
+    /// In this currency.
+    pub currency: emob_core::Currency,
 }
 
 /// The closing key of a partner's month: `<CC*PID>/<YYYY-MM>`.

@@ -164,6 +164,69 @@ fn sample(emitter: &Emitter, entry: &'static events::EventType, id: &str) -> Str
             }),
             false,
         )
+    } else if entry == &events::order::CHANGED {
+        (
+            id.to_owned(),
+            serde_json::json!({
+                "profile": "order@1",
+                "client_reference": id,
+                "order": {"id": id},
+                "state": "completed",
+                "items": [{"id": "1", "action": "add", "state": "completed",
+                           "product": {"id": id}}],
+                "at": stamp,
+            }),
+            false,
+        )
+    } else if entry == &events::agreement::CHANGED {
+        let today = now.date().to_string();
+        (
+            format!("agreement/{id}"),
+            serde_json::json!({
+                "profile": "product-lifecycle@1",
+                "product": {"id": id, "account": id},
+                "contract": format!("emob:agreement/{id}"),
+                "state": "active",
+                "effective": {"date": today, "zone": "Europe/Berlin"},
+                "sector": "charging",
+            }),
+            false,
+        )
+    } else if entry == &events::card::CHANGED {
+        (
+            format!("agreement/{id}"),
+            serde_json::json!({"card": "EM-000000000000", "agreement": id,
+                               "state": "activated", "at": stamp}),
+            false,
+        )
+    } else if entry == &events::cdr::RECEIVED {
+        (
+            format!("cdr/{id}"),
+            serde_json::json!({
+                "cdr": {"key": {"party": "DE*TST", "id": id}},
+                "token": {"issuer": "DE*TST", "contract_id": "DE-TST-C00000000"},
+                "partner": "DE*TST", "stated_gross": "0", "currency": "EUR",
+            }),
+            false,
+        )
+    } else if entry == &events::session::CHANGED {
+        (
+            format!("session/{id}"),
+            serde_json::json!({
+                "session": "TEST", "station": "TEST", "location": "TEST", "evse": "DE*TST*E0000",
+                "card": {"issuer": "DE*TST", "uid": "TEST", "token_type": "Other",
+                         "contract_id": "DE-TST-C00000000"},
+                "state": "active", "started_at": stamp, "kwh": "0", "currency": "EUR", "at": stamp,
+            }),
+            false,
+        )
+    } else if entry == &events::point::CHANGED {
+        (
+            "point/DE*TST*E0000".to_owned(),
+            serde_json::json!({"station": "TEST", "evse": "DE*TST*E0000",
+                               "status": "unknown", "at": stamp}),
+            false,
+        )
     } else {
         (
             format!("cdr/{id}"),
@@ -186,7 +249,8 @@ fn sample(emitter: &Emitter, entry: &'static events::EventType, id: &str) -> Str
             false,
         )
     };
-    let Ok(event) = emitter.event(id, entry, data) else {
+    let cause = emob_service::cloudevent::Cause::by(&emob_service::Actor::Timer);
+    let Ok(event) = emitter.event(id, entry, subject.clone(), &cause, data) else {
         return String::new();
     };
     let mut event = event.about(subject).at(now);
@@ -222,7 +286,12 @@ mod tests {
                 serde_json::from_str(&sample(&emitter(entry.emitter), entry, "test-example"))
                     .unwrap();
             assert_eq!(body["emobtest"], true, "{}", entry.kind);
-            assert_eq!(body["dataclassification"], "confidential", "{}", entry.kind);
+            assert_eq!(
+                body["dataclassification"],
+                entry.classification.level.as_str(),
+                "{}",
+                entry.kind
+            );
             let errors: Vec<String> = envelope.iter_errors(&body).map(|e| e.to_string()).collect();
             assert!(errors.is_empty(), "{} envelope: {errors:?}", entry.kind);
             let errors = emob_service::contracts::errors(

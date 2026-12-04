@@ -25,7 +25,13 @@ async fn main() -> Result<()> {
             empd::daemon::run_with_clock(
                 empd::daemon::Options {
                     http: serve::bind_address("empd", "127.0.0.1:9585")?,
-                    journal: journal::dir().join("empd.ndjson"),
+                    // The probes where every daemon has them, so a runner
+                    // finds `/readyz` (the public port plus 100).
+                    ops: serve::ops_address(
+                        "empd",
+                        serve::bind_address("empd", "127.0.0.1:9585")?,
+                    )?,
+                    journal: journal::dir().join("empd"),
                     custody: empd::daemon::custody_directory(),
                     estate: estate::load(&estate::path())?,
                     env: estate::process_env(),
@@ -44,7 +50,13 @@ async fn main() -> Result<()> {
             billd::daemon::run_with_clock(
                 billd::daemon::Options {
                     http: serve::bind_address("billd", "127.0.0.1:9584")?,
-                    journal: journal::dir().join("billd.ndjson"),
+                    // The probes where every daemon has them, so a runner
+                    // finds `/readyz` (the public port plus 100).
+                    ops: serve::ops_address(
+                        "billd",
+                        serve::bind_address("billd", "127.0.0.1:9584")?,
+                    )?,
+                    journal: journal::dir().join("billd"),
                     estate: estate::load(&estate::path())?,
                     env: estate::process_env(),
                     shutdown,

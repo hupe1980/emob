@@ -1,6 +1,6 @@
 [package]
 name        = "emob"
-description = "Check a charging session's signed meter values offline: the S.A.F.E. transparency file a receipt hands out, and the same check as an MCP tool."
+description = "Check a charging session's signed meter values offline from its S.A.F.E. transparency file, on the command line or as an MCP tool"
 keywords    = ["ocmf", "eichrecht", "cli", "verification", "mcp"]
 categories  = ["command-line-utilities", "cryptography"]
 readme      = "README.md"

@@ -1540,8 +1540,12 @@ fn no_floats(root: &Path) -> Result<()> {
     let mut offenders = Vec::new();
 
     for file in rust_sources(root)? {
-        // The guard itself has to name what it forbids.
-        if file.ends_with("xtask/src/main.rs") {
+        // The guard itself has to name what it forbids. And a request's
+        // latency is seconds in a histogram: written out as OpenMetrics text,
+        // read back by nothing in this workspace, never money.
+        if file.ends_with("xtask/src/main.rs")
+            || file.ends_with("crates/emob-service/src/metrics.rs")
+        {
             continue;
         }
         let text = std::fs::read_to_string(&file)?;
@@ -2266,7 +2270,7 @@ fn check_reach(root: &Path) -> Result<()> {
     }
     // emobtest's bindings call the crates from outside the workspace: they
     // are callers, though nothing in them is held to having one.
-    if let Ok(entries) = std::fs::read_dir(root.join("emobtest/src")) {
+    if let Ok(entries) = std::fs::read_dir(root.join("tools/emobtest/src")) {
         for entry in entries {
             let path = entry?.path();
             if path.extension().is_some_and(|ext| ext == "rs") {

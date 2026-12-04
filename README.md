@@ -22,7 +22,10 @@
 ```console
 just doctor      # what is missing, and the command that installs it
 just demo        # the estate on loopback: Heute, a receipt, the partner's inbox, the invoice
-just a11y        # every page a person reads, checked for accessibility
+just dev         # the eleven daemons from source, against the example estate
+just up          # the estate in Docker Compose, one volume per journal
+just demo-down   # stop what `just up` started and forget its journals
+just test        # every test; just lint, just fmt, just ci for the rest
 ```
 
 The demo runs seven services, three simulated OCPP stations and a local OCPI peer. Open the printed links to inspect a refusal in Heute, verify a driver's receipt or sign in to the customer portal as `mika` with the key in the printed local file. Ctrl-C removes the disposable estate.
@@ -34,16 +37,13 @@ Desktop enable it under Settings → Resources → Network). From source it is `
 <picture><source media="(prefers-color-scheme: dark)" srcset="site/static/img/receipt-dark.webp"><img src="site/static/img/receipt-light.webp" alt="A driver receipt on a phone: measured, signed, verified — 26.984 kWh, 22 minutes, 13.22 euros, with the price line" width="390"></picture>
 <img src="site/static/img/receipt-checked.webp" alt="The same receipt after Selbst prüfen: both signed values checked on the phone and unchanged" width="390">
 
-With receipts enabled, the estate issues a **receipt** for a recorded session. A driver can open it on a phone and see the verdict first ("Gemessen, signiert, geprüft", or "Nicht
-abgerechnet" with the citation), the energy, the price lines from the CDR, the
+With receipts enabled, the estate issues a **receipt** for a recorded session.
+On a phone the driver sees the verdict first ("Gemessen, signiert, geprüft", or
+"Nicht abgerechnet" with the citation), the energy, the price lines from the CDR, the
 meter key in groups of four to compare with the charge-point label, the
 S.A.F.E. transparency file, and **Selbst prüfen** — a WebAssembly build of the
 OCMF verifier that checks every signed value on the phone, offline once loaded.
 `emob verify <transparency-file>` does the same on the command line.
-
-## Running services
-
-Eleven daemons share one estate configuration. The workspace has **1514 tests**. In the operator desk, use **Stations** to investigate a charge point, **Search** to find a session or card, and **Retail invoices** to review a billing month. In the customer portal, payers can open an invoice, check its balance and download UBL. [Operator and payer walkthroughs](https://hupe1980.github.io/emob/docs/run-the-estate/)
 
 ## Quick start
 
@@ -92,7 +92,15 @@ flowchart LR
 
 ## Running the estate
 
-Start with the [example estate](deploy/estate.example.toml). Validate it with `cargo xtask check` and keep private keys and journal data outside version control. The operator guide covers configuration, Docker Compose, credentials, monitoring and recovery. [Run the estate](site/content/docs/run-the-estate.md)
+Eleven daemons share one estate file. The workspace has **1558 tests**. Start
+from the [example estate](deploy/estate.example.toml), validate it with
+`cargo xtask check`, and keep keys and journals out of version control.
+[Run the estate](https://hupe1980.github.io/emob/docs/run-the-estate/) covers
+configuration, Docker Compose, credentials, monitoring, recovery and the
+operator and payer walkthroughs: in Heute, **Stations** investigates a charge
+point, **Search** finds a session or card and **Retail invoices** reviews a
+billing month; in the customer portal a payer opens an invoice, checks its
+balance and downloads the UBL.
 
 ## The twenty-eight properties that decide quality
 
@@ -132,46 +140,46 @@ true. Each row links to the page that explains it.
 
 ## Crates
 
-Fourteen published domain crates (✅ built, MSRV 1.96). None of them reads a
+Fourteen published domain crates (MSRV 1.96). None of them reads a
 clock or opens a socket, so a two-year-old dispute replays exactly; `just purity`
 enforces it.
 
-| Crate | What it holds | State |
-|---|---|---|
-| [`emob-core`](crates/emob-core) | Identifiers that round-trip verbatim, exact energy and money, time zones, the settlement grid, and the obligation calendar (51 duties and entitlements) for charge points, providers and companies | ✅ |
-| [`emob-eichrecht`](crates/emob-eichrecht) | Calibration law over OCMF: which quantity each failure takes away, the key registry, the evidence record, the customer's transparency file | ✅ |
-| [`emob-session`](crates/emob-session) | Authorisation paths, meter series, the timestamped state machine, the quarter-hour split that conserves energy exactly, the charging success rate, and the MiSpeL month for bidirectional charging | ✅ |
-| [`emob-cdr`](crates/emob-cdr) | Charge detail records: priced from their own periods, accepted exactly once, validated without repair | ✅ |
-| [`emob-tariff`](crates/emob-tariff) | Period-based rating with tiers and VAT, the driver display derived from it, AFIR and PAngV checks, versions and fingerprints | ✅ |
-| [`emob-ocpp`](crates/emob-ocpp) | The OCPP seam: signed meter values in (never telemetry floats), tariffs and § 14a limits out over OCPP 2.1 | ✅ |
-| [`emob-poi`](crates/emob-poi) | The charge point register and the DATEX II AFIR feed for the national access point | ✅ |
-| [`emob-roam`](crates/emob-roam) | OCPI 2.3.0 / 2.2.1 in both directions and OICP 2.3 via Hubject, each crossing with an account of what it lost; routing from the contract id. | ✅ |
-| [`emob-sim`](crates/emob-sim) | A deterministic fleet of virtual stations signing genuine OCMF, with seeded faults and an exact reconciliation | ✅ |
-| [`emob-smart`](crates/emob-smart) | `[EnWG §14a]` as executable law: which points a grid operator may curtail, what the operator keeps, an allocation that cannot exceed the setpoint | ✅ |
-| [`emob-eebus`](crates/emob-eebus) | The § 14a wire: EEBUS SPINE setpoints as exact decimals, and the five LPC states | ✅ |
-| [`emob-pnc`](crates/emob-pnc) | ISO 15118 Plug & Charge from the platform side: pool membership, ISO 15118-2 and -20 chains under named roots, revocation, the eMAID read off the certificate | ✅ |
-| [`emob-thg`](crates/emob-thg) | The THG-Quote: `[38k §6(3)]` eligibility per point and a notification built only from signed energy | ✅ |
-| [`emob-billing`](crates/emob-billing) | Rated CDRs → EN 16931 e-invoice and its validation, SEPA collection, double-entry postings | ✅ |
+| Crate | What it holds |
+|---|---|
+| [`emob-core`](crates/emob-core) | Identifiers that round-trip verbatim, exact energy and money, time zones, the settlement grid, and the obligation calendar (51 duties and entitlements) for charge points, providers and companies |
+| [`emob-eichrecht`](crates/emob-eichrecht) | Calibration law over OCMF: which quantity each failure takes away, the key registry, the evidence record, the customer's transparency file |
+| [`emob-session`](crates/emob-session) | Authorisation paths, meter series, the timestamped state machine, the quarter-hour split that conserves energy exactly, the charging success rate, and the MiSpeL month for bidirectional charging |
+| [`emob-cdr`](crates/emob-cdr) | Charge detail records: priced from their own periods, accepted exactly once, validated without repair |
+| [`emob-tariff`](crates/emob-tariff) | Period-based rating with tiers and VAT, the driver display derived from it, AFIR and PAngV checks, versions and fingerprints |
+| [`emob-ocpp`](crates/emob-ocpp) | The OCPP seam: signed meter values in (never telemetry floats), tariffs and § 14a limits out over OCPP 2.1 |
+| [`emob-poi`](crates/emob-poi) | The charge point register and the DATEX II AFIR feed for the national access point |
+| [`emob-roam`](crates/emob-roam) | OCPI 2.3.0 / 2.2.1 in both directions and OICP 2.3 via Hubject, each crossing with an account of what it lost; routing from the contract id. |
+| [`emob-sim`](crates/emob-sim) | A deterministic fleet of virtual stations signing genuine OCMF, with seeded faults and an exact reconciliation |
+| [`emob-smart`](crates/emob-smart) | `[EnWG §14a]` as executable law: which points a grid operator may curtail, what the operator keeps, an allocation that cannot exceed the setpoint |
+| [`emob-eebus`](crates/emob-eebus) | The § 14a wire: EEBUS SPINE setpoints as exact decimals, and the five LPC states |
+| [`emob-pnc`](crates/emob-pnc) | ISO 15118 Plug & Charge from the platform side: pool membership, ISO 15118-2 and -20 chains under named roots, revocation, the eMAID read off the certificate |
+| [`emob-thg`](crates/emob-thg) | The THG-Quote: `[38k §6(3)]` eligibility per point and a notification built only from signed energy |
+| [`emob-billing`](crates/emob-billing) | Rated CDRs → EN 16931 e-invoice and its validation, SEPA collection, double-entry postings |
 
 Two published crates check a meter value, for drivers, auditors and assistants:
 
-| Crate | What it holds | State |
-|---|---|---|
-| [`emob-verify`](crates/emob-verify) | One OCMF record, one key, one verdict — natively and as the receipt page's WebAssembly module (C ABI, no `wasm-bindgen`, no npm) | ✅ |
-| [`emob`](crates/emob) | `cargo install emob`: `emob verify <transparency-file>` (exit 0/1/2/64/66) and `emob mcp`, the same check for an MCP host | ✅ |
+| Crate | What it holds |
+|---|---|
+| [`emob-verify`](crates/emob-verify) | One OCMF record, one key, one verdict — natively and as the receipt page's WebAssembly module (C ABI, no `wasm-bindgen`, no npm) |
+| [`emob`](crates/emob) | `cargo install emob`: `emob verify <transparency-file>` (exit 0/1/2/64/66) and `emob mcp`, the same check for an MCP host |
 
 The daemons share one unpublished crate, and the estate tools live in [`xtask`](xtask):
 
-| Crate | What it holds | State |
-|---|---|---|
-| [`emob-service`](crates/emob-service) | The daemon shell: the estate file, health probes, OCPI-party authority, CloudEvents, webhook signatures, Cedar policies, data keys, the sealed hash-chained journal with actors, signed heads and the witness, JSON logs, and the server-rendered pages | ✅ |
-| [`xtask`](xtask) | `cargo xtask demo`, `check`, `witness`, `subscribers test`, `check-feed`, `qr`, the recovery drill, and the workspace guards | ✅ |
+| Crate | What it holds |
+|---|---|
+| [`emob-service`](crates/emob-service) | The daemon shell: the estate file, health probes, OCPI-party authority, CloudEvents, webhook signatures, Cedar policies, data keys, the sealed hash-chained journal with actors, signed heads and the witness, JSON logs, and the server-rendered pages |
+| [`xtask`](xtask) | `cargo xtask demo`, `check`, `witness`, `subscribers test`, `check-feed`, `qr`, the recovery drill, and the workspace guards |
 
 And one Python package, on PyPI:
 
-| Package | What it holds | State |
-|---|---|---|
-| [`emobtest`](emobtest) | The test and conformance toolkit for any charging platform, on these crates: stations and cars that charge on any CSMS over OCPP 1.6/2.0.1/2.1, an eMSP that answers it, a meter that signs OCMF, the verifier and the Eichrecht chain, the tariff rating and the Preisstand, event schemas and Standard Webhooks, a signed-event inbox, and authorization, tariff, receiver and MCP conformance probes, and authenticated subscriber event recovery — `pip install emobtest` | ✅ |
+| Package | What it holds |
+|---|---|
+| [`emobtest`](tools/emobtest) | The test and conformance toolkit for any charging platform, on these crates: stations and cars that charge on any CSMS over OCPP 1.6/2.0.1/2.1, an eMSP that answers it, a meter that signs OCMF, the verifier and the Eichrecht chain, the tariff rating and the Preisstand, event schemas and Standard Webhooks, a signed-event inbox, and authorization, tariff, receiver and MCP conformance probes, authenticated subscriber event recovery, and OCPI partnership rehearsals — `pip install emobtest` |
 
 Eleven daemons, one image each, all started from the one estate file.
 
@@ -180,11 +188,11 @@ Eleven daemons, one image each, all started from the one estate file.
 | [`csmsd`](services/csmsd) | Connects OCPP 1.6J, 2.0.1 and 2.1 stations, verifies signed readings, settles sessions and serves driver receipts. |
 | [`empd`](services/empd) | Authorizes charging cards, records driver agreements and payer assignments, and manages customer sessions and access grants. |
 | [`billd`](services/billd) | Closes retail and partner billing periods, issues invoices and corrections, and retains the original UBL. |
-| [`roamd`](services/roamd) | Exchanges OCPI credentials and charge detail records with the configured roaming parties. |
+| [`roamd`](services/roamd) | Roams over OCPI both ways: as eMSP, its drivers' cards and sessions at partner stations; as CPO, partner drivers at emob's stations (locations, tariffs, their cards, sessions, commands); and the charge detail records between them. |
 | [`deskd`](services/deskd) | Runs Heute for operators to investigate sessions, manage stations and cards, grant customer access and review invoices. Witnesses signed journal heads. |
 | [`accountingd`](services/accountingd) | Reconciles issued retail invoices, booked payments, credits and named payment allocations. |
 | [`portald`](services/portald) | Shows customers their assigned agreements, receipts and payer invoices in German or English. |
-| [`tarifd`](services/tarifd) | Publishes the estate’s versioned charging tariffs and driver price documents. |
+| [`tariffd`](services/tariffd) | Publishes the estate’s versioned charging tariffs and driver price documents. |
 | [`poid`](services/poid) | Publishes the public point register and static and dynamic DATEX II offers, and records receiver acknowledgements. |
 | [`sited`](services/sited) | Applies § 14a site setpoints and the configured failsafe when the grid operator goes silent. |
 | [`agentd`](services/agentd) | Runs read-only evidence, tariff and compliance specialists. |
@@ -247,13 +255,3 @@ Run `just ci` for the Rust workspace, `just a11y` for the browser checks and `ju
 
 Licensed under either of [Apache License 2.0](LICENSE-APACHE) or
 [MIT](LICENSE-MIT), at your option.
-
-[CitrineOS]: https://lfenergy.org/projects/citrineos/
-[SteVe]: https://github.com/steve-community/steve
-[EVerest]: https://everest.github.io
-[`ocpp-kit`]: https://github.com/hupe1980/ocpp-kit
-[`ocmf`]: https://github.com/hupe1980/ocmf
-[`ocpi-kit`]: https://github.com/hupe1980/ocpi-kit
-[`oicp-kit`]: https://github.com/hupe1980/oicp-kit
-[`iso15118`]: https://github.com/hupe1980/iso15118
-[`eebus`]: https://github.com/hupe1980/eebus

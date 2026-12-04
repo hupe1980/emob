@@ -223,18 +223,28 @@ pub fn check_public_plans(whole: &super::Estate) -> Result<(), EstateError> {
         }
         for point in &plan.points {
             let context = format!("{}/{}, {point}", plan.provider, plan.code);
-            let Some(station) = whole.stations.iter().find(|s| s.evse == *point) else {
-                issues.push(format!(
-                    "{context}: point absent from the configured estate; check the live registry"
-                ));
-                continue;
+            // An own public station, or a partner's point the estate names
+            // (spec 043) — whose base is the partner's published tariff.
+            let tariff = match (
+                whole.stations.iter().find(|s| s.evse == *point),
+                whole.external_points.iter().find(|x| x.evse == *point),
+            ) {
+                (Some(station), _) if !station.publicly_accessible => {
+                    issues.push(format!("{context}: point is private"));
+                    continue;
+                }
+                (Some(station), _) => &station.tariff,
+                (None, Some(external)) => &external.tariff,
+                (None, None) => {
+                    issues.push(format!(
+                        "{context}: point absent from the configured estate; check the live \
+                         registry"
+                    ));
+                    continue;
+                }
             };
-            if !station.publicly_accessible {
-                issues.push(format!("{context}: point is private"));
-                continue;
-            }
-            let Some(history) = histories.get(&station.tariff) else {
-                issues.push(format!("{context}: unknown base tariff {}", station.tariff));
+            let Some(history) = histories.get(tariff) else {
+                issues.push(format!("{context}: unknown base tariff {tariff}"));
                 continue;
             };
             for version in &plan.schedules {

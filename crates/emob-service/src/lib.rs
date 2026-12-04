@@ -82,6 +82,7 @@ pub mod head;
 pub mod health;
 #[cfg(feature = "serde")]
 pub mod journal;
+pub mod metrics;
 #[cfg(feature = "serde")]
 pub mod page;
 #[cfg(feature = "policy")]

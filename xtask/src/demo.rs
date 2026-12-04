@@ -577,7 +577,7 @@ async fn demo(
     let env = secrets.env();
     let journals = scratch.0.join("journals");
     std::fs::create_dir(&journals)?;
-    let journal = |name: &str| journals.join(format!("{name}.ndjson"));
+    let journal = |name: &str| journals.join(name);
     let me = |name: &'static str| Identity::new(name, "demo");
 
     out.say(format!(
@@ -598,6 +598,7 @@ async fn demo(
     let empd = empd::daemon::run_with_clock(
         empd::daemon::Options {
             http: ports.empd,
+            ops: "127.0.0.1:0".parse().unwrap(),
             journal: journal("empd"),
             custody: scratch.0.join("custody"),
             estate: emob_service::estate::from_str(&text)?,
@@ -614,6 +615,7 @@ async fn demo(
     let billd = billd::daemon::run_with_clock(
         billd::daemon::Options {
             http: ports.billd,
+            ops: "127.0.0.1:0".parse().unwrap(),
             journal: journal("billd"),
             estate: emob_service::estate::from_str(&text)?,
             env: env.clone(),
@@ -626,6 +628,7 @@ async fn demo(
     .context("billd")?;
     let roamd = roamd::daemon::run(roamd::daemon::Options {
         http: ports.roamd,
+        ops: "127.0.0.1:0".parse().unwrap(),
         journal: journal("roamd"),
         estate: emob_service::estate::from_str(&text)?,
         env: env.clone(),
@@ -646,6 +649,7 @@ async fn demo(
     let csmsd = csmsd::daemon::run(csmsd::daemon::Options {
         ocpp: ports.ocpp,
         http: ports.csmsd,
+        ops: "127.0.0.1:0".parse().unwrap(),
         journal: journal("csmsd"),
         estate: emob_service::estate::from_str(&text)?,
         env: env.clone(),
@@ -658,6 +662,7 @@ async fn demo(
     .context("csmsd")?;
     let accountingd = accountingd::run(accountingd::Options {
         http: ports.accountingd,
+        ops: "127.0.0.1:0".parse().unwrap(),
         journal: journal("accountingd"),
         estate: emob_service::estate::from_str(&text)?,
         env: env.clone(),
@@ -668,6 +673,7 @@ async fn demo(
     .context("accountingd")?;
     let deskd = deskd::run(deskd::Options {
         http: ports.deskd,
+        ops: "127.0.0.1:0".parse().unwrap(),
         estate: emob_service::estate::from_str(&text)?,
         env,
         shutdown: Shutdown::new(),
@@ -679,6 +685,7 @@ async fn demo(
     .context("deskd")?;
     let portald = portald::run(portald::Options {
         http: ports.portald,
+        ops: "127.0.0.1:0".parse().unwrap(),
         estate: emob_service::estate::from_str(&text)?,
         shutdown: Shutdown::new(),
         identity: me("portald"),
@@ -1236,14 +1243,24 @@ struct Observed {
 fn unattributed(dir: &Path) -> Vec<String> {
     let mut found = Vec::new();
     for name in ["csmsd", "billd", "roamd", "empd", "accountingd", "witness"] {
-        let text = std::fs::read_to_string(dir.join(format!("{name}.ndjson"))).unwrap_or_default();
-        let total = text.lines().count();
-        let named = text
+        let text =
+            std::fs::read_to_string(dir.join(name).join("journal.jsonl")).unwrap_or_default();
+        // factlog's own signature records carry no actor; every fact does.
+        let facts: Vec<serde_json::Value> = text
             .lines()
-            .filter(|line| {
-                serde_json::from_str::<serde_json::Value>(line)
-                    .ok()
-                    .and_then(|record| record["actor"].as_str().map(str::to_owned))
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|record| {
+                !record["kind"]
+                    .as_str()
+                    .is_some_and(|k| k.starts_with("factlog."))
+            })
+            .collect();
+        let total = facts.len();
+        let named = facts
+            .iter()
+            .filter(|record| {
+                record["json"]["actor"]
+                    .as_str()
                     .is_some_and(|actor| actor.parse::<emob_service::Actor>().is_ok())
             })
             .count();
@@ -1734,7 +1751,7 @@ mod tests {
             let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o700);
         }
-        std::fs::write(path.join("csmsd.ndjson"), "{}").unwrap();
+        std::fs::write(path.join("csmsd.jsonl"), "{}").unwrap();
         drop(scratch);
         assert!(!path.exists());
     }

@@ -290,7 +290,7 @@ mod tests {
                 station: key.0.clone(),
                 transaction: Some(key.1.clone()),
                 at,
-                answer: Answer {
+                answer: crate::journal::answered(Answer {
                     status: Status::Accepted,
                     reason: "active contract".into(),
                     token: Some(Presented {
@@ -301,7 +301,8 @@ mod tests {
                     }),
                     retail: None,
                     reference: Some("a".repeat(64)),
-                },
+                    authorization_reference: None,
+                }),
             },
         );
         apply(

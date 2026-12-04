@@ -28,14 +28,14 @@ members = [
     "services/portald",
     "services/roamd",
     "services/sited",
-    "services/tarifd",
+    "services/tariffd",
     "xtask",
 ]
 # The Python toolkit builds against a Python; the workspace does not.
-exclude = ["emobtest"]
+exclude = ["tools/emobtest"]
 
 [workspace.package]
-version      = "0.9.1"
+version      = "0.10.0"
 authors      = ["hupe1980"]
 edition      = "2024"
 license      = "MIT OR Apache-2.0"
@@ -68,7 +68,7 @@ rust_decimal = { version = "1", features = ["macros", "serde-with-str"] }
 ocpp-kit = { version = "0.9", default-features = false }
 
 # Enable explicit version conversion and exact JSON prices. The daemon adds transport.
-ocpi-kit = { version = "0.5", default-features = false, features = ["v2_3_0", "v2_2_1", "convert", "exact-json"] }
+ocpi-kit = { version = "0.7", default-features = false, features = ["v2_3_0", "v2_2_1", "convert", "exact-json"] }
 
 # Hubject CPO and EMP wire models with Eichrecht CDR checks.
 oicp-kit = { version = "0.1", default-features = false, features = ["cpo", "emp", "eichrecht"] }
@@ -106,22 +106,22 @@ hex       = "0.4"
 base64    = "0.23"
 
 # ── Internal (path + version so the domain crates can be published) ─────────
-emob-core      = { path = "crates/emob-core",      version = "0.9" }
-emob-eichrecht = { path = "crates/emob-eichrecht", version = "0.9" }
-emob-session   = { path = "crates/emob-session",   version = "0.9" }
-emob-cdr       = { path = "crates/emob-cdr",       version = "0.9" }
-emob-tariff    = { path = "crates/emob-tariff",    version = "0.9" }
-emob-ocpp      = { path = "crates/emob-ocpp",      version = "0.9" }
-emob-eebus     = { path = "crates/emob-eebus",     version = "0.9" }
-emob-pnc       = { path = "crates/emob-pnc",       version = "0.9" }
-emob-poi       = { path = "crates/emob-poi",       version = "0.9" }
-emob-sim       = { path = "crates/emob-sim",       version = "0.9" }
-emob-smart     = { path = "crates/emob-smart",     version = "0.9" }
-emob-roam      = { path = "crates/emob-roam",      version = "0.9" }
-emob-billing   = { path = "crates/emob-billing",   version = "0.9" }
-emob-thg       = { path = "crates/emob-thg",       version = "0.9" }
-emob-verify    = { path = "crates/emob-verify",    version = "0.9" }
-emob-service   = { path = "crates/emob-service",   version = "0.9" }
+emob-core      = { path = "crates/emob-core",      version = "0.10" }
+emob-eichrecht = { path = "crates/emob-eichrecht", version = "0.10" }
+emob-session   = { path = "crates/emob-session",   version = "0.10" }
+emob-cdr       = { path = "crates/emob-cdr",       version = "0.10" }
+emob-tariff    = { path = "crates/emob-tariff",    version = "0.10" }
+emob-ocpp      = { path = "crates/emob-ocpp",      version = "0.10" }
+emob-eebus     = { path = "crates/emob-eebus",     version = "0.10" }
+emob-pnc       = { path = "crates/emob-pnc",       version = "0.10" }
+emob-poi       = { path = "crates/emob-poi",       version = "0.10" }
+emob-sim       = { path = "crates/emob-sim",       version = "0.10" }
+emob-smart     = { path = "crates/emob-smart",     version = "0.10" }
+emob-roam      = { path = "crates/emob-roam",      version = "0.10" }
+emob-billing   = { path = "crates/emob-billing",   version = "0.10" }
+emob-thg       = { path = "crates/emob-thg",       version = "0.10" }
+emob-verify    = { path = "crates/emob-verify",    version = "0.10" }
+emob-service   = { path = "crates/emob-service",   version = "0.10" }
 
 # ── The daemon shell ────────────────────────────────────────────────────────
 # Only `emob-service` and the daemons above it see these. Every domain crate
@@ -131,6 +131,13 @@ axum               = { version = "0.8", default-features = false, features = ["h
 tokio              = { version = "1", default-features = false }
 tokio-util         = { version = "0.7", default-features = false }
 tracing            = { version = "0.1", default-features = false, features = ["std"] }
+prometheus-client  = "0.26"
+factlog            = { version = "0.2", default-features = false }
+object_store       = { version = "0.14", default-features = false }
+opentelemetry      = { version = "0.33", default-features = false, features = ["trace"] }
+opentelemetry_sdk  = { version = "0.33", default-features = false, features = ["trace", "rt-tokio"] }
+opentelemetry-otlp = { version = "0.33", default-features = false, features = ["trace", "http-proto", "reqwest-blocking-client"] }
+tracing-opentelemetry = { version = "0.34", default-features = false }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt", "json", "std", "ansi"] }
 toml               = { version = "1.1", default-features = false, features = ["parse", "serde"] }
 

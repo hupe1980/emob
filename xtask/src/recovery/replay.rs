@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, atomic::AtomicU64};
 
 use csmsd::journal::{Delivery, Target};
-use emob_service::journal::Folded;
-use emob_service::vault::{DataKey, Sealing};
+use emob_service::journal::{Folded, Store};
+use emob_service::vault::DataKey;
 use emob_service::{Actor, cloudevent, webhook};
 use serde::{Deserialize, Serialize};
 use tower::ServiceExt as _;
@@ -110,7 +110,9 @@ pub(super) fn run(
         let data = Arc::new(key(&state, "csmsd")?);
         ok(Folded::open(
             csmsd::journal::State::new(zone),
-            Sealing::new(state.take("csmsd")?, data, "csmsd/journal"),
+            ok(Store::options()
+                .sealed(data, "csmsd/journal")
+                .cold_cut_with(&state.take("csmsd")?, Some(&state.spool("csmsd"))))?,
             csmsd::journal::apply,
         ))
     })?;
@@ -120,14 +122,18 @@ pub(super) fn run(
             "emob",
             billd::Numbering::series(&bill.billing.series, at.year()),
             billd::ChartOfAccounts::new(),
-            Sealing::new(state.take("billd")?, data, "billd/journal"),
+            ok(Store::options()
+                .sealed(data, "billd/journal")
+                .cold_cut_with(&state.take("billd")?, Some(&state.spool("billd"))))?,
         ))
     })?;
     let node = fold(report, "roamd", || {
         let data = Arc::new(key(&state, "roamd")?);
         ok(roamd::node::Node::open(
             roamd::Roamd::new(roamd::daemon::registry(&roam)),
-            Sealing::new(state.take("roamd")?, Arc::clone(&data), "roamd/journal"),
+            ok(Store::options()
+                .sealed(Arc::clone(&data), "roamd/journal")
+                .cold_cut_with(&state.take("roamd")?, Some(&state.spool("roamd"))))?,
             data,
         ))
     })?;
@@ -135,16 +141,19 @@ pub(super) fn run(
         let data = key(&state, "empd")?;
         ok(empd::book::Book::open(
             empd::Empd::new(estate.parties.provider.clone(), data),
-            state.take("empd")?,
+            ok(Store::from_cold_cut(&state.take("empd")?))?,
         ))
     })?;
     let accepted = fold(report, "poid", || {
-        ok(ok(poid::Ledger::open(state.take("poid")?))?.last_accepted())
+        ok(ok(poid::Ledger::open(ok(Store::from_cold_cut(
+            &state.take("poid")?,
+        ))?))?
+        .last_accepted())
     })?;
     let cash = fold(report, "accountingd", || {
         let data = Arc::new(key(&state, "accountingd")?);
         ok(accountingd::recovery_proof(
-            state.take("accountingd")?,
+            &state.take("accountingd")?,
             data,
             &estate.parties.provider,
         ))
@@ -292,6 +301,7 @@ pub(super) fn run(
         secret: secret.clone(),
         partners: bill.billing_issuers(),
         csmsd: bill.deployment.source("csmsd"),
+        roamd: bill.deployment.source("roamd"),
         refused: Arc::new(AtomicU64::new(0)),
     });
     let rt = tokio::runtime::Builder::new_current_thread()

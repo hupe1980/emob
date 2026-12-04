@@ -32,7 +32,7 @@ deskd          = { path = "../services/deskd" }
 empd           = { path = "../services/empd" }
 roamd          = { path = "../services/roamd" }
 poid           = { path = "../services/poid" }
-tarifd         = { path = "../services/tarifd" }
+tariffd         = { path = "../services/tariffd" }
 emob-core      = { workspace = true }
 emob-roam      = { workspace = true }
 emob-ocpp      = { workspace = true }

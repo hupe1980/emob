@@ -12,20 +12,20 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use emob_service::estate::{self, Env};
-use emob_service::head::{self, Signing, SigningKey};
+use emob_service::head::{self, SigningKey};
 use emob_service::health::Probe;
-use emob_service::journal::{File, Journal as _};
-use emob_service::vault::{DataKey, Sealing};
+use emob_service::journal::{Journal as _, Lease, Location, Store};
+use emob_service::vault::DataKey;
 use emob_service::{Identity, Readiness, Server, Shutdown};
 use ocpp_kit::transport::Csms;
 
-use crate::authorize::Empd;
+use crate::authorize::{Backend, Ordered};
 use crate::edge::{Edge, Gate, Security};
 use crate::estate::Estate;
 use crate::outbox::Dispatcher;
 use crate::{Csmsd, Shared};
 
-/// The probes `/health/ready` names while it waits.
+/// The probe `/readyz` names while it waits.
 pub const PROVISIONING: &str = "provisioning";
 /// The key registry: empty is not ready, because every session would be
 /// refused (SR-005).
@@ -37,6 +37,8 @@ pub struct Options {
     pub ocpp: SocketAddr,
     /// The shell's HTTP address.
     pub http: SocketAddr,
+    /// The operations listener: `/livez`, `/readyz`, `/metrics` (port `0` in a test).
+    pub ops: SocketAddr,
     /// The journal file.
     pub journal: PathBuf,
     /// The estate's sections `csmsd` reads.
@@ -55,11 +57,12 @@ pub struct Options {
 /// (SR-048): 32 random bytes, base64.
 pub const DATA_KEY: &str = "CSMSD_DATA_KEY";
 
-/// csmsd's journal: every record body sealed under [`DATA_KEY`], because its
-/// answers, CDRs and delivery bodies all carry the card's UID (SR-048), and
-/// its head signed under `CSMSD_SIGNING_KEY` into `<journal>.head`, so a
-/// journal cut at its end does not start (SR-096).
-pub type Journal = Signing<Sealing<File>>;
+/// csmsd's journal: every record body sealed under [`DATA_KEY`], the card's
+/// UID in the spool (SR-048), every append signed under `CSMSD_SIGNING_KEY`
+/// and the head kept beside it, so a journal cut at its end does not start
+/// (SR-096). On a shared store (`[journal] store`) a standby instance waits on
+/// the lease and takes over by claiming the next segment.
+pub type Journal = Store;
 
 /// A `csmsd` that is running.
 pub struct Running {
@@ -67,12 +70,16 @@ pub struct Running {
     pub ocpp: SocketAddr,
     /// Where the shell answers.
     pub http: SocketAddr,
+    /// Where the probes and metrics answer.
+    pub ops: SocketAddr,
     /// The CSMS, for a caller that reads its state.
     pub csmsd: Arc<Csmsd<Journal>>,
     /// The readiness the shell reports.
     pub readiness: Readiness,
     /// The station edge: what it refused, counted.
     pub edge: Arc<Edge>,
+    /// Set when another instance took the journal over and this one stopped.
+    pub deposed: Arc<std::sync::atomic::AtomicBool>,
     shutdown: Shutdown,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
@@ -97,6 +104,77 @@ impl Running {
     }
 }
 
+/// The hook a deposed writer runs: mark it, and stop serving at once.
+fn stop_when_deposed(
+    deposed: &Arc<std::sync::atomic::AtomicBool>,
+    readiness: &Readiness,
+    shutdown: &Shutdown,
+) -> emob_service::journal::Deposed {
+    let (deposed, readiness, shutdown) = (Arc::clone(deposed), readiness.clone(), shutdown.clone());
+    Arc::new(move || {
+        if !deposed.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            tracing::error!("another instance took csmsd's journal over: this one stops");
+            for (name, _) in readiness.report() {
+                readiness.set(name, Probe::down("another instance writes the journal"));
+            }
+            shutdown.stop();
+        }
+    })
+}
+
+/// Wait as a standby while another instance holds the lease, then claim the
+/// shared journal. Safety is the store's create-only segments; the lease only
+/// keeps a healthy writer from being deposed.
+async fn take_over(
+    opening: emob_service::journal::Opening,
+    shared: &emob_service::estate::JournalStore,
+    shutdown: &Shutdown,
+) -> Result<(Store, Option<Lease>)> {
+    let location = Location::parse(&shared.store).of("csmsd");
+    let mut instance = [0_u8; 8];
+    aws_lc_rs::rand::fill(&mut instance).map_err(|_| anyhow::anyhow!("no randomness"))?;
+    let lease = Lease::of(&location, hex::encode(instance))?
+        .context("a shared journal store has a lease")?
+        .lasting(Duration::from_secs(shared.lease_seconds));
+    while lease.held_by_another(time::OffsetDateTime::now_utc()).await {
+        tracing::info!(%location, "standby: another instance writes csmsd's journal");
+        tokio::select! {
+            () = tokio::time::sleep(lease.renewal()) => {}
+            () = shutdown.wait() => anyhow::bail!("stopped while standing by"),
+        }
+    }
+    lease.renew(time::OffsetDateTime::now_utc()).await?;
+    let at = location.clone();
+    let store = tokio::task::spawn_blocking(move || opening.at(&at))
+        .await?
+        .with_context(|| format!("taking csmsd's journal over at {location}"))?;
+    tracing::info!(%location, "writing csmsd's journal");
+    Ok((store, Some(lease)))
+}
+
+/// Renew the lease while this instance writes.
+async fn renew(lease: Lease, shutdown: Shutdown) {
+    loop {
+        tokio::select! {
+            () = tokio::time::sleep(lease.renewal()) => {
+                if let Err(error) = lease.renew(time::OffsetDateTime::now_utc()).await {
+                    tracing::warn!(%error, "the lease could not be renewed");
+                }
+            }
+            () = shutdown.wait() => return,
+        }
+    }
+}
+
+/// The receipt key every instance on a shared store derives alike.
+fn shared_receipt_key(key: &DataKey) -> [u8; 32] {
+    let digest = key.digest("csmsd/receipt-key", b"v1");
+    let mut out = [0_u8; 32];
+    hex::decode_to_slice(digest.hex(), &mut out)
+        .unwrap_or_else(|_| unreachable!("a digest is 32 bytes of hex"));
+    out
+}
+
 /// Start `csmsd`.
 ///
 /// # Errors
@@ -107,6 +185,7 @@ pub async fn run(options: Options) -> Result<Running> {
     let Options {
         ocpp,
         http,
+        ops,
         journal,
         estate,
         env,
@@ -154,23 +233,47 @@ pub async fn run(options: Options) -> Result<Running> {
         readiness.up(KEY_REGISTRY);
     }
 
-    let authority = Arc::new(Empd::new(
-        &estate.services.empd,
-        service_token,
+    let authority = Arc::new(Ordered::new(
+        Backend::empd(&estate.services.empd, service_token.clone())?,
+        Some(Backend::roamd(
+            &estate.services.roamd,
+            service_token.clone(),
+        )?),
         Duration::from_millis(estate.services.authorize_timeout_ms),
-    )?);
+    ));
     let key = Arc::new(DataKey::from_env(DATA_KEY, &env)?);
-    let signing = SigningKey::for_daemon("csmsd", &env)?;
-    let file = Signing::open(
-        Sealing::new(
-            File::open(&journal).context("opening csmsd's journal")?,
-            key,
-            "csmsd/journal",
+    let deposed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let opening = Store::options()
+        .named("csmsd")
+        .signed(SigningKey::for_daemon("csmsd", &env)?)
+        .sealed(Arc::clone(&key), "csmsd/journal")
+        .retained(8)
+        .on_deposed(stop_when_deposed(&deposed, &readiness, &shutdown));
+    let (file, lease) = match &estate.journal {
+        Some(shared) => take_over(opening, shared, &shutdown).await?,
+        None => (
+            opening
+                .file_waiting(&journal)
+                .await
+                .context("opening csmsd's journal against its signed head")?,
+            None,
         ),
-        signing,
-        head::beside(&journal),
-    )
-    .context("opening csmsd's journal against its signed head")?;
+    };
+    // Every instance on a shared store issues the same receipt links: the key
+    // is derived from the data key they share, not drawn into a local file.
+    let receipts = match &lease {
+        Some(_) => crate::receipt::Receipts::with_key(
+            shared_receipt_key(&key),
+            &estate.receipts.public_url,
+        ),
+        None => crate::receipt::Receipts::open(
+            journal
+                .parent()
+                .unwrap_or_else(|| std::path::Path::new(".")),
+            &estate.receipts.public_url,
+        )
+        .context("opening the receipt key beside csmsd's journal")?,
+    };
     let latest = file.latest();
     let csmsd = Arc::new(
         Csmsd::open(
@@ -185,16 +288,16 @@ pub async fn run(options: Options) -> Result<Running> {
         .with_clock(clock)
         .pricing(crate::estate::tariffs(&estate)?)
         .with_public_plans(&estate.public_plans)
+        .with_external_points(&estate.external_points)
         .delivering_to(issued_to)
-        .issuing_receipts(
-            crate::receipt::Receipts::open(
-                journal
-                    .parent()
-                    .unwrap_or_else(|| std::path::Path::new(".")),
-                &estate.receipts.public_url,
-            )
-            .context("opening the receipt key beside csmsd's journal")?,
-        ),
+        .roaming(
+            estate.parties.provider.clone(),
+            subscriptions
+                .iter()
+                .map(|s| (s.name.clone(), s.types.clone()))
+                .collect(),
+        )
+        .issuing_receipts(receipts),
     );
     // Spec 021: the estate seeds the registry; afterwards the registry rules.
     if csmsd.with_state(|state| state.offer_archive.has_terms()) {
@@ -269,6 +372,9 @@ pub async fn run(options: Options) -> Result<Running> {
     );
 
     let mut tasks = Vec::new();
+    if let Some(lease) = lease {
+        tasks.push(tokio::spawn(renew(lease, shutdown.clone())));
+    }
     let (tariffs, connected, stopping) = (Arc::clone(&csmsd), csms.handle(), shutdown.clone());
     tasks.push(tokio::spawn(async move {
         let run = async {
@@ -372,6 +478,10 @@ pub async fn run(options: Options) -> Result<Running> {
         .await
         .with_context(|| format!("binding the shell {http}"))?;
     let http_addr = http_listener.local_addr()?;
+    let ops_listener = tokio::net::TcpListener::bind(ops)
+        .await
+        .with_context(|| format!("binding {ops}"))?;
+    let ops = ops_listener.local_addr()?;
     let shell = Server::new(identity, readiness.clone(), shutdown.clone())
         .with(recovery)
         .with(emob_service::serve::operator_only(
@@ -383,13 +493,17 @@ pub async fn run(options: Options) -> Result<Running> {
             operators,
             security.admits_certificates(),
         ))
+        .with(crate::remote::router(
+            Arc::clone(&csmsd),
+            emob_service::Token::new(service_token.expose()),
+        ))
         .with(crate::receipt::router(Arc::clone(&csmsd), sites))
         .with(crate::price::router(Arc::clone(&csmsd), estate.operator()))
         .with(crate::provider_price::router(Arc::clone(&csmsd)))
         // Long enough for an in-progress `StopTransaction` to land.
         .draining_for(Duration::from_secs(15));
     tasks.push(tokio::spawn(async move {
-        if let Err(error) = shell.serve_on(http_listener).await {
+        if let Err(error) = shell.serve_with_ops(http_listener, ops_listener).await {
             tracing::error!(%error, "the shell stopped");
         }
     }));
@@ -398,9 +512,11 @@ pub async fn run(options: Options) -> Result<Running> {
     Ok(Running {
         ocpp: ocpp_addr,
         http: http_addr,
+        ops,
         csmsd,
         readiness,
         edge,
+        deposed,
         shutdown,
         tasks,
     })

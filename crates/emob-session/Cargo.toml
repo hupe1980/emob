@@ -1,6 +1,6 @@
 [package]
 name        = "emob-session"
-description = "EV charging sessions: authorisation paths, cumulative meter series, and a quarter-hour split that conserves energy exactly by construction and records whether each slot was measured or interpolated"
+description = "EV charging sessions: authorisation paths, cumulative meter series, and a quarter-hour split that conserves energy exactly and marks each slot measured or interpolated"
 keywords    = ["ev-charging", "ocpp", "metering", "session", "settlement"]
 categories  = ["science", "data-structures"]
 readme      = "README.md"

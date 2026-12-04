@@ -80,7 +80,8 @@ async fn start_in(
     run(Options {
         ocpp: "127.0.0.1:0".parse().unwrap(),
         http: "127.0.0.1:0".parse().unwrap(),
-        journal: dir.join("csmsd.ndjson"),
+        ops: "127.0.0.1:0".parse().unwrap(),
+        journal: dir.join("csmsd"),
         estate,
         env,
         shutdown: Shutdown::new(),
@@ -207,8 +208,9 @@ async fn sr_042_a_public_bind_without_tls_refuses_to_start_naming_the_setting() 
     let error = run(Options {
         ocpp: "0.0.0.0:0".parse().unwrap(),
         http: "127.0.0.1:0".parse().unwrap(),
+        ops: "127.0.0.1:0".parse().unwrap(),
         // Per run: a signed head another run left behind is under another key.
-        journal: std::env::temp_dir().join(format!("emob-005-never-{}.ndjson", std::process::id())),
+        journal: std::env::temp_dir().join(format!("emob-005-never-{}", std::process::id())),
         estate,
         env: env(),
         shutdown: Shutdown::new(),

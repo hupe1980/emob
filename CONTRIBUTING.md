@@ -1,15 +1,15 @@
 # Contributing to emob
 
-Thank you for looking. emob is a back office that decides money from signed
-meter values, so the bar is "a test can fail", not "it looks right".
+emob decides money from signed meter values, so the bar is "a test can fail",
+not "it looks right".
 
 ## Get going
 
 ```console
 just doctor                     # what is missing on this machine
 just demo                       # the whole estate in one process, seeded
-just dev-keys > .env && just run   # the eleven daemons from source, no demo
-cargo xtask check estate.toml          # an estate checked before a daemon reads it
+just dev-keys > .env && just dev   # the eleven daemons from source
+cargo xtask check estate.toml      # check an estate file before a daemon reads it
 ```
 
 ## Before a pull request
@@ -48,7 +48,7 @@ not need one; say in the pull request what would have failed without it.
 
 Hard cuts: nothing is deprecated first. A change that removes or renames
 something says so in [CHANGELOG.md](CHANGELOG.md) under **Removed** or
-**Changed**. Releases are cut from `main` by a `vX.Y.Z` tag (see the README).
+**Changed**. Releases are cut from `main` by pushing a `vX.Y.Z` tag.
 
 ## Security
 

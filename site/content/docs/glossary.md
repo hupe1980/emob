@@ -130,8 +130,8 @@ with a meter behind the points, or A11 with the grid meter alone.
 ### Pauschaloption
 MiSpeL's flat option (Anlage 2): a yearly allowance from the installed solar
 power and a factor of 0,2 for a charge point. It applies only from the month
-after the European Commission's state-aid approval, so emob refuses it until
-then `[MiSpeL Tenor 9]`.
+after the European Commission's state-aid approval; emob refuses it without an
+approval date `[MiSpeL Tenor 9]`.
 
 ### Rumpfmonat
 A part month: when an installation is first assigned mid-month, the rest of
@@ -173,8 +173,8 @@ Taken from what the daemon authenticated, and part of each record's digest.
 
 ### Signed head
 Where a journal ends — its position and the hash there — signed with the
-daemon's Ed25519 key after every append, kept in `<journal>.head` and served at
-`GET /v1/<daemon>/head`. A daemon refuses to start from a journal shorter than
+daemon's Ed25519 key after every append, kept in `head.note` beside the journal
+and served at `GET /v1/<daemon>/head`. A daemon refuses to start from a journal shorter than
 its signed head.
 
 ### Signed note

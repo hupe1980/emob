@@ -9,7 +9,7 @@ use std::net::{IpAddr, SocketAddr};
 
 use anyhow::{Context as _, Result, ensure};
 use emob_service::estate::{Portal, ReceiptSection, Services};
-use emob_service::{Identity, Readiness, Server, Shutdown};
+use emob_service::{Identity, Readiness, Server, Shutdown, serve};
 use reqwest::Url;
 use serde::Deserialize;
 
@@ -74,6 +74,8 @@ impl Estate {
 pub struct Options {
     /// HTTP listener address, including port zero for an embedded instance.
     pub http: SocketAddr,
+    /// The operations listener: `/livez`, `/readyz`, `/metrics` (port `0` in a test).
+    pub ops: SocketAddr,
     /// Customer, receipt and owner origins.
     pub estate: Estate,
     /// Graceful shutdown signal.
@@ -86,6 +88,8 @@ pub struct Options {
 pub struct Running {
     /// Bound HTTP address.
     pub http: SocketAddr,
+    /// Where the probes and metrics answer.
+    pub ops: SocketAddr,
     task: tokio::task::JoinHandle<Result<()>>,
 }
 
@@ -117,8 +121,16 @@ pub async fn run(opts: Options) -> Result<Running> {
     let ready = Readiness::new().expecting("portal");
     ready.up("portal");
     let service = Server::new(opts.identity, ready, opts.shutdown).with(browser::routes(owners));
-    let listener = tokio::net::TcpListener::bind(opts.http).await?;
-    let http = listener.local_addr()?;
-    let task = tokio::spawn(async move { Ok(service.serve_on(listener).await?) });
-    Ok(Running { http, task })
+    let serve::Listeners {
+        public: listener,
+        public_addr: http,
+        ops: operations,
+        ops_addr,
+    } = serve::Listeners::bind(opts.http, opts.ops).await?;
+    let task = tokio::spawn(async move { Ok(service.serve_with_ops(listener, operations).await?) });
+    Ok(Running {
+        http,
+        ops: ops_addr,
+        task,
+    })
 }

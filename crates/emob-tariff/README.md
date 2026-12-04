@@ -296,7 +296,7 @@ let cdr = CdrBuilder::from_session(&session, Direction::Import)?
 `TariffHistory` refuses overlapping versions, reports gaps, uses half-open
 `[from, until)` windows, and refuses a version boundary off the quarter-hour
 grid `[PTB-A 50.7 §3.1.7.2]`, naming the *next* boundary. Publishing a version
-to its readers before it takes effect is the job of the `tarifd` service,
+to its readers before it takes effect is the job of the `tariffd` service,
 which serves the estate’s versioned tariff documents.
 
 ## Reservations

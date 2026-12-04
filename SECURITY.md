@@ -12,7 +12,7 @@ reproducer (the bytes or the call sequence, and which side sends them) and the
 impact you expect. Use test certificates and test keys only — never a real
 contract certificate, private key, EMAID, RFID UID, IBAN or meter key.
 
-## What happens next
+## Response times
 
 | Step | Within |
 |---|---|
@@ -26,12 +26,15 @@ otherwise. If the 90 days cannot be met, the reporter hears why and when.
 
 ## Supported versions
 
-Report issues against the current development branch. The project accepts breaking changes during development.
+Report against the latest release or `main`. emob is pre-1.0: a fix can carry
+a breaking change.
 
 ## Scope
 
-Report issues in the workspace crates, the operator and driver interfaces, the Python test client and the eleven services built here. These are `csmsd`, `roamd`, `billd`, `empd`, `poid`, `tarifd`, `sited`, `deskd`, `portald`, `accountingd` and `agentd`. The known
-threats, their status and the open risks are in [THREAT_MODEL.md](THREAT_MODEL.md).
+The workspace crates, the `emob` CLI, the Python toolkit `emobtest`, the operator
+and driver pages, and the eleven daemons: `csmsd`, `roamd`, `billd`, `empd`,
+`poid`, `tariffd`, `sited`, `deskd`, `portald`, `accountingd` and `agentd`. Known
+threats and open risks are in [THREAT_MODEL.md](THREAT_MODEL.md).
 
 Defects in a protocol kit this workspace stands on (`ocpp-kit`, `ocpi-kit`,
 `iso15118`, `eebus`, `ocmf`, …) are welcome here too; they are passed upstream.

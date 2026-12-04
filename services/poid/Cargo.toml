@@ -1,6 +1,6 @@
 [package]
 name        = "poid"
-description = "The service that publishes an operator's charge points to the national access point: it decides when a snapshot goes out, and never what it says"
+description = "Publishes the charge point register and DATEX II offers to the national access point and records its acknowledgements"
 publish     = false
 version.workspace      = true
 authors.workspace      = true

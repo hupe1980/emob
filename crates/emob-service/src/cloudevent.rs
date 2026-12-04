@@ -9,10 +9,13 @@
 //!
 //! An envelope is built only by an [`Emitter`] from a catalogue entry
 //! ([`crate::events`]): the entry decides `type`, `dataschema` and the least
-//! classification, and the deployment decides `source`.
+//! classification, and the deployment decides `source`. The aggregate an event
+//! is about (`partitionkey`) and what caused it ([`Cause`]) are arguments, so
+//! neither can be left out.
 //!
 //! ```
-//! use emob_service::cloudevent::Emitter;
+//! use emob_service::Actor;
+//! use emob_service::cloudevent::{Cause, Emitter};
 //! use emob_service::estate::Deployment;
 //! use emob_service::events;
 //!
@@ -20,7 +23,13 @@
 //! let csmsd = Emitter::new(&deployment, "csmsd");
 //! let at = time::macros::datetime!(2026-11-19 12:00 UTC);
 //! let event = csmsd
-//!     .event("DE*ABC*E0001*1", &events::cdr::ISSUED, 42)?
+//!     .event(
+//!         "DE*ABC*E0001*1",
+//!         &events::cdr::ISSUED,
+//!         "session/S-1",
+//!         &Cause::by(&Actor::station("CP-1")?),
+//!         42,
+//!     )?
 //!     .about("cdr/DE*ABC*E0001*1")
 //!     .at(at);
 //! let json = serde_json::to_value(&event)?;
@@ -29,6 +38,8 @@
 //! assert_eq!(json["dataclassification"], "confidential");
 //! assert_eq!(json["dataregulation"], "GDPR");
 //! assert_eq!(json["datacategory"], "standard");
+//! assert_eq!(json["partitionkey"], "session/S-1");
+//! assert_eq!(json["authid"], "station:CP-1");
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
@@ -37,6 +48,7 @@ use std::collections::BTreeMap;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use crate::Actor;
 use crate::estate::Deployment;
 use crate::events::{Category, Classification, EventType, GDPR, Level};
 
@@ -96,6 +108,9 @@ pub enum Envelope {
     /// The id is empty or longer than [`MAX_ID`].
     #[error("an event id is 1 to {MAX_ID} characters, not {0}")]
     Id(usize),
+    /// The partition key is empty (CE-5).
+    #[error("an event names the aggregate it is about in partitionkey")]
+    Partition,
 }
 
 /// The one way an event is made: a daemon of a deployment, a catalogue entry.
@@ -122,19 +137,54 @@ impl Emitter {
     /// An event of a catalogue type, with JSON data and the type's
     /// classification.
     ///
+    /// `partition` is the aggregate it is about (`session/<id>`,
+    /// `agreement/<id>`): events with one key are ordered (CE-5). `cause` says
+    /// who or what caused it, which sets `correlationid`, `causationid`,
+    /// `authtype`/`authid` and `traceparent` (CE-7, CE-8, CE-10). Neither can be
+    /// left out.
+    ///
     /// # Errors
     ///
-    /// [`Envelope::Id`] for an empty id or one over [`MAX_ID`] characters.
+    /// [`Envelope::Id`] for an empty id or one over [`MAX_ID`] characters, and
+    /// [`Envelope::Partition`] for an empty partition key.
     pub fn event<D>(
         &self,
         id: impl Into<String>,
         entry: &'static EventType,
+        partition: impl Into<String>,
+        cause: &Cause<'_>,
         data: D,
     ) -> Result<CloudEvent<D>, Envelope> {
         let id = id.into();
         let length = id.chars().count();
         if length == 0 || length > MAX_ID {
             return Err(Envelope::Id(length));
+        }
+        let partition = partition.into();
+        if partition.is_empty() {
+            return Err(Envelope::Partition);
+        }
+        let mut extensions = BTreeMap::new();
+        let mut put = |name: &str, value: String| {
+            extensions.insert(name.to_owned(), serde_json::Value::String(value));
+        };
+        put("partitionkey", partition);
+        put(
+            "correlationid",
+            cause.correlation.or(cause.event).unwrap_or(&id).to_owned(),
+        );
+        if let Some(event) = cause.event {
+            put("causationid", event.to_owned());
+        }
+        put("authtype", authtype(cause.actor).to_owned());
+        put("authid", cause.actor.to_string());
+        if let Some(traceparent) = cause
+            .traceparent
+            .filter(|t| trace::is_traceparent(t))
+            .map(str::to_owned)
+            .or_else(trace::current)
+        {
+            put("traceparent", traceparent);
         }
         let mut event = CloudEvent {
             specversion: SPEC_VERSION.to_owned(),
@@ -149,10 +199,105 @@ impl Emitter {
             dataregulation: None,
             datacategory: None,
             data,
-            extensions: BTreeMap::new(),
+            extensions,
         };
         event.classify(entry.classification);
         Ok(event)
+    }
+}
+
+/// What caused an event: who acted, and the event or chain it continues.
+#[derive(Debug, Clone, Copy)]
+pub struct Cause<'a> {
+    actor: &'a Actor,
+    event: Option<&'a str>,
+    correlation: Option<&'a str>,
+    traceparent: Option<&'a str>,
+}
+
+impl<'a> Cause<'a> {
+    /// Caused by `actor`, starting a new chain.
+    #[must_use]
+    pub const fn by(actor: &'a Actor) -> Self {
+        Self {
+            actor,
+            event: None,
+            correlation: None,
+            traceparent: None,
+        }
+    }
+
+    /// Caused by the event `id`: its `causationid`, and the chain's
+    /// `correlationid` unless [`Self::correlated`] names an older one.
+    #[must_use]
+    pub const fn after(mut self, id: &'a str) -> Self {
+        self.event = Some(id);
+        self
+    }
+
+    /// Part of the chain `correlation`.
+    #[must_use]
+    pub const fn correlated(mut self, correlation: Option<&'a str>) -> Self {
+        self.correlation = correlation;
+        self
+    }
+
+    /// The trace that started the chain (the causing event's `traceparent`),
+    /// kept as it is rather than rewritten per hop (CE-8).
+    #[must_use]
+    pub const fn traced(mut self, traceparent: Option<&'a str>) -> Self {
+        self.traceparent = traceparent;
+        self
+    }
+}
+
+/// CE-10: who acted, for an event a person, a partner or another system caused.
+const fn authtype(actor: &Actor) -> &'static str {
+    match actor {
+        Actor::Operator(_) => "user",
+        Actor::Partner(_) | Actor::Service(_) | Actor::Subscriber(_) | Actor::Station(_) => {
+            "service_account"
+        }
+        Actor::Timer | Actor::Estate => "system",
+    }
+}
+
+/// W3C trace context, as the envelope and the webhook headers carry it.
+pub mod trace {
+    /// Whether `value` is a version-00 `traceparent` with non-zero ids.
+    #[must_use]
+    pub fn is_traceparent(value: &str) -> bool {
+        let parts: Vec<&str> = value.split('-').collect();
+        let hex = |s: &str, n: usize| {
+            s.len() == n
+                && s.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        };
+        parts.len() == 4
+            && parts[0] == "00"
+            && hex(parts[1], 32)
+            && parts[1].bytes().any(|b| b != b'0')
+            && hex(parts[2], 16)
+            && parts[2].bytes().any(|b| b != b'0')
+            && hex(parts[3], 2)
+    }
+
+    /// The current span's `traceparent`, when a tracer is exporting.
+    #[must_use]
+    pub fn current() -> Option<String> {
+        use opentelemetry::trace::TraceContextExt as _;
+        use tracing_opentelemetry::OpenTelemetrySpanExt as _;
+        let context = tracing::Span::current().context();
+        let span = context.span();
+        let span = span.span_context();
+        span.is_valid().then(|| {
+            format!(
+                "00-{}-{}-{:02x}",
+                span.trace_id(),
+                span.span_id(),
+                span.trace_flags().to_u8()
+            )
+        })
     }
 }
 
@@ -373,7 +518,15 @@ mod tests {
     #[test]
     fn a_signed_sample_still_has_to_identify_its_source_schema_and_delivery() {
         let sample = |daemon: &str, entry: &'static EventType| {
-            let mut event = emitter(daemon).event("sample-1", entry, ()).unwrap();
+            let mut event = emitter(daemon)
+                .event(
+                    "sample-1",
+                    entry,
+                    "session/S-1",
+                    &Cause::by(&Actor::Timer),
+                    (),
+                )
+                .unwrap();
             event.extensions.insert("emobtest".into(), true.into());
             serde_json::to_vec(&event).unwrap()
         };
@@ -400,7 +553,13 @@ mod tests {
     #[test]
     fn an_event_reads_back_as_it_was_written() {
         let event = emitter("billd")
-            .event("A-1", &events::invoice::ISSUED, "<Invoice/>".to_owned())
+            .event(
+                "A-1",
+                &events::invoice::ISSUED,
+                "session/S-1",
+                &Cause::by(&Actor::Timer),
+                "<Invoice/>".to_owned(),
+            )
             .unwrap()
             .about("invoice/A-1")
             .at(at())
@@ -423,7 +582,13 @@ mod tests {
     #[test]
     fn another_schema_is_refused_by_name() {
         let event = emitter("billd")
-            .event("A-1", &events::invoice::ISSUED, 1)
+            .event(
+                "A-1",
+                &events::invoice::ISSUED,
+                "session/S-1",
+                &Cause::by(&Actor::Timer),
+                1,
+            )
             .unwrap();
         let bytes = serde_json::to_vec(&event).unwrap();
         assert!(matches!(
@@ -443,7 +608,13 @@ mod tests {
     #[test]
     fn another_spec_version_is_refused() {
         let mut event = emitter("csmsd")
-            .event("A-1", &events::cdr::ISSUED, 1)
+            .event(
+                "A-1",
+                &events::cdr::ISSUED,
+                "session/S-1",
+                &Cause::by(&Actor::Timer),
+                1,
+            )
             .unwrap();
         event.specversion = "0.3".to_owned();
         let bytes = serde_json::to_vec(&event).unwrap();
@@ -460,7 +631,13 @@ mod tests {
     fn sr_108_an_unclassified_or_downgraded_event_is_refused_by_attribute() {
         let good = serde_json::to_value(
             emitter("csmsd")
-                .event("A-1", &events::cdr::ISSUED, 1)
+                .event(
+                    "A-1",
+                    &events::cdr::ISSUED,
+                    "session/S-1",
+                    &Cause::by(&Actor::Timer),
+                    1,
+                )
                 .unwrap(),
         )
         .unwrap();
@@ -510,7 +687,13 @@ mod tests {
     #[test]
     fn sr_108_raising_never_lowers() {
         let event = emitter("csmsd")
-            .event("A-1", &events::cdr::ISSUED, 1)
+            .event(
+                "A-1",
+                &events::cdr::ISSUED,
+                "session/S-1",
+                &Cause::by(&Actor::Timer),
+                1,
+            )
             .unwrap();
         let lowered = event.clone().raise(Level::Internal);
         assert_eq!(lowered.dataclassification.as_deref(), Some("confidential"));
@@ -529,17 +712,102 @@ mod tests {
         );
         assert_ne!(emitter("csmsd").source(), other.source());
         assert_eq!(
-            emitter("csmsd").event("x".repeat(257), &events::cdr::ISSUED, ()),
+            emitter("csmsd").event(
+                "x".repeat(257),
+                &events::cdr::ISSUED,
+                "session/S-1",
+                &Cause::by(&Actor::Timer),
+                ()
+            ),
             Err(Envelope::Id(257))
         );
         assert!(
             emitter("csmsd")
-                .event("x".repeat(256), &events::cdr::ISSUED, ())
+                .event(
+                    "x".repeat(256),
+                    &events::cdr::ISSUED,
+                    "session/S-1",
+                    &Cause::by(&Actor::Timer),
+                    ()
+                )
                 .is_ok()
         );
         assert_eq!(
-            emitter("csmsd").event("", &events::cdr::ISSUED, ()),
+            emitter("csmsd").event(
+                "",
+                &events::cdr::ISSUED,
+                "session/S-1",
+                &Cause::by(&Actor::Timer),
+                ()
+            ),
             Err(Envelope::Id(0))
         );
+    }
+
+    // 048-stack-conformance/SR-136
+    #[test]
+    fn sr_136_an_event_names_its_aggregate_its_chain_and_who_acted() {
+        let operator = Actor::operator("leitstelle").unwrap();
+        let first = emitter("csmsd")
+            .event(
+                "CDR-1",
+                &events::cdr::ISSUED,
+                "session/S-1",
+                &Cause::by(&operator),
+                (),
+            )
+            .unwrap();
+        assert_eq!(first.extensions["partitionkey"], "session/S-1");
+        assert_eq!(first.extensions["correlationid"], "CDR-1");
+        assert_eq!(first.extensions["authtype"], "user");
+        assert_eq!(first.extensions["authid"], "operator:leitstelle");
+        assert!(!first.extensions.contains_key("causationid"));
+
+        let traceparent = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+        let next = emitter("billd")
+            .event(
+                "R-1",
+                &events::invoice::ISSUED,
+                "invoice/R-1",
+                &Cause::by(&Actor::Timer)
+                    .after("CDR-1")
+                    .traced(Some(traceparent)),
+                (),
+            )
+            .unwrap();
+        assert_eq!(next.extensions["correlationid"], "CDR-1");
+        assert_eq!(next.extensions["causationid"], "CDR-1");
+        assert_eq!(next.extensions["traceparent"], traceparent);
+        assert_eq!(next.extensions["authtype"], "system");
+        assert_eq!(
+            emitter("csmsd").event("A", &events::cdr::ISSUED, "", &Cause::by(&Actor::Timer), ()),
+            Err(Envelope::Partition)
+        );
+    }
+
+    // 048-stack-conformance/SR-133
+    #[test]
+    fn sr_133_only_a_w3c_traceparent_is_kept() {
+        assert!(trace::is_traceparent(
+            "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
+        ));
+        for bad in [
+            "x",
+            "01-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01",
+            "00-00000000000000000000000000000000-b7ad6b7169203331-01",
+            "00-0AF7651916CD43DD8448EB211C80319C-b7ad6b7169203331-01",
+        ] {
+            assert!(!trace::is_traceparent(bad), "{bad}");
+        }
+        let event = emitter("csmsd")
+            .event(
+                "A",
+                &events::cdr::ISSUED,
+                "session/S",
+                &Cause::by(&Actor::Timer).traced(Some("x")),
+                (),
+            )
+            .unwrap();
+        assert!(!event.extensions.contains_key("traceparent"));
     }
 }

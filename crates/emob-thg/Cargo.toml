@@ -1,6 +1,6 @@
 [package]
 name        = "emob-thg"
-description = "The German greenhouse-gas quota for public EV charging as executable law: 38. BImSchV § 6(3) eligibility per point, the § 5(3) counting factor and Anlage 3 drive efficiency, and a § 8 notification built only from kilowatt-hours a meter signed"
+description = "The German greenhouse-gas quota for public EV charging: 38. BImSchV § 6(3) eligibility per point and a § 8 notification built only from signed kilowatt-hours"
 keywords    = ["ev-charging", "thg-quote", "bimschv", "compliance", "germany"]
 categories  = ["science", "data-structures"]
 readme      = "README.md"

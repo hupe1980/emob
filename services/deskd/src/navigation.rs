@@ -37,6 +37,7 @@ pub(super) async fn scope(
         "receivables" => "/receivables",
         "customer-access" => "/customer-access",
         "customer-erasure" => "/customer-erasure",
+        "roaming" => "/roaming",
         _ => "/",
     };
     let navigation = Navigation {
@@ -106,6 +107,11 @@ impl Navigation {
                 self.accounting && self.access.can_finance(),
                 "/receivables",
                 lang.pick("Forderungen", "Receivables"),
+            ),
+            (
+                true,
+                "/roaming",
+                lang.pick("Roaming-Partner", "Roaming partners"),
             ),
             (
                 self.access.can_privacy(),

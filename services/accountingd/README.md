@@ -34,7 +34,7 @@ For API clients, POST to `/v1/accountingd/offsets/review` with `{"source_number"
 
 ## Run and integrate
 
-The daemon binds to `127.0.0.1:9591` by default. Set `ACCOUNTINGD_HTTP_BIND` to override it. Provision `ACCOUNTINGD_DATA_KEY` and `ACCOUNTINGD_SIGNING_KEY` through the estate keyring. Keep one writer for `accountingd.ndjson` and its signed head.
+The daemon binds to `127.0.0.1:9591` by default. Set `ACCOUNTINGD_HTTP_BIND` to override it. Provision `ACCOUNTINGD_DATA_KEY` and `ACCOUNTINGD_SIGNING_KEY` through the estate keyring. Keep one writer for the journal directory `accountingd/`: factlog locks it.
 
 The finance API accepts JSON at `POST /v1/accountingd/balance`, `/v1/accountingd/import`, `/v1/accountingd/review` and `/v1/accountingd/confirm` using a named finance bearer. Balance requests accept `account`, `currency` and an optional zero-based `page`. Each collection returns up to 50 rows. The totals apply to the entire selected account and currency. Reviews take `account`, `currency`, `source`, `reference`, `number` and `amount_minor`. Confirm the same fields with the returned `review`. A stale selection returns 409.
 

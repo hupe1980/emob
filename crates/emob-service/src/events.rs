@@ -27,10 +27,16 @@
 //!
 //! | Type | Emitted by | `dataschema` | Classification | When |
 //! |---|---|---|---|---|
+//! | `de.emob.cdr.received` | `roamd` | [v1](https://hupe1980.github.io/emob/schemas/events/v1/de.emob.cdr.received.json) | confidential · GDPR · standard | a partner CPO's record for this provider's driver was received and its signed values checked |
 //! | `de.emob.cdr.issued` | `csmsd` | [v1](https://hupe1980.github.io/emob/schemas/events/v1/de.emob.cdr.issued.json) | confidential · GDPR · standard | a session's evidence verified and its record was stored |
 //! | `de.emob.invoice.issued` | `billd` | [v1](https://hupe1980.github.io/emob/schemas/events/v1/de.emob.invoice.issued.json) | confidential · GDPR · standard | an invoice was issued; `data` is the UBL or CII file |
 //! | `de.emob.customer.erased` | `empd` | `urn:open-utility-stack:erasure:1` | confidential · GDPR · standard | a privacy operator confirmed a portal customer's erasure |
 //! | `de.emob.erasure.answered` | `empd` | `urn:open-utility-stack:erasure:1#/$defs/Confirmation` | confidential · GDPR · standard | emob answered another platform's erasure |
+//! | `de.emob.order.changed` | `empd` | `urn:open-utility-stack:order:1` | confidential · GDPR · standard | an order another platform handed over changed state |
+//! | `de.emob.agreement.changed` | `empd` | `urn:open-utility-stack:product-lifecycle:1` | confidential · GDPR · standard | a charging agreement started, was suspended, resumed or ended |
+//! | `de.emob.card.changed` | `empd` | [v1](https://hupe1980.github.io/emob/schemas/events/v1/de.emob.card.changed.json) | confidential · GDPR · standard | a charging card was activated, first used, blocked, unblocked or ended |
+//! | `de.emob.session.changed` | `csmsd` | [v1](https://hupe1980.github.io/emob/schemas/events/v1/de.emob.session.changed.json) | confidential · GDPR · standard | a roaming partner's card started, charged or ended a session here |
+//! | `de.emob.point.changed` | `csmsd` | [v1](https://hupe1980.github.io/emob/schemas/events/v1/de.emob.point.changed.json) | internal | a charging point's status or presence changed |
 //!
 //! # What a subscription may say
 //!
@@ -193,6 +199,15 @@ pub const ERASURE: &str = "urn:open-utility-stack:erasure:1";
 /// The URN of an `erasure@1` answer.
 pub const ERASURE_CONFIRMATION: &str = "urn:open-utility-stack:erasure:1#/$defs/Confirmation";
 
+/// The URN of the `order@1` role contract: an order's outcome.
+pub const ORDER: &str = "urn:open-utility-stack:order:1";
+
+/// The URN of an `order@1` request: the command another platform hands over.
+pub const ORDER_REQUEST: &str = "urn:open-utility-stack:order:1#/$defs/Request";
+
+/// The URN of the `product-lifecycle@1` role contract.
+pub const PRODUCT_LIFECYCLE: &str = "urn:open-utility-stack:product-lifecycle:1";
+
 /// Charge detail records.
 pub mod cdr {
     use super::{Classification, EventType, Schema};
@@ -204,6 +219,16 @@ pub mod cdr {
         schema: Schema::Own,
         classification: Classification::PERSONAL,
         emitter: "csmsd",
+    };
+
+    /// A partner CPO's record for a charge by one of this provider's drivers
+    /// was received, its signed values checked against emob's own meter keys:
+    /// the input to the driver's retail line (spec 043).
+    pub static RECEIVED: EventType = EventType {
+        kind: "de.emob.cdr.received",
+        schema: Schema::Own,
+        classification: Classification::PERSONAL,
+        emitter: "roamd",
     };
 
     /// Private link from a settled CDR to the provider's accepted terms.
@@ -275,12 +300,183 @@ pub mod erasure {
     };
 }
 
+/// Orders other platforms hand over (`order@1`).
+pub mod order {
+    use super::{Classification, EventType, ORDER, Schema};
+
+    /// An order changed state; `data` is `order@1`.
+    pub static CHANGED: EventType = EventType {
+        kind: "de.emob.order.changed",
+        schema: Schema::Contract(ORDER),
+        classification: Classification::PERSONAL,
+        emitter: "empd",
+    };
+}
+
+/// Charging agreements (`product-lifecycle@1`).
+pub mod agreement {
+    use super::{Classification, EventType, PRODUCT_LIFECYCLE, Schema};
+
+    /// An agreement changed state; `data` is `product-lifecycle@1`.
+    pub static CHANGED: EventType = EventType {
+        kind: "de.emob.agreement.changed",
+        schema: Schema::Contract(PRODUCT_LIFECYCLE),
+        classification: Classification::PERSONAL,
+        emitter: "empd",
+    };
+}
+
+/// Charging cards.
+pub mod card {
+    use super::{Classification, EventType, Schema};
+
+    /// A card was activated, first used, blocked, unblocked or ended.
+    pub static CHANGED: EventType = EventType {
+        kind: "de.emob.card.changed",
+        schema: Schema::Own,
+        classification: Classification::PERSONAL,
+        emitter: "empd",
+    };
+}
+
+/// Sessions at this estate's points that a roaming partner's card runs (spec 051).
+pub mod session {
+    use super::{Classification, EventType, Schema};
+
+    /// A partner's card started a session, the session charged, or it ended.
+    /// It names the card, so it is personal data.
+    pub static CHANGED: EventType = EventType {
+        kind: "de.emob.session.changed",
+        schema: Schema::Own,
+        classification: Classification::PERSONAL,
+        emitter: "csmsd",
+    };
+
+    /// Where a session stands.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[cfg_attr(
+        feature = "serde",
+        derive(serde::Deserialize, serde::Serialize),
+        serde(rename_all = "lowercase")
+    )]
+    pub enum State {
+        /// Started, and running.
+        Active,
+        /// The station ended it; the record follows as `de.emob.cdr.issued`.
+        Completed,
+        /// The station ended it and its signed readings state no energy: no
+        /// record follows, and nobody is billed.
+        Invalid,
+    }
+
+    /// The card, as `de.emob.cdr.issued` names it.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    #[cfg_attr(
+        feature = "serde",
+        derive(serde::Deserialize, serde::Serialize),
+        serde(deny_unknown_fields)
+    )]
+    pub struct Card {
+        /// The party that issued it.
+        pub issuer: emob_core::PartyId,
+        /// The uid it carries.
+        pub uid: String,
+        /// What was presented: `Rfid`, `AppUser`, …
+        pub token_type: String,
+        /// The contract it bills against.
+        pub contract_id: String,
+    }
+
+    /// `data` of `de.emob.session.changed`.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    #[cfg_attr(
+        feature = "serde",
+        derive(serde::Deserialize, serde::Serialize),
+        serde(deny_unknown_fields)
+    )]
+    pub struct Changed {
+        /// The session: the station's transaction id, which its record carries
+        /// as `session_id`.
+        pub session: String,
+        /// The station.
+        pub station: String,
+        /// The site it stands at: the OCPI Location id.
+        pub location: String,
+        /// The point.
+        pub evse: emob_core::EvseId,
+        /// The card.
+        pub card: Card,
+        /// The issuer's reference for this authorisation, when it gave one;
+        /// `roamd` tells by it how the card was let charge.
+        #[cfg_attr(feature = "serde", serde(default))]
+        pub authorization_reference: Option<String>,
+        /// Where it stands.
+        pub state: State,
+        /// When it started.
+        #[cfg_attr(feature = "serde", serde(with = "time::serde::rfc3339"))]
+        pub started_at: time::OffsetDateTime,
+        /// When it ended.
+        #[cfg_attr(
+            feature = "serde",
+            serde(with = "time::serde::rfc3339::option", default)
+        )]
+        pub ended_at: Option<time::OffsetDateTime>,
+        /// Energy so far, from the signed readings, kWh.
+        pub kwh: rust_decimal::Decimal,
+        /// The currency the session is priced in.
+        pub currency: String,
+        /// When this was known.
+        #[cfg_attr(feature = "serde", serde(with = "time::serde::rfc3339"))]
+        pub at: time::OffsetDateTime,
+    }
+}
+
+/// Charging points (spec 051).
+pub mod point {
+    use super::{Classification, EventType, Schema};
+
+    /// A point's status or presence changed. It names no person.
+    pub static CHANGED: EventType = EventType {
+        kind: "de.emob.point.changed",
+        schema: Schema::Own,
+        classification: Classification::INTERNAL,
+        emitter: "csmsd",
+    };
+
+    /// `data` of `de.emob.point.changed`.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    #[cfg_attr(
+        feature = "serde",
+        derive(serde::Deserialize, serde::Serialize),
+        serde(deny_unknown_fields)
+    )]
+    pub struct Changed {
+        /// The station serving it.
+        pub station: String,
+        /// The point.
+        pub evse: emob_core::EvseId,
+        /// What it is doing, in the national access point profile's words
+        /// (`available`, `charging`, `occupied`, `reserved`, `faulted`,
+        /// `unavailable`, `unknown`); `unknown` while the station is offline.
+        pub status: String,
+        /// When the station said so, or went silent.
+        #[cfg_attr(feature = "serde", serde(with = "time::serde::rfc3339"))]
+        pub at: time::OffsetDateTime,
+    }
+}
+
 /// Every type in the catalogue.
 pub static ALL: &[&EventType] = &[
     &cdr::ISSUED,
+    &cdr::RECEIVED,
     &invoice::ISSUED,
     &customer::ERASED,
     &erasure::ANSWERED,
+    &order::CHANGED,
+    &agreement::CHANGED,
+    &card::CHANGED,
+    &session::CHANGED,
+    &point::CHANGED,
 ];
 
 /// The catalogue entry of a type, if emob emits it.
@@ -492,9 +688,15 @@ mod tests {
         let services = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../services");
         for (name, entry) in [
             ("cdr::ISSUED", &cdr::ISSUED),
+            ("cdr::RECEIVED", &cdr::RECEIVED),
             ("invoice::ISSUED", &invoice::ISSUED),
             ("customer::ERASED", &customer::ERASED),
             ("erasure::ANSWERED", &erasure::ANSWERED),
+            ("order::CHANGED", &order::CHANGED),
+            ("agreement::CHANGED", &agreement::CHANGED),
+            ("card::CHANGED", &card::CHANGED),
+            ("session::CHANGED", &session::CHANGED),
+            ("point::CHANGED", &point::CHANGED),
         ] {
             let mut source = String::new();
             let mut stack = vec![services.join(entry.emitter).join("src")];
@@ -517,7 +719,7 @@ mod tests {
         }
         assert_eq!(
             ALL.len(),
-            4,
+            10,
             "a type added to ALL is added to this test with its emitter"
         );
     }

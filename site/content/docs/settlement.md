@@ -25,11 +25,12 @@ let cdr = CdrBuilder::from_session(&session, Direction::Import)?
 assert_eq!(cdr.total_cost().unwrap().to_string(), "8.82 EUR");
 ```
 
-A withdrawal can produce a separately reviewed full credit when its invoice belongs entirely to the affected agreement. The linked UBL credit preserves the original issued invoice and the recorded payment. [Review a withdrawal](@/docs/run-the-estate.md#review-a-withdrawal)
-
 ## Local statement import
 
-Finance staff import a UTF-8 JSON statement into Heute’s **Receivables** workspace. Each file identifies one source, payer account and currency. A source identifies the same bank account across imports. Amounts are exact integers in the currency’s minor unit.
+Finance staff import a UTF-8 JSON statement into Heute's **Receivables**
+workspace. A file names one source (the same bank account across imports), one
+payer account and one currency; amounts are integers in the currency's minor
+unit.
 
 ```json
 {
@@ -43,7 +44,14 @@ Finance staff import a UTF-8 JSON statement into Heute’s **Receivables** works
 }
 ```
 
-Save the [sample statement](../../examples/payment-statement-v1.json) to try the import. A repeat of the same entry leaves cash unchanged. A conflicting reference, missing identity, pending booking, debit or reversal is held for review. Keep the same source and reference when retrying. Finance chooses the invoice and amount in a separate confirmation step. Billd supplies the issued payable amount, credits and replacement links. Accounting preserves allocations through corrections and reports any excess customer credit separately from unapplied payments. The import records cash locally. [Operator walkthrough](@/docs/run-the-estate.md#allocate-a-payment)
+Try it with the [sample statement](../../examples/payment-statement-v1.json).
+A repeated entry leaves cash unchanged; retry with the same source and reference.
+A conflicting reference, missing identity, pending booking, debit or reversal is
+held for review. Finance picks the invoice and amount in a separate confirmation
+step, against the payable amount, credits and replacement links `billd` supplies.
+Accounting keeps allocations through corrections and reports excess customer
+credit apart from unapplied payments. The import records cash locally.
+[Operator walkthrough](@/docs/run-the-estate.md#allocate-a-payment)
 
 ## The quarter-hour split that conserves energy exactly
 
@@ -392,7 +400,7 @@ grid is refused **on the way in**.
 hour that traces to a signed reading, and a re-rating partner reads the same
 slices — see [Tariffs and price transparency](@/docs/pricing.md).
 
-## EN 16931 e-invoices from CDRs ✅
+## EN 16931 e-invoices from CDRs
 
 `emob-billing` turns CDRs into an invoice — the document a tax authority reads
 and a partner pays against.
@@ -470,7 +478,7 @@ Directive 2014/55/EU — EN 16931 itself; XRechnung adds `BR-DE-*` public-sector
 rules such as a Leitweg-ID. `Syntax` is UBL or CII (CEN/TS 16931-2). A
 `Validated<XRechnung>` cannot be built from an invalid invoice. `BR-CO-25` (state
 a due date when something is owed) is checked at construction, because emob reads
-no clock to invent one. Built on `en16931`/`en16931-formats` 0.10.
+no clock to invent one. Built on `en16931`/`en16931-formats` 0.11.
 
 ### Billing refuses what must not be invoiced
 
@@ -526,19 +534,40 @@ receivable.
 
 ### Credits on a shared invoice
 
-Monthly retail and partner closes group completed sessions by their end time. The document’s service period includes the actual dates of its lines, including a session that began the previous month.
+Monthly retail and partner closes group completed sessions by their end time;
+the document's service period covers the actual dates of its lines, including a
+session that began the previous month.
 
-One credit note can adjust a selected agreement’s line. Its net amount and VAT use the original line’s treatment and the remaining credit budget. The UBL references the preceding invoice. Accounting posts the gross credit against that invoice and preserves its payment history. [Operator guide](@/docs/run-the-estate.md#credit-one-invoice-line) · [UBL credit note lines](https://docs.peppol.eu/poacc/billing/3.0/syntax/ubl-creditnote/cac-CreditNoteLine/)
+A credit note can adjust one agreement's line, at the original line's VAT
+treatment and within the remaining credit budget, and references the preceding
+invoice. Accounting posts the gross credit against that invoice and keeps its
+payment history. A withdrawal whose invoice belongs entirely to the affected
+agreement produces a separately reviewed full credit that leaves the original
+invoice and its recorded payment in place.
+[Credit one line](@/docs/run-the-estate.md#credit-one-invoice-line) ·
+[Review a withdrawal](@/docs/run-the-estate.md#review-a-withdrawal) ·
+[UBL credit note lines](https://docs.peppol.eu/poacc/billing/3.0/syntax/ubl-creditnote/cac-CreditNoteLine/)
 
 ### Apply credit across invoices
 
-Suppose a fleet pays €100 against a €100 invoice and then receives a €30 line credit. A second invoice for the same fleet has €80 due. Applying €20 from the first invoice leaves €10 credit there and €60 due on the second. Net debt is €50 before and after, and the original bank payment remains €100.
+A fleet pays €100 against a €100 invoice, then receives a €30 line credit; a
+second invoice has €80 due. Applying €20 of the credit leaves €10 on the first
+invoice and €60 due on the second. Net debt is €50 before and after, and the bank
+payment stays €100.
 
-Accounting records one offset naming the finance operator and both invoices. A later replacement inherits the affected cash and offsets once. The issued UBL and its payable amount remain the historical billing evidence. A payer can inspect the credit received or used on an authorized invoice separately from its cash payments. [Peppol invoice amount rule](https://docs.peppol.eu/poacc/billing/3.0/rules/ubl-tc434/BR-CO-16/) · [Desk walkthrough](@/docs/run-the-estate.md#apply-an-invoice-credit)
+Accounting records one offset naming the finance operator and both invoices; a
+later replacement inherits the affected cash and offsets once. The issued UBL and
+its payable amount stay the billing evidence. A payer sees credit received or
+used on an authorised invoice separately from cash payments. [Peppol invoice amount rule](https://docs.peppol.eu/poacc/billing/3.0/rules/ubl-tc434/BR-CO-16/) · [Desk walkthrough](@/docs/run-the-estate.md#apply-an-invoice-credit)
 
 ### Native driver and fleet invoices
 
-The provider assigns each native agreement to a billing account. In **Retail invoices**, staff review verified usage at the accepted retail price and recurring fees for that account’s agreements. The billing journal retains the original UBL and links later credits and replacements. Finance staff and customers with an active payer grant can download the original document. The station receipt and partner invoice remain independently reconcilable. [Operator walkthrough](@/docs/run-the-estate.md#close-a-driver-or-fleet-billing-month)
+Each native agreement belongs to a billing account. In **Retail invoices**,
+staff review the account's verified usage at the accepted retail price and its
+recurring fees. The billing journal keeps the original UBL and links later
+credits and replacements; finance staff and customers with an active payer grant
+can download it. The station receipt and the partner invoice stay independently
+reconcilable. [Operator walkthrough](@/docs/run-the-estate.md#close-a-driver-or-fleet-billing-month)
 
 ### The monthly partner invoice in the running estate
 
@@ -642,8 +671,11 @@ assert!(books.balances());     // before a single account is named
 
 ## Limits
 
-- ⏳ SEPA collections from `billd` and fees from `empd`: the libraries build
-  them, the daemons do not call them.
+- `billd` writes no pain.008: an invoice states the direct-debit mandate
+  (BG-19) or the transfer account (BG-17), and `payment::instruct` is a library
+  call only.
+- `Empd::fees_for` has no daemon caller; retail invoices take recurring fees
+  from the accepted offer.
 - No ZUGFeRD: emob writes the CII payload, not the PDF envelope around it.
 
 **Related:** [Tariffs and price transparency](@/docs/pricing.md) ·

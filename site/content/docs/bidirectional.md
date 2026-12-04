@@ -97,7 +97,7 @@ Each refusal is a `mispel::Refusal` variant whose message names the rule:
 - **Missing consent** — a period before 01.10.2027 without the operators'
   consent.
 - **No state aid** — the Pauschaloption while no approval date is known, or
-  before the month after it. There is no approval yet, so today every
+  before the month after it. Without a declared approval date every
   Pauschaloption year is refused.
 - **Mid-month switch** — an installation already assigned that switches on any
   day but the first.
@@ -123,13 +123,12 @@ without them breaks no law but pays the levies on all of its grid draw.
 | `mispel-metering-concept` | `[MiSpeL A1 3.2.5]` | 21.10.2026 | a bidirectional point's site has a Formelsatz (A2 or A11) |
 | `mispel-operator-consent` | `[MiSpeL Tenor 9]` | 21.10.2026–30.09.2027 | the grid and metering operators consented |
 
-## Status
+## Tests and limits
 
-✅ The month and the year are built in `emob-session` and tested against
-Anlage 1's Beispielrechnungen 1 and 2 to the digit, Anlage 2's Rumpfjahr
-example, every refusal, and a property over 500 seeded months. ⏳ No daemon
-nets a month and Heute shows no MiSpeL figures: that needs a grid-meter series,
-which no daemon receives.
+The month and the year are tested against Anlage 1's Beispielrechnungen 1 and 2
+to the digit, Anlage 2's Rumpfjahr example, every refusal, and a property over
+500 seeded months. The computation is library-only: no daemon receives a
+grid-meter series, so none nets a month and Heute shows no MiSpeL figures.
 
 **Related:** [Sessions and settlement](@/docs/settlement.md) ·
 [The obligation calendar](@/docs/compliance.md) ·

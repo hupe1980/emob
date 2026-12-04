@@ -1,6 +1,6 @@
 # emob-service
 
-The shared shell for emob's daemons — HTTP health and readiness endpoints, graceful shutdown, the one estate file, JSON logs with request ids, a hash-chained journal sealed under a data key whose every record names its actor and whose end is signed for a witness, the server-rendered pages — plus an OCPI-party authority model, the CloudEvents catalogue and Standard Webhooks signing.
+The shared shell for emob's daemons — probes and metrics on an operations listener, graceful shutdown, the one estate file, JSON logs and OTLP traces, a factlog journal whose records name their actor, whose personal data can be erased and whose end is signed for a witness, the server-rendered pages — plus an OCPI-party authority model, the CloudEvents catalogue and Standard Webhooks signing.
 
 [![MSRV 1.96](https://img.shields.io/badge/MSRV-1.96-blue)](#) [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](#license)
 
@@ -22,7 +22,7 @@ The skeleton every emob daemon's `main` follows:
 use emob_service::{Identity, Readiness, Server, Shutdown, identity};
 
 let me: Identity = identity!();
-emob_service::telemetry::init(me, "info,mydaemon=debug");   // JSON unless EMOB_LOG_FORMAT=text
+emob_service::telemetry::init(me, "info,mydaemon=debug");   // JSON unless LOG_FORMAT=text
 
 // MYDAEMON_HTTP_BIND, else EMOB_HTTP_BIND, else the loopback default.
 let http = emob_service::serve::bind_address("mydaemon", "127.0.0.1:9599")?;
@@ -36,7 +36,8 @@ readiness.up("key-registry");
 let signal = shutdown.clone();
 tokio::spawn(async move { signal.on_signal().await });
 
-// Serves /health/live, /health/ready and /about; add routes with `.with(router)`.
+// Serves /about, and /livez, /readyz, /metrics on the operations port
+// (MYDAEMON_OPS_BIND, else the public port plus 100); add routes with `.with(router)`.
 Server::new(me, readiness, shutdown)
     .draining_for(std::time::Duration::from_secs(3))
     .listen(http)
@@ -53,6 +54,10 @@ Server::new(me, readiness, shutdown)
   reporting ready, so the orchestrator stops routing to it, then stops serving
   after a caller-chosen drain window. Killing a CSMS mid-transaction would lose
   the `StopTransaction` carrying the signed meter record.
+- **Probes and metrics never on the public port.** `/livez`, `/readyz` and
+  `/metrics` (OpenMetrics, `emob_` prefix, labels from route templates only)
+  answer on a separate operations listener. Spans go to an OTLP collector when
+  `OTEL_EXPORTER_OTLP_ENDPOINT` is set, and nowhere otherwise.
 - **Loopback by default.** `serve::bind_address` reads `<DAEMON>_HTTP_BIND`,
   then `EMOB_HTTP_BIND`, then the daemon's local default, and names the variable
   in any parse error. A second socket (`serve::bind_socket`) has its own
@@ -209,7 +214,7 @@ an environment variable, resolved through an `Env` (the process environment, or
 a map in tests) — an unset variable refuses the start, naming it.
 `estate::webhook_secret` and `estate::operator_tokens` resolve the two every
 daemon needs. `TariffSpec::to_tariff` builds the `emob_tariff::Tariff` that
-`csmsd` rates with and `tarifd` publishes, in one place, so the published price
+`csmsd` rates with and `tariffd` publishes, in one place, so the published price
 and the charged one cannot diverge `[AFIR Art. 5(4)]`.
 
 ### Data at rest: data keys, digests and sealed records
@@ -223,7 +228,7 @@ backup, so a daemon writes no credential and no card UID into it in clear
 | `vault::DataKey` | one 32-byte key per daemon from `<DAEMON>_DATA_KEY` (base64); its key id is the first 8 hex of its SHA-256. Two subkeys are derived, one for HMAC, one for encryption |
 | `vault::Digest` | HMAC-SHA256 for what a daemon only needs to *recognise* (a token a partner presents); purpose-separated, compared in constant time with `DataKey::matches` |
 | `vault::Sealed` | AES-256-GCM (aws-lc-rs) for what it must *use* again (a UID a CDR carries); random nonce, the purpose as associated data so a box cannot be replayed into another field |
-| `vault::Sealing` | a `Journal` whose record bodies are sealed while the hash chain runs over the sealed bytes — the chain verifies without the key, and record kinds stay readable |
+| `journal::Personal<T>` | a value that names a person: kept in the journal's spool, sealed, under a blinded tag and a retention date; erased by `Journal::erase` or `Journal::sweep`, after which it reads as `Personal::Erased` |
 
 A record under another key is told apart from a forgery by its key id: for
 `empd` that is crypto-erasure (the key was destroyed on purpose), for the
@@ -278,8 +283,8 @@ fn apply(total: &mut u64, fact: Fact) {
     *total += u64::from(n);
 }
 
-// `journal::for_daemon("billd")` is the same call with a file behind it,
-// under EMOB_JOURNAL_DIR (default `var`).
+// `Store::options().signed(key).sealed(data, "billd/journal").file(dir)`
+// is the same call with a factlog directory behind it.
 let mut folded = Folded::open(0_u64, Memory::new(), apply)?;
 folded.record(&Actor::Timer, Fact::Counted(7))?;   // decide, record, then tell the caller
 assert_eq!(*folded.state(), 7);
@@ -287,21 +292,27 @@ assert_eq!(*folded.state(), 7);
 
 - **Facts, not commands.** Replaying a command would re-decide against today's
   tariff and clock.
-- **Records are hash-chained.** An edited or removed record breaks every digest
-  after it, and `Folded::open` refuses to start.
+- **The journal is [factlog](https://hupe1980.github.io/factlog/)'s.** JSON
+  lines, each carrying the SHA-256 of the line before it: `factlog verify`,
+  `sha256sum` and `jq` check it without emob. Every append is signed with the
+  daemon's Ed25519 key and an open trusts only that key; an edited, spliced or
+  foreign-signed journal refuses to start, naming the first broken record.
+- **Personal data is erasable.** A `Personal<T>` field goes to the spool; the
+  record keeps a salted reference. `Folded::open` erases what passed its
+  retention before it folds, and the journal still verifies.
+- **On an object store, one instance writes.** `Opening::at` claims the next
+  segment; a writer another instance took over is told (`Opening::on_deposed`)
+  and refused. `journal::Lease` keeps a healthy writer from being taken over.
 - **A failed write stops the service**, so the state is never ahead of the
   record.
 - **Every record names its actor**, inside the digest (below).
-
-A journal written before 0.3 has no actor field and does not replay: start from
-an empty one.
 
 ### Who caused it: `Actor`
 
 `[NIS2 Art. 21(2)]` asks for incident handling, and an incident nobody can
 attribute is one nobody can write up. So every journal record carries `actor`
 beside `kind`, covered by the hash chain and readable without the data key
-(`jq -r .actor billd.ndjson`). It is a closed set, set where the caller was
+(`jq -r .json.actor billd/journal.jsonl`). It is a closed set, set where the caller was
 **authenticated**:
 
 | Actor | Who |
@@ -319,11 +330,10 @@ into a log or a quote into a page. An operator name outside it refuses the start
 
 ### Where the journal ends: the signed head
 
-A hash chain proves nothing was rewritten or removed from the middle, but not
-that nothing was cut from the **end** — a truncated journal looks like a crash
-mid-append. So `head::Signing` wraps a journal and, after **every** append,
-signs its head (position and hash) with the daemon's Ed25519 key (`aws-lc-rs`)
-into `<journal>.head`, as a [C2SP signed note](https://c2sp.org/signed-note):
+A chain proves nothing was rewritten or removed from the middle, not that
+nothing was cut from the **end**. So after every append the `Store` signs its
+head (position and digest) with the daemon's Ed25519 key (`aws-lc-rs`) into
+`head.note` beside the journal, as a [C2SP signed note](https://c2sp.org/signed-note):
 
 ```text
 emob/csmsd
@@ -333,22 +343,17 @@ q1Iot…=
 — emob/csmsd GrH0…==
 ```
 
-On start it refuses a journal shorter than the signed head, one whose record at
-that position differs, one more than a single record past it (a crash between
-append and signature leaves exactly one), and one of more than one record with
-no head beside it — naming both positions. After an intended reset, moving `.head`
-aside is the deliberate operator step.
-
-The key is 32 random bytes, base64, from `<DAEMON>_SIGNING_KEY`
-(`head::SigningKey::for_daemon`); it is never defaulted, and a `.head` signed
-under another key refuses the start. `head::router` serves the latest note at
-`GET /v1/<daemon>/head` (`text/plain`, mount it behind `serve::operator_only`)
-with the verifier key — `<name>+<key hash>+<base64>` — in the
-`Emob-Verifier-Key` header.
+On start it refuses a journal that no longer holds that head — cut short or
+rewritten — naming both positions. After an intended reset, moving `head.note`
+aside is the deliberate operator step. The key is 32 random bytes, base64, from
+`<DAEMON>_SIGNING_KEY` (`head::SigningKey::for_daemon`), never defaulted; the
+same seed signs every factlog append. `head::router` serves the latest note at
+`GET /v1/<daemon>/head` (`text/plain`, behind `serve::operator_only`) with the
+verifier key — `<name>+<key hash>+<base64>` — in the `Emob-Verifier-Key` header.
 
 ### The witness
 
-Whoever can cut the journal can delete its `.head`, and a backup restore brings
+Whoever can cut the journal can delete its `head.note`, and a backup restore brings
 an old head with it. `witness::Witness` is a copy no daemon volume holds: it
 reads each head, checks the signature against the key the estate's
 `[witness] keys` names or the one pinned at first sight, and records every
@@ -364,7 +369,7 @@ forward is accepted without a consistency proof.
 
 ### Logs
 
-`telemetry::init` writes JSON lines by default (`EMOB_LOG_FORMAT=text` for a
+`telemetry::init` writes JSON lines by default (`LOG_FORMAT=text` for a
 terminal; `RUST_LOG` filters), with the daemon's name and version. The shell
 gives every HTTP request a span with:
 
@@ -381,22 +386,23 @@ holds a process's lines so a test (and `cargo xtask demo --check`) can search th
 
 | Item | Purpose |
 |---|---|
-| `Server`, `serve::bind_address`, `serve::bind_socket` | HTTP shell (`/health/live`, `/health/ready`, `/about`) and bind addresses |
+| `Server`, `serve::bind_address`, `serve::bind_socket`, `serve::ops_address`, `serve::Listeners` | HTTP shell (`/about`; `/livez`, `/readyz`, `/metrics` on the operations listener) and bind addresses |
+| `metrics` | the process's OpenMetrics registry: request counts and durations, journal appends, owed deliveries |
 | `Readiness`, `Probe`, `Identity`, `identity!` | declared dependencies; the daemon's name and version |
 | `Shutdown` | signal handling and drain |
-| `telemetry::init`, `telemetry::Captured` | JSON logs (`EMOB_LOG_FORMAT=text`, `RUST_LOG`); captured lines for tests |
+| `telemetry::init`, `telemetry::Captured` | JSON logs (`LOG_FORMAT=text`, `RUST_LOG`); captured lines for tests |
 | `Actor` | who caused a record or a request |
-| `head::Signing`, `head::SigningKey`, `head::VerifierKey`, `head::router` | the signed journal head and its route |
+| `head::SigningKey`, `head::VerifierKey`, `head::router` | the signed journal head and its route |
 | `witness::Witness`, `witness::Verdict` | the witness: regression, fork and rekey alarms |
 | `serve::acting`, `serve::REQUEST_ID` | the request span's actor and id |
 | `config::load`, `config::load_from`, `Secret` | file + environment configuration |
 | `Principal`, `Capabilities`, `PartyScope`, `Token`, `caps` | the authority model |
-| `events` | CloudEvents type catalogue and pattern matching |
+| `events`, `cloudevent::Emitter`, `cloudevent::Cause` | the type catalogue; every envelope with its partition key, cause and trace |
 | `webhook::sign`, `webhook::sign_with`, `webhook::verify`, `Delivery` | Standard Webhooks |
-| `journal::Folded`, `journal::File`, `journal::Memory`, `journal::for_daemon` | hash-chained fact journal |
+| `journal::Store`, `journal::Opening`, `journal::Folded`, `journal::Personal`, `journal::Lease`, `journal::Location` | the factlog journal, its spool and its lease |
 | `estate::load`, `estate::from_str`, `estate::path`, `EnvRef`, `Env`, `TariffSpec::to_tariff`, `estate::webhook_secret`, `estate::operator_tokens` | the one estate file and the variables it names |
 | `InvoiceSpecification`, `InvoiceSyntax`, `InvoiceDelivery`, `InvoiceContact`, `MandateSeed` | the estate's invoicing keys |
-| `vault::DataKey`, `vault::Digest`, `vault::Sealed`, `vault::Sealing` | data keys, keyed digests, sealed records and journals |
+| `vault::DataKey`, `vault::Digest`, `vault::Sealed` | data keys, keyed digests, sealed values |
 | `Operators`, `serve::operator_only`, `serve::operator_write`, `serve::read_bounded`, `Server::serve_on` | operator read models, bounded bodies, a caller-bound listener |
 | `webhook::receive`, `webhook::Refusal` | a signed, fresh inter-daemon delivery, or why not |
 | `ui::page`, `ui::operator_page`, `ui::script`, `ui::hardened`, `Lang` | server-rendered pages |
@@ -409,6 +415,9 @@ holds a process's lines so a test (and `cargo xtask demo --check`) can search th
 | `serde` | on | serialisation of persisted/forwarded types; enables `journal`, `estate` and `vault` |
 | `policy` | off | Cedar policies over the authority model's entity types |
 | `schema` | off | `estate::json_schema()`, the estate's JSON Schema derived from its types |
+| `webhook-client` | off | `webhook::transport::Client`, signed CloudEvents over HTTP |
+| `contracts` | off | `contracts::validator`, validators for every schema an event's `dataschema` names |
+| `meter-keys` | off | the estate's meter keys as the registry signed values are verified against |
 
 ## Standards and sources
 

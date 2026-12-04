@@ -7,19 +7,17 @@ description = "Try emob with just demo, then walk one EV charging session in Rus
 nav = "Getting started"
 +++
 
-Run `just demo` to try the standalone operator workflow. It starts station management, provider authorization, billing, roaming, receivables, the operator desk and the customer portal on your machine. Three simulated stations and a local test peer generate the sessions, receipts and invoices. Use **Driver contracts** to issue a card to a private or fleet billing account. Use **Receivables** to allocate a payment or [credit an invoice line](@/docs/run-the-estate.md#credit-one-invoice-line) on the demo fleet account. Staff can review a private driver’s [withdrawal](@/docs/run-the-estate.md#review-a-withdrawal) from **Driver contracts**. Open the printed customer portal link and sign in as `mika` with the key from the private file named by the demo. Try [customer erasure](@/docs/run-the-estate.md#erase-customer-portal-access) after exploring the demo portal. For a persistent estate with all eleven services, follow [Run the estate](@/docs/run-the-estate.md).
-
-The rest of this tutorial takes one charging session from the meter to
-the money in library code: you verify the station's signed meter values, split
-the energy into quarter hours, price it with a tariff, build a charge detail
-record (CDR) and close a month into an EN 16931 e-invoice. ✅
+`just demo` starts the standalone estate on your machine. The rest of this
+page takes one charging session from the meter to the money in library code:
+verify the station's signed meter values, split the energy into quarter hours,
+price it with a tariff, build a charge detail record (CDR) and close a month
+into an EN 16931 e-invoice.
 
 ## Try the standalone demo
 
 You need Rust, [`just`](https://just.systems) and `openssl`; `just doctor`
 checks them and prints the command that installs anything missing. Without
-Rust, `just demo` runs the released `ghcr.io/hupe1980/emob` image with Docker
-instead, from the first release that publishes it (0.3).
+Rust, `just demo` runs the released `ghcr.io/hupe1980/emob-tools` image with Docker.
 
 ```console
 git clone https://github.com/hupe1980/emob && cd emob
@@ -27,15 +25,37 @@ just doctor      # what is missing, and the command that installs it
 just demo        # the estate on loopback: Heute, a receipt and the partner's inbox
 ```
 
-Within a minute it prints three links: **Heute**, the operator page, signed in;
-a driver's **receipt**; and the roaming partner's **inbox** — and after the
-simulated month end, the partner's **invoice** page with its XRechnung files. Open the receipt
-on a phone and tap *Selbst prüfen* to check the signed meter values on the
-device. From Heute, open the refused transaction to see its recorded timeline and provider card. A writer can review a lost-card block, confirm it and later reverse it from the same card. The history names the operator for each change. Open **Driver contracts**, choose the standard offer and enter `STOCK-1004` to review and issue the demonstration card. Ctrl-C ends the run and removes its journals.
+It starts station management, provider authorization, billing, roaming,
+receivables, the operator desk and the customer portal; three simulated
+stations and a local test peer generate the sessions, receipts and invoices.
+Within a minute it prints the links: **Heute**, the operator page, signed in;
+a driver's **receipt**; the roaming partner's **inbox**; after the simulated
+month end, the partner's **invoice** page with its XRechnung files; and the
+customer portal. Ctrl-C ends the run and removes its journals.
 
-The operator bar follows you across the desk. On desktop, choose **Today**, **Stations**, **Search**, **Driver contracts** or **Retail invoices**. **More** lists the tools your role can use, including receivables when configured. On a phone, contracts and invoices also appear under **More**.
+Things to try:
 
-On **Today**, **Open tasks** jumps straight to the shift queue when work is waiting. Choose **Stations**, enter a station ID or network and open a result. Text searches show matches first. Open **Station map** to inspect them geographically. After adding a note or changing a reservation, **Back to station results** restores your search, area and page. From session evidence, **Search** opens the next session or card lookup directly. In a large fleet, **Map area** lets you open the same clusters using a keyboard. In the customer portal, **Back to overview** returns from a balance to the invoice history page you were reading.
+- Open the receipt on a phone and tap *Selbst prüfen* to check the signed meter
+  values on the device.
+- In Heute, open the refused transaction to see its timeline and provider card.
+  A writer can block a lost card and later reverse it; the history names the
+  operator for each change.
+- Open **Driver contracts**, choose the standard offer and enter `STOCK-1004`
+  to issue the demonstration card to a private or fleet billing account. Staff
+  can [review a withdrawal](@/docs/run-the-estate.md#review-a-withdrawal) there.
+- Under **Receivables**, allocate a payment or
+  [credit an invoice line](@/docs/run-the-estate.md#credit-one-invoice-line)
+  on the demo fleet account.
+- Sign in to the customer portal as `mika` with the key from the private file
+  the demo names, then try
+  [customer erasure](@/docs/run-the-estate.md#erase-customer-portal-access).
+
+The operator bar offers **Today**, **Stations**, **Search**, **Driver
+contracts** and **Retail invoices**; **More** lists the other tools your role
+can use (on a phone, contracts and invoices too). **Open tasks** on Today jumps
+to the shift queue. **Station map** shows search results geographically, and
+**Map area** opens the same clusters by keyboard. **Back to station results**
+restores your search after a note or reservation change.
 
 <div class="shot-pair">
 <figure class="shot phone">
@@ -48,11 +68,10 @@ On **Today**, **Open tasks** jumps straight to the shift queue when work is wait
 </figure>
 </div>
 
-`cargo xtask demo --check` plays the same morning at full speed
-and asserts every outcome — CI runs it on every push, followed by `just a11y`,
-which checks every page a person reads for accessibility. What the demo starts, the
-estate file and how to run the daemons yourself are on
-[Run the estate](@/docs/run-the-estate.md).
+`cargo xtask demo --check` plays the same morning at full speed and asserts
+every outcome; CI runs it on every push, followed by `just a11y`. For a
+persistent estate with all eleven services, the estate file and running the
+daemons yourself, see [Run the estate](@/docs/run-the-estate.md).
 
 ## Install the crates
 
@@ -351,7 +370,7 @@ just a11y       # accessibility of every page, light and dark, 320 and 1280 px
 To run the daemons — `just demo`, `just desk`, `just up` with compose, the
 estate file, the data keys and TLS — see [Run the estate](@/docs/run-the-estate.md).
 
-## Next
+## Read on
 
 | To learn… | Read |
 |---|---|

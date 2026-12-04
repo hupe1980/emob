@@ -295,7 +295,6 @@ messages_per_minute = 600
 idle_timeout_secs = 900
 
 [desk]
-csmsd = "http://{csmsd}"
 token_env = "{desk_read}"
 time_zone = "Europe/Berlin"
 
@@ -314,6 +313,7 @@ accountingd = "http://{accountingd}"
 billd = "http://{billd}"
 roamd = "http://{roamd}"
 empd = "http://{empd}"
+csmsd = "http://{csmsd}"
 webhook_secret_env = "{webhook}"
 service_token_env = "{service}"
 authorize_timeout_ms = 2000

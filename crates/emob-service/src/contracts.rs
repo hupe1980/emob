@@ -19,12 +19,36 @@ pub const SCHEMAS: &[(&str, &str)] = &[
         include_str!("../../../schemas/events/v1/de.emob.cdr.issued.json"),
     ),
     (
+        "https://hupe1980.github.io/emob/schemas/events/v1/de.emob.cdr.received.json",
+        include_str!("../../../schemas/events/v1/de.emob.cdr.received.json"),
+    ),
+    (
         "https://hupe1980.github.io/emob/schemas/events/v1/de.emob.invoice.issued.json",
         include_str!("../../../schemas/events/v1/de.emob.invoice.issued.json"),
     ),
     (
+        "https://hupe1980.github.io/emob/schemas/events/v1/de.emob.card.changed.json",
+        include_str!("../../../schemas/events/v1/de.emob.card.changed.json"),
+    ),
+    (
+        "https://hupe1980.github.io/emob/schemas/events/v1/de.emob.session.changed.json",
+        include_str!("../../../schemas/events/v1/de.emob.session.changed.json"),
+    ),
+    (
+        "https://hupe1980.github.io/emob/schemas/events/v1/de.emob.point.changed.json",
+        include_str!("../../../schemas/events/v1/de.emob.point.changed.json"),
+    ),
+    (
         "urn:open-utility-stack:erasure:1",
         include_str!("../../../schemas/contracts/erasure@1.schema.json"),
+    ),
+    (
+        "urn:open-utility-stack:order:1",
+        include_str!("../../../schemas/contracts/order@1.schema.json"),
+    ),
+    (
+        "urn:open-utility-stack:product-lifecycle:1",
+        include_str!("../../../schemas/contracts/product-lifecycle@1.schema.json"),
     ),
     (
         "urn:open-utility-stack:common:time:1",

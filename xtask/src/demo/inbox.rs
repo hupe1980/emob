@@ -55,7 +55,10 @@ pub fn start(listener: tokio::net::TcpListener, token_b: &str) -> Result<Partner
         CredentialsToken::new(token_b).context("token B")?,
         ocpi_kit::testkit::registered_peer(
             "DE*MUS",
-            vec![PartyRef::new("DE", "MUS").context("the operator's party")?],
+            vec![ocpi_kit::v2_3_0::credentials::PartyRole::new(
+                PartyRef::new("DE", "MUS").context("the operator's party")?,
+                ocpi_kit::v2_3_0::types::Role::Cpo,
+            )],
         ),
     );
     let app = axum::Router::new()

@@ -12,6 +12,7 @@ async fn main() -> Result<()> {
     tokio::spawn(async move { signal.on_signal().await });
     run(Options {
         http: serve::bind_address("portald", "127.0.0.1:9589")?,
+        ops: serve::ops_address("portald", serve::bind_address("portald", "127.0.0.1:9589")?)?,
         estate: estate::load(&estate::path())?,
         shutdown,
         identity,

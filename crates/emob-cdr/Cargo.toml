@@ -1,6 +1,6 @@
 [package]
 name        = "emob-cdr"
-description = "Charge detail records for EV charging: built so they cannot fail their own arithmetic, accepted exactly once with retransmissions told apart from conflicts, and validated without ever being silently repaired"
+description = "Charge detail records for EV charging: priced from their own periods, accepted exactly once, retransmissions told apart from conflicts, validated without repair"
 keywords    = ["ev-charging", "cdr", "ocpi", "roaming", "billing"]
 categories  = ["data-structures", "science"]
 readme      = "README.md"

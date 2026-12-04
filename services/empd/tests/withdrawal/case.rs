@@ -40,7 +40,7 @@ async fn case_api(
 async fn estate_with_prices() -> (empd::daemon::Estate, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut estate = demo();
-    estate.desk.as_mut().unwrap().csmsd = format!("http://{}", listener.local_addr().unwrap());
+    estate.services.csmsd = format!("http://{}", listener.local_addr().unwrap());
     estate.operators.push(Operator {
         name: "second-writer".into(),
         token_env: EnvRef::new("CUSTOMER_TEST_OTHER"),
@@ -185,7 +185,7 @@ async fn a_reviewed_withdrawal_retires_only_the_active_card_and_replays_its_rece
     .1;
     assert_eq!(roster["agreements"][0]["ended_at"], one["decision"]["at"]);
     first.kill().await;
-    let journal = std::fs::read_to_string(&path).unwrap();
+    let journal = std::fs::read_to_string(path.join("journal.jsonl")).unwrap();
     assert_eq!(
         journal
             .lines()
@@ -220,7 +220,10 @@ async fn a_reviewed_withdrawal_retires_only_the_active_card_and_replays_its_rece
         authorize_card(restored.http, "04AB0000000006").await["status"],
         "Blocked"
     );
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), journal);
+    assert_eq!(
+        std::fs::read_to_string(path.join("journal.jsonl")).unwrap(),
+        journal
+    );
     restored.kill().await;
     prices.abort();
     std::fs::remove_dir_all(super::fixture_root(&path)).unwrap();
@@ -362,7 +365,7 @@ async fn only_the_agreement_grantee_sees_the_case_stage_and_it_contains_no_case_
 
     let (source, prices) = estate_with_prices().await;
     let mut estate = fixture();
-    estate.desk = source.desk;
+    estate.services.csmsd = source.services.csmsd;
     let path = journal_path("withdrawal-customer");
     let owner = start_with_clock(
         &path,

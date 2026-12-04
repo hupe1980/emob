@@ -1140,7 +1140,6 @@ use ocpi_kit::transport::CredentialsToken;
 use ocpi_kit::types::Url as KitUrl;
 use ocpi_kit::v2_3_0::credentials::Credentials;
 use roamd::inbound::{Handshake, router};
-use roamd::peering::Registry;
 
 /// The peer's own side: a versions endpoint this node can read back during the
 /// `POST`, which `[OCPI 2.3.0 §credentials]` makes a precondition of the
@@ -1158,7 +1157,13 @@ async fn peer_platform() -> std::net::SocketAddr {
     let tokens = Arc::new(InMemoryTokenStore::new());
     tokens.insert(
         CredentialsToken::new("TOKEN-B-FROM-THE-PEER").expect("a token"),
-        ocpi_kit::testkit::registered_peer("NL*TNM", vec![ocpi_kit::testkit::test_cpo()]),
+        ocpi_kit::testkit::registered_peer(
+            "NL*TNM",
+            vec![ocpi_kit::v2_3_0::credentials::PartyRole::new(
+                ocpi_kit::testkit::test_cpo(),
+                ocpi_kit::v2_3_0::types::Role::Cpo,
+            )],
+        ),
     );
     let inner =
         ocpi_kit::server::OcpiRouter::new(VersionNumber::V2_3_0, KitUrl::new_lenient(base), tokens)
@@ -1218,8 +1223,30 @@ async fn serve_node(
         base,
         "/ocpi",
         Arc::clone(&node),
-        Registry::new(Arc::clone(&node)),
         handshake,
+        roamd::emsp::Tokens::new(
+            Arc::clone(&node),
+            &card_authority().await,
+            "service".to_owned(),
+            "DE*EMP".parse().unwrap(),
+        ),
+        roamd::cpo::Cpo::reaching(
+            Arc::clone(&node),
+            "DE*ABC".parse().unwrap(),
+            "http://127.0.0.1:9",
+            "service".to_owned(),
+            KitConfig::for_testing(),
+            roamd::reach::ReachBack::strict(),
+        )
+        .expect("the CPO side"),
+        roamd::inbound::Handoff {
+            emitter: emob_service::cloudevent::Emitter::new(
+                &emob_service::estate::Deployment::new("https://emob.example", "test").unwrap(),
+                "roamd",
+            ),
+            provider: "DE*EMP".parse().unwrap(),
+            keys: Arc::new(emob_eichrecht::KeyRegistry::new()),
+        },
     );
     tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
@@ -1487,7 +1514,13 @@ async fn a_partner_that_registers_is_reachable_from_that_moment() {
     let tokens = Arc::new(InMemoryTokenStore::new());
     tokens.insert(
         CredentialsToken::new("TOKEN-B-FROM-THE-PEER").expect("a token"),
-        ocpi_kit::testkit::registered_peer("NL*TNM", vec![ocpi_kit::testkit::test_cpo()]),
+        ocpi_kit::testkit::registered_peer(
+            "NL*TNM",
+            vec![ocpi_kit::v2_3_0::credentials::PartyRole::new(
+                ocpi_kit::testkit::test_cpo(),
+                ocpi_kit::v2_3_0::types::Role::Cpo,
+            )],
+        ),
     );
     let inner = ocpi_kit::server::OcpiRouter::new(
         VersionNumber::V2_3_0,
@@ -1899,11 +1932,11 @@ async fn sr_045_a_handshake_pointed_inward_is_refused_before_any_request() {
 /// SC-001, SR-096: the cut the chain cannot see — the **last** record removed —
 /// is refused at start, because the head signed beside the journal still names
 /// the position it was cut from.
-#[test]
-fn sr_096_a_journal_cut_by_one_record_does_not_start() {
+#[tokio::test]
+async fn sr_096_a_journal_cut_by_one_record_does_not_start() {
     let dir = std::env::temp_dir().join(format!("emob-roamd-{}-sr096", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let journal = dir.join("roamd.ndjson");
+    let journal = dir.join("roamd");
     let estate: roamd::daemon::Estate = emob_service::estate::from_str(
         r#"
         stations = []
@@ -1920,6 +1953,7 @@ fn sr_096_a_journal_cut_by_one_record_does_not_start() {
         billd = "http://billd"
         roamd = "http://roamd"
         empd = "http://empd"
+        csmsd = "http://csmsd"
         webhook_secret_env = "WEBHOOK_SECRET"
         service_token_env = "SERVICE_TOKEN"
 
@@ -1937,7 +1971,9 @@ fn sr_096_a_journal_cut_by_one_record_does_not_start() {
     });
 
     {
-        let mut node = roamd::daemon::open(&estate, &journal, &env).expect("an empty journal");
+        let mut node = roamd::daemon::open(&estate, &journal, &env)
+            .await
+            .expect("an empty journal");
         node.offer(&Actor::Estate, "NL*TNM", "TOKEN-A-ONE")
             .expect("recorded");
         node.offer(&Actor::Estate, "BE*XYZ", "TOKEN-A-TWO")
@@ -1946,18 +1982,24 @@ fn sr_096_a_journal_cut_by_one_record_does_not_start() {
         node.unregister(&partner, "NL*TNM").expect("recorded");
     }
     // The node restarts over its own history.
-    drop(roamd::daemon::open(&estate, &journal, &env).expect("the journal it signed"));
+    drop(
+        roamd::daemon::open(&estate, &journal, &env)
+            .await
+            .expect("the journal it signed"),
+    );
 
-    let text = std::fs::read_to_string(&journal).expect("read");
+    let file = journal.join("journal.jsonl");
+    let text = std::fs::read_to_string(&file).expect("read");
     let lines: Vec<&str> = text.lines().collect();
-    assert_eq!(lines.len(), 3, "three facts");
-    std::fs::write(&journal, format!("{}\n", lines[..2].join("\n"))).expect("written");
+    assert_eq!(lines.len(), 6, "three facts, each signed");
+    std::fs::write(&file, format!("{}\n", lines[..4].join("\n"))).expect("written");
 
     let refused = roamd::daemon::open(&estate, &journal, &env)
+        .await
         .expect_err("SR-096: a journal one record short of its signed head does not start");
     let said = format!("{refused:#}");
     assert!(
-        said.contains("holds 2 records") && said.contains("signed a head at 3"),
+        said.contains("ends at 4") && said.contains("signed a head at 6"),
         "the refusal names both positions: {said}"
     );
     let _ = std::fs::remove_dir_all(&dir);
@@ -2214,4 +2256,524 @@ async fn registration_and_rotation_require_an_estate_grant_for_every_claim() {
         held.state().peers().registered().next().unwrap().roles,
         vec![("NL*TNM".parse().unwrap(), emob_core::Role::Cpo)]
     );
+}
+
+/// A stand-in for `empd`: two cards, one of them blocked.
+async fn card_authority() -> String {
+    use axum::routing::{get, post};
+    let app = axum::Router::new()
+        .route(
+            "/v1/empd/tokens",
+            get(|| async {
+                axum::Json(serde_json::json!({ "total": 2, "tokens": [
+                    { "uid": "04A1B2C3D4E5F6", "token_type": "RFID", "contract_id": "DE-EMP-C00000001-7",
+                      "valid": true, "whitelist": "ALLOWED", "last_updated": "2026-01-01T00:00:00Z" },
+                    { "uid": "04DEADBEEF0001", "token_type": "RFID", "contract_id": "DE-EMP-C00000002-5",
+                      "valid": false, "whitelist": "ALLOWED", "last_updated": "2026-01-01T00:00:00Z" }
+                ]}))
+            }),
+        )
+        .route(
+            "/v1/authorize",
+            post(|axum::Json(body): axum::Json<serde_json::Value>| async move {
+                let status = if body["uid"] == "04A1B2C3D4E5F6" { "Accepted" } else { "Blocked" };
+                axum::Json(serde_json::json!({
+                    "status": status,
+                    "token": { "contract_id": "DE-EMP-C00000001-7" }
+                }))
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    base
+}
+
+/// SR-150, SR-153, SR-155: a registered CPO partner reads this provider's
+/// cards, is answered a real-time authorisation, and reports a session — only
+/// for a CPO it declared; nobody else is answered.
+// 050-ocpi-partner-flow/SR-150 050-ocpi-partner-flow/SR-153 050-ocpi-partner-flow/SR-155
+#[tokio::test]
+async fn a_cpo_partner_reads_cards_is_authorised_and_reports_a_session() {
+    let peer = peer_platform().await;
+    let (mine, node) = this_node().await;
+    let client = OcpiClient::with_config(KitConfig::for_testing()).expect("a client");
+    let token_a = CredentialsToken::new("TOKEN-A-HANDED-OVER-BY-EMAIL").expect("a token");
+    let selected = ocpi_kit::client::Registration::new(
+        KitUrl::new_lenient(format!("http://{mine}/ocpi/versions")),
+        token_a.clone(),
+    )
+    .discover(client.transport())
+    .await
+    .expect("versions")
+    .select_best(client.transport())
+    .await
+    .expect("details");
+    selected
+        .require(&[
+            (ModuleId::Tokens, ocpi_kit::InterfaceRole::Sender),
+            (ModuleId::Sessions, ocpi_kit::InterfaceRole::Receiver),
+        ])
+        .expect("this node offers the eMSP's tokens and takes sessions");
+    let sessions_url = selected
+        .details()
+        .endpoints
+        .iter()
+        .find(|e| e.identifier == ModuleId::Sessions)
+        .map(|e| e.url.as_str().trim_end_matches('/').to_owned())
+        .expect("advertised");
+    // SR-150: before registration, Token A reads no cards.
+    let tokens_url = format!("http://{mine}/ocpi/tokens");
+    let list = OcpiRequest::new(
+        http::Method::GET,
+        KitUrl::new_lenient(tokens_url.clone()),
+        ModuleId::Tokens,
+    );
+    assert!(
+        client
+            .transport()
+            .send::<serde_json::Value>(&list, &token_a, &Default::default())
+            .await
+            .is_err()
+    );
+    let theirs = ocpi_kit::testkit::sample::credentials(
+        "TOKEN-B-FROM-THE-PEER",
+        &format!("http://{peer}/ocpi/versions"),
+    )
+    .expect("a credentials object");
+    let partner = selected
+        .register(client.transport(), &theirs)
+        .await
+        .expect("the handshake completes");
+    let token_c = partner.token().clone();
+
+    let cards = client
+        .transport()
+        .send::<serde_json::Value>(&list, &token_c, &Default::default())
+        .await
+        .expect("a registered CPO reads the cards");
+    let cards = cards.as_array().cloned().unwrap_or_default();
+    assert_eq!(cards.len(), 2, "{cards:?}");
+    assert_eq!(cards[0]["country_code"], "DE");
+    assert_eq!(
+        cards[1]["valid"], false,
+        "a blocked card is offered invalid"
+    );
+
+    for (uid, allowed) in [("04A1B2C3D4E5F6", "ALLOWED"), ("04DEADBEEF0001", "BLOCKED")] {
+        let ask = OcpiRequest::new(
+            http::Method::POST,
+            KitUrl::new_lenient(format!("{tokens_url}/{uid}/authorize")),
+            ModuleId::Tokens,
+        );
+        let answer = client
+            .transport()
+            .send::<serde_json::Value>(&ask, &token_c, &Default::default())
+            .await
+            .expect("answered");
+        assert_eq!(answer["allowed"], allowed, "{uid}");
+    }
+
+    let session = |owner: &str, id: &str| {
+        let (cc, party) = owner.split_once('*').unwrap();
+        serde_json::json!({
+            "country_code": cc, "party_id": party, "id": id,
+            "start_date_time": "2026-12-03T10:00:00Z", "kwh": 0,
+            "cdr_token": { "country_code": "DE", "party_id": "EMP", "uid": "04A1B2C3D4E5F6",
+                           "type": "RFID", "contract_id": "DE-EMP-C00000001-7" },
+            "auth_method": "WHITELIST", "location_id": "LOC1", "evse_uid": "EVSE1",
+            "connector_id": "1", "currency": "EUR", "status": "ACTIVE",
+            "last_updated": "2026-12-03T10:00:00Z"
+        })
+    };
+    let put = |owner: &str, id: &str| {
+        OcpiRequest::new(
+            http::Method::PUT,
+            KitUrl::new_lenient(format!("{sessions_url}/{}/{id}", owner.replace('*', "/"))),
+            ModuleId::Sessions,
+        )
+        .with_body(&session(owner, id))
+        .unwrap()
+    };
+    // A PUT is answered 1000 with no data.
+    let taken = client
+        .transport()
+        .send::<serde_json::Value>(&put("NL*TNM", "S-1"), &token_c, &Default::default())
+        .await;
+    assert!(
+        matches!(
+            taken,
+            Ok(_) | Err(ocpi_kit::transport::OcpiError::MissingData { .. })
+        ),
+        "a session of a CPO the partner declared is taken: {taken:?}"
+    );
+    let refused = client
+        .transport()
+        .send::<serde_json::Value>(&put("BE*ALT", "S-2"), &token_c, &Default::default())
+        .await;
+    assert!(
+        refused.is_err(),
+        "SR-153: a CPO the partner did not declare: {refused:?}"
+    );
+    let state = node.lock().unwrap();
+    let owner = "NL*TNM".parse().unwrap();
+    let held = state.state().session(&owner, "S-1").expect("journalled");
+    assert_eq!(held.cdr_token.uid.as_str(), "04A1B2C3D4E5F6");
+}
+
+/// A partner platform that takes a registration: it answers the POST with
+/// its own credentials (Token C) and, for the refusal case, advertises its
+/// endpoints on another origin than the one its versions are read from.
+struct Answering {
+    versions: String,
+}
+
+impl ocpi_kit::server::CredentialsHandler for Answering {
+    async fn get(
+        &self,
+        _: ocpi_kit::server::RequestContext,
+    ) -> ocpi_kit::server::Handled<Credentials> {
+        Ok(
+            ocpi_kit::testkit::sample::credentials("TOKEN-C-FROM-THE-PARTNER", &self.versions)
+                .unwrap(),
+        )
+    }
+    async fn post(
+        &self,
+        _: Credentials,
+        _: ocpi_kit::server::RequestContext,
+    ) -> ocpi_kit::server::Handled<Credentials> {
+        Ok(
+            ocpi_kit::testkit::sample::credentials("TOKEN-C-FROM-THE-PARTNER", &self.versions)
+                .unwrap(),
+        )
+    }
+    async fn put(
+        &self,
+        credentials: Credentials,
+        context: ocpi_kit::server::RequestContext,
+    ) -> ocpi_kit::server::Handled<Credentials> {
+        self.post(credentials, context).await
+    }
+    async fn delete(&self, _: ocpi_kit::server::RequestContext) -> ocpi_kit::server::Handled<()> {
+        Ok(())
+    }
+}
+
+async fn answering_partner(advertised_host: &str) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base = format!("http://{advertised_host}:{port}/ocpi");
+    let tokens = Arc::new(InMemoryTokenStore::new());
+    tokens.insert(
+        CredentialsToken::new("TOKEN-A-FROM-THE-PARTNER").unwrap(),
+        ocpi_kit::testkit::bootstrap_peer(
+            "DE*EMP",
+            vec![ocpi_kit::v2_3_0::credentials::PartyRole::new(
+                ocpi_kit::testkit::test_msp(),
+                ocpi_kit::v2_3_0::types::Role::Emsp,
+            )],
+        ),
+    );
+    let inner = ocpi_kit::server::OcpiRouter::new(
+        VersionNumber::V2_3_0,
+        KitUrl::new_lenient(base.clone()),
+        tokens,
+    )
+    .credentials(Answering {
+        versions: format!("{base}/versions"),
+    })
+    .build();
+    let app = axum::Router::new().nest("/ocpi", inner);
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    format!("http://127.0.0.1:{port}/ocpi/versions")
+}
+
+/// SR-151, SR-152: emob registers with a partner from its side, keeps the
+/// partner's Token C sealed and its endpoints, and refuses a partner whose
+/// details point anywhere but its own origin — before Token B leaves.
+// 050-ocpi-partner-flow/SR-151 050-ocpi-partner-flow/SR-152
+#[tokio::test]
+async fn this_node_registers_with_a_partner_and_refuses_one_pointing_elsewhere() {
+    let node = Arc::new(StdMutex::new(
+        Node::open(node(), Memory::new(), data_key()).expect("an empty journal folds"),
+    ));
+    let parties = emob_service::estate::Parties {
+        operator: "DE*ABC".parse().unwrap(),
+        provider: "DE*EMP".parse().unwrap(),
+    };
+    let me = roamd::daemon::credentials(&parties, "http://127.0.0.1:1/ocpi").unwrap();
+    let mint: roamd::inbound::MintToken = Arc::new(|peer: &str| format!("TOKEN-B-FOR-{peer}"));
+    let reach = roamd::reach::ReachBack::allowing(["127.0.0.1", "localhost"]);
+    let initiator = |node: &Arc<StdMutex<Node<Memory>>>| {
+        Handshake::new(
+            me.clone(),
+            Arc::clone(node),
+            Arc::clone(&mint),
+            KitConfig::for_testing(),
+            reach.clone(),
+        )
+        .expect("a client")
+    };
+
+    let elsewhere = answering_partner("localhost").await;
+    let refused = initiator(&node)
+        .initiate("NL*TNM", &elsewhere, "TOKEN-A-FROM-THE-PARTNER")
+        .await
+        .expect_err("endpoints on another origin");
+    assert!(refused.contains("outside"), "{refused}");
+    assert!(
+        !refused.contains("TOKEN"),
+        "SR-151: no token in the reason: {refused}"
+    );
+    assert_eq!(node.lock().unwrap().state().peers().registered().count(), 0);
+
+    let partner = answering_partner("127.0.0.1").await;
+    initiator(&node)
+        .initiate("NL*TNM", &partner, "TOKEN-A-FROM-THE-PARTNER")
+        .await
+        .expect("registered");
+    let held = node.lock().unwrap();
+    let registration = held
+        .state()
+        .peers()
+        .registered()
+        .find(|r| r.peer_id == "NL*TNM")
+        .expect("journalled")
+        .clone();
+    assert!(
+        registration.endpoint("credentials", "SENDER").is_some()
+            || !registration.endpoints.is_empty()
+    );
+    assert!(
+        !format!("{:?}", registration.outgoing).contains("TOKEN-C"),
+        "Token C is sealed"
+    );
+    assert!(
+        registration
+            .roles
+            .iter()
+            .any(|(_, role)| *role == emob_core::Role::Cpo),
+        "{:?}",
+        registration.roles
+    );
+}
+
+/// `roamd`'s receiver over `node`, signed under `secret` by this deployment's
+/// `csmsd`.
+async fn receiving(node: Arc<StdMutex<Node<Memory>>>, secret: &str) -> std::net::SocketAddr {
+    let cpo = roamd::cpo::Cpo::reaching(
+        Arc::clone(&node),
+        "DE*ABC".parse().unwrap(),
+        "http://127.0.0.1:9",
+        "service".to_owned(),
+        KitConfig::for_testing(),
+        roamd::reach::ReachBack::strict(),
+    )
+    .expect("the CPO side");
+    let app = roamd::receive::router(
+        roamd::receive::Shared {
+            node,
+            secret: emob_service::webhook::Secret::standard(secret).unwrap(),
+            locations: Arc::new(std::collections::BTreeMap::new()),
+            csmsd: emob_service::estate::Deployment::new("http://127.0.0.1", "musterstadt")
+                .unwrap()
+                .source("csmsd"),
+            refused: Arc::default(),
+            cpo,
+        },
+        emob_service::Operators::new(Vec::new()),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    addr
+}
+
+/// `cdr` as `csmsd` delivers it, signed under `secret`.
+async fn deliver_cdr(
+    to: std::net::SocketAddr,
+    cdr: serde_json::Value,
+    secret: &str,
+) -> (http::StatusCode, String) {
+    use emob_service::webhook;
+    let key = format!(
+        "{}/{}",
+        cdr["key"]["party"].as_str().unwrap(),
+        cdr["key"]["id"].as_str().unwrap()
+    );
+    let csmsd = emob_service::cloudevent::Emitter::new(
+        &emob_service::estate::Deployment::new("http://127.0.0.1", "musterstadt").unwrap(),
+        "csmsd",
+    );
+    let event = csmsd
+        .event(
+            &key,
+            &emob_service::events::cdr::ISSUED,
+            "session/s-roam",
+            &emob_service::cloudevent::Cause::by(&Actor::Timer),
+            serde_json::json!({
+                "cdr": cdr,
+                "token": {
+                    "issuer": "NL*TNM",
+                    "uid": "045F2C9A",
+                    "token_type": serde_json::to_value(TokenType::Rfid).unwrap(),
+                    "contract_id": "NL-TNM-C00122045-K",
+                },
+                "signed": raw_records(),
+                "station": "CP-1",
+            }),
+        )
+        .unwrap();
+    let payload = serde_json::to_vec(&event).unwrap();
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let signature = webhook::sign(
+        &webhook::Delivery {
+            id: &key,
+            timestamp: now,
+            payload: &payload,
+        },
+        &webhook::Secret::standard(secret).unwrap(),
+    )
+    .unwrap();
+    let response = reqwest::Client::new()
+        .post(format!("http://{to}/v1/deliveries"))
+        .header(webhook::ID_HEADER, &key)
+        .header(webhook::TIMESTAMP_HEADER, now.to_string())
+        .header(webhook::SIGNATURE_HEADER, signature)
+        .body(payload)
+        .send()
+        .await
+        .unwrap();
+    (response.status(), response.text().await.unwrap())
+}
+
+/// A consigned record delivered again is a duplicate; another record under
+/// the same key — a different `ended_at` — is answered 409 and changes
+/// nothing; the same source and id signed by another sender is refused before
+/// it is read.
+// 048-stack-conformance/SR-134
+#[tokio::test]
+async fn sr_134_a_conflicting_copy_of_a_consigned_record_is_409() {
+    const SECRET: &str = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw";
+    let (node, key, _) = queued();
+    let node = Arc::new(StdMutex::new(node));
+    let before = node.lock().unwrap().journal().records().unwrap().len();
+    let held = node
+        .lock()
+        .unwrap()
+        .state()
+        .consignment(&key)
+        .unwrap()
+        .ended_at;
+    let at = receiving(Arc::clone(&node), SECRET).await;
+
+    let same = serde_json::to_value(issued("cdr-77", None)).unwrap();
+    let (status, body) = deliver_cdr(at, same.clone(), SECRET).await;
+    assert_eq!(status, http::StatusCode::OK, "{body}");
+    assert!(body.contains(r#""duplicate":true"#), "{body}");
+
+    let mut other = same;
+    let ended = other["ended_at"]
+        .as_str()
+        .unwrap()
+        .replace(":30:00", ":31:00");
+    other["ended_at"] = serde_json::json!(ended);
+    let (status, body) = deliver_cdr(at, other.clone(), SECRET).await;
+    assert_eq!(status, http::StatusCode::CONFLICT, "{body}");
+    assert!(body.contains("conflicting delivery"), "{body}");
+
+    let (status, body) = deliver_cdr(at, other, "whsec_YW5vdGhlci1zZW5kZXJzLXNlY3JldC1rZXk=").await;
+    assert_eq!(status, http::StatusCode::UNAUTHORIZED, "{body}");
+
+    let node = node.lock().unwrap();
+    assert_eq!(
+        node.journal().records().unwrap().len(),
+        before,
+        "nothing is journalled"
+    );
+    assert_eq!(node.state().consignment(&key).unwrap().ended_at, held);
+}
+
+/// Spec 043: a partner's record of this provider's driver's charge is
+/// received with the evidence its signed values give against emob's own key
+/// registry, and owed to billing in the same fact until billing takes it.
+// 043-roaming-retail-close/SR-030
+#[test]
+fn sr_030_a_partner_record_for_this_providers_driver_is_owed_to_billing_with_its_evidence() {
+    let (document, ours) = crossing();
+    assert!(
+        ours.energy_billable,
+        "the fixture's values verify against the registry"
+    );
+    let handoff = |provider: &str| roamd::inbound::Handoff {
+        emitter: emob_service::cloudevent::Emitter::new(
+            &emob_service::estate::Deployment::new("https://emob.example", "t").unwrap(),
+            "roamd",
+        ),
+        provider: provider.parse().unwrap(),
+        keys: Arc::new(key_registry()),
+    };
+    let mut held = Node::open(node(), Memory::new(), data_key()).expect("an empty journal folds");
+    let by = Actor::partner(&PartyId::new("DE", "ABC").unwrap());
+    let verdict = held
+        .receive_handing(
+            &by,
+            &peer(),
+            &document,
+            Some(ours.clone()),
+            at(60),
+            |inbound| {
+                // The card is NL*TNM's: another provider's driver is not billed here.
+                assert!(
+                    handoff("DE*EMP")
+                        .owed(&by, &document, inbound, at(60))
+                        .is_none()
+                );
+                handoff("NL*TNM").owed(&by, &document, inbound, at(60))
+            },
+        )
+        .unwrap();
+    let Verdict::Accepted(inbound) = verdict else {
+        panic!("a coherent document from a known partner is accepted");
+    };
+    let owed: Vec<_> = held.state().owed().collect();
+    assert_eq!(owed.len(), 1);
+    let event: serde_json::Value = serde_json::from_str(owed[0].1).unwrap();
+    assert_eq!(event["type"], "de.emob.cdr.received");
+    assert_eq!(event["id"], inbound.cdr.key.to_string());
+    assert_eq!(event["data"]["partner"], "DE*ABC");
+    assert_eq!(event["data"]["cdr"]["evidence"]["energy_billable"], true);
+    assert_eq!(event["data"]["token"]["contract_id"], "NL-TNM-C00122045-K");
+    assert_eq!(event["dataclassification"], "confidential");
+
+    // Owed across a restart, until billing takes it.
+    let records = held.journal().records().unwrap();
+    let replay = Memory::new();
+    for record in &records {
+        replay
+            .append(&record.kind, &record.actor, &record.body)
+            .unwrap();
+    }
+    let mut restarted = Node::open(node(), replay, data_key()).unwrap();
+    assert_eq!(
+        restarted.state().owed().count(),
+        1,
+        "the handoff survives a restart"
+    );
+    restarted
+        .note(
+            &Actor::Timer,
+            roamd::node::Event::HandedOver {
+                key: inbound.cdr.key.clone(),
+            },
+        )
+        .unwrap();
+    assert_eq!(restarted.state().owed().count(), 0);
 }

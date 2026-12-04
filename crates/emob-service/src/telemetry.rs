@@ -15,8 +15,12 @@
 
 use crate::health::Identity;
 
-/// The variable that picks the human-readable format: `EMOB_LOG_FORMAT=text`.
-pub const FORMAT_VARIABLE: &str = "EMOB_LOG_FORMAT";
+/// The variable that picks the format: `LOG_FORMAT=json` (the default) or `text`.
+pub const FORMAT_VARIABLE: &str = "LOG_FORMAT";
+
+/// The variable that turns span export on: an OTLP/HTTP collector's base URL.
+/// Unset, nothing is exported and no connection is opened.
+pub const OTLP_VARIABLE: &str = "OTEL_EXPORTER_OTLP_ENDPOINT";
 
 /// Start logging.
 ///
@@ -24,7 +28,7 @@ pub const FORMAT_VARIABLE: &str = "EMOB_LOG_FORMAT";
 /// not — the usual convention, stated because a daemon that logged nothing until
 /// somebody found the variable would be a daemon nobody could debug.
 ///
-/// JSON lines unless `EMOB_LOG_FORMAT=text`: a deployment feeds a collector,
+/// JSON lines unless `LOG_FORMAT=text`: a deployment feeds a collector,
 /// and a log line an incident report has to cite carries its request id and
 /// actor as fields (`span.id`, `span.actor`), not as words in a sentence. The
 /// human format is one variable away for a terminal. It is not a probe of
@@ -32,11 +36,15 @@ pub const FORMAT_VARIABLE: &str = "EMOB_LOG_FORMAT";
 ///
 /// Calling this twice is a no-op rather than a panic: a test binary that starts
 /// two daemons must not fall over on the second.
+///
+/// With [`OTLP_VARIABLE`] set, spans also go to that collector over OTLP/HTTP
+/// (the SDK reads the standard `OTEL_*` variables), and W3C trace context is
+/// the propagator, so a `traceparent` read from one hop continues in the next.
 pub fn init(identity: Identity, default: &str) {
     let json = std::env::var(FORMAT_VARIABLE).map_or(true, |format| format != "text");
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default));
-    if start(filter, json, std::io::stdout) {
+    if start(filter, json, std::io::stdout, tracer(identity)) {
         tracing::info!(
             daemon = identity.name,
             version = identity.version,
@@ -45,14 +53,54 @@ pub fn init(identity: Identity, default: &str) {
     }
 }
 
-fn start<W>(filter: tracing_subscriber::EnvFilter, json: bool, writer: W) -> bool
+/// The OTLP tracer, when a collector is configured.
+fn tracer(identity: Identity) -> Option<opentelemetry_sdk::trace::Tracer> {
+    use opentelemetry::trace::TracerProvider as _;
+    std::env::var_os(OTLP_VARIABLE)?;
+    let exporter = match opentelemetry_otlp::SpanExporter::builder()
+        .with_http()
+        .build()
+    {
+        Ok(exporter) => exporter,
+        Err(error) => {
+            eprintln!("{OTLP_VARIABLE} is set, but no span exporter could be built: {error}");
+            return None;
+        }
+    };
+    let resource = opentelemetry_sdk::Resource::builder()
+        .with_service_name(format!("emob-{}", identity.name))
+        .with_attribute(opentelemetry::KeyValue::new(
+            "service.version",
+            identity.version,
+        ))
+        .build();
+    let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
+        .with_batch_exporter(exporter)
+        .with_resource(resource)
+        .build();
+    let tracer = provider.tracer(identity.name);
+    opentelemetry::global::set_tracer_provider(provider);
+    opentelemetry::global::set_text_map_propagator(
+        opentelemetry_sdk::propagation::TraceContextPropagator::new(),
+    );
+    Some(tracer)
+}
+
+fn start<W>(
+    filter: tracing_subscriber::EnvFilter,
+    json: bool,
+    writer: W,
+    tracer: Option<opentelemetry_sdk::trace::Tracer>,
+) -> bool
 where
     W: for<'w> tracing_subscriber::fmt::MakeWriter<'w> + Send + Sync + 'static,
 {
     use tracing_subscriber::layer::SubscriberExt as _;
     use tracing_subscriber::util::SubscriberInitExt as _;
 
-    let registry = tracing_subscriber::registry().with(filter);
+    let registry = tracing_subscriber::registry()
+        .with(filter)
+        .with(tracer.map(|tracer| tracing_opentelemetry::layer().with_tracer(tracer)));
     if json {
         registry
             .with(
@@ -92,6 +140,7 @@ impl Captured {
             tracing_subscriber::EnvFilter::new(filter),
             true,
             move || writer.clone(),
+            None,
         )
         .then_some(captured)
     }

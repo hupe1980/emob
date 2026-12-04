@@ -53,7 +53,7 @@
 //! the documents and the daemon sends them; [`Poid::accepted`] records a push
 //! the access point **took**. A push that failed leaves the feed unconfirmed,
 //! so [`Poid::stale`] reports it rather than the service forgetting — the same
-//! separation `tarifd` keeps between attempting a delivery and recording one.
+//! separation `tariffd` keeps between attempting a delivery and recording one.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs, clippy::pedantic)]
@@ -159,7 +159,7 @@ pub struct Poid<'a> {
     /// A closure rather than a field on the point, for [`Feed`]'s own reason:
     /// prices change on a different clock from concrete, and the same point may
     /// be published under different rates to different access points. In a
-    /// deployment this reads what `tarifd` published.
+    /// deployment this reads what `tariffd` published.
     pub rate_for: &'a (dyn Fn(&ChargingPoint) -> Option<Rate> + Sync),
     /// What the access point last accepted.
     accepted: Option<Accepted>,

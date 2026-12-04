@@ -7,9 +7,7 @@ description = "emob architecture: sans-I/O Rust crates for Eichrecht, OCPP, OCPI
 nav = "Architecture"
 +++
 
-Eleven services share one estate configuration. Six keep signed journals that an independent witness can check. Stations connect to `csmsd`, `empd` authorises charging, `billd` invoices and `roamd` exchanges roaming records. The fifth journal belongs to `poid`, which records public-feed delivery. A native agreement binds a bill-to account to the accepted price at one point. The active card can be replaced under that agreement. The provider journals the agreement and the CSMS checks the current offer before online charging or reservation. The operator desk reads those services over their APIs and forwards each card change to the provider under the signed-in operator’s grant. emob does not implement the charging protocols
-itself: it builds on separate protocol libraries (OCPP, OCPI, OICP, ISO 15118,
-EEBUS, OCMF) and adds the business rules on top.
+Eleven services share one estate configuration. Six keep signed journals that an independent witness can check: `csmsd` (stations), `empd` (authorisation, agreements, cards), `billd` (invoices), `roamd` (roaming records), `poid` (public-feed delivery) and `accountingd` (receivables). A native agreement binds a bill-to account to the accepted price at one point; the active card can be replaced under it. `empd` journals the agreement and `csmsd` checks the current offer before online charging or a reservation. The operator desk reads those services over their APIs and forwards each card change to `empd` under the signed-in operator’s grant. emob does not implement the charging protocols itself: it builds on separate protocol libraries (OCPP, OCPI, OICP, ISO 15118, EEBUS, OCMF) and adds the business rules on top.
 
 The stateless customer portal forwards the customer session to each owner. `empd` authenticates local identities and encrypts each customer’s grant records under a separate key. Its current key store lives outside the operational backup. `billd` rechecks those grants for each page and document. [Customer access](@/docs/run-the-estate.md#customer-portal)
 
@@ -40,7 +38,7 @@ flowchart TB
     DESK -->|"Enrol and manage cards"| EMP
 ```
 
-The public-feed worker sends to registered offers when configured. The OICP adapter is available as a library. A Hubject connection requires a partner integration.
+`poid` sends to registered offers when configured. OICP (Hubject) exists as a library: `roamd` builds OICP documents but does not send them.
 
 When an operator's own EMP charges at its own stations, the session goes through
 the same model as a roaming session — same validation, pricing and evidence — so
@@ -55,7 +53,7 @@ adding partners changes the transport, never the arithmetic.
 | Daemons | `services/*` (eleven binaries) | Yes — sockets, clock, files |
 | Protocol kits | separate crates on crates.io | the wire formats |
 
-### Domain crates ✅
+### Domain crates
 
 | Crate | Holds |
 |---|---|
@@ -85,7 +83,7 @@ adding partners changes the transport, never the arithmetic.
 | `deskd` | Runs Heute for operators to investigate sessions, manage stations and cards, grant customer access and review invoices. Witnesses signed journal heads. |
 | `accountingd` | Replays retail issues and credits, books local statement entries and owns the receivables balance and named allocations. |
 | `portald` | Shows customers their assigned agreements, receipts and payer invoices in German or English. |
-| `tarifd` | Publishes the estate’s versioned charging tariffs and driver price documents. |
+| `tariffd` | Publishes the estate’s versioned charging tariffs and driver price documents. |
 | `poid` | Publishes the public point register and static and dynamic DATEX II offers, and records receiver acknowledgements. |
 | `sited` | Applies § 14a site setpoints and the configured failsafe when the grid operator goes silent. |
 | `agentd` | Runs read-only evidence, tariff and compliance specialists. |
@@ -97,7 +95,10 @@ The edges between them:
 | station → `csmsd` | OCPP over `wss://`; Basic against an Argon2id hash, or a client certificate |
 | `csmsd` → `empd` | `POST /v1/authorize` with the service token; a timeout answers `Invalid` (fail closed) |
 | `csmsd` → `billd`, `roamd` | the outbox: each settled session as a `de.emob.cdr.issued` CloudEvent, signed per Standard Webhooks, `POST /v1/deliveries`, retried until a `2xx`, journalled |
-| `roamd` ↔ partner | OCPI 2.3.0 credentials, CDRs |
+| `csmsd` → `roamd` | `de.emob.session.changed` and `de.emob.point.changed`, which `roamd` pushes to partners as OCPI Sessions and EVSE status |
+| `roamd` → `billd` | `de.emob.cdr.received`: a partner CPO's record for this provider's driver, its signed values checked, rated as a retail line |
+| `roamd` ↔ partner | OCPI 2.3.0 / 2.2.1: credentials (either side starts), CDRs, the eMSP's Tokens with real-time authorisation, the partner's Sessions |
+| `roamd` → `empd` | the cards a CPO partner may let charge, and each real-time authorisation, with the service token |
 | `deskd` → `csmsd`, `billd`, `roamd` | the bounded operator read models, `GET /v1/<daemon>/today` |
 | `deskd` → `accountingd` → `billd` | The finance operator’s bearer authorizes an on-demand read of issued documents. Each service checks the explicit finance grant. |
 | `billd` → `empd` | A withdrawal credit checks the approved decision and billing disposition before the issuer commits a numbered credit. |
@@ -107,25 +108,30 @@ The edges between them:
 | `deskd` → `csmsd`, `billd`, `roamd`, `empd` and configured `accountingd` | Signed journal heads at `GET /v1/<daemon>/head`, every 30 s. An independent witness can also track `poid`. |
 | `deskd` → `billd` | account/month review for staff, issue with a named writer and retail UBL download with a finance grant |
 | peer platform → `empd` | an `erasure@1` from a configured `[[senders]]` entry, signed with its own key, `POST /v1/empd/erasures`; answered at once, finally after a privacy operator confirms |
-| `empd` → subscribers | `de.emob.erasure.answered` to the sender's own subscription, `de.emob.customer.erased` to every subscriber of it; journalled outbox, retried until a `2xx` |
+| peer platform → `empd` | an `order@1` request from a configured `[[senders]]` entry, `POST /v1/empd/orders`: add, suspend, resume, delete |
+| `empd` → subscribers | `de.emob.erasure.answered` and `de.emob.order.changed` to the sender's own subscription; `de.emob.customer.erased`, `de.emob.agreement.changed` and `de.emob.card.changed` to every subscriber of them; journalled outbox, retried until a `2xx` |
 | `billd` → operator system | each issued partner invoice as a `de.emob.invoice.issued` CloudEvent carrying the UBL or CII file, signed, retried until answered |
 | `csmsd`, `billd` → subscribers | eligible events without private retail attribution to each `[[subscribers]]` entry whose `types` take them, each signed with its own secret, retried until a `2xx`, journalled |
 
 Between emob and anything else there are two ways in or out: an HTTP API or a
-CloudEvent. emob emits four event types, all in its own namespace:
-`de.emob.cdr.issued`, `de.emob.invoice.issued`, `de.emob.customer.erased` and
-`de.emob.erasure.answered`. One catalogue in `emob-service` gives each its
-`dataschema` and classification, and an envelope can only be built from it.
+CloudEvent. emob emits ten event types, all in its own namespace:
+`de.emob.cdr.issued`, `de.emob.cdr.received`, `de.emob.invoice.issued`,
+`de.emob.customer.erased`, `de.emob.erasure.answered`,
+`de.emob.order.changed`, `de.emob.agreement.changed`,
+`de.emob.card.changed`, `de.emob.session.changed` and
+`de.emob.point.changed`. One catalogue in
+`emob-service` gives each its `dataschema` and classification, and an envelope
+can only be built from it, with its partition key and its cause.
 emob reads no other system's types: it routes what it receives by
 `dataschema`, so a peer's `erasure@1` arrives under the peer's own `type`.
 
-Every daemon serves `/health/live`, `/health/ready` and `/about`, and its read
+Every daemon serves `/about` on its public port and `/livez`, `/readyz` and `/metrics` on its operations port, and its read
 model behind the operator token. `cargo xtask demo` runs the daemons' own
 `daemon::run` functions in one process — the same code path as their `main`,
 configured rather than forked — and `deskd` takes its clock as a parameter, so
 the demo can play a morning at 60×. See [Run the estate](@/docs/run-the-estate.md).
 
-**1514 tests** cover the workspace.
+**1558 tests** cover the workspace.
 
 An end-to-end test drives the full chain: OCMF records signed with a real key at
 test time, verified, matched against a session, split into quarter hours, built
@@ -145,7 +151,7 @@ Every instant is an argument and the key registry is passed in already loaded.
 
 The reason is disputes. Eichrecht gives a customer years to question a bill, and
 the answer is to replay the verification exactly as it ran — same records, same
-keys, same instant. A replay that consults the ambient world is no longer a
+keys, same instant. A replay that consults the ambient world is not a
 replay. `just purity` and `check-graph` fail the build if a domain crate, or any
 of its dependencies, reaches for a clock, a socket or a database.
 
@@ -232,7 +238,7 @@ connection. Shutdown first stops reporting ready, then drains, so a stopping
 CSMS does not lose the final transaction message that carries the signed meter
 record.
 
-## The journal: state that survives a restart ✅
+## The journal: state that survives a restart
 
 The domain crates are stateless. The daemons hold the rules about **history**:
 an invoice number is used only once `[UStG §14(4) Nr. 4]`; a CDR is sealed once
@@ -246,43 +252,54 @@ instant and key is an argument, the fold gives the same answer every time.
 
 - **Facts, not commands.** Replaying commands would re-decide them with today's
   tariffs and clock.
-- **Hash-chained.** Each entry chains to the previous one, so an edited or
-  deleted middle entry breaks every digest after it and the daemon refuses to
-  start. The file is newline-delimited and checkable with `sha256sum`.
+- **factlog's format.** The journal is a [factlog](https://hupe1980.github.io/factlog/)
+  journal: JSON lines, each carrying the SHA-256 of the line before it, so
+  `sha256sum`, `jq` and `factlog verify` check it without emob. Every append is
+  signed with the daemon's Ed25519 key; a daemon refuses to start from an
+  edited, spliced or foreign-signed journal and names the first broken record.
 - **A failed write halts the daemon.** Continuing would leave state ahead of the
   record.
 - **Every fact names its actor.** Beside its `kind`, each record carries who
   caused it — `station:<identity>`, `partner:<party>`, `operator:<name>`,
-  `service:<daemon>`, `timer` or `estate` — taken from what the daemon
-  authenticated and covered by the digest. It reads without the data key
-  (`jq -r .actor`).
+  `service:<daemon>`, `subscriber:<name>`, `timer` or `estate` — taken from
+  what the daemon authenticated. It reads without the data key
+  (`jq -r .json.actor journal.jsonl`).
+- **Personal data can be erased.** A field that names a person (a card UID, an
+  invoice's buyer, an erasure request) is kept in the journal's spool, sealed,
+  under a blinded tag and a retention date; the record holds only a salted
+  reference. An erasure or the end of a retention deletes the entry and the
+  journal still verifies. Invoices and charge records are kept 8 years
+  (`[AO §147(3)]`, `[UStG §14b(1)]`); an erasure answer is erased once delivered.
 - **The end is signed.** A chain cannot show that its last records were cut
   off. So after every append the daemon signs its head — position and hash —
-  with its Ed25519 key as a [C2SP signed note](https://c2sp.org/signed-note) in
-  `<journal>.head`, and refuses to start from a journal shorter than that head
-  or diverging from it.
-- **Somebody else remembers.** The `.head` file can be deleted with the
-  journal, so a **witness** (`deskd`, or `cargo xtask witness`) reads each head from
-  `GET /v1/<daemon>/head` and alarms on a regression, a fork or a new key. A
-  history rewritten *and* extended past the witnessed position is beyond it: the
-  journal is a chain, not a Merkle tree.
+  as a [C2SP signed note](https://c2sp.org/signed-note) in `head.note`, and
+  refuses to start from a journal that no longer holds that head.
+- **Somebody else remembers.** `head.note` can be deleted with the journal, so
+  a **witness** (`deskd`, or `cargo xtask witness`) reads each head from
+  `GET /v1/<daemon>/head` and alarms on a regression, a fork or a new key.
+- **`csmsd` survives losing its host.** On an object store (`[journal] store`)
+  each append is a create-only segment, so the store decides the one writer. A
+  standby waits while the writer renews its lease and takes over by claiming
+  the next segment; the old writer is refused at its next decision and stops.
+  The other daemons recover by restart.
 
-Six services replay their journals on startup. `csmsd`, `billd`, `roamd`,
-`empd` and `accountingd` seal private record bodies with AES-256-GCM under
-per-service keys. The hash chain covers the sealed bytes and can be verified
-without decrypting them. `poid` signs the head of its public register journal.
-Each journal has one writer.
+Six services replay their journals on startup. `csmsd`, `billd`, `roamd` and
+`accountingd` seal record bodies with AES-256-GCM under per-service keys; the
+chain covers the sealed bytes and verifies without the key. Each journal has
+one writer: a file lock on a directory, the store's conditional writes on an
+object store.
 
 ## Deployment
 
-One `Dockerfile` builds all eleven daemons and the `emob` command line, selected by a build argument, on a
-`distroless/cc` runtime (no shell, no package manager). `docker-bake.hcl` builds
-them all; `compose.yaml` starts them on one machine with a named volume per
+One `deploy/Dockerfile` builds all eleven daemons and the `emob` command line, selected by a build argument, on a
+`distroless/cc` runtime (no shell, no package manager). `deploy/docker-bake.hcl` builds
+them all, for `linux/amd64` and `linux/arm64`; `deploy/compose.yaml` starts them on one machine with a named volume per
 journal. Every default bind address is loopback, so nothing is reachable until
 you configure it, and `csmsd` refuses a non-loopback OCPP bind without TLS.
 Release images are `ghcr.io/hupe1980/emob-<daemon>:<version>` plus
-`ghcr.io/hupe1980/emob` (which `just demo` runs where there is no Rust
-toolchain), `linux/amd64` only, with build provenance. See
+`ghcr.io/hupe1980/emob` and `ghcr.io/hupe1980/emob-tools` (which `just demo`
+runs where there is no Rust toolchain),
+with an SBOM and build provenance. See
 [Run the estate](@/docs/run-the-estate.md).
 
 ## The OCPP seam and `csmsd`
@@ -344,9 +361,8 @@ run asserts each is exercised.
 The key assertion is that energy **reconciles**: every kilowatt-hour a meter
 moved either reached a settled record or was refused with a reason. Half the
 posts are 22 kW and half 150 kW, because a per-minute-only tariff is lawful on
-the first and not on the second `[AFIR Art. 5(4)]`. The fleet run is what showed
-that evidence which is present but **failed** must be refused, not just evidence
-that is absent.
+the first and not on the second `[AFIR Art. 5(4)]`. Evidence that is present
+but **failed** is refused, like evidence that is absent.
 
 ## Protocol kits emob builds on
 
@@ -355,15 +371,15 @@ emob does not implement charging protocols; it depends on these libraries:
 | Library | Version | What emob uses |
 |---|---|---|
 | [`ocmf`](https://crates.io/crates/ocmf) | 0.2 | Parsing and verifying OCMF records without disturbing the signed bytes; the S.A.F.E. transparency container |
-| [`ocpp-kit`](https://crates.io/crates/ocpp-kit) | 0.8 | OCPP 1.6J / 2.0.1 / 2.1 messages, transport and the CSMS ledger |
-| [`ocpi-kit`](https://crates.io/crates/ocpi-kit) | 0.5 | OCPI 2.1.1 / 2.2.1 / 2.3.0 models, version translation and the client. **Not** its tariff engine: one pricing engine means one answer |
+| [`ocpp-kit`](https://crates.io/crates/ocpp-kit) | 0.9 | OCPP 1.6J / 2.0.1 / 2.1 messages, transport and the CSMS ledger |
+| [`ocpi-kit`](https://crates.io/crates/ocpi-kit) | 0.7 | OCPI 2.1.1 / 2.2.1 / 2.3.0 models, version translation and the client. **Not** its tariff engine: one pricing engine means one answer |
 | [`oicp-kit`](https://crates.io/crates/oicp-kit) | 0.1 | Hubject OICP, CPO and EMP sides |
 | [`datex2`](https://crates.io/crates/datex2) | 0.3 | DATEX II for the AFIR feed to the Mobilithek |
 | [`iso15118`](https://crates.io/crates/iso15118) | 0.9 | Certificate path validation for Plug & Charge |
-| [`eebus`](https://crates.io/crates/eebus) | 0.14 | SHIP and SPINE for § 14a; used without its runtime, so `emob-eebus` stays sans-I/O |
-| [`en16931`](https://crates.io/crates/en16931), `en16931-formats` | 0.10 | The European e-invoice model, validation, UBL and CII |
+| [`eebus`](https://crates.io/crates/eebus) | 0.16 | SHIP and SPINE for § 14a; used without its runtime, so `emob-eebus` stays sans-I/O |
+| [`en16931`](https://crates.io/crates/en16931), `en16931-formats` | 0.11 | The European e-invoice model, validation, UBL and CII |
 | [`sepa`](https://crates.io/crates/sepa) | 0.10 | SEPA direct debit (pain.008) |
-| [`doubleentry`](https://crates.io/crates/doubleentry) | 0.9 | Bookkeeping in `billd` |
+| [`doubleentry`](https://crates.io/crates/doubleentry) | 0.10 | Bookkeeping in `billd` |
 | [`agentplane`](https://crates.io/crates/agentplane) | 0.61 | The run journal for `agentd` |
 
 All workspace members require Rust 1.96. Run `just msrv` to check the locked dependency graph at that floor.
@@ -390,8 +406,8 @@ All workspace members require Rust 1.96. Run `just msrv` to check the locked dep
 
 | Wire | Partner | Via | State |
 |---|---|---|---|
-| OCPI 2.3.0 (2.2.1 translated at the edge) | peers, most hubs | `ocpi-kit` | ✅ library and `roamd` |
-| OICP 2.3 | Hubject | `oicp-kit` | ✅ library (outbound documents) · ⏳ `roamd` transport |
+| OCPI 2.3.0 (2.2.1 translated at the edge) | peers, most hubs | `ocpi-kit` | library and `roamd` |
+| OICP 2.3 | Hubject | `oicp-kit` | library (outbound documents); `roamd` does not send them |
 | eMIP | GIREVE legacy | — | not supported; GIREVE speaks OCPI |
 | OCHP | e-clearing.net | — | not supported; the specification froze in 2016 |
 
@@ -428,7 +444,7 @@ minimum power the operator is owed. See [§ 14a and the grid](@/docs/smart-charg
 | `purity` / `check-graph` | a domain crate reaching a clock, socket or database, directly or through a dependency |
 | `check-constructors` | a type with a validating constructor that derives `Deserialize`, which would let wire data bypass the validation |
 | `check-reach` | a public function nothing calls — a rule nobody enforces |
-| `check-api` | documentation naming an API that no longer exists |
+| `check-api` | documentation naming an API that does not exist |
 | `check-prose` | a user-facing string with a hole from a lost line continuation |
 | `check-wire` | a date serialised in a format partners cannot read instead of RFC 3339 |
 | `check-concepts` | a count stated in documentation that does not match its source, and malformed Markdown tables |
@@ -436,6 +452,5 @@ minimum power the operator is owed. See [§ 14a and the grid](@/docs/smart-charg
 
 Related: [Getting started](@/docs/getting-started.md) ·
 [The Eichrecht chain](@/docs/eichrecht.md) · [Roaming](@/docs/roaming.md) ·
+[Replace an integration](@/docs/interfaces.md) ·
 [threat model](https://github.com/hupe1980/emob/blob/main/THREAT_MODEL.md)
-
-The [replacement interface guide](@/docs/interfaces.md) maps the authorization, tariff, event and MCP contracts to their owners and probes.

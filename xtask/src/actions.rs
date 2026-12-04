@@ -55,7 +55,7 @@ pub fn check_actions(root: &Path) -> Result<()> {
         }
     }
 
-    let dockerfile = root.join("Dockerfile");
+    let dockerfile = root.join("deploy/Dockerfile");
     if let Ok(text) = std::fs::read_to_string(&dockerfile) {
         let mut stages = Vec::new();
         for (n, line) in text.lines().enumerate() {
@@ -71,7 +71,7 @@ pub fn check_actions(root: &Path) -> Result<()> {
                 images += 1;
             } else {
                 problems.push(format!(
-                    "Dockerfile:{}: `{image}` has no `@sha256:` digest — a tag is a pointer its owner can move",
+                    "deploy/Dockerfile:{}: `{image}` has no `@sha256:` digest — a tag is a pointer its owner can move",
                     n + 1
                 ));
             }
@@ -187,8 +187,9 @@ mod tests {
             std::env::temp_dir().join(format!("emob-check-actions-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join(".github/workflows")).unwrap();
+        std::fs::create_dir_all(root.join("deploy")).unwrap();
         std::fs::write(root.join(".github/workflows/ci.yml"), workflow).unwrap();
-        std::fs::write(root.join("Dockerfile"), dockerfile).unwrap();
+        std::fs::write(root.join("deploy/Dockerfile"), dockerfile).unwrap();
         root
     }
 

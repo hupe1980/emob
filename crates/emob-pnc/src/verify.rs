@@ -149,7 +149,7 @@ impl VerifiedContract {
     /// long its CA takes, what its contract term is — and a constant here
     /// presented as a requirement would be a citation this crate cannot
     /// support. It is the same refusal `sepa` makes about a collection date and
-    /// `tarifd` makes about a publication lead: the number belongs to whoever
+    /// `tariffd` makes about a publication lead: the number belongs to whoever
     /// can be held to it.
     #[must_use]
     pub fn renewal_due(&self, at: time::OffsetDateTime, within: time::Duration) -> bool {

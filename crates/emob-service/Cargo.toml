@@ -1,6 +1,6 @@
 [package]
 name        = "emob-service"
-description = "The shell every emob daemon shares — configuration, structured logging, a readiness probe that does not lie, graceful shutdown — and the three pieces that are about charging: an OCPI-party authority model, the CloudEvents catalogue, and one webhook signature"
+description = "The shell every emob daemon shares: estate configuration, health probes, OCPI-party authority, CloudEvents, webhook signatures, policies and the sealed, hash-chained journal"
 keywords    = ["ev-charging", "ocpi", "cloudevents", "webhooks", "daemon"]
 categories  = ["web-programming", "api-bindings"]
 readme      = "README.md"
@@ -15,8 +15,16 @@ rust-version.workspace = true
 
 [dependencies]
 emob-core = { workspace = true }
+# The public points become the sites both the national access point feed and
+# the OCPI Locations are built from — grouped in one place, so the two cannot
+# name different addresses (spec 051).
+emob-poi = { workspace = true }
+# The meter keys a daemon verifies signed values against (`meter-keys`): csmsd
+# for its stations, roamd for a partner's records (spec 043).
+emob-eichrecht = { workspace = true, optional = true }
+ocmf = { workspace = true, optional = true }
 # The estate's tariffs become the one tariff object `csmsd` rates with and
-# `tarifd` publishes — built in one place, so the two cannot drift.
+# `tariffd` publishes — built in one place, so the two cannot drift.
 emob-tariff = { workspace = true, optional = true }
 
 # The policy engine, **off by default**. See the workspace manifest: it is a
@@ -49,6 +57,16 @@ tokio-util         = { workspace = true }
 toml               = { workspace = true }
 tracing            = { workspace = true }
 tracing-subscriber = { workspace = true }
+prometheus-client  = { workspace = true }
+factlog            = { workspace = true, features = ["object-store"] }
+object_store       = { workspace = true, features = ["aws", "fs"] }
+tempfile           = "3"
+hyper              = { version = "1", default-features = false, features = ["server", "http1"] }
+hyper-util         = { version = "0.1", default-features = false, features = ["server", "server-auto", "server-graceful", "service", "tokio", "http1"] }
+opentelemetry      = { workspace = true }
+opentelemetry_sdk  = { workspace = true }
+opentelemetry-otlp = { workspace = true }
+tracing-opentelemetry = { workspace = true }
 
 [features]
 default = ["serde"]
@@ -60,6 +78,8 @@ serde = ["dep:serde_json", "dep:emob-tariff", "emob-core/serde", "emob-tariff/se
 policy = ["dep:cedar-policy"]
 ## Validators for every schema an event's `dataschema` names (tests).
 contracts = ["serde", "dep:jsonschema"]
+## The estate's meter keys as the registry signed values are verified against.
+meter-keys = ["dep:emob-eichrecht", "dep:ocmf"]
 ## The estate's JSON Schema, derived from the section types.
 schema = ["serde", "dep:schemars"]
 

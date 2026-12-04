@@ -8,14 +8,14 @@ The customer portal reads `POST /v1/billd/customer/history` and downloads XML fr
 
 | | |
 |---|---|
-| ✅ library | `billd::Billd` and `billd::Books` implement numbering, closing once, cancellation and re-billing, submission state, and double-entry posting into [`doubleentry`](https://crates.io/crates/doubleentry) 0.9 — tested in `tests/a_month_is_closed_once.rs` |
+| ✅ library | `billd::Billd` and `billd::Books` implement numbering, closing once, cancellation and re-billing, submission state, and double-entry posting into [`doubleentry`](https://crates.io/crates/doubleentry) 0.10 — tested in `tests/a_month_is_closed_once.rs` |
 | ✅ journal | on start the daemon folds its hash-chained journal (`billd` under `EMOB_JOURNAL_DIR`) and resumes the number series from it before reporting ready. Record bodies — received CDRs carry a card UID, invoices an IBAN — are sealed under `BILLD_DATA_KEY`; every record names its actor; the head is signed under `BILLD_SIGNING_KEY` after every append, and a journal shorter than its signed head refuses the start |
-| ✅ deliveries | `POST /v1/deliveries` takes the `de.emob.cdr.issued` CloudEvents `csmsd` emits (any other type is refused): 1 MiB cap, Standard-Webhooks signature and 300 s freshness, id = CDR key, issuer must be the configured native provider or an estate partner; journalled as `received`, then answered. A duplicate is answered `200 duplicate`; a signed sample marked `emobtest` is `202` and never booked, so a replacement and this one pass the same `emobtest conformance receiver` |
+| ✅ deliveries | `POST /v1/deliveries` takes the `de.emob.cdr.issued` CloudEvents `csmsd` emits and the `de.emob.cdr.received` records `roamd` hands over for this provider's own contracts (any other type or source is refused): 1 MiB cap, Standard-Webhooks signature and 300 s freshness, id = CDR key, issuer must be the configured native provider or an estate partner; journalled as `received`, then answered. A duplicate is answered `200 duplicate`; a signed sample marked `emobtest` is `202` and never booked, so a replacement and this one pass the same `emobtest conformance receiver` |
 | ✅ month close | an hourly calendar closes each partner's previous month once: one EN 16931 invoice per partner and calendar month from the records received, seller from `[billing]`, buyer from the partner, in the partner's `specification` (EN 16931 or XRechnung). A document that specification rejects is refused at the close, while it is only a spent number. Each line carries the driver's receipt link |
 | ✅ retail | `POST /v1/billd/retail/{review,close,lookup,document}` serves named staff. Review a completed UTC month by account, confirm its digest with a writer, and download the archived UBL by account, period and number with a finance grant. Late eligible usage requires a new review, credit and replacement. |
 | ✅ invoice page | every issued partner invoice has a page at `/i/{token}` with its UBL and CII files |
 | ✅ delivery | with `[billing.delivery]`, each issued partner invoice is posted, signed, to the operator's ERP or Peppol provider until it answers; an accepted one is booked |
-| ⏳ not wired | SEPA collection runs; the library builds them |
+| — not wired | SEPA collection runs: an invoice to a partner with a mandate names the debit, the library builds the pain.008, the daemon sends none |
 
 What a document **says** — rounding, VAT, EN 16931, SEPA, role-addressed
 postings — is `emob-billing`'s and tested there. `billd` holds the four facts no
@@ -97,7 +97,7 @@ later step:
 ```rust
 billd.issue("2026-06", closing)?;                    // numbered, not booked
 billd.accepted("R-2026-0001", on, Some(reference))?; // the platform took it
-billd.book("R-2026-0001")?;                          // only now the books
+billd.book("R-2026-0001")?;                          // posted to the ledger
 ```
 
 A cancellation whose original is not booked is refused, because booked alone
@@ -124,7 +124,7 @@ let number = books.issue("2026-06", closing)?;   // continues the series
 A record is appended after the decision and before the caller is told. If the
 journal refuses a write the service halts (`Books::is_halted`). A journal edited
 in the middle fails to open; one cut at the end is refused against the head
-`billd` signed into `billd.ndjson.head`, and a witness (`deskd`, or
+`billd` signed into `billd/head.note`, and a witness (`deskd`, or
 `cargo xtask witness`) catches a restore from an older backup. After an intended reset,
 move the `.head` file aside.
 
@@ -199,7 +199,7 @@ A writer with a finance grant can review a full credit at `POST /v1/billd/withdr
 | `EMOB_WEBHOOK_SECRET`, `EMOB_OPERATOR_TOKEN`, `EMOB_DESK_READ_TOKEN` | **required** | the variables the estate names: delivery signatures, the example estate’s named operator and background read credentials |
 | `BILLD_HTTP_BIND` / `EMOB_HTTP_BIND` | `127.0.0.1:9584` | the shell |
 | `EMOB_JOURNAL_DIR` | `var` | journal directory — deliberately not a temp directory, so a reboot does not empty the ledger |
-| `EMOB_LOG_FORMAT` | JSON | `text` for a terminal |
+| `LOG_FORMAT` | JSON | `text` for a terminal |
 | `RUST_LOG` | `info,billd=debug` | log filter |
 
 The invoicing keys of the estate:
@@ -229,18 +229,18 @@ shell on `localhost:8082`, journal on a named volume).
 
 | Path | Answers |
 |---|---|
-| `POST /v1/deliveries` | a `de.emob.cdr.issued` CloudEvent from `csmsd`, signed and fresh; an `emobtest` sample is `202`, not booked |
+| `POST /v1/deliveries` | a `de.emob.cdr.issued` CloudEvent from `csmsd` or a `de.emob.cdr.received` from `roamd`, signed and fresh; an `emobtest` sample is `202`, not booked |
 | `GET /i/{token}`, `/i/{token}/ubl.xml`, `/i/{token}/cii.xml` | unauthenticated, behind the token: the invoice page and its two files |
 | `GET /v1/billd/head` | operator token: the journal's signed head, `text/plain`, verifier key in `Emob-Verifier-Key` |
 | `GET /v1/billd/today?limit=&invoices=` | operator token: counts of records received and refused deliveries, and the documents waiting on the recipient (`submission` issued or rejected with the reason) — each list `{ total, items, older }` — the newest `limit` (default 50, max 200; anything else is `400`), with `older` the cursor for the next page |
-| `GET /health/live` | `200` while the process runs |
-| `GET /health/ready` | `200` once the number series is folded from the journal; `503` listing `numbering` until then |
+| `GET /livez` (operations port) | `200` while the process runs |
+| `GET /readyz` (operations port) | `200` once the number series is folded from the journal; `503` listing `numbering` until then |
 | `GET /about` | name and version |
 
 ## Built on
 
 `emob-billing` (documents, VAT, postings by role, the EN 16931 files),
-`emob-service` (shell, journal, signed head, pages), [`doubleentry`](https://crates.io/crates/doubleentry) 0.9 (the
+`emob-service` (shell, journal, signed head, pages), [`doubleentry`](https://crates.io/crates/doubleentry) 0.10 (the
 ledger). See [Settlement and billing](https://hupe1980.github.io/emob/docs/settlement/)
 and the [workspace README](../../README.md).
 

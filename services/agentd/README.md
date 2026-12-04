@@ -8,8 +8,8 @@ The advisory daemon: deterministic specialists, run on [`agentplane`](https://gi
 |---|---|
 | ✅ library | three specialists (`compliance-sweep`, `evidence-triage`, `tariff-review`), the `Advice` output type, the read-only `advisory` principal — runs and replays tested in the crate |
 | ✅ daemon | builds the `agentplane` runtime with the three specialists over an **in-memory** store, acting as the advisory principal's delegation chain for the estate's operator party (`agentd::runtime(store, &agent)`). `GET /v1/agentd` lists the specialists and their capabilities |
-| ⏳ not wired | nothing in the estate triggers a run |
-| ✅ execution | The advisory specialists run as deterministic Rust functions. The [local MCP receipt verifier](../../crates/emob/README.md#emob-mcp) is available through the CLI. |
+| ✅ execution | specialists are deterministic Rust functions; the [local MCP receipt verifier](../../crates/emob/README.md#emob-mcp) runs through the `emob` CLI |
+| — triggers | nothing in the estate starts a run; see [What triggers a run](#what-triggers-a-run) |
 
 ## What it owns
 
@@ -31,7 +31,7 @@ is this tariff lawful at this power. An operator's morning question is about a
 
 | Specialist | Answers |
 |---|---|
-| `compliance-sweep` | which duties the estate fails — and which it **will** fail on the day they commence |
+| `compliance-sweep` | which duties the estate fails — today, and from the day each later duty commences |
 | `evidence-triage` | which single fault caused most of today's unbillable energy |
 | `tariff-review` | which points offer a tariff `[AFIR Art. 5(4)]` forbids at their power |
 
@@ -146,8 +146,8 @@ Or `just up` for the whole estate (`agentd`'s shell on `localhost:8086`).
 | Path | Answers |
 |---|---|
 | `GET /v1/agentd` | operator token: specialists and capabilities |
-| `GET /health/live` | `200` while the process runs |
-| `GET /health/ready` | `200` once the run store and the advisory principal exist; `503` listing `journal` / `principal` until then |
+| `GET /livez` (operations port) | `200` while the process runs |
+| `GET /readyz` (operations port) | `200` once the run store and the advisory principal exist; `503` listing `journal` / `principal` until then |
 | `GET /about` | name and version |
 
 ## Built on

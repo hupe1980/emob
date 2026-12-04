@@ -10,7 +10,7 @@ vulnerability is [SECURITY.md](SECURITY.md).
 
 | | |
 |---|---|
-| **Scope** | The daemons — `csmsd`, `roamd`, `empd`, `billd`, `accountingd`, `poid`, `tarifd`, `sited`, `agentd`, `deskd` (the operator page) and `portald` (the customer portal) — configured from one `estate.toml`, their sealed journals and the deliveries between them; the public driver receipt; the domain crates whose decisions they inherit (OCMF verification, the key registry, CDRs, tariffs, invoices, Plug & Charge); the stations, roaming partners and vehicles they face; and the build and release supply chain |
+| **Scope** | The daemons — `csmsd`, `roamd`, `empd`, `billd`, `accountingd`, `poid`, `tariffd`, `sited`, `agentd`, `deskd` (the operator page) and `portald` (the customer portal) — configured from one `estate.toml`, their sealed journals and the deliveries between them; the public driver receipt; the domain crates whose decisions they inherit (OCMF verification, the key registry, CDRs, tariffs, invoices, Plug & Charge); the stations, roaming partners and vehicles they face; and the build and release supply chain |
 | **Not yet in scope** | Surfaces that do not exist in code: `sited`'s EEBUS/SHIP socket, a Peppol access point (invoices leave through a signed webhook to the operator's system), the OICP mutual-TLS client, and Plug & Charge inside a service. Each is modelled when it is wired |
 | **Method** | STRIDE per element, plus the OWASP Top 10 for LLM Applications and for Agentic Applications, through the [ThreatSpec](https://github.com/hupe1980/spec-kit-threatspec) Spec Kit extension (profiles `stride`, `llm`, `agent`). emob runs no language model: every LLM technique carries a recorded not-applicable disposition |
 | **Machine-readable model** | An Open Threat Model 0.2.0 baseline plus one model per feature that extends it. This file is their public summary and follows them |
@@ -22,7 +22,7 @@ requirements. The eleven features of releases 0.2 and 0.3 add 107 threats with
 their own requirements (SR-029 to SR-135): 105 are controlled and verified by
 tests or review, one is accepted with an expiry (plain HTTP between daemons on
 one host, until the daemons leave one host) and one is verified only on the
-first tagged release (release provenance). Newer features have separate verification records.
+first tagged release (release provenance). Newer features have separate verification records; journals, failover, operations, orders and the OCPI eMSP side add SR-120 to SR-155, and the OCPI CPO side adds SR-390 to SR-399.
 
 ## Native agreements and retail invoices
 
@@ -37,15 +37,15 @@ first tagged release (release provenance). Newer features have separate verifica
 
 A named finance grant is required at the operator desk, the receivables owner and billing’s document feed. The shared desk reader cannot import statements. Accounting validates the issuer and append position before using an invoice or credit. Statement references are unique within the issuer and source across all payer accounts.
 
-Withdrawal case evidence is available to named writers. Customers see a status under an existing agreement grant. The issuer checks the approved case, the dual finance/write grant and document attribution before issuing a withdrawal credit. Mixed invoices retain their original balances. [Standalone verification](emobtest/tests/test_withdrawal.py)
+Withdrawal case evidence is available to named writers. Customers see a status under an existing agreement grant. The issuer checks the approved case, the dual finance/write grant and document attribution before issuing a withdrawal credit. Mixed invoices retain their original balances. [Standalone verification](tools/emobtest/tests/test_withdrawal.py)
 
-Private same-origin forms carry account and payment references. The owner binds confirmation to the named actor, cash available and invoice balance, and journals each financial effect once. An independently witnessed signed head and a separate data key protect the cash journal. Recovery compares a replayed state digest without printing statement contents. The trusted single-host estate contains the finance services and their configured credential verifiers. [Owner](services/accountingd) · [External acceptance](emobtest/tests/test_receivables.py)
+Private same-origin forms carry account and payment references. The owner binds confirmation to the named actor, cash available and invoice balance, and journals each financial effect once. An independently witnessed signed head and a separate data key protect the cash journal. Recovery compares a replayed state digest without printing statement contents. The trusted single-host estate contains the finance services and their configured credential verifiers. [Owner](services/accountingd) · [External acceptance](tools/emobtest/tests/test_receivables.py)
 
 ## Customer sessions and documents
 
 `empd` keeps customer sessions in memory and journals access changes under the named operator. Agreement access exposes its receipts and archived terms. Account access exposes its invoices, credits and replacements. Billing resolves the live scope before each page or download. Deprovisioning an identity, revoking a grant or restarting the provider closes the corresponding access path. A previously downloaded file or bearer receipt can still be shared.
 
-`portald` holds no ledger or service credential. Its forms check their configured origin, and authenticated pages disable caching. Deploy on a dedicated HTTPS host because browser cookies have no port boundary. Customer and staff origins on loopback are for a trusted local estate. [Portal boundary tests](services/portald/tests/customer_views.rs) · [Standalone isolation and replay](emobtest/tests/test_customer_portal.py)
+`portald` holds no ledger or service credential. Its forms check their configured origin, and authenticated pages disable caching. Deploy on a dedicated HTTPS host because browser cookies have no port boundary. Customer and staff origins on loopback are for a trusted local estate. [Portal boundary tests](services/portald/tests/customer_views.rs) · [Standalone isolation and replay](tools/emobtest/tests/test_customer_portal.py)
 
 ## Classified events and erasure across platforms
 
@@ -54,6 +54,30 @@ Every event leaves from one catalogue with its `dataschema` and a classification
 A peer's `erasure@1` is accepted only from a configured sender whose own key verifies the body. A named privacy operator still confirms every erasure of portal access, so a sender cannot lock a driver out on its word alone. Answers go only to the sender's own subscription and never to `confirm_to`. A repeat is answered from the journal. Requests are bounded per body, per reference and per sender. The journal holds a request sealed with its subjects blinded. The announcement names accounts and agreements, never the sign-in subject. Request, erasure and owed deliveries are each one journal record, so a crash loses none (SR-106 to SR-114). [End-to-end test](services/empd/tests/customer/requested_erasure.rs)
 
 Open: the sealed request (the sender's reference to the person) stays in `empd`'s journal as evidence of the answer. Destroying it would need per-request keys in custody, and the reference is the sender's own pseudonym.
+
+## Journals, failover and operations
+
+Every journal fact is signed by the daemon's key. A daemon refuses to start from a journal with a foreign signature, a broken chain or a head other than the one it last published (SR-122). A value that names a person reaches disk only sealed in the spool, under a blinded subject tag. Erasure and the retention sweep delete the value and journal how many values they deleted and why, and the chain still verifies (SR-123 to SR-125). The sweep runs at open and before each day's first append. [Journal tests](crates/emob-service/src/journal/tests.rs)
+
+On a shared store a `csmsd` standby binds no port until the writer's lease has gone unrenewed for `lease_seconds`. A writer whose append is refused as deposed stops answering, drops readiness and exits, so two writers never decide at once (SR-120, SR-121, SR-126). [Takeover test](services/csmsd/tests/the_estate_runs.rs)
+
+Probes and metrics are served only on the operations listener, never the public one. Metric labels are route templates, or `unmatched` for an unknown path, so no card, contract or account appears in a label. An inbound `traceparent` is kept only in W3C form, and `tracestate` only up to 512 bytes (SR-130 to SR-133). Each receiver's deduplication key includes the authenticated sender, and a conflicting copy is answered `409` (SR-134). Every workflow action is pinned to a commit, and each image ships per architecture with an SBOM and provenance (SR-135). The envelope builder requires the partition key and the cause (SR-136).
+
+Open: a daemon's folded state keeps an erased or expired value in memory until its next start.
+
+## Orders and the OCPI eMSP side
+
+`empd` takes `order@1` only from a configured sender whose own key verifies the exact body. A sender can suspend, resume or end only an agreement it ordered. A repeated `client_reference` returns the first answer, and the same reference with another body is answered `409`. Bodies are capped at 64 KiB and 16 items, with at most 1000 open orders per sender. The journalled request is sealed as personal data (SR-140 to SR-145). [Order test](services/empd/tests/order/fulfilled.rs)
+
+`roamd` answers tokens and real-time authorisation only to a registered partner holding the CPO role. Authorisation is limited to 20 a second per partner (HTTP 429 with `Retry-After` past it), and each answer is logged. Sessions are taken only for a CPO the partner declared, and the token is held as personal data and shown masked. Before Token B leaves, a registration emob starts refuses version details outside the partner's origin or over `http` off loopback. Tokens A and B appear in no log, read model or error (SR-150 to SR-155). [Partner tests](services/roamd/tests/a_record_reaches_its_partner.rs)
+
+## A driver at a partner's point
+
+A partner's record bills a driver only when its signed values verify against a meter key emob provisioned, it echoes the reference emob gave for that agreement, and the same signed values have not been billed under another record; otherwise it is listed, not billed (roaming-retail-close/SR-030). The desk shows the partner's amount only to finance and writing operators. [Retail test](services/billd/tests/retail/invoice.rs)
+
+## The OCPI CPO side
+
+A partner eMSP's cards are held only for a party it declared in the eMSP role and the estate names; a card of any other party is refused (SR-390). `csmsd` asks `roamd` only about a card `empd` answers `Unknown`. A card nobody holds, two partners hold, or a `NEVER` card whose issuer does not answer is `Invalid`, and the whole answer stays inside `csmsd`'s one authorisation timeout (SR-391, SR-392). A command's result is posted only to a `response_url` the reach-back guard admits (SR-393). Commands come only from a registered eMSP partner, for its own cards, on an EVSE emob publishes, at most ten a minute per partner (SR-394). A session goes only to its card's issuer, and the Sessions sender lists only the caller's cards (SR-395). Held cards are personal data in the spool and appear on the desk only as a count (SR-396). `roamd`'s authorise route and `csmsd`'s start, stop and hold routes take only the estate's service token (SR-397). Re-opening a registration needs a writing operator and a partner that is not registered (SR-398). Every command and its outcome is journalled with partner and EVSE, and every partner authorisation is logged (SR-399). [CPO-side tests](services/roamd/tests/a_partner_emsp_roams_here.rs)
 
 ## Operator investigations, public pricing, publication and recovery
 
@@ -115,7 +139,7 @@ flowchart LR
 | `csmsd` → `empd` | Is this token allowed to charge now? | A service token compared in constant time; `csmsd` fails closed when `empd` does not answer |
 | Daemon → daemon | Closed sessions to `billd` and `roamd` | A journalled outbox; Standard Webhooks signatures with a freshness window; a body cap before the signature is checked; the CDR id as idempotency key, so a replay or retry settles once. Plain HTTP on one host is an accepted risk |
 | `csmsd`, `billd` → subscribers | `de.emob.cdr.issued` (card UID, station) and `de.emob.invoice.issued` | Named only in the estate file; `https`, or `http` on loopback; a `whsec_` secret per subscriber; type patterns checked against the catalogue at start; every answer journalled and none of them accepts, books or consigns |
-| Partner ↔ `roamd` | Credentials handshake, CDR push and receipt | Tokens held as keyed digests or sealed; each original and receipt checked against the platform’s current CPO role and the estate’s approved owners; the handshake reach-back allowed only to `https` hosts outside private ranges |
+| Partner ↔ `roamd` | Credentials handshake, CDR push and receipt; as CPO, Locations, Tariffs, Sessions, Tokens and Commands | Tokens held as keyed digests or sealed; each original and receipt checked against the platform’s current CPO role and the estate’s approved owners; CPO modules answered only to a registered eMSP partner for its own cards; every call to a partner (handshake, pushes, real-time authorisation, command results) reach-back guarded to `https` hosts outside private ranges |
 | Driver → receipt | `/r/{token}`, the transparency file, the verifier | A 128-bit token stored only as its hash; the same 404 for any unknown path; no name, card or contract on the page; a strict content security policy; verification runs on the driver's device |
 | Operator → `deskd` | The estate's refused sessions, stations, invoices, consignments | Operator token over HTTP Basic, loopback by default; named grants permit reads or explicitly authorize mutations; no card UID or contract id on the page; bounded lists; a daemon that is down is named rather than shown as calm |
 | Daemon → journal volume | Every fact a service decided | Each journal sealed under the daemon's data key (AES-256-GCM) and hash-chained over the sealed bytes; a foreign key refuses to start (or, for `empd`, erases the UIDs); an edited record stops the daemon. A truncated tail is invisible without an outside witness |
@@ -193,8 +217,9 @@ flowchart LR
 | A release cannot be told from one built elsewhere | medium | **Partial** | SBOM, checksums and provenance are produced by `release.yml`; verified on the first tag |
 | A reporter has no private route | high | **Control** | [SECURITY.md](SECURITY.md) |
 
-`cargo deny` ignores one upstream advisory, with a written exposure analysis
-and a review date: `chrono` (unmaintained, through `cedar-policy`).
+`cargo deny` ignores two upstream advisories, each with a written exposure
+analysis and a review date: `chrono` (unmaintained, through `cedar-policy`) and
+`humantime` (unmaintained, through `object_store`).
 
 ## Open risks, ranked
 

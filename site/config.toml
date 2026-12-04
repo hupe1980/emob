@@ -17,7 +17,7 @@ tagline    = "open-source charging operations for the European market"
 msrv       = "1.96"
 # check-concepts verifies the calendar, workspace test and crate counts.
 stat_obligations = "51"
-stat_tests = "1514"
+stat_tests = "1558"
 stat_crates      = "17"
 stat_floats      = "0"
 stat_curves      = "5"

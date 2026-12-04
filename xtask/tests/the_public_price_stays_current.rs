@@ -105,8 +105,8 @@ occupancy_per_minute = "0.20"
 valid_from = "2026-11-25T12:00:00Z""#
     );
     let estate: csmsd::estate::Estate = emob_service::estate::from_str(&config).unwrap();
-    let tariffs: tarifd::http::Estate = emob_service::estate::from_str(&config).unwrap();
-    let service = Arc::new(Mutex::new(tarifd::http::published(&tariffs).unwrap()));
+    let tariffs: tariffd::http::Estate = emob_service::estate::from_str(&config).unwrap();
+    let service = Arc::new(Mutex::new(tariffd::http::published(&tariffs).unwrap()));
     let station = &estate.stations[0];
     assert!(station.rated_power_kw >= 50.into());
     let source = Memory::new();
@@ -149,7 +149,7 @@ valid_from = "2026-11-25T12:00:00Z""#
         .pricing(csmsd::estate::tariffs(&estate).unwrap()),
     );
     let routes = csmsd::price::router(Arc::clone(&csms), csmsd::price::Operator::default())
-        .merge(tarifd::driver::router_with_clock(service, clock))
+        .merge(tariffd::driver::router_with_clock(service, clock))
         .route(
             "/cache-control-example",
             axum::routing::get(|headers: HeaderMap| async move {

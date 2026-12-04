@@ -57,8 +57,10 @@
 
 use std::collections::BTreeMap;
 
+pub mod cpo;
 pub mod daemon;
 pub mod dispatch;
+pub mod emsp;
 pub mod inbound;
 pub mod node;
 pub mod peering;
@@ -471,6 +473,13 @@ pub struct Roamd {
     /// is D324's rule pointed inward: an outbox holds the message, and so does
     /// an inbox.
     received: BTreeMap<CdrKey, Box<ocpi_kit::v2_3_0::Cdr>>,
+    /// The latest of each session a partner's stations run, by owner and id.
+    pub(crate) sessions:
+        BTreeMap<(emob_core::PartyId, String), ocpi_kit::v2_3_0::sessions::Session>,
+    /// The CPO side (spec 051): partner cards, commands, sessions sent.
+    pub(crate) cpo: crate::cpo::Held,
+    /// Partner records owed to billing, by key, as signed-event bodies (spec 043).
+    pub(crate) owed: BTreeMap<CdrKey, String>,
     /// What every partner's document is asked about its signed metering data.
     signed_data: SignedDataPolicy,
     /// The platforms registered with this node, and the bootstrap tokens it has
@@ -493,6 +502,50 @@ pub struct Roamd {
 }
 
 impl Roamd {
+    /// A partner's session, as it last reported it.
+    #[must_use]
+    pub fn session(
+        &self,
+        owner: &emob_core::PartyId,
+        id: &str,
+    ) -> Option<&ocpi_kit::v2_3_0::sessions::Session> {
+        self.sessions.get(&(owner.clone(), id.to_owned()))
+    }
+
+    /// The records this node sent, as OCPI 2.3.0 documents, each with the
+    /// party it went to — what a partner reads back through the CDRs Sender
+    /// (spec 051).
+    pub fn sent_records(&self) -> impl Iterator<Item = (&PartyId, &ocpi_kit::v2_3_0::Cdr)> {
+        self.outbox.iter().filter_map(|(key, document)| {
+            let emob_roam::ocpi::cdr::Outbound::V2_3_0(cdr) = document else {
+                return None;
+            };
+            Some((self.outbound.get(key)?.recipient(), cdr.as_ref()))
+        })
+    }
+
+    /// Partner records owed to billing, by key (spec 043).
+    pub fn owed(&self) -> impl Iterator<Item = (&CdrKey, &String)> {
+        self.owed.iter()
+    }
+
+    /// The CPO side (spec 051): partner cards, commands, sessions sent.
+    #[must_use]
+    pub const fn cpo(&self) -> &crate::cpo::Held {
+        &self.cpo
+    }
+
+    /// Every partner session, latest first by owner and id.
+    pub fn sessions(
+        &self,
+    ) -> impl Iterator<Item = (&emob_core::PartyId, &ocpi_kit::v2_3_0::sessions::Session)> {
+        self.sessions
+            .iter()
+            .map(|((owner, _), session)| (owner, session))
+    }
+}
+
+impl Roamd {
     /// A node that peers with a registry and has sent and received nothing.
     #[must_use]
     pub fn new(registry: PartnerRegistry) -> Self {
@@ -506,6 +559,9 @@ impl Roamd {
             peers: crate::peering::Peers::new(),
             inbound: CdrLedger::new(),
             received: BTreeMap::new(),
+            sessions: BTreeMap::new(),
+            cpo: crate::cpo::Held::default(),
+            owed: BTreeMap::new(),
             signed_data: SignedDataPolicy::default(),
             policies: None,
         }
@@ -955,7 +1011,11 @@ impl Roamd {
         if let Verdict::Accepted(inbound) = &verdict {
             self.apply(crate::node::Event::Received {
                 cdr: Box::new(inbound.cdr.clone()),
-                document: Box::new(document.clone()),
+                document: emob_service::journal::Personal::new(
+                    inbound.cdr.key.to_string(),
+                    Box::new(document.clone()),
+                ),
+                owed: None,
             });
         }
         verdict
@@ -1144,6 +1204,16 @@ impl Roamd {
         self.outbound.entry(key.clone()).or_insert(consignment);
         self.reindex(&key);
         &self.outbound[&key]
+    }
+
+    /// Take back a consignment that was filed and never journalled — its
+    /// document could not be built — so memory and the journal agree.
+    pub(crate) fn unfile(&mut self, key: &CdrKey) {
+        self.outbound.remove(key);
+        self.outbox.remove(key);
+        if let Some(position) = self.position_of.remove(key) {
+            self.unaccepted.remove(&position);
+        }
     }
 
     /// Keep [`Self::unaccepted`] in step with one consignment.

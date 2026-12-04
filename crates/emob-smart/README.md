@@ -31,7 +31,7 @@ let devices: Vec<SteuVe> = [&box_1, &box_2]
 let site = Site { connection_kw: Decimal::from(22), devices: devices.clone() };
 
 // Mindestleistung: 4.2 + (2 − 1) × 0.8 × 4.2 kW
-assert_eq!(site.minimum().kw, Decimal::try_from(7.56)?);
+assert_eq!(site.minimum().kw, Decimal::from_str_exact("7.56")?);
 
 // The market wants both boxes flat out; the grid operator has said 8 kW.
 let plan: Vec<Demand> = devices

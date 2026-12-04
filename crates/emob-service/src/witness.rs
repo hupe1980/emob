@@ -2,7 +2,7 @@
 //!
 //! # Why a daemon's own signed head is not enough
 //!
-//! [`crate::head::Signing`] refuses a journal shorter than the head beside it —
+//! A [`crate::journal::Store`] refuses a journal shorter than the head beside it —
 //! but whoever can cut the journal can delete that file too, and a restore
 //! from last week's backup brings last week's head with it. The answer is a
 //! copy the daemon's volume does not hold: a witness that reads
@@ -38,7 +38,7 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use crate::head::VerifierKey;
-use crate::journal::{Actor, File, Folded, JournalError, Kinded};
+use crate::journal::{Actor, Folded, JournalError, Kinded, Store};
 
 /// What one observation concluded.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -176,7 +176,7 @@ pub enum WitnessError {
 
 /// A witness over its own chained file.
 pub struct Witness {
-    folded: Mutex<Folded<State, Observed, File>>,
+    folded: Mutex<Folded<State, Observed, Store>>,
     estate: BTreeMap<String, VerifierKey>,
 }
 
@@ -218,7 +218,7 @@ impl Witness {
             estate.insert(daemon.clone(), parsed);
         }
         Ok(Self {
-            folded: Mutex::new(Folded::open(State::default(), File::open(path)?, apply)?),
+            folded: Mutex::new(Folded::open(State::default(), Store::open(path)?, apply)?),
             estate,
         })
     }
@@ -343,7 +343,7 @@ mod tests {
     fn scratch(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("emob-witness-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        dir.join("witness.ndjson")
+        dir.join("witness")
     }
 
     const AT: time::OffsetDateTime = time::OffsetDateTime::UNIX_EPOCH;
@@ -427,22 +427,21 @@ mod tests {
     /// witness is what says a record is gone.
     #[test]
     fn sr_098_a_journal_restored_from_an_older_backup_is_caught_by_the_witness() {
-        use crate::head::{Signing, beside};
-        use crate::journal::{File, Journal as _};
+        use crate::journal::Journal as _;
         let path = scratch("restored");
-        let journal = path.with_file_name("csmsd.ndjson");
+        let journal = path.with_file_name("csmsd");
         let key = || SigningKey::from_seed(&[5; 32], "csmsd");
+        let open = || Store::options().signed(key()).file(&journal);
         let vkey = key().verifier().to_string();
         let witness = Witness::open(&path, &BTreeMap::new()).unwrap();
         let backup = path.with_file_name("backup");
         {
-            let signed =
-                Signing::open(File::open(&journal).unwrap(), key(), beside(&journal)).unwrap();
+            let signed = open().unwrap();
             signed.append("added", &Actor::Timer, "{}").unwrap();
             signed.append("added", &Actor::Timer, "{}").unwrap();
             std::fs::create_dir_all(&backup).unwrap();
-            std::fs::copy(&journal, backup.join("journal")).unwrap();
-            std::fs::copy(beside(&journal), backup.join("head")).unwrap();
+            std::fs::copy(journal.join("journal.jsonl"), backup.join("journal")).unwrap();
+            std::fs::copy(journal.join("head.note"), backup.join("head")).unwrap();
             signed.append("added", &Actor::Timer, "{}").unwrap();
             let seen = witness
                 .observe(
@@ -455,10 +454,9 @@ mod tests {
                 .unwrap();
             assert_eq!(seen, Verdict::First);
         }
-        std::fs::copy(backup.join("journal"), &journal).unwrap();
-        std::fs::copy(backup.join("head"), beside(&journal)).unwrap();
-        let restored = Signing::open(File::open(&journal).unwrap(), key(), beside(&journal))
-            .expect("journal and head agree, so the daemon starts");
+        std::fs::copy(backup.join("journal"), journal.join("journal.jsonl")).unwrap();
+        std::fs::copy(backup.join("head"), journal.join("head.note")).unwrap();
+        let restored = open().expect("journal and head agree, so the daemon starts");
         let seen = witness
             .observe(
                 "csmsd",
@@ -468,7 +466,8 @@ mod tests {
                 &Actor::Timer,
             )
             .unwrap();
-        assert_eq!(seen, Verdict::Regressed { witnessed: 3 });
+        // Three facts, each with its signature record.
+        assert_eq!(seen, Verdict::Regressed { witnessed: 6 });
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
@@ -497,9 +496,21 @@ mod tests {
                     &Actor::Timer,
                 )
                 .unwrap();
+            // A later observation, so the edited record is not the last: the
+            // last line of an unsigned journal is what a published head guards.
+            witness
+                .observe(
+                    "roamd",
+                    &key.sign(&head(5, 2)),
+                    Some(&vkey),
+                    AT,
+                    &Actor::Timer,
+                )
+                .unwrap();
         }
-        let text = std::fs::read_to_string(&path).unwrap();
-        std::fs::write(&path, text.replace("regressed", "unchanged")).unwrap();
+        let file = path.join("journal.jsonl");
+        let text = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, text.replacen("regressed", "unchanged", 1)).unwrap();
         assert!(Witness::open(&path, &BTreeMap::new()).is_err());
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }

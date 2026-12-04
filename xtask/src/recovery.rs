@@ -246,11 +246,19 @@ struct Paths {
     scratch: PathBuf,
 }
 struct Recovery {
-    journals: BTreeMap<&'static str, Memory>,
+    /// Each service's verified cold cut: its `journal.jsonl` bytes.
+    journals: BTreeMap<&'static str, Vec<u8>>,
+    /// Where the cut keeps each service's spool, beside its records.
+    copy: PathBuf,
     keys: BTreeMap<String, String>,
 }
 impl Recovery {
-    fn take(&mut self, service: &'static str) -> Result<Memory> {
+    /// The service's spool in the cut: `<name>.spool/`.
+    fn spool(&self, service: &str) -> PathBuf {
+        self.copy.join(format!("{service}.spool"))
+    }
+
+    fn take(&mut self, service: &'static str) -> Result<Vec<u8>> {
         self.journals
             .remove(service)
             .ok_or_else(|| missing("journal_missing"))
@@ -289,7 +297,7 @@ fn inspect(paths: &Paths, report: &mut Report) -> Result<()> {
     let config = read(&paths.copy.join("estate.toml"), SMALL, &mut budget)?;
     let outcomes = read(&paths.evidence.join("outcomes.json"), SMALL, &mut budget)?;
     let witness = read(
-        &paths.evidence.join("witness.ndjson"),
+        &paths.evidence.join("witness.jsonl"),
         8 * SMALL,
         &mut budget,
     )?;
@@ -308,6 +316,7 @@ fn inspect(paths: &Paths, report: &mut Report) -> Result<()> {
     let keys = serde_json::from_slice(&key_bytes).map_err(|_| failed("invalid_keyring"))?;
     let mut state = Recovery {
         journals: BTreeMap::new(),
+        copy: paths.copy.clone(),
         keys,
     };
     for name in SERVICES {
@@ -316,12 +325,8 @@ fn inspect(paths: &Paths, report: &mut Report) -> Result<()> {
                 .services
                 .get(name)
                 .ok_or_else(|| missing("service_absent"))?;
-            let bytes = read(&paths.copy.join(format!("{name}.ndjson")), GIB, &mut budget)?;
-            let note = read(
-                &paths.copy.join(format!("{name}.ndjson.head")),
-                SMALL,
-                &mut budget,
-            )?;
+            let bytes = read(&paths.copy.join(format!("{name}.jsonl")), GIB, &mut budget)?;
+            let note = read(&paths.copy.join(format!("{name}.head")), SMALL, &mut budget)?;
             let journal = Memory::from_cold_cut(&bytes).map_err(|_| failed("broken_chain"))?;
             let key: VerifierKey = entry.signer.parse().map_err(|_| failed("invalid_signer"))?;
             if key.name() != format!("emob/{name}") {
@@ -374,7 +379,8 @@ fn inspect(paths: &Paths, report: &mut Report) -> Result<()> {
                     return Err(failed("wrong_data_key"));
                 }
             }
-            Ok(journal)
+            drop(journal);
+            Ok(bytes)
         })();
         match checked {
             Ok(journal) => {

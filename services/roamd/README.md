@@ -9,10 +9,12 @@ A replacement CDR receiver can use the event schema, signed headers and acknowle
 | | |
 |---|---|
 | ✅ library | `roamd::Roamd` and `roamd::Node` implement routing, the OCPI CDR seal and correction order, per-partner settlement windows, Cedar-gated inbound verdicts, settlement against a retail tariff, the OCPI push client (`roamd::Dispatcher`) and the OCPI `versions`/`credentials`/CDRs receiver (`roamd::inbound::router`) — tested in `tests/a_record_reaches_its_partner.rs` and `tests/the_ledger_holds_under_any_order.rs` |
-| ✅ journal | on start the daemon folds its hash-chained journal (`roamd.ndjson` under `EMOB_JOURNAL_DIR`): consignments, deliveries, received records and registrations. Record bodies are sealed under `ROAMD_DATA_KEY`, because consignments carry the CDR's token UID; a journal sealed under another key refuses to start. Every record names its actor; the head is signed under `ROAMD_SIGNING_KEY` after every append, and a journal shorter than its signed head refuses the start |
-| ✅ OCPI | the inbound OCPI router is mounted at `/ocpi` (versions, credentials, CDRs) behind the reach-back guard. Partners and their Token A come from the estate's `[[partners]]`; Token A and Token C are held as keyed digests, Token B sealed; registration tokens are 32 random bytes |
+| ✅ journal | on start the daemon folds its factlog journal (`roamd/` under `EMOB_JOURNAL_DIR`): consignments, deliveries, received records and registrations. Record bodies are sealed under `ROAMD_DATA_KEY`, because consignments carry the CDR's token UID; a journal sealed under another key refuses to start. Every record names its actor; the head is signed under `ROAMD_SIGNING_KEY` after every append, and a journal shorter than its signed head refuses the start |
+| ✅ OCPI, eMSP side | the OCPI router is mounted at `/ocpi` behind the reach-back guard: versions, credentials, the CDRs receiver, the eMSP's Tokens sender (cards and real-time authorisation, read from `empd`) and the Sessions receiver. An accepted partner CDR for this provider's own driver goes to `billd` as `de.emob.cdr.received`. A partner registers with emob, or — with `register` on its `[[partners]]` entry — emob registers with it at start and retries with backoff. Incoming tokens are held as keyed digests, outgoing ones sealed; registration tokens are 32 random bytes |
+| ✅ OCPI, CPO side | for a partner eMSP's drivers: the Locations and Tariffs senders (from `csmsd`'s public points and the estate's tariffs, pushed when a partner registers, EVSE status patched on `de.emob.point.changed`), the Tokens receiver and an hourly pull of the partner's cards, the Sessions sender (sessions from `de.emob.session.changed`, sent only to the card's issuer), the CDRs sender, and the Commands receiver (remote start, stop and hold through `csmsd`, the result posted to `response_url` through the reach-back guard). `POST /v1/roamd/authorize` answers `csmsd` about a card `empd` never issued, behind the service token |
+| ✅ operators | `GET /v1/roamd/registrations` (each partner's roles, cards held, last push), `GET /v1/roamd/published` (what partners read and what was left out), `GET /v1/roamd/sessions`, and `POST /v1/roamd/partners/{party}/reopen` for a writing operator |
 | ✅ deliveries | `POST /v1/deliveries` takes the `de.emob.cdr.issued` CloudEvents `csmsd` emits (signed, fresh, from an estate partner) and consigns each to the contract's issuer with the estate station's location and the verbatim OCMF records; a drain loop pushes them |
-| ⏳ not wired | the OICP client (Hubject) — the library builds OICP documents, the daemon does not send them |
+| — not wired | the OICP client (Hubject) — the library builds OICP documents, the daemon does not send them |
 
 Every document is `emob-roam`'s (`for_partner`, `to_oicp`, `from_ocpi`); `roamd`
 keeps the ledger of what was sent to whom and what came back, the operator's
@@ -178,7 +180,7 @@ production: the kit's policy cannot open private addresses for one host only.
 | `EMOB_PARTNER_<PARTY>_TOKEN_A`, `EMOB_WEBHOOK_SECRET`, `EMOB_OPERATOR_TOKEN`, `EMOB_DESK_READ_TOKEN` | **required** | the variables the estate names: each partner's Token A, delivery signatures, the example estate’s named operator and background read credentials |
 | `ROAMD_HTTP_BIND` / `EMOB_HTTP_BIND` | `127.0.0.1:9583` | the shell: probes, OCPI, deliveries, read model |
 | `EMOB_JOURNAL_DIR` | `var` | journal directory — deliberately not a temp directory |
-| `EMOB_LOG_FORMAT` | JSON | `text` for a terminal |
+| `LOG_FORMAT` | JSON | `text` for a terminal |
 | `RUST_LOG` | `info,roamd=debug` | log filter |
 
 ## Running
@@ -194,18 +196,25 @@ Or `just up` for the whole estate (`roamd`'s shell on `localhost:8081`).
 
 | Path | Answers |
 |---|---|
-| `/ocpi/…` | OCPI `versions`, `credentials` and `cdrs` for registered partners |
+| `/ocpi/…` | OCPI `versions`, `credentials` and the modules above for registered partners |
 | `POST /v1/deliveries` | a `de.emob.cdr.issued` CloudEvent from `csmsd`: Standard-Webhooks signature, 300 s freshness, size cap; a signed sample marked `emobtest` is `202` and never booked |
 | `GET /v1/roamd/head` | operator token: the journal's signed head, `text/plain`, verifier key in `Emob-Verifier-Key` |
+| `GET /v1/roamd/registrations` | operator token: the last registration attempt with each partner emob registers with, and the clause that failed |
+| `GET /v1/roamd/published` | operator token: what partners read of emob, and what OCPI could not carry |
+| `POST /v1/roamd/partners/{party}/reopen` | writing operator: re-open registration for a partner whose Token A was spent |
+| `POST /v1/roamd/authorize` | service token: `csmsd` asks about a card `empd` never issued |
+| `GET /v1/roamd/sessions` | operator token: every session the partners' stations reported, the card's UID masked to its last four characters |
+| `/ocpi/tokens`, `/ocpi/tokens/{uid}/authorize` | a registered CPO partner's Token C: the eMSP's cards, paged, and a real-time authorisation (20 a second per partner) |
+| `/ocpi/receiver/sessions/{cc}/{party}/{id}` | a registered CPO partner's Token C: `PUT`, `PATCH` and `GET` a session, only for a CPO it declared |
 | `GET /v1/roamd/today?limit=&consignments=` | operator token: partners (registered or not), counts, and the consignments no partner has accepted yet — each list `{ total, items, older }` — the newest `limit` (default 50, max 200; anything else is `400`), with `older` the cursor for the next page |
-| `GET /health/live` | `200` while the process runs |
-| `GET /health/ready` | `200` once the registry and journal are loaded; `503` listing what is missing |
+| `GET /livez` (operations port) | `200` while the process runs |
+| `GET /readyz` (operations port) | `200` once the registry and journal are loaded; `503` listing what is missing |
 | `GET /about` | name and version |
 
 ## Built on
 
 `emob-roam` (documents and routing), `emob-cdr`, `emob-service` (shell,
-journal, Cedar policies), [`ocpi-kit`](https://crates.io/crates/ocpi-kit) 0.5
+journal, Cedar policies), [`ocpi-kit`](https://crates.io/crates/ocpi-kit) 0.7
 (client and server). See [Roaming](https://hupe1980.github.io/emob/docs/roaming/)
 and the [workspace README](../../README.md).
 

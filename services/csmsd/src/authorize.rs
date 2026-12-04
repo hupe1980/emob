@@ -32,6 +32,9 @@ pub enum Status {
     Expired,
     /// Anything else, including no answer.
     Invalid,
+    /// The asked provider never issued the card: another may have (spec 051).
+    /// A station hears `Invalid`.
+    Unknown,
 }
 
 /// A native agreement requires a live match at this point before use.
@@ -63,6 +66,10 @@ pub struct Answer {
     /// Published terms against which the CSMS must check a native agreement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retail: Option<RetailScope>,
+    /// A roaming partner's reference for this authorisation, which its
+    /// session and record carry back `[OCPI 2.3.0 §mod_tokens_authorizationinfo_object]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorization_reference: Option<String>,
 }
 
 impl Answer {
@@ -75,6 +82,7 @@ impl Answer {
             token: None,
             reference: None,
             retail: None,
+            authorization_reference: None,
         }
     }
 
@@ -103,7 +111,7 @@ impl Answer {
                 .reference
                 .as_deref()
                 .and_then(|reference| emob_session::TokenRef::new(reference).ok()),
-            authorization_reference: None,
+            authorization_reference: self.authorization_reference.clone(),
         }
     }
 }
@@ -118,39 +126,72 @@ pub trait Authorize: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Answer> + Send + 'a>>;
 }
 
-/// `empd`, over HTTP.
-pub struct Empd {
+/// One authority over HTTP: `empd`, or `roamd` for a roaming partner's card.
+/// Both answer the same contract (`schemas/openapi/authorize-answer.json`).
+pub struct Backend {
+    name: &'static str,
     client: reqwest::Client,
     url: String,
     token: Secret,
 }
 
-impl core::fmt::Debug for Empd {
+impl core::fmt::Debug for Backend {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("Empd")
+        f.debug_struct("Backend")
+            .field("name", &self.name)
             .field("url", &self.url)
             .finish_non_exhaustive()
     }
 }
 
-impl Empd {
-    /// `empd` at `base`, asked with `token`, waited for `timeout`.
+impl Backend {
+    /// `empd` at `base`: `POST /v1/authorize`.
     ///
     /// # Errors
     ///
     /// The client could not be built.
-    pub fn new(base: &str, token: Secret, timeout: Duration) -> Result<Self, reqwest::Error> {
+    pub fn empd(base: &str, token: Secret) -> Result<Self, reqwest::Error> {
+        Self::new(
+            "empd",
+            format!("{}/v1/authorize", base.trim_end_matches('/')),
+            token,
+        )
+    }
+
+    /// `roamd` at `base`: `POST /v1/roamd/authorize`, which answers for the
+    /// cards roaming partners issued (spec 051).
+    ///
+    /// # Errors
+    ///
+    /// The client could not be built.
+    pub fn roamd(base: &str, token: Secret) -> Result<Self, reqwest::Error> {
+        Self::new(
+            "roamd",
+            format!("{}/v1/roamd/authorize", base.trim_end_matches('/')),
+            token,
+        )
+    }
+
+    fn new(name: &'static str, url: String, token: Secret) -> Result<Self, reqwest::Error> {
         Ok(Self {
-            client: reqwest::Client::builder().timeout(timeout).build()?,
-            url: format!("{}/v1/authorize", base.trim_end_matches('/')),
+            name,
+            client: reqwest::Client::builder().build()?,
+            url,
             token,
         })
     }
 
-    async fn call(&self, uid: &str, evse: Option<&emob_core::EvseId>) -> Answer {
+    async fn call(&self, uid: &str, evse: Option<&emob_core::EvseId>, within: Duration) -> Answer {
+        let name = self.name;
+        if within.is_zero() {
+            return Answer::invalid(format!(
+                "no time was left to ask {name}, so the token is refused rather than waved through"
+            ));
+        }
         let response = self
             .client
             .post(&self.url)
+            .timeout(within)
             .bearer_auth(self.token.expose())
             .json(&serde_json::json!({ "uid": uid, "evse": evse }))
             .send()
@@ -159,13 +200,13 @@ impl Empd {
             Ok(response) => response,
             Err(error) if error.is_timeout() => {
                 return Answer::invalid(format!(
-                    "empd did not answer within the configured timeout, so the token is refused \
+                    "{name} did not answer within the configured timeout, so the token is refused \
                      rather than waved through: {error}"
                 ));
             }
             Err(error) => {
                 return Answer::invalid(format!(
-                    "empd could not be reached, so the token is refused rather than waved \
+                    "{name} could not be reached, so the token is refused rather than waved \
                      through: {error}"
                 ));
             }
@@ -173,16 +214,52 @@ impl Empd {
         let status = response.status();
         if !status.is_success() {
             return Answer::invalid(format!(
-                "empd answered {status}, so the token is refused rather than waved through"
+                "{name} answered {status}, so the token is refused rather than waved through"
             ));
         }
         response.json::<Answer>().await.unwrap_or_else(|error| {
-            Answer::invalid(format!("empd's answer could not be read: {error}"))
+            Answer::invalid(format!("{name}'s answer could not be read: {error}"))
         })
     }
 }
 
-impl Authorize for Empd {
+/// `empd` first; `roamd` only when `empd` never issued the card, inside what
+/// is left of one budget (spec 051, SR-391, SR-392).
+///
+/// `empd` stays the authority for this provider's own cards: a blocked emob
+/// card is `Blocked`, and no partner is asked about it. A card `empd` answers
+/// `Unknown` may be a roaming partner's, so `roamd` is asked; whatever it says
+/// is the answer, and its own `Unknown` reaches the station as `Invalid`.
+#[derive(Debug)]
+pub struct Ordered {
+    provider: Backend,
+    roaming: Option<Backend>,
+    budget: Duration,
+}
+
+impl Ordered {
+    /// `provider`, then `roaming`, both within `budget`.
+    #[must_use]
+    pub const fn new(provider: Backend, roaming: Option<Backend>, budget: Duration) -> Self {
+        Self {
+            provider,
+            roaming,
+            budget,
+        }
+    }
+
+    async fn call(&self, uid: &str, evse: Option<&emob_core::EvseId>) -> Answer {
+        let started = std::time::Instant::now();
+        let first = self.provider.call(uid, evse, self.budget).await;
+        let (Status::Unknown, Some(roaming)) = (first.status, &self.roaming) else {
+            return first;
+        };
+        let left = self.budget.saturating_sub(started.elapsed());
+        roaming.call(uid, evse, left).await
+    }
+}
+
+impl Authorize for Ordered {
     fn ask<'a>(
         &'a self,
         uid: &'a str,
@@ -200,7 +277,7 @@ pub const fn v1_6(status: Status) -> ocpp_kit::v1_6::AuthorizationStatus {
         Status::Accepted => S::Accepted,
         Status::Blocked => S::Blocked,
         Status::Expired => S::Expired,
-        Status::Invalid => S::Invalid,
+        Status::Invalid | Status::Unknown => S::Invalid,
     }
 }
 
@@ -212,7 +289,7 @@ pub const fn v2_0_1(status: Status) -> ocpp_kit::v2_0_1::AuthorizationStatus {
         Status::Accepted => S::Accepted,
         Status::Blocked => S::Blocked,
         Status::Expired => S::Expired,
-        Status::Invalid => S::Invalid,
+        Status::Invalid | Status::Unknown => S::Invalid,
     }
 }
 
@@ -224,7 +301,7 @@ pub const fn v2_1(status: Status) -> ocpp_kit::v2_1::AuthorizationStatus {
         Status::Accepted => S::Accepted,
         Status::Blocked => S::Blocked,
         Status::Expired => S::Expired,
-        Status::Invalid => S::Invalid,
+        Status::Invalid | Status::Unknown => S::Invalid,
     }
 }
 
@@ -239,12 +316,11 @@ mod tests {
             .unwrap()
             .local_addr()
             .unwrap();
-        let empd = Empd::new(
-            &format!("http://{addr}"),
-            Secret::new("t"),
+        let empd = Ordered::new(
+            Backend::empd(&format!("http://{addr}"), Secret::new("t")).unwrap(),
+            None,
             Duration::from_millis(500),
-        )
-        .unwrap();
+        );
         let answer = empd.ask("04A1B2C3D4E5F6", None).await;
         assert_eq!(answer.status, Status::Invalid);
         assert!(
@@ -252,6 +328,105 @@ mod tests {
             "{answer:?}"
         );
         assert!(!answer.is_accepted());
+    }
+
+    /// An authority on loopback that answers `answer` after `delay`, counting
+    /// the calls it gets.
+    async fn authority(
+        answer: serde_json::Value,
+        delay: Duration,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = std::sync::Arc::clone(&calls);
+        let app = axum::Router::new().fallback(move || {
+            let answer = answer.clone();
+            let counted = std::sync::Arc::clone(&counted);
+            async move {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::time::sleep(delay).await;
+                axum::Json(answer)
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        (format!("http://{addr}"), calls)
+    }
+
+    fn says(status: &str) -> serde_json::Value {
+        serde_json::json!({ "status": status, "reason": "stub" })
+    }
+
+    fn partner_card() -> serde_json::Value {
+        serde_json::json!({
+            "status": "Accepted",
+            "reason": "the issuer allows it",
+            "token": { "issuer": "DE*EMT", "uid": "04C0FFEE000001", "token_type": "Rfid",
+                       "contract_id": "DE-EMT-C12345678-X" },
+            "reference": "ab".repeat(32),
+        })
+    }
+
+    // 051-ocpi-cpo-side/SR-391
+    #[tokio::test]
+    async fn sr_391_roamd_is_asked_only_about_a_card_empd_never_issued() {
+        let (roamd, asked) = authority(partner_card(), Duration::ZERO).await;
+        for (empd_says, want, partner_asked) in [
+            ("Blocked", Status::Blocked, 0),
+            ("Expired", Status::Expired, 0),
+            ("Invalid", Status::Invalid, 0),
+            ("Unknown", Status::Accepted, 1),
+        ] {
+            asked.store(0, std::sync::atomic::Ordering::SeqCst);
+            let (empd, _) = authority(says(empd_says), Duration::ZERO).await;
+            let ordered = Ordered::new(
+                Backend::empd(&empd, Secret::new("t")).unwrap(),
+                Some(Backend::roamd(&roamd, Secret::new("t")).unwrap()),
+                Duration::from_secs(2),
+            );
+            let answer = ordered.ask("04C0FFEE000001", None).await;
+            assert_eq!(answer.status, want, "empd said {empd_says}");
+            assert_eq!(
+                asked.load(std::sync::atomic::Ordering::SeqCst),
+                partner_asked,
+                "empd said {empd_says}"
+            );
+        }
+        // Nobody holds the card: roamd's own Unknown reaches the station as Invalid.
+        let (empd, _) = authority(says("Unknown"), Duration::ZERO).await;
+        let (nobody, _) = authority(says("Unknown"), Duration::ZERO).await;
+        let answer = Ordered::new(
+            Backend::empd(&empd, Secret::new("t")).unwrap(),
+            Some(Backend::roamd(&nobody, Secret::new("t")).unwrap()),
+            Duration::from_secs(2),
+        )
+        .ask("04FFFFFFFFFFFF", None)
+        .await;
+        assert_eq!(
+            v2_0_1(answer.status),
+            ocpp_kit::v2_0_1::AuthorizationStatus::Invalid
+        );
+    }
+
+    // 051-ocpi-cpo-side/SR-392
+    #[tokio::test]
+    async fn sr_392_empd_and_roamd_share_one_budget() {
+        let (empd, _) = authority(says("Unknown"), Duration::from_millis(400)).await;
+        let (roamd, _) = authority(partner_card(), Duration::from_secs(5)).await;
+        let ordered = Ordered::new(
+            Backend::empd(&empd, Secret::new("t")).unwrap(),
+            Some(Backend::roamd(&roamd, Secret::new("t")).unwrap()),
+            Duration::from_millis(800),
+        );
+        let started = std::time::Instant::now();
+        let answer = ordered.ask("04C0FFEE000001", None).await;
+        let took = started.elapsed();
+        assert_eq!(answer.status, Status::Invalid, "{answer:?}");
+        assert!(answer.reason.contains("roamd"), "{answer:?}");
+        assert!(
+            took < Duration::from_millis(1100),
+            "the budget held: {took:?}"
+        );
     }
 
     #[test]
@@ -263,6 +438,7 @@ mod tests {
             token: None,
             reference: None,
             retail: None,
+            authorization_reference: None,
         };
         assert!(!answer.is_accepted());
     }

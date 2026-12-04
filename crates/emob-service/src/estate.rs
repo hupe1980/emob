@@ -162,6 +162,9 @@ pub struct Estate {
     /// Explicitly approved public provider plans (AFIR Art. 5(5)).
     #[serde(default)]
     pub public_plans: Vec<PublicPlan>,
+    /// Partner CPOs' points a provider plan may be offered at (spec 043).
+    #[serde(default)]
+    pub external_points: Vec<ExternalPoint>,
     /// The roaming partners.
     #[serde(default)]
     pub partners: Vec<Partner>,
@@ -213,6 +216,30 @@ pub struct Estate {
     /// Registered Mobilithek offers for the static DATEX II table and dynamic updates.
     #[serde(default)]
     pub mobilithek: Option<Mobilithek>,
+    /// A shared store for the journals, where an instance can take over.
+    #[serde(default)]
+    pub journal: Option<JournalStore>,
+}
+
+/// Where the journals live when more than one instance can reach them.
+///
+/// `csmsd` runs on it with a standby: one instance writes and renews a lease
+/// beside its journal; another waits, and takes over by claiming the next
+/// segment once the lease is older than `lease_seconds`.
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct JournalStore {
+    /// `s3://bucket/prefix` (credentials from the standard `AWS_*`
+    /// variables) or `file:///path`; each daemon's journal is under it.
+    pub store: String,
+    /// How long the lease may go unrenewed before a standby takes over.
+    #[serde(default = "lease_seconds")]
+    pub lease_seconds: u64,
+}
+
+const fn lease_seconds() -> u64 {
+    15
 }
 
 /// The origin on which customers use their portal.
@@ -524,6 +551,42 @@ pub enum Ocpp {
     V2_1,
 }
 
+/// A partner CPO's charging point a provider plan may be offered at.
+///
+/// emob does not operate it, but its driver may charge there under an emob
+/// agreement. The retail price passes through the partner's published ad-hoc
+/// tariff, named in `[[tariffs]]`, and adds the plan's fees — its `roaming`
+/// fee among them.
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ExternalPoint {
+    /// The EVSE id.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
+    pub evse: EvseId,
+    /// The partner CPO that operates it.
+    #[cfg_attr(
+        feature = "schema",
+        schemars(with = "String", regex(pattern = r"^[A-Z]{2}\*?[A-Z0-9]{3}$"))
+    )]
+    pub operator: PartyId,
+    /// The OCPI `evse_uid` the partner names it by, when it is not the EVSE id.
+    #[serde(default)]
+    pub uid: Option<String>,
+    /// The partner's published ad-hoc tariff at this point, by `[[tariffs]]` id.
+    pub tariff: String,
+    /// Where it stands.
+    pub location: Location,
+}
+
+impl ExternalPoint {
+    /// The OCPI `evse_uid` the partner names this point by.
+    #[must_use]
+    pub fn uid(&self) -> String {
+        self.uid.clone().unwrap_or_else(|| self.evse.to_string())
+    }
+}
+
 /// Where a station stands, as a roaming partner and the national access point
 /// are told it. Coordinates are exact decimals: they travel as decimal text in
 /// OCPI and DATEX II and never become a float here.
@@ -821,7 +884,7 @@ pub struct TariffSpec {
 
 impl TariffSpec {
     /// The tariff that rates — the one object `csmsd` prices with and
-    /// `tarifd` publishes, so the price shown is the price billed.
+    /// `tariffd` publishes, so the price shown is the price billed.
     ///
     /// # Errors
     ///
@@ -890,7 +953,7 @@ impl TariffSpec {
 }
 
 /// Every tariff's history by id — the one function `csmsd` prices with and
-/// `tarifd` publishes from, so the version a driver is shown is the version a
+/// `tariffd` publishes from, so the version a driver is shown is the version a
 /// session is rated with (spec 015).
 ///
 /// # Errors
@@ -1079,7 +1142,7 @@ pub struct Sending {
 }
 
 /// The `dataschema` URIs a sender may send.
-pub const RECEIVED: &[&str] = &[crate::events::ERASURE];
+pub const RECEIVED: &[&str] = &[crate::events::ERASURE, crate::events::ORDER_REQUEST];
 
 /// Check every sender against the subscribers and resolve its secret.
 ///
@@ -1119,6 +1182,23 @@ pub fn senders(
                     ),
                 ));
             }
+        }
+        let outcome = crate::events::order::CHANGED.kind;
+        if sender
+            .dataschemas
+            .iter()
+            .any(|s| s == crate::events::ORDER_REQUEST)
+            && !subscriptions
+                .iter()
+                .any(|s| s.name == sender.name && s.takes(outcome))
+        {
+            return Err(invalid(
+                "name",
+                format!(
+                    "{} sends order@1 requests, so a [[subscribers]] entry named {} must take {outcome} for their outcomes",
+                    sender.name, sender.name
+                ),
+            ));
         }
         let answered = crate::events::erasure::ANSWERED.kind;
         if sender
@@ -1355,6 +1435,21 @@ pub struct Partner {
     /// Its direct-debit mandate; without one, it pays by transfer.
     #[serde(default)]
     pub mandate: Option<MandateSeed>,
+    /// Register with it from this side: its versions URL and the Token A it
+    /// handed over out of band. Without it, the partner registers with emob.
+    #[serde(default)]
+    pub register: Option<Registering>,
+}
+
+/// `register` on a partner: where emob starts the OCPI registration.
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct Registering {
+    /// The partner's versions endpoint.
+    pub versions: String,
+    /// The variable holding the Token A the partner handed over.
+    pub token_env: EnvRef,
 }
 
 /// `[billing]` — the operator's own invoicing identity.
@@ -1544,6 +1639,9 @@ pub struct Services {
     pub roamd: String,
     /// `empd`'s base URL.
     pub empd: String,
+    /// `csmsd`'s shell base URL: its read model and service calls, not its
+    /// OCPP socket.
+    pub csmsd: String,
     /// The variable holding the Standard Webhooks secret (`whsec_…`).
     pub webhook_secret_env: EnvRef,
     /// The variable holding the token `csmsd` presents to `empd`.
@@ -1581,16 +1679,14 @@ pub struct Witness {
     pub keys: std::collections::BTreeMap<String, String>,
 }
 
-/// `billd` and `roamd` are reached at their `[services]` addresses; `csmsd`'s
-/// shell is named here because no other daemon calls it.
+/// What the operator page reads with; the daemons themselves are reached at
+/// their `[services]` addresses.
 #[derive(Debug, Clone, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct Desk {
     /// Optional POI publication service for the operator delivery view.
     pub poid: Option<String>,
-    /// `csmsd`'s shell base URL (its read model, not its OCPP socket).
-    pub csmsd: String,
     /// The variable holding the operator token `deskd` reads the read models
     /// with — a read-only `[[operators]]` credential.
     pub token_env: EnvRef,
@@ -1730,6 +1826,73 @@ pub fn service_credential(
     Ok(secret)
 }
 
+#[cfg(feature = "meter-keys")]
+fn invalid(key: String, reason: &impl ToString) -> EstateError {
+    EstateError::Invalid {
+        key,
+        reason: reason.to_string(),
+    }
+}
+
+#[cfg(feature = "meter-keys")]
+/// The meter-key registry, each key with the provenance the estate states:
+/// what `csmsd` verifies its stations' records against, and `roamd` a
+/// partner's (spec 043).
+///
+/// # Errors
+///
+/// [`EstateError::Invalid`] naming `meter_keys[index].<field>` for a curve
+/// `[OCMF Tab. 23]` does not name, a key that does not decode, a window that is
+/// not RFC 3339, or two keys for one component whose windows overlap.
+pub fn key_registry(keys: &[MeterKey]) -> Result<emob_eichrecht::KeyRegistry, EstateError> {
+    use emob_eichrecht::registry::{ComponentRef, RegisteredKey};
+    let mut registry = emob_eichrecht::KeyRegistry::new();
+    for (index, entry) in keys.iter().enumerate() {
+        let at = |field: &str| format!("meter_keys[{index}].{field}");
+        let curve = ocmf::Curve::ALL
+            .into_iter()
+            .find(|curve| curve.name() == entry.curve)
+            .ok_or_else(|| {
+                invalid(
+                    at("curve"),
+                    &format!("{} is not an OCMF curve", entry.curve),
+                )
+            })?;
+        let key = ocmf::PublicKey::from_text(&entry.key, Some(curve))
+            .map_err(|e| invalid(at("key"), &e))?;
+        let instant = |field: &str, value: Option<&String>| {
+            value
+                .map(|text| {
+                    time::OffsetDateTime::parse(
+                        text,
+                        &time::format_description::well_known::Rfc3339,
+                    )
+                    .map_err(|e| invalid(at(field), &e))
+                })
+                .transpose()
+        };
+        let registered = RegisteredKey {
+            key,
+            valid_from: instant("valid_from", entry.valid_from.as_ref())?,
+            valid_until: instant("valid_until", entry.valid_until.as_ref())?,
+            provenance: entry.provenance.clone(),
+        };
+        let component = entry.gateway.as_ref().map_or_else(
+            || ComponentRef::Meter {
+                serial: entry.meter.clone(),
+            },
+            |gateway| ComponentRef::GatewayAndMeter {
+                gateway: gateway.clone(),
+                meter: entry.meter.clone(),
+            },
+        );
+        registry
+            .insert(component, registered)
+            .map_err(|e| invalid(at("key"), &e))?;
+    }
+    Ok(registry)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1761,6 +1924,7 @@ vat = "19"
 billd = "http://127.0.0.1:9584"
 roamd = "http://127.0.0.1:9583"
 empd = "http://127.0.0.1:9585"
+csmsd = "http://127.0.0.1:9001"
 webhook_secret_env = "EMOB_WEBHOOK_SECRET"
 service_token_env = "EMOB_SERVICE_TOKEN"
 "#;
@@ -2105,7 +2269,7 @@ mod retail_offer;
 pub use public_plan::{
     PublicPlan, PublicSchedule, check_public_plans, validate_public_origin, validate_public_plans,
 };
-pub use retail_offer::{RetailOffer, RetailTerms};
+pub use retail_offer::{RetailOffer, RetailTerms, roaming_reference};
 
 mod retail_account;
 pub use retail_account::{

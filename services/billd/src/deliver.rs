@@ -63,6 +63,8 @@ pub fn event(
         .event(
             number,
             &emob_service::events::invoice::ISSUED,
+            format!("invoice/{number}"),
+            &emob_service::cloudevent::Cause::by(&emob_service::Actor::Timer),
             file.to_owned(),
         )
         .map_err(|error| error.to_string())?
@@ -345,6 +347,7 @@ impl Subscribers {
                 })
                 .collect()
         };
+        emob_service::metrics::owed("billd", owed.len());
         let mut recorded = 0;
         for (number, to, file) in owed {
             let Some(subscriber) = self.list.iter().find(|s| s.name == to) else {

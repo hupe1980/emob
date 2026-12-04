@@ -1,6 +1,6 @@
 [package]
 name        = "billd"
-description = "The service that closes a month: it decides when an invoice is issued, what number it carries, which one it supersedes, and which account each posting lands in — and never what a document says"
+description = "Closes billing periods: issues retail and partner invoices and corrections, numbers them and posts them to the ledger"
 publish     = false
 version.workspace      = true
 authors.workspace      = true

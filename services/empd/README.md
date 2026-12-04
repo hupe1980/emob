@@ -11,10 +11,12 @@ Implement a replacement charging authorization service using the request, decisi
 | | |
 |---|---|
 | ✅ library | `empd::Empd` and `empd::Book` implement the token store, `[OCPI 2.3.0 §mod_tokens]` authorisation, credit limits, the `[AFIR Art. 5(5)]` quote, and fees per contract — tested in `tests/a_contract_authorises_a_session.rs` |
-| ✅ journal | on start the daemon folds its hash-chained journal (`empd` under `EMOB_JOURNAL_DIR`) before reporting ready; card UIDs in it are sealed under `EMPD_DATA_KEY`, and it refuses to start without that key. Every record names its actor; the head is signed under `EMPD_SIGNING_KEY` after every append, and a journal shorter than its signed head refuses the start |
+| ✅ journal | on start the daemon folds its factlog journal (`empd/` under `EMOB_JOURNAL_DIR`) before reporting ready; card UIDs in it are sealed under `EMPD_DATA_KEY`, and it refuses to start without that key. An erasure request and the events answering it sit in the journal's spool and are erased once every delivery about them is settled. Every record names its actor; the head is signed under `EMPD_SIGNING_KEY` after every append, and a journal shorter than its signed head refuses the start |
 | ✅ estate | contracts and tokens are seeded once from the estate's `[[contracts]]`; the provider party is the estate's `[parties] provider` |
 | ✅ authorisation | `POST /v1/authorize`, behind the service token `csmsd` holds, answers `Accepted` (with the token's keyed reference), `Blocked`, `Expired` or `Invalid` with a reason |
-| ⏳ not wired | an OCPI tokens endpoint for partners, and the fee hand-off to `billd` |
+| ✅ orders | `POST /v1/empd/orders` takes `order@1` requests from a configured sender: `add` waits for an operator to issue the card, `suspend`, `resume` and `delete` act at once on agreements that sender ordered; outcomes leave as `de.emob.order.changed`, every agreement and card change as `de.emob.agreement.changed` (`product-lifecycle@1`) and `de.emob.card.changed` |
+| ✅ partners | `GET /v1/empd/tokens` serves the cards `roamd` offers partner CPOs over OCPI |
+| ✅ retail | an enrolled agreement keeps its fee schedule; `billd` reads agreements to invoice the month |
 
 ## What it owns
 
@@ -56,7 +58,7 @@ bills more than the total holds is refused by name.
 The whitelist rule cuts both ways: an operator asking about an `ALWAYS` token
 has a stale list, and a session started from a list for a `NEVER` token was
 never authorised (`Empd::started_from_list`). Both are refusals, because each
-is a session nobody will be paid for.
+is a session nobody is paid for.
 
 ### The quote before the session
 
@@ -115,6 +117,10 @@ Stop the provider before replacing its journal and signed head. Keep the **curre
 
 Erasure replaces one subject’s grant key with its receipt in a single durable update. A signed journal record binds that receipt to the confirmed operation. Restoring an older custody registry alongside a journal containing that record stops startup. Older copies of the journal then replay without that subject’s grant contents. The remaining subjects keep their own keys. Arrange protection and replication of the current custody separately. Historical copies, filesystem snapshots or exports containing destroyed keys can recover those records and must be covered by the deployment’s erasure procedure.
 
+### Public plans at a point
+
+For an opted-in public pass-through plan, the point's provider-price page and provider-side callers share `empd::public_retail_tariff`. It combines exact gross EUR rates **before** one session rating. `Empd::quote` is the general library quote. The public offer includes the separate e-roaming fee and excludes recurring subscriptions from session examples. Rendering and durable price references live with the current station assignment in csmsd. Partner settlement and individual consumer invoicing are distinct from this public price lookup. [Public provider-price routes and estate setup](../csmsd/README.md#public-provider-prices)
+
 ## Configuration
 
 | Variable | Default | Purpose |
@@ -128,7 +134,7 @@ Erasure replaces one subject’s grant key with its receipt in a single durable 
 | `EMOB_DESK_READ_TOKEN` | **required in demo** | Separate read-only identity for background desk queries |
 | `EMPD_HTTP_BIND` / `EMOB_HTTP_BIND` | `127.0.0.1:9585` | the shell |
 | `EMOB_JOURNAL_DIR` | `var` | journal directory — deliberately not a temp directory |
-| `EMOB_LOG_FORMAT` | JSON | `text` for a terminal |
+| `LOG_FORMAT` | JSON | `text` for a terminal |
 | `RUST_LOG` | `info,empd=debug` | log filter |
 
 ## Running
@@ -146,16 +152,21 @@ Or `just demo`, or `just up` for the whole estate (`empd`'s shell on
 | Path | Answers |
 |---|---|
 | `POST /v1/authorize` | service token: a token's authorisation, fail-closed on anything unknown |
+| `GET /v1/empd/tokens?offset=&limit=` | service token: the cards `roamd` offers a CPO partner (OCPI Tokens): UID, contract, whitelist, `valid` false for blocked, suspended or ended agreements, at most 100 a page |
+| `POST /v1/empd/orders` | A configured `[[senders]]` entry whose `dataschemas` list the `order@1` Request, signed under its own key, `webhook-id` = `Idempotency-Key` = `client_reference`. `202` with the order's items; `200` with the same answer for a repeat; `409` for another body under the same reference; `401` unknown key; `403` a sender not configured for orders; `422` names what is wrong; `429` at 1,000 orders waiting for a card. |
+| `GET /v1/empd/orders` | operator token: the `add` items waiting for a card, with the account, point and plan each asks for |
 | `POST /v1/empd/cards/lookup` | operator token. Find cards by a printed number, eMAID or exact keyed reference. Results are private and bounded to 20 cards. |
 | `POST /v1/empd/cards/preview` | Named writer. Review a change to one card and obtain its five-minute operation ID. |
 | `POST /v1/empd/cards/confirm` | Same named writer. Confirm the reviewed operation and return its journalled receipt. |
 | `POST /v1/empd/erasures` | A configured `[[senders]]` entry, Standard Webhooks signature under its own key. An `erasure@1` CloudEvent routed by `dataschema`, at most 64 KiB and 64 references. `202` with the first answer (`none-held`, `retained` or `pending` with `expected_by`); `200` with the same answer for a repeat; `401` unknown key; `422` names what is wrong; `429` at 1,000 open requests from one sender. |
 | `POST /v1/empd/customer/erasure/requests` | Named privacy operator. Open requests from other platforms, due first: sender, reference, due date, days left and the matched sign-in IDs to review. |
 | `POST /v1/empd/customer/erasure/{status,review,confirm}` | Named privacy operator. Status and review accept the customer sign-in ID in `subject`. Confirm also requires the returned `operation`. Reopen the subject for the original receipt. |
+| `POST /v1/empd/customer/{login,me,logout}` | the customer portal: sign-in, session and logout |
+| `POST /v1/empd/customer/{grants,access}` | named writer: a customer's agreement and payer grants (Heute's **Customer access**) |
 | `GET /v1/empd/head` | operator token: the journal's signed head, `text/plain`, verifier key in `Emob-Verifier-Key` |
 | `GET /v1/empd` | operator token: contracts and tokens **by reference, never by UID** |
-| `GET /health/live` | `200` while the process runs |
-| `GET /health/ready` | `200` once the contracts are folded from the journal; `503` listing `contracts` until then |
+| `GET /livez` (operations port) | `200` while the process runs |
+| `GET /readyz` (operations port) | `200` once the contracts are folded from the journal; `503` listing `contracts` until then |
 | `GET /about` | name and version |
 
 To find a card, send JSON such as `{"kind":"visual","value":"MOB-1001"}` to the lookup endpoint. A token seed can set `visual_number` to the case-sensitive number printed on the card. The provider journals a keyed digest of the number. Changing or removing that number on the same token updates its search entry at the next start. The response shows an emob support label, token type, block status and keyed reference. The support label also works as a visual search. For a contract, use `kind: "emaid"` and supply its eMAID. For the reference stored on a session, use `kind: "reference"`. To read the next page, repeat the original request with the returned `next` value in `after`. Every search uses a POST body and a private, non-cacheable response. [OCPI token object](https://github.com/ocpi/ocpi/blob/release-2.3.0-bugfixes/mod_tokens.asciidoc#mod_tokens_token_object) · [RFC 9110 §17.9](https://www.rfc-editor.org/rfc/rfc9110.html#section-17.9)
@@ -226,7 +237,3 @@ obligations), `emob-service` (shell, journal). See
 ## License
 
 MIT OR Apache-2.0
-
-### Public plans at a point
-
-For an opted-in public pass-through plan, the point's provider-price page and provider-side callers share `empd::public_retail_tariff`. It combines exact gross EUR rates **before** one session rating. `Empd::quote` remains available for existing library callers. The public offer includes the separate e-roaming fee and excludes recurring subscriptions from session examples. Rendering and durable price references live with the current station assignment in csmsd. Partner settlement and individual consumer invoicing are distinct from this public price lookup. [Public provider-price routes and estate setup](../csmsd/README.md#public-provider-prices)

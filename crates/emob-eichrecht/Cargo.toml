@@ -1,6 +1,6 @@
 [package]
 name        = "emob-eichrecht"
-description = "German calibration law for EV charging: OCMF signed meter values parsed without destroying the signed bytes, ECDSA-verified, chain-validated, and billable only when every check holds"
+description = "German calibration law for EV charging: OCMF signed meter values parsed byte-preserving, ECDSA-verified, chain-validated and billable only when every check holds"
 keywords    = ["ocmf", "eichrecht", "ev-charging", "metering", "ecdsa"]
 categories  = ["cryptography", "parser-implementations"]
 readme      = "README.md"

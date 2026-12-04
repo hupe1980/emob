@@ -19,7 +19,11 @@ async fn main() -> Result<()> {
 
     let running = run(Options {
         http: emob_service::serve::bind_address("empd", "127.0.0.1:9585")?,
-        journal: journal::dir().join("empd.ndjson"),
+        ops: emob_service::serve::ops_address(
+            "empd",
+            emob_service::serve::bind_address("empd", "127.0.0.1:9585")?,
+        )?,
+        journal: journal::dir().join("empd"),
         custody: empd::daemon::custody_directory(),
         estate,
         env: estate::process_env(),

@@ -1,7 +1,12 @@
 //! The bounded public-data projection read by the national-access-point publisher.
 
-use crate::estate::Location;
+use std::collections::BTreeMap;
+
+use crate::estate::{EstateError, Location, Parties};
 use emob_core::{ConnectorType, EvseId};
+use emob_poi::site::{
+    Address, ChargingPoint, Connector, Coordinates, Facility, Site, Station as PoiStation,
+};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
@@ -56,4 +61,76 @@ pub struct RegistryPage {
     pub points: Vec<PublicPoint>,
     /// Offset of the next page of this same revision.
     pub next: Option<usize>,
+}
+
+/// The sites one complete CSMS registry revision describes, one per
+/// `location.id`: what the national access point feed and the OCPI Locations
+/// are both built from (spec 051).
+///
+/// # Errors
+/// Reports an invalid site zone or conflicting definitions of one site.
+pub fn sites(parties: &Parties, points: &[PublicPoint]) -> Result<Vec<Site>, EstateError> {
+    let mut sites: BTreeMap<String, Site> = BTreeMap::new();
+    for (index, station) in points.iter().enumerate() {
+        let place = &station.location;
+        let mut point = ChargingPoint::new(
+            Facility::new(station.evse.to_string()).at_version(station.version),
+            station.evse.clone(),
+            Connector::new(station.connector, station.rated_power_kw),
+        );
+        point.fully_renewable = station.fully_renewable;
+        if !sites.contains_key(&place.id) {
+            let time_zone = emob_core::TimeZone::new(&place.time_zone).map_err(|error| {
+                EstateError::Invalid {
+                    key: format!("stations[{index}].location.time_zone"),
+                    reason: error.to_string(),
+                }
+            })?;
+            sites.insert(
+                place.id.clone(),
+                Site {
+                    facility: Facility::new(&place.id).at_version(station.site_version),
+                    name: place.name.clone(),
+                    coordinates: Coordinates {
+                        latitude: place.latitude,
+                        longitude: place.longitude,
+                    },
+                    address: Address {
+                        street: place.street.clone(),
+                        house_number: place.house_number.clone(),
+                        postcode: place.postal_code.clone(),
+                        city: place.city.clone(),
+                        country_code: place.country.clone(),
+                    },
+                    time_zone,
+                    stations: Vec::new(),
+                },
+            );
+        }
+        let site = sites
+            .get_mut(&place.id)
+            .unwrap_or_else(|| unreachable!("inserted above"));
+        if site.facility.version != station.site_version
+            || site.name != place.name
+            || site.time_zone.name() != place.time_zone
+            || site.coordinates.latitude != place.latitude
+            || site.coordinates.longitude != place.longitude
+            || site.address.street != place.street
+            || site.address.house_number != place.house_number
+            || site.address.postcode != place.postal_code
+            || site.address.city != place.city
+            || site.address.country_code != place.country
+        {
+            return Err(EstateError::Invalid {
+                key: format!("stations[{index}].location"),
+                reason: "two points disagree about a shared site".to_owned(),
+            });
+        }
+        site.stations.push(PoiStation::new(
+            Facility::new(&station.identity).at_version(station.version),
+            parties.operator.clone(),
+            vec![point],
+        ));
+    }
+    Ok(sites.into_values().collect())
 }

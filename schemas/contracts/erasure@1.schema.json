@@ -20,7 +20,7 @@
       "$ref": "urn:open-utility-stack:common:reference:1#/$defs/ClientReference"
     },
     "subject": {
-      "description": "The reference consumers know the person by.",
+      "description": "The reference consumers know the person by. A reference that outlives the person (a metering point, a unit, a device) covers only data received up to `erased_at`: the next household is read through the same one.",
       "allOf": [
         {
           "type": "object",
@@ -31,19 +31,7 @@
           ],
           "properties": {
             "kind": {
-              "description": "What the reference names: a party (person or company), a contract account, a contract, a lead, a supply point's occupancy, a job, a metering point (Marktlokation or Messlokation), a controllable unit (an EMS target or a market resource such as a Redispatch TR-ID), a device (a smart meter gateway, a meter serial, a controllable device's identifier).",
-              "enum": [
-                "party",
-                "account",
-                "contract",
-                "lead",
-                "occupancy",
-                "job",
-                "metering-point",
-                "unit",
-                "device",
-                "other"
-              ]
+              "$ref": "#/$defs/Kind"
             },
             "id": {
               "description": "The emitter's reference, as consumers received it; never a name.",
@@ -62,7 +50,7 @@
       ]
     },
     "also_known_as": {
-      "description": "Other references the emitter knows for the same person, so a consumer that filed them under another id finds them.",
+      "description": "Other references the emitter knows for the same person, so a consumer that filed them under another id finds them. A reference that outlives the person (a metering point, a unit, a device) covers only data received up to `erased_at`: the next household is read through the same one.",
       "type": "array",
       "items": {
         "type": "object",
@@ -73,18 +61,7 @@
         ],
         "properties": {
           "kind": {
-            "description": "What the reference names: a party (person or company), a contract account, a contract, a lead, a supply point's occupancy, a job, a metering point (Marktlokation or Messlokation), a controllable unit (an EMS target or a market resource such as a Redispatch TR-ID).",
-            "enum": [
-              "party",
-              "account",
-              "contract",
-              "lead",
-              "occupancy",
-              "job",
-              "metering-point",
-              "unit",
-              "other"
-            ]
+            "$ref": "#/$defs/Kind"
           },
           "id": {
             "description": "The emitter's reference, as consumers received it; never a name.",
@@ -191,19 +168,7 @@
               ],
               "properties": {
                 "kind": {
-                  "description": "What the reference names: a party (person or company), a contract account, a contract, a lead, a supply point's occupancy, a job, a metering point (Marktlokation or Messlokation), a controllable unit (an EMS target or a market resource such as a Redispatch TR-ID), a device (a smart meter gateway, a meter serial, a controllable device's identifier).",
-                  "enum": [
-                    "party",
-                    "account",
-                    "contract",
-                    "lead",
-                    "occupancy",
-                    "job",
-                    "metering-point",
-                    "unit",
-                    "device",
-                    "other"
-                  ]
+                  "$ref": "#/$defs/Kind"
                 },
                 "id": {
                   "description": "The emitter's reference, as consumers received it; never a name.",
@@ -237,7 +202,7 @@
           "$ref": "urn:open-utility-stack:common:time:1#/$defs/Instant"
         },
         "outcome": {
-          "description": "`erased`: nothing left; `anonymised`: data kept without any link to the person; `none-held`: the consumer had nothing; `retained`: kept for the listed reasons only; `pending`: received; no new use of the person's data starts, what still runs ends with the action a person must take (removing a row from a reviewed file or an export), and the final answer follows by `expected_by`. Use a norm requires is `retained`, not `pending`. A `pending` answer is followed by a final one for the same `erasure`.",
+          "description": "`erased`: nothing left; `anonymised`: data kept without any link to the person; `none-held`: the consumer had nothing; `retained`: kept for the listed reasons only; `pending`: received; no new use of the person's data starts, what still runs ends with the action an operator must take (removing a row from a reviewed file or an export), and the final answer follows by `expected_by`. Use a norm requires is `retained`, not `pending`. A `pending` answer is followed by a final one for the same `erasure`.",
           "enum": [
             "erased",
             "anonymised",
@@ -330,6 +295,21 @@
             }
           }
         }
+      ]
+    },
+    "Kind": {
+      "description": "What the reference names: a party (person or company), a contract account, a contract, a lead, a supply point's occupancy, a job, a metering point (Marktlokation or Messlokation), a controllable unit (an EMS target or a market resource such as a Redispatch TR-ID), a device (a smart meter gateway, a meter serial, a controllable device's identifier).",
+      "enum": [
+        "party",
+        "account",
+        "contract",
+        "lead",
+        "occupancy",
+        "job",
+        "metering-point",
+        "unit",
+        "device",
+        "other"
       ]
     }
   }

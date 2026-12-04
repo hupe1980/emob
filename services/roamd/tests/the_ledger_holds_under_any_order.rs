@@ -413,7 +413,7 @@ fn the_seal_and_the_correction_order_hold_under_any_sequence_of_calls() {
 // place the answer is kept (D297, one layer down).
 
 use emob_service::Actor;
-use emob_service::journal::{File, Journal};
+use emob_service::journal::{Journal, Store};
 use roamd::{Node, NodeError};
 
 fn data_key() -> emob_service::vault::DataKey {
@@ -426,15 +426,15 @@ impl Scratch {
     fn new(name: &str) -> Self {
         let path = std::env::temp_dir()
             .join(format!("emob-roamd-{}-{name}", std::process::id()))
-            .join("roamd.ndjson");
+            .join("roamd");
         let _ = std::fs::remove_dir_all(path.parent().expect("a parent"));
         Self(path)
     }
 
-    fn node(&self) -> Node<File> {
+    fn node(&self) -> Node<Store> {
         Node::open(
             node(),
-            File::open(&self.0).expect("the journal opens"),
+            Store::open(&self.0).expect("the journal opens"),
             data_key(),
         )
         .expect("the journal folds")
@@ -559,14 +559,18 @@ fn a_journal_edited_in_the_middle_will_not_start_the_node() {
 
     // Somebody removes an acceptance from the middle — the edit that would let
     // a settled record be sent a second time.
-    let text = std::fs::read_to_string(&scratch.0).expect("read");
+    let text = std::fs::read_to_string(scratch.0.join("journal.jsonl")).expect("read");
     let mut lines: Vec<&str> = text.lines().collect();
     lines.remove(1);
-    std::fs::write(&scratch.0, format!("{}\n", lines.join("\n"))).expect("written");
+    std::fs::write(
+        scratch.0.join("journal.jsonl"),
+        format!("{}\n", lines.join("\n")),
+    )
+    .expect("written");
 
-    let refused = Node::open(node(), File::open(&scratch.0).expect("opens"), data_key())
+    let refused = Store::open(&scratch.0)
         .expect_err("a journal with a record removed is not this node's ledger");
-    assert!(refused.to_string().contains("does not chain"), "{refused}");
+    assert!(refused.to_string().contains("is broken"), "{refused}");
 }
 
 /// The half a chain cannot prove about itself, asserted so that nobody reads
@@ -596,12 +600,12 @@ fn a_truncated_tail_is_not_detectable_from_the_file_and_the_head_is_the_witness(
         node.journal().head().expect("a head")
     };
 
-    let text = std::fs::read_to_string(&scratch.0).expect("read");
+    let text = std::fs::read_to_string(scratch.0.join("journal.jsonl")).expect("read");
     let lines: Vec<&str> = text.lines().collect();
-    std::fs::write(&scratch.0, format!("{}\n", lines[0])).expect("written");
+    std::fs::write(scratch.0.join("journal.jsonl"), format!("{}\n", lines[0])).expect("written");
 
     // The node starts, because nothing in the file is wrong.
-    let node = Node::open(node(), File::open(&scratch.0).expect("opens"), data_key())
+    let node = Node::open(node(), Store::open(&scratch.0).expect("opens"), data_key())
         .expect("a truncated journal is indistinguishable from a shorter one");
     assert!(
         !node

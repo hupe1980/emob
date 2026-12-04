@@ -162,19 +162,31 @@ async fn run(scratch: &Scratch, provider: &str, env: Env) -> billd::daemon::Runn
     estate.services.empd = provider.to_owned();
     estate.partners.clear();
     estate.billing.vat_rate = dec("7"); // Wholesale configuration is independent.
-    billd::daemon::run_with_clock(
-        billd::daemon::Options {
-            http: "127.0.0.1:0".parse().unwrap(),
-            journal: scratch.0.clone(),
-            estate,
-            env,
-            shutdown: emob_service::Shutdown::new(),
-            identity: emob_service::Identity::new("billd", "test"),
-        },
-        Arc::new(|| datetime!(2026-07-01 00:00 UTC)),
-    )
-    .await
-    .unwrap()
+    // A restart in one process: the previous instance's last connections
+    // hold the journal for a moment, and factlog admits one writer.
+    for _ in 0..200 {
+        match billd::daemon::run_with_clock(
+            billd::daemon::Options {
+                http: "127.0.0.1:0".parse().unwrap(),
+                ops: "127.0.0.1:0".parse().unwrap(),
+                journal: scratch.0.clone(),
+                estate: estate.clone(),
+                env: env.clone(),
+                shutdown: emob_service::Shutdown::new(),
+                identity: emob_service::Identity::new("billd", "test"),
+            },
+            Arc::new(|| datetime!(2026-07-01 00:00 UTC)),
+        )
+        .await
+        {
+            Ok(running) => return running,
+            Err(error) if format!("{error:#}").contains("held by another writer") => {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            Err(error) => panic!("{error:#}"),
+        }
+    }
+    panic!("the previous instance never released the journal")
 }
 
 fn cdr(offer: &RetailOffer, n: i64) -> Cdr {
@@ -223,12 +235,29 @@ async fn signed_envelope(
     );
     let mut event = serde_json::to_value(
         csmsd
-            .event(key, &emob_service::events::cdr::ISSUED, data)
+            .event(
+                key,
+                &emob_service::events::cdr::ISSUED,
+                "session/S-1",
+                &emob_service::cloudevent::Cause::by(&emob_service::Actor::Timer),
+                data,
+            )
             .unwrap(),
     )
     .unwrap();
     change(&mut event);
-    let payload = serde_json::to_vec(&event).unwrap();
+    post_signed(running, key, &event, SECRET, &[]).await
+}
+
+/// Post `event` as delivery `key`, signed under `secret`, with `headers`.
+async fn post_signed(
+    running: &billd::daemon::Running,
+    key: &str,
+    event: &Value,
+    secret: &str,
+    headers: &[(&str, String)],
+) -> (StatusCode, String) {
+    let payload = serde_json::to_vec(event).unwrap();
     let now = time::OffsetDateTime::now_utc().unix_timestamp();
     let sig = webhook::sign(
         &webhook::Delivery {
@@ -236,19 +265,165 @@ async fn signed_envelope(
             timestamp: now,
             payload: &payload,
         },
-        &webhook::Secret::standard(SECRET).unwrap(),
+        &webhook::Secret::standard(secret).unwrap(),
     )
     .unwrap();
-    let response = reqwest::Client::new()
+    let mut request = reqwest::Client::new()
         .post(format!("http://{}/v1/deliveries", running.http))
         .header(webhook::ID_HEADER, key)
         .header(webhook::TIMESTAMP_HEADER, now.to_string())
-        .header(webhook::SIGNATURE_HEADER, sig)
-        .body(payload)
-        .send()
-        .await
-        .unwrap();
+        .header(webhook::SIGNATURE_HEADER, sig);
+    for (name, value) in headers {
+        request = request.header(*name, value);
+    }
+    let response = request.body(payload).send().await.unwrap();
     (response.status(), response.text().await.unwrap())
+}
+
+/// The event `csmsd` would emit for `data` under delivery `key`.
+fn cdr_event(key: &str, data: Value) -> Value {
+    let csmsd = emob_service::cloudevent::Emitter::new(
+        &emob_service::estate::Deployment::new("http://127.0.0.1", "musterstadt").unwrap(),
+        "csmsd",
+    );
+    serde_json::to_value(
+        csmsd
+            .event(
+                key,
+                &emob_service::events::cdr::ISSUED,
+                "session/S-1",
+                &emob_service::cloudevent::Cause::by(&emob_service::Actor::Timer),
+                data,
+            )
+            .unwrap(),
+    )
+    .unwrap()
+}
+
+/// Every journalled fact, opened.
+fn journalled(running: &billd::daemon::Running) -> String {
+    use emob_service::journal::Journal as _;
+    running
+        .books
+        .lock()
+        .unwrap()
+        .journal()
+        .records()
+        .unwrap()
+        .into_iter()
+        .map(|record| format!("{} {}\n", record.kind, record.body))
+        .collect()
+}
+
+/// A delivery carrying a malformed `traceparent` (as a header and as the
+/// event's own extension) and a 10 KiB `tracestate` is processed, and nothing
+/// of either is journalled.
+// 048-stack-conformance/SR-133
+#[tokio::test]
+async fn sr_133_a_malformed_trace_context_is_dropped_not_journalled() {
+    let (profile, offer) = fixture();
+    let url = provider(Arc::new(Mutex::new(profile))).await;
+    let dir = Scratch::new("retail-trace-context");
+    let running = run(&dir, &url, env()).await;
+    let record = cdr(&offer, 1);
+    let key = record.key.to_string();
+    let mut event = cdr_event(
+        &key,
+        json!({"cdr": record, "token": {"issuer": offer.terms.provider, "contract_id": "driver-a"},
+               "retail": {"agreement": "a".repeat(64), "reference": offer.reference}}),
+    );
+    event["traceparent"] = json!("x-TRACEPARENT-MARKER");
+    event["tracestate"] = json!("vendor=TRACESTATE-BODY-MARKER");
+    let tracestate = format!("vendor=TRACESTATE-MARKER{}", "a".repeat(10 * 1024));
+    let (status, body) = post_signed(
+        &running,
+        &key,
+        &event,
+        SECRET,
+        &[("traceparent", "x".to_owned()), ("tracestate", tracestate)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("\"duplicate\":false"), "{body}");
+    let facts = journalled(&running);
+    assert!(
+        facts.contains(r#""id":"retail-1""#),
+        "the record is booked: {facts}"
+    );
+    for absent in [
+        "TRACEPARENT-MARKER",
+        "TRACESTATE-MARKER",
+        "TRACESTATE-BODY-MARKER",
+        "traceparent",
+        "tracestate",
+    ] {
+        assert!(!facts.contains(absent), "{absent} is journalled: {facts}");
+    }
+    running.kill().await;
+}
+
+/// The same CDR again is a duplicate; another record under the same key from
+/// `csmsd` is answered 409 and books nothing; the same source and id signed
+/// by any other sender is refused before it is read.
+// 048-stack-conformance/SR-134
+#[tokio::test]
+async fn sr_134_a_conflicting_copy_is_409_and_books_nothing() {
+    let (profile, offer) = fixture();
+    let url = provider(Arc::new(Mutex::new(profile))).await;
+    let dir = Scratch::new("retail-dedupe");
+    let running = run(&dir, &url, env()).await;
+    let record = cdr(&offer, 1);
+    let key = record.key.to_string();
+    let data = |driver: &str| {
+        json!({"cdr": record, "token": {"issuer": offer.terms.provider, "contract_id": driver},
+               "retail": {"agreement": "a".repeat(64), "reference": offer.reference}})
+    };
+    let (status, body) = post_signed(
+        &running,
+        &key,
+        &cdr_event(&key, data("driver-a")),
+        SECRET,
+        &[],
+    )
+    .await;
+    assert_eq!(
+        (status, body.as_str()),
+        (StatusCode::OK, r#"{"duplicate":false}"#)
+    );
+    let booked = journalled(&running);
+    let (status, body) = post_signed(
+        &running,
+        &key,
+        &cdr_event(&key, data("driver-a")),
+        SECRET,
+        &[],
+    )
+    .await;
+    assert_eq!(
+        (status, body.as_str()),
+        (StatusCode::OK, r#"{"duplicate":true}"#)
+    );
+    let (status, body) = post_signed(
+        &running,
+        &key,
+        &cdr_event(&key, data("driver-b")),
+        SECRET,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(body.contains("conflicting delivery"), "{body}");
+    let (status, body) = post_signed(
+        &running,
+        &key,
+        &cdr_event(&key, data("driver-b")),
+        "whsec_YW5vdGhlci1zZW5kZXJzLXNlY3JldC1rZXk=",
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(journalled(&running), booked, "nothing more is booked");
+    running.kill().await;
 }
 
 /// SR-108: a signed CDR without a known classification, or from another
@@ -555,3 +730,169 @@ mod withdrawal;
 
 #[path = "adjustment.rs"]
 mod adjustment;
+
+/// Spec 043: an agreement at a partner CPO's point. The base is the partner's
+/// published ad-hoc price, 0.357 €/kWh gross; the plan adds 0.119 €/kWh.
+fn roaming_fixture() -> (Value, RetailOffer, String) {
+    let (_, local) = fixture();
+    let mut fees = local.terms.fees.clone();
+    fees.energy = dec("0.119");
+    fees.session = dec("0");
+    fees.roaming = dec("0");
+    fees.monthly = dec("0");
+    let mut base = local.terms.base.clone();
+    base.elements[0].components.clear();
+    base.elements[0].components.push(
+        emob_tariff::PriceComponent::new(emob_tariff::Dimension::Energy, dec("0.357"))
+            .with_vat(dec("19")),
+    );
+    let terms = RetailTerms {
+        operator: "DE*PRT".parse().unwrap(),
+        fees,
+        base,
+        ..local.terms
+    };
+    let offer = RetailOffer {
+        reference: terms.reference(),
+        terms,
+    };
+    let agreement = "r".repeat(64);
+    let account = fixture().0["account"].clone();
+    let roster = json!({"account": account, "agreements": [{
+        "agreement": agreement, "account": FLEET, "emaid": "driver-r",
+        "at": "2026-05-17T00:00:00Z", "offer": offer,
+    }]});
+    (roster, offer, agreement)
+}
+
+/// The partner's record of session `n`, as `roamd` hands it over: unpriced,
+/// its signed values verified, `reference` echoed, 3.57 € claimed.
+async fn hand_over(
+    running: &billd::daemon::Running,
+    offer: &RetailOffer,
+    n: i64,
+    id: &str,
+    reference: &str,
+    verified: bool,
+) -> StatusCode {
+    let (s, e) = session(n, id, "150.0", "160.0");
+    let mut builder = CdrBuilder::from_session(&s, Direction::Import)
+        .unwrap()
+        .key(offer.terms.operator.clone(), id.parse().unwrap());
+    if verified {
+        builder = builder.evidence(EvidenceRef::from_evidence(&e, "OCMF"));
+    }
+    let mut record = builder.build().unwrap();
+    record.authorization_reference = Some(reference.to_owned());
+    let roamd = emob_service::cloudevent::Emitter::new(
+        &emob_service::estate::Deployment::new("http://127.0.0.1", "musterstadt").unwrap(),
+        "roamd",
+    );
+    let event = serde_json::to_value(
+        roamd
+            .event(
+                record.key.to_string(),
+                &emob_service::events::cdr::RECEIVED,
+                format!("cdr/{id}"),
+                &emob_service::cloudevent::Cause::by(&emob_service::Actor::Timer),
+                json!({
+                    "cdr": record,
+                    "token": {"issuer": offer.terms.provider, "contract_id": "driver-r"},
+                    "partner": "DE*PRT", "stated_gross": "3.57", "currency": "EUR",
+                }),
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    post_signed(running, &record.key.to_string(), &event, SECRET, &[])
+        .await
+        .0
+}
+
+// 043-roaming-retail-close/SR-030
+#[tokio::test]
+async fn sr_030_a_charge_at_a_partner_point_bills_the_offer_and_keeps_the_partners_claim() {
+    let (roster, offer, agreement) = roaming_fixture();
+    let url = provider(Arc::new(Mutex::new(roster))).await;
+    let dir = Scratch::new("retail-roaming");
+    let env = env();
+    let running = run(&dir, &url, Arc::clone(&env)).await;
+    let reference = emob_service::estate::roaming_reference(&agreement);
+    assert_eq!(reference.len(), 36, "fits OCPI's authorization_reference");
+
+    // The worked charge; a second record restating the same signed values
+    // under another id; one without verifiable values; one naming another
+    // authorisation.
+    assert_eq!(
+        hand_over(&running, &offer, 1, "PRT-1", &reference, true).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        hand_over(&running, &offer, 1, "PRT-1B", &reference, true).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        hand_over(&running, &offer, 2, "PRT-2", &reference, false).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        hand_over(
+            &running,
+            &offer,
+            3,
+            "PRT-3",
+            "A0000000000000000000000000000000000",
+            true
+        )
+        .await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        hand_over(&running, &offer, 1, "PRT-1", &reference, true).await,
+        StatusCode::OK,
+        "a retry is a duplicate"
+    );
+
+    let review = json_call(&running, "review", &june()).await;
+    assert_eq!(
+        review["state"], "ready",
+        "set-aside partner records do not hold the month: {review}"
+    );
+    let lines = review["lines"].as_array().unwrap();
+    assert_eq!(lines.len(), 1, "{review}");
+    assert_eq!(lines[0]["gross"], "4.76", "10 kWh × (0.357 + 0.119)");
+    assert_eq!(
+        lines[0]["cpo_gross"], "3.57",
+        "the partner's own claim, kept beside it"
+    );
+    assert_eq!(lines[0]["cpo"], "DE*PRT");
+    let aside: Vec<(&str, &str)> = review["set_aside"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| (h["source"].as_str().unwrap(), h["reason"].as_str().unwrap()))
+        .collect();
+    assert!(
+        aside.contains(&("DE*PRT/PRT-1B", "measurement_already_billed")),
+        "{aside:?}"
+    );
+    assert!(
+        aside.contains(&("DE*PRT/PRT-2", "unverified_evidence")),
+        "{aside:?}"
+    );
+    assert!(
+        aside.contains(&("DE*PRT/PRT-3", "unknown_authorization")),
+        "{aside:?}"
+    );
+
+    // Closed once; a repeat close and a restart give the same invoice.
+    let mut close = june();
+    close["review"] = review["review"].clone();
+    let issued = json_call(&running, "close", &close).await;
+    assert_eq!(issued["gross"], "4.76", "{issued}");
+    assert_eq!(json_call(&running, "close", &close).await, issued);
+    running.kill().await;
+    let again = run(&dir, &url, env).await;
+    assert_eq!(json_call(&again, "lookup", &june()).await, issued);
+    again.kill().await;
+}

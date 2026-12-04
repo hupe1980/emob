@@ -1,6 +1,6 @@
 [package]
 name        = "emob-smart"
-description = "§ 14a EnWG as executable law: which charge points are steuerbare Verbrauchseinrichtungen, the Mindestleistung the operator is owed, and a site allocation that cannot exceed the grid operator's setpoint"
+description = "§ 14a EnWG as executable law: which charge points are controllable, the minimum power the operator keeps, and a site allocation that cannot exceed the setpoint"
 keywords    = ["ev-charging", "load-management", "enwg", "smart-charging", "germany"]
 categories  = ["science", "data-structures"]
 readme      = "README.md"

@@ -84,7 +84,7 @@ impl Fixture {
         });
         let estate=serde_json::from_value(json!({
             "parties":{"provider":"DE*MSP","operator":"DE*CPO"},
-            "services":{"billd":origin,"empd":origin,"roamd":origin,"webhook_secret_env":"WEBHOOK","service_token_env":"SVC"},
+            "services":{"billd":origin,"empd":origin,"roamd":origin,"csmsd":origin,"webhook_secret_env":"WEBHOOK","service_token_env":"SVC"},
             "operators":[{"name":"clerk","finance":true,"token_env":"FINANCE"},{"name":"general","write":true,"token_env":"GENERAL"},{"name":"finance writer","write":true,"finance":true,"token_env":"WRITER"}],
             "retail_accounts":[{"id":"PAYER","kind":"private","name":"Payer","street":"1 Street","post_code":"12345","city":"City","country":"DE"}]
         })).unwrap();
@@ -107,16 +107,28 @@ impl Fixture {
         }
     }
     async fn start(&self) -> accountingd::Running {
-        accountingd::run(Options {
-            estate: self.estate.clone(),
-            env: self.env.clone(),
-            http: "127.0.0.1:0".parse().unwrap(),
-            journal: self.dir.join("accountingd.ndjson"),
-            shutdown: Shutdown::new(),
-            identity: Identity::new("accountingd", "test"),
-        })
-        .await
-        .unwrap()
+        // A restart in one process: the previous instance's last connections
+        // hold the journal for a moment, and factlog admits one writer.
+        for _ in 0..200 {
+            match accountingd::run(Options {
+                estate: self.estate.clone(),
+                env: self.env.clone(),
+                http: "127.0.0.1:0".parse().unwrap(),
+                ops: "127.0.0.1:0".parse().unwrap(),
+                journal: self.dir.join("accountingd"),
+                shutdown: Shutdown::new(),
+                identity: Identity::new("accountingd", "test"),
+            })
+            .await
+            {
+                Ok(running) => return running,
+                Err(error) if error.to_string().contains("held by another writer") => {
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+                Err(error) => panic!("{error:#}"),
+            }
+        }
+        panic!("the previous instance never released the journal")
     }
 }
 
@@ -187,8 +199,8 @@ async fn finance_confirmation_is_once_after_concurrent_submission_and_restart() 
         503
     );
     server.kill().await;
-    let journal = f.dir.join("accountingd.ndjson");
-    let raw = std::fs::read_to_string(&journal).unwrap();
+    let journal = f.dir.join("accountingd");
+    let raw = std::fs::read_to_string(journal.join("journal.jsonl")).unwrap();
     assert!(
         !["SENSITIVE-REF", "INV-A", "PAYER"]
             .iter()
@@ -206,7 +218,7 @@ async fn finance_confirmation_is_once_after_concurrent_submission_and_restart() 
     assert_eq!(b["allocations"][0]["actor"], "operator:clerk");
     let key = DataKey::from_env("ACCOUNTINGD_DATA_KEY", &f.env).unwrap();
     let proof = accountingd::recovery_proof(
-        emob_service::journal::File::open(journal).unwrap(),
+        &std::fs::read(journal.join("journal.jsonl")).unwrap(),
         Arc::new(key),
         &f.estate.parties.provider,
     )

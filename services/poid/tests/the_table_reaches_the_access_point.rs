@@ -289,7 +289,7 @@ async fn sr_207_sr_208_two_offers_keep_their_own_acknowledgements() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    estate.desk.csmsd.clone_from(&base);
+    estate.services.csmsd.clone_from(&base);
     let config = emob_service::estate::Mobilithek {
         status_max_age_secs: 86400,
         url: format!("{base}/offers/static"),

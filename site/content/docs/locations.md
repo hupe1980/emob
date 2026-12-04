@@ -8,9 +8,9 @@ state = "built"
 nav = "Locations"
 +++
 
-`[AFIR Art. 20]` requires operators or owners, according to their arrangement, to publish static and
-dynamic data about publicly accessible charge points — location, connectors, power,
-availability, ad-hoc price — free of charge through the **national access
+`[AFIR Art. 20]` requires operators or owners, according to their arrangement,
+to publish static and dynamic data about publicly accessible charge points —
+location, connectors, power, availability, ad-hoc price — free of charge through the **national access
 point**. In Germany that is the **Mobilithek**, in the DATEX II *Recharging*
 profile, from **14 April 2026**. `emob-poi` builds that feed from one inventory
 (site · station · point · connector) and one tariff, so the access point, roaming
@@ -174,9 +174,31 @@ the same bytes.
 
 ## The poid daemon
 
-Mark each public station with `publicly_accessible = true`. When publication is configured, `poid` reads a revision-consistent page sequence from the CSMS. It uses a separate HTTP client and operator credential for that read. A disconnected or unreported connector has no fresh availability claim. Private stations stay outside the feed.
+Only stations marked `publicly_accessible = true` enter the feed. `poid` reads a
+revision-consistent page sequence from `csmsd`, with its own HTTP client and
+operator credential. A disconnected or unreported connector has no fresh
+availability claim.
 
-Register two linked offers with the Mobilithek. Set `[mobilithek].url` to the static endpoint and `dynamic_url` to the dynamic endpoint. Configure the client certificate and key. The worker delivers the static table before referencing it, then sends complete dynamic snapshots and changes. It preserves the station's reported time and the tariff's effective time. Set `status_max_age_secs` to the maximum age your operator accepts for a connector observation (default 86,400 seconds). A price-only update retains the current status and its original observation time. A missing or expired observation produces the profile’s explicit `unknown` status. Declare `fully_renewable` per station when you know the electricity supply. An absent declaration leaves the static attribute unspecified. Inspect attempts, receiver acknowledgements, missed deadlines and missing data at the operator-authenticated `GET /v1/poid/dynamic`. A real subscriber and a physical inspection are required to document what reached a driver. [German publication guide](https://github.com/MobilithekDE/AFIR-DATEX-II-Recharging-Profil)
+Register two linked offers with the Mobilithek and configure `[mobilithek]`:
+
+- `url` is the static endpoint, `dynamic_url` the dynamic one, plus the client
+  certificate and key.
+- `status_max_age_secs` is the oldest connector observation the operator accepts
+  (default 86,400). A missing or expired observation is published as the
+  profile's `unknown`; a price-only update keeps the current status and its
+  observation time.
+- `fully_renewable` per station states the supply; absent, the attribute stays
+  unspecified.
+
+The worker delivers the static table before referencing it, then complete
+dynamic snapshots and changes, keeping the station's reported time and the
+tariff's effective time. If the last public point retires, the dynamic feed sends
+an empty snapshot; the profile needs at least one site in a static table, so
+withdraw the static offer at the Mobilithek when the operator view prompts.
+Attempts, receiver acknowledgements, missed deadlines and missing data are at the
+operator-authenticated `GET /v1/poid/dynamic`. What reached a driver takes a real
+subscriber and a physical inspection to document.
+[German publication guide](https://github.com/MobilithekDE/AFIR-DATEX-II-Recharging-Profil)
 
 `cargo xtask check-feed <file>` reads any DATEX II AFIR file — XML or JSON, emob's or
 anyone's — lists what the reader tolerated, and holds every publication to the
@@ -186,5 +208,3 @@ Mobilithek profile with the writer `poid` uses. See
 **Related:** [Tariffs and price transparency](@/docs/pricing.md) ·
 [Roaming](@/docs/roaming.md) · [Compliance](@/docs/compliance.md) ·
 [Glossary](@/docs/glossary.md)
-
-If the last public point retires, the dynamic feed sends an empty snapshot. Withdraw the static offer at the Mobilithek when the operator view prompts you. The profile requires at least one site in a static table.

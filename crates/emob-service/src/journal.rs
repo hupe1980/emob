@@ -19,42 +19,42 @@
 //! its invoice numbers by re-deciding them is one whose books change when a
 //! tariff is corrected.
 //!
-//! So an event carries everything the fold needs and nothing it has to look up:
-//! where one names a document, the document is in it.
+//! # The stack's journal: factlog
 //!
-//! # A file, chained, rather than a table
-//!
-//! Each record carries the digest of the one before it, the construction
-//! `emob-eichrecht` reads on a meter's chain. What a service needs of its state
-//! is append, replay in order, and a proof that nothing was rewritten — none of
-//! which is a query, and all of which a table makes harder to show. A
-//! newline-delimited file is checkable with `sha256sum` by somebody who does not
-//! trust the platform.
+//! The records are [factlog](https://hupe1980.github.io/factlog/docs/format/)'s
+//! format: JSON lines, each carrying the SHA-256 of the line before it, so
+//! `sha256sum`, `jq` and `factlog verify` check a journal without trusting the
+//! daemon that wrote it. Every append is signed by the daemon's Ed25519 key and
+//! an open trusts only that key, so a record written without it is never read.
+//! A record's body is `{"actor": …, "body": …}`: who caused it, readable without
+//! the data key, and the fact — sealed under the data key where the daemon
+//! seals ([`Opening::sealed`]).
 //!
 //! # What the chain does not prove
 //!
 //! It proves nothing was rewritten and nothing was removed from the **middle**.
-//! It cannot prove nothing was removed from the **end**, and no chain can: a
-//! journal with its last record cut off is byte-for-byte one that was never
-//! written, which is the file a process killed mid-append leaves — and
-//! [`File::records`] has to tolerate that one.
+//! It cannot prove nothing was removed from the **end**: a journal with its
+//! last records cut off is byte-for-byte one that was never written. So after
+//! every append the daemon signs its head as a C2SP note ([`crate::head`]),
+//! keeps it beside the journal and serves it for a [`crate::witness`], and an
+//! open refuses a journal that no longer holds the head it last signed.
 //!
-//! So the tail is closed twice. [`crate::head::Signing`] signs [`Journal::head`]
-//! after every append and keeps it beside the journal, and refuses to open a
-//! journal shorter than what it signed; [`crate::witness`] keeps the heads it
-//! was shown somewhere this process cannot reach, and a head that has gone
-//! **backwards** between two observations is a lost tail — the case where the
-//! signed head was removed with it. Saying so is better than a `verify()` that
-//! returns `true` for the one case it cannot see.
+//! # A person can be erased from it
+//!
+//! A field that names a person is a [`Personal`]. Its bytes go to the
+//! journal's spool, sealed, under a salted reference and the person's blinded
+//! tag; the record keeps only the reference. [`Journal::erase`] and
+//! [`Journal::sweep`] delete the entries of a person, or those past their
+//! retention date, and the journal still verifies: the chain covers the
+//! reference, never the bytes.
 //!
 //! # Who decided it
 //!
-//! Every record names its [`Actor`], inside the digest. `[NIS2 Art. 21(2)]`
-//! asks for incident handling, and a disputed block or a cancelled invoice that
-//! cannot be attributed is an incident nobody can write up. The actor is set by
-//! the daemon from whoever **authenticated** — never from what a request says
-//! about itself — and it is readable without the data key, so attribution
-//! survives a key destroyed on purpose.
+//! Every record names its [`Actor`]. `[NIS2 Art. 21(2)]` asks for incident
+//! handling, and a disputed block or a cancelled invoice that cannot be
+//! attributed is an incident nobody can write up. The actor is set by the
+//! daemon from whoever **authenticated** — never from what a request says about
+//! itself.
 //!
 //! # Wiring one
 //!
@@ -77,8 +77,8 @@
 //!     *total += u64::from(n);
 //! }
 //!
-//! // On the way up, the state is what the journal says it is. A `File` here is
-//! // the same call with the same semantics and a disk behind it.
+//! // On the way up, the state is what the journal says it is. A journal on
+//! // disk is the same call with `Store::options().file(dir)`.
 //! let mut folded = Folded::open(0_u64, Memory::new(), apply)?;
 //!
 //! // A decision, then the record of it — and the caller is told last. Every
@@ -87,24 +87,32 @@
 //! folded.record(&by, Fact::Counted(7))?;
 //! folded.record(&by, Fact::Counted(5))?;
 //! assert_eq!(*folded.state(), 12);
-//!
-//! // …and the chain over what it decided.
 //! assert_eq!(folded.journal().records()?.len(), 2);
-//! assert_eq!(folded.journal().head()?.position, 2);
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
-use std::io::{BufRead as _, Write as _};
+mod object;
+mod personal;
+
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde::{Serialize, de::DeserializeOwned};
+use serde_json::value::RawValue;
 
 pub use crate::actor::{Actor, ActorError};
-use sha2::{Digest as _, Sha256};
+pub use object::{Lease, Location};
+pub use personal::{Personal, kept};
+
+use crate::head::{Latest, SigningKey};
+use crate::vault::{DataKey, Sealed};
 
 /// The digest a first record chains from: thirty-two zero bytes, as hex.
 pub const GENESIS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+/// The kind of the fact that records a spool erasure.
+pub const PERSONAL_ERASED: &str = "emob.personal-erased";
 
 /// Where a journal ends: the last record's position and digest.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,15 +132,26 @@ impl Head {
             hash: GENESIS.to_owned(),
         }
     }
+
+    fn of(head: factlog::Head) -> Self {
+        Self {
+            position: head.seq,
+            hash: head.digest.to_string(),
+        }
+    }
+
+    fn factlog(&self) -> Option<factlog::Head> {
+        format!("{}:{}", self.position, self.hash).parse().ok()
+    }
 }
 
 /// What went wrong reaching the journal.
 #[derive(Debug, thiserror::Error)]
 pub enum JournalError {
-    /// The file could not be opened, appended to or read.
+    /// The journal could not be opened, appended to or read.
     #[error("the journal at {path} could not be {doing}: {source}")]
     Io {
-        /// Which file.
+        /// Which file or prefix.
         path: PathBuf,
         /// What was being attempted, as a verb phrase.
         doing: &'static str,
@@ -149,41 +168,35 @@ pub enum JournalError {
         source: serde_json::Error,
     },
 
-    /// A record's digest does not follow from the record before it.
+    /// A record does not follow from the one before it, or carries a signature
+    /// by another key.
     ///
-    /// The journal was edited, truncated in the middle, or concatenated with
-    /// another. Refusing to start is the only safe answer: a service that
-    /// replayed past this would rebuild a state nobody can account for.
+    /// The journal was edited, spliced or written by somebody else. Refusing to
+    /// start is the only safe answer: a service that replayed past this would
+    /// rebuild a state nobody can account for.
     #[error(
-        "journal record {seq} does not chain: it carries {found} and the records before it \
-         produce {expected} — the file was edited or spliced, and a fold over it is not a \
-         reconstruction of what this service decided"
+        "journal record {seq} is broken ({reason}): the file was edited, spliced or written \
+         without this daemon's key, and a fold over it is not a reconstruction of what this \
+         service decided"
     )]
     Broken {
-        /// Which record.
+        /// The first broken record.
         seq: u64,
-        /// The digest the record states.
-        found: String,
-        /// The digest the chain produces.
-        expected: String,
+        /// What is wrong with it.
+        reason: String,
     },
 
     /// The journal is shorter than the head this daemon last signed.
-    ///
-    /// Records were removed from the end — a cut file, or a restore from an
-    /// older backup. The chain cannot see this; the signed head beside it can.
     #[error(
-        "the journal holds {journal} records and this daemon signed a head at {signed}: the \
-         last {missing} were removed or an older copy was restored — the daemon does not start \
-         from a history shorter than one it vouched for"
+        "the journal ends at {journal} and this daemon signed a head at {signed}: records were \
+         removed or an older copy was restored — the daemon does not start from a history \
+         shorter than one it vouched for"
     )]
     Truncated {
-        /// How many records the journal holds.
+        /// Where the journal ends.
         journal: u64,
         /// The position the last signed head names.
         signed: u64,
-        /// How many are missing.
-        missing: u64,
     },
 
     /// The record at the signed position is not the one that was signed.
@@ -196,19 +209,6 @@ pub enum JournalError {
         position: u64,
     },
 
-    /// The journal runs past its last signed head by more than the one record
-    /// a crash between the append and the signature can leave.
-    #[error(
-        "the journal holds {journal} records and the last signed head is at {signed}: records \
-         were added without this daemon signing them, or its signed head was removed"
-    )]
-    Unsigned {
-        /// How many records the journal holds.
-        journal: u64,
-        /// The last signed position (`0` when there is no signed head).
-        signed: u64,
-    },
-
     /// The signed head beside the journal does not read or does not verify
     /// under this daemon's signing key.
     #[error(
@@ -216,14 +216,13 @@ pub enum JournalError {
          signing key it was made under"
     )]
     HeadUnreadable {
-        /// Which file.
+        /// Which file or object.
         path: PathBuf,
         /// Why.
         reason: String,
     },
 
-    /// A sealed record does not open under this daemon's data key
-    /// ([`crate::vault::Sealing`]).
+    /// A sealed record does not open under this daemon's data key.
     #[error(
         "journal record {seq} is sealed and does not open: {reason} — the daemon does not start \
          from records it cannot read; restore the data key the journal was written under"
@@ -234,91 +233,100 @@ pub enum JournalError {
         /// Why.
         reason: String,
     },
+
+    /// Another instance took the journal over; this one may no longer write.
+    #[error(
+        "another instance took this journal over (segment {segment}): this one stops, so two \
+         writers never decide at once"
+    )]
+    Deposed {
+        /// The segment the new writer claimed.
+        segment: u64,
+    },
+
+    /// A fact holds [`Personal`] data and the journal has no key to seal it.
+    #[error("a fact names a person and this journal has no data key to spool it under")]
+    Unspooled,
+
+    /// The journal's store refused or failed an operation.
+    #[error("the journal at {location} failed: {reason}")]
+    Store {
+        /// Which journal.
+        location: String,
+        /// What the store said.
+        reason: String,
+    },
 }
 
-/// One journal record, as it is written.
-///
-/// `body` holds the event already serialised, as a string, so the bytes the
-/// digest covers are the bytes on disk — the same reason `ocmf` parses a signed
-/// record without disturbing it. Re-serialising a parsed value to check a
-/// digest checks the serialiser, not the file.
+impl JournalError {
+    fn from_factlog(location: &str, error: factlog::Error) -> Self {
+        match error {
+            factlog::Error::Broken { seq, reason } => Self::Broken {
+                seq,
+                reason: reason.to_string(),
+            },
+            factlog::Error::Truncated { published, journal } => Self::Truncated {
+                journal: journal.seq,
+                signed: published.seq,
+            },
+            factlog::Error::Forked { seq, .. } => Self::Diverged { position: seq },
+            factlog::Error::Deposed { segment } => Self::Deposed { segment },
+            factlog::Error::Io { path, source } => Self::Io {
+                path: path.unwrap_or_else(|| PathBuf::from(location)),
+                doing: "reached",
+                source,
+            },
+            other => Self::Store {
+                location: location.to_owned(),
+                reason: other.to_string(),
+            },
+        }
+    }
+}
+
+/// One journal record, as a fold reads it.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Record {
     /// Position in the journal, from 1.
     pub seq: u64,
-    /// The digest of the record before this one.
+    /// The digest of the line before this one.
     pub prev: String,
-    /// This record's digest, over `prev`, `seq`, `kind`, `actor` and `body`.
+    /// This line's digest.
     pub hash: String,
     /// What kind of fact this is, for a reader with no schema to hand.
     pub kind: String,
     /// Who caused it.
     pub actor: Actor,
-    /// The event, serialised.
+    /// The event, serialised, opened and with its personal data back in place.
     pub body: String,
-}
-
-impl Record {
-    /// The digest a record with these parts must carry.
-    #[must_use]
-    pub fn digest(prev: &str, seq: u64, kind: &str, actor: &Actor, body: &str) -> String {
-        let mut hasher = Sha256::new();
-        hasher.update(prev.as_bytes());
-        hasher.update(b"\x1f");
-        hasher.update(seq.to_string().as_bytes());
-        hasher.update(b"\x1f");
-        hasher.update(kind.as_bytes());
-        hasher.update(b"\x1f");
-        hasher.update(actor.to_string().as_bytes());
-        hasher.update(b"\x1f");
-        hasher.update(body.as_bytes());
-        hex(&hasher.finalize())
-    }
-}
-
-fn hex(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        use core::fmt::Write as _;
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
 }
 
 /// An ordered, append-only, hash-chained record of what a service decided.
 ///
-/// Two implementations, and the difference is only whether the records reach a
-/// disk: [`Memory`] for a test and for a daemon told to keep nothing, [`File`]
-/// for one an operator runs.
+/// [`Store`] is the one implementation; a test that needs a journal which
+/// fails implements it too.
 pub trait Journal: Send + Sync + 'static {
     /// Append one already-encoded fact, caused by `actor`, and return the
     /// record written.
     ///
     /// # Errors
     ///
-    /// [`JournalError::Io`] when the record cannot be made durable. A caller
-    /// must treat that as the decision not having been made.
+    /// When the record cannot be made durable. A caller must treat that as the
+    /// decision not having been made.
     fn append(&self, kind: &str, actor: &Actor, body: &str) -> Result<Record, JournalError>;
 
-    /// Every record, in order, with the chain checked.
+    /// Every fact, in order, with the chain and the signatures checked.
     ///
     /// # Errors
     ///
-    /// [`JournalError::Io`] when the journal cannot be read, and
-    /// [`JournalError::Broken`] when a record does not follow from the one
-    /// before it.
+    /// When the journal cannot be read or does not verify.
     fn records(&self) -> Result<Vec<Record>, JournalError>;
 
-    /// Where the journal ends: the last position and digest, or
-    /// [`Head::genesis`] for an empty one.
-    ///
-    /// The half a chain cannot prove about itself. See the module
-    /// documentation: a head signed, kept and compared later is what makes a
-    /// truncated tail visible, and nothing inside the file can do that job.
+    /// Where the journal ends.
     ///
     /// # Errors
     ///
-    /// Whatever [`Self::records`] could not do.
+    /// When the journal cannot be read.
     fn head(&self) -> Result<Head, JournalError> {
         Ok(self
             .records()?
@@ -328,288 +336,782 @@ pub trait Journal: Send + Sync + 'static {
                 hash: record.hash.clone(),
             }))
     }
-}
 
-/// Check a chain and return the digest it ends on.
-fn verify(records: &[Record]) -> Result<String, JournalError> {
-    let mut prev = GENESIS.to_owned();
-    for (index, record) in records.iter().enumerate() {
-        let seq = u64::try_from(index).unwrap_or(u64::MAX).saturating_add(1);
-        let expected = Record::digest(&prev, seq, &record.kind, &record.actor, &record.body);
-        if record.prev != prev || record.hash != expected || record.seq != seq {
-            return Err(JournalError::Broken {
-                seq,
-                found: record.hash.clone(),
-                expected,
-            });
-        }
-        prev.clone_from(&record.hash);
-    }
-    Ok(prev)
-}
-
-/// A journal that keeps nothing past the process.
-///
-/// Not a stub: a daemon that must not write to a disk — one in a test, one in a
-/// sandbox, one an operator points at a read-only estate — gets exactly the
-/// same semantics minus durability, so the wiring above it is the same wiring.
-#[derive(Debug, Default)]
-pub struct Memory(Mutex<Vec<Record>>);
-
-impl Memory {
-    /// An empty journal.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Verify a complete, quiescent journal and copy its records into memory.
-    /// Unlike startup after a crash, a recovery drill requires every input line
-    /// to be present. Subsequent appends affect only this disposable copy.
+    /// Erase every [`Personal`] value of `subject`, journalling that it was
+    /// done (never what). Returns how many spool entries went.
     ///
     /// # Errors
     ///
-    /// Returns an error for a partial final line, malformed record or broken chain.
-    pub fn from_cold_cut(bytes: &[u8]) -> Result<Self, JournalError> {
-        if !bytes.is_empty() && !bytes.ends_with(b"\n") {
-            return Err(JournalError::Encoding {
-                doing: "checked for a complete final line",
-                source: serde_json::Error::io(std::io::ErrorKind::UnexpectedEof.into()),
-            });
-        }
-        let mut records = Vec::new();
-        for line in bytes.split_inclusive(|byte| *byte == b'\n') {
-            records.push(serde_json::from_slice(line).map_err(|source| {
-                JournalError::Encoding {
-                    doing: "read from a cold cut",
-                    source,
-                }
-            })?);
-        }
-        verify(&records)?;
-        Ok(Self(Mutex::new(records)))
+    /// When an entry or the fact recording it cannot be written.
+    fn erase(&self, _subject: &str, _by: &Actor) -> Result<usize, JournalError> {
+        Ok(0)
+    }
+
+    /// Erase every [`Personal`] value whose retention ended before `today`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::erase`].
+    fn sweep(&self, _today: time::Date, _by: &Actor) -> Result<usize, JournalError> {
+        Ok(0)
     }
 }
 
-impl Journal for Memory {
-    fn append(&self, kind: &str, actor: &Actor, body: &str) -> Result<Record, JournalError> {
-        let record = {
-            let mut held = self
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let seq = u64::try_from(held.len())
-                .unwrap_or(u64::MAX)
-                .saturating_add(1);
-            let prev = held
-                .last()
-                .map_or_else(|| GENESIS.to_owned(), |r| r.hash.clone());
-            let record = Record {
-                seq,
-                hash: Record::digest(&prev, seq, kind, actor, body),
-                prev,
-                kind: kind.to_owned(),
-                actor: actor.clone(),
-                body: body.to_owned(),
-            };
-            held.push(record.clone());
-            record
-        };
-        Ok(record)
+/// The store a journal is kept in, for the operations [`Store`] needs.
+trait Backing: Send {
+    fn append(&mut self, fact: factlog::Fact) -> Result<factlog::Head, factlog::Error>;
+    fn records(&mut self) -> Result<Vec<factlog::Record>, factlog::Error>;
+    fn head(&mut self) -> factlog::Head;
+    fn check(&mut self, head: &factlog::Head) -> Result<(), factlog::Error>;
+    fn put(&mut self, bytes: &[u8]) -> Result<factlog::SpoolRef, factlog::Error>;
+    fn get(&mut self, at: &factlog::SpoolRef) -> Result<Option<Vec<u8>>, factlog::Error>;
+    fn forget(&mut self, at: &factlog::SpoolRef) -> Result<bool, factlog::Error>;
+    fn read_note(&mut self) -> Result<Option<String>, std::io::Error>;
+    fn write_note(&mut self, note: &str) -> Result<(), std::io::Error>;
+    fn bytes(&mut self) -> Result<Vec<u8>, std::io::Error>;
+}
+
+/// A journal in a directory: `journal.jsonl`, `spool/`, `head.note`.
+struct Directory {
+    journal: factlog::Journal,
+    dir: PathBuf,
+    _temporary: Option<tempfile::TempDir>,
+}
+
+impl Backing for Directory {
+    fn append(&mut self, fact: factlog::Fact) -> Result<factlog::Head, factlog::Error> {
+        self.journal.append(fact)
     }
 
-    fn records(&self) -> Result<Vec<Record>, JournalError> {
-        let held = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let records = held.clone();
-        drop(held);
-        verify(&records)?;
-        Ok(records)
+    fn records(&mut self) -> Result<Vec<factlog::Record>, factlog::Error> {
+        self.journal.records()?.collect()
+    }
+
+    fn head(&mut self) -> factlog::Head {
+        self.journal.head()
+    }
+
+    fn check(&mut self, head: &factlog::Head) -> Result<(), factlog::Error> {
+        self.journal.check(head)
+    }
+
+    fn put(&mut self, bytes: &[u8]) -> Result<factlog::SpoolRef, factlog::Error> {
+        self.journal.spool().put(bytes)
+    }
+
+    fn get(&mut self, at: &factlog::SpoolRef) -> Result<Option<Vec<u8>>, factlog::Error> {
+        self.journal.spool().get(at)
+    }
+
+    fn forget(&mut self, at: &factlog::SpoolRef) -> Result<bool, factlog::Error> {
+        self.journal.spool().erase(at)
+    }
+
+    fn read_note(&mut self) -> Result<Option<String>, std::io::Error> {
+        match std::fs::read_to_string(self.dir.join(NOTE)) {
+            Ok(note) => Ok(Some(note)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn bytes(&mut self) -> Result<Vec<u8>, std::io::Error> {
+        std::fs::read(self.dir.join("journal.jsonl"))
+    }
+
+    fn write_note(&mut self, note: &str) -> Result<(), std::io::Error> {
+        // Written aside and renamed, so a crash leaves the old head or the new
+        // one, never half of either.
+        let partial = self.dir.join(format!("{NOTE}.partial"));
+        std::fs::write(&partial, note)?;
+        std::fs::rename(&partial, self.dir.join(NOTE))
     }
 }
 
-/// Where a daemon's journal lives, from the environment.
-///
-/// `EMOB_JOURNAL_DIR`, and the default is deliberately **not** a temporary
-/// directory: a service that silently journalled to `/tmp` would come back from
-/// a reboot with an empty ledger and no error, which is the failure this module
-/// exists to make impossible. `./var` is a path an operator notices.
+/// How long [`Opening::file_waiting`] waits for a previous writer.
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+const LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(25);
+
+/// The signed head's name beside the journal.
+const NOTE: &str = "head.note";
+
+/// The blinded tags and spool entries a journal holds, rebuilt at every read.
+#[derive(Default)]
+struct Index {
+    by_tag: BTreeMap<String, BTreeSet<factlog::SpoolRef>>,
+    by_until: BTreeMap<time::Date, BTreeSet<(String, factlog::SpoolRef)>>,
+}
+
+impl Index {
+    fn add(&mut self, tag: &str, until: Option<time::Date>, at: factlog::SpoolRef) {
+        self.by_tag.entry(tag.to_owned()).or_default().insert(at);
+        if let Some(until) = until {
+            self.by_until
+                .entry(until)
+                .or_default()
+                .insert((tag.to_owned(), at));
+        }
+    }
+
+    fn remove(&mut self, at: &factlog::SpoolRef) {
+        for refs in self.by_tag.values_mut() {
+            refs.remove(at);
+        }
+        for refs in self.by_until.values_mut() {
+            refs.retain(|(_, r)| r != at);
+        }
+        self.by_tag.retain(|_, refs| !refs.is_empty());
+        self.by_until.retain(|_, refs| !refs.is_empty());
+    }
+}
+
+/// How a [`Store`] is opened: who signs, what is sealed, where it lives.
 #[must_use]
-pub fn dir() -> PathBuf {
-    std::env::var_os("EMOB_JOURNAL_DIR").map_or_else(|| PathBuf::from("var"), PathBuf::from)
+pub struct Opening {
+    daemon: &'static str,
+    signing: Option<SigningKey>,
+    sealing: Option<(Arc<DataKey>, &'static str)>,
+    spooling: Option<Arc<DataKey>>,
+    retention: Option<i32>,
+    deposed: Option<Deposed>,
 }
 
-/// The journal file for one daemon, under [`dir`].
-///
-/// # Errors
-///
-/// [`JournalError::Io`] when the directory or the file cannot be opened.
-pub fn for_daemon(name: &str) -> Result<File, JournalError> {
-    File::open(dir().join(format!("{name}.ndjson")))
-}
+/// What a writer does when another instance took its journal over.
+pub type Deposed = Arc<dyn Fn() + Send + Sync>;
 
-/// A journal on disk: one JSON object per line, appended and flushed.
-///
-/// # A half-written line is a record that did not happen
-///
-/// A process killed mid-append leaves a trailing fragment. [`Self::records`]
-/// stops at the last line that parses and chains, which is the only reading
-/// that is safe in both directions: a decision whose record did not reach the
-/// disk is one the caller was never told succeeded, and a decision whose record
-/// did reach it is replayed. What it does **not** do is repair the file — a
-/// journal this code rewrote is no longer evidence — so the fragment is
-/// reported and left where it is.
-#[derive(Debug)]
-pub struct File {
-    path: PathBuf,
-    writing: Mutex<()>,
-}
+impl Opening {
+    /// Call `then` the moment an append is refused because another instance
+    /// took the journal over: the writer must stop deciding at once.
+    pub fn on_deposed(mut self, then: Deposed) -> Self {
+        self.deposed = Some(then);
+        self
+    }
 
-impl File {
-    /// Open, or create, the journal at this path.
+    /// Sign every append with `key`, trust only it on open, and keep the
+    /// signed head beside the journal.
+    pub fn signed(mut self, key: SigningKey) -> Self {
+        self.signing = Some(key);
+        self
+    }
+
+    /// Seal every record's body under `key` for `purpose`, and spool personal
+    /// data under it.
+    pub fn sealed(mut self, key: Arc<DataKey>, purpose: &'static str) -> Self {
+        self.spooling = Some(Arc::clone(&key));
+        self.sealing = Some((key, purpose));
+        self
+    }
+
+    /// Spool personal data under `key` without sealing whole bodies.
+    pub fn spooled(mut self, key: Arc<DataKey>) -> Self {
+        self.spooling = Some(key);
+        self
+    }
+
+    /// Keep a [`Personal`] value that names no date of its own until 31
+    /// December of the year it is written plus `years` — the retention of an
+    /// accounting voucher (`[AO §147(3)]`, `[UStG §14b(1)]`: eight years).
+    pub const fn retained(mut self, years: i32) -> Self {
+        self.retention = Some(years);
+        self
+    }
+
+    /// Which daemon writes it, for its metrics.
+    pub const fn named(mut self, daemon: &'static str) -> Self {
+        self.daemon = daemon;
+        self
+    }
+
+    /// Open, or create, the journal in the directory `dir`.
     ///
     /// # Errors
     ///
-    /// [`JournalError::Io`] when the parent directory cannot be created or the
-    /// file cannot be opened.
-    pub fn open(path: impl AsRef<Path>) -> Result<Self, JournalError> {
-        let path = path.as_ref().to_path_buf();
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent).map_err(|source| JournalError::Io {
-                path: path.clone(),
-                doing: "created",
-                source,
-            })?;
-        }
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .map_err(|source| JournalError::Io {
-                path: path.clone(),
-                doing: "opened",
-                source,
-            })?;
-        Ok(Self {
-            path,
-            writing: Mutex::new(()),
-        })
+    /// When the directory cannot be opened, the journal does not verify, or it
+    /// does not hold the head this daemon last signed.
+    pub fn file(self, dir: impl AsRef<Path>) -> Result<Store, JournalError> {
+        let dir = dir.as_ref().to_path_buf();
+        let journal = self
+            .factlog_options()
+            .open(&dir)
+            .map_err(|error| JournalError::from_factlog(&dir.display().to_string(), error))?;
+        let location = dir.display().to_string();
+        self.finish(
+            Box::new(Directory {
+                journal,
+                dir,
+                _temporary: None,
+            }),
+            location,
+        )
     }
 
-    /// Where the records are.
-    #[must_use]
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    /// How many trailing bytes do not parse as a record.
-    ///
-    /// Zero for a journal no process was killed in the middle of. Named rather
-    /// than silently skipped, because a fragment is the one thing a reader of
-    /// this file would want to be told about and the one thing a `for` loop
-    /// over `lines()` throws away.
+    /// As [`Self::file`], waiting up to five seconds for a previous instance
+    /// that is still exiting to let go of the journal; one that still holds it
+    /// after that is a second writer, and the open refuses.
     ///
     /// # Errors
     ///
-    /// [`JournalError::Io`] when the file cannot be read.
-    pub fn fragment(&self) -> Result<usize, JournalError> {
-        let text = self.read()?;
-        Ok(text
-            .rsplit_once('\n')
-            .map_or(text.len(), |(_, tail)| tail.len()))
-    }
-
-    fn read(&self) -> Result<String, JournalError> {
-        std::fs::read_to_string(&self.path).map_err(|source| JournalError::Io {
-            path: self.path.clone(),
-            doing: "read",
-            source,
-        })
-    }
-}
-
-impl Journal for File {
-    fn append(&self, kind: &str, actor: &Actor, body: &str) -> Result<Record, JournalError> {
-        // One writer at a time, and the read of the tail happens inside it: two
-        // appends that each read the same last digest would produce two records
-        // claiming one position, which is the shape `[UStG §14(4) Nr. 4]`
-        // forbids one layer up.
-        let held = self
-            .writing
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-        let existing = self.records()?;
-        let seq = u64::try_from(existing.len())
-            .unwrap_or(u64::MAX)
-            .saturating_add(1);
-        let prev = existing
-            .last()
-            .map_or_else(|| GENESIS.to_owned(), |r| r.hash.clone());
-        let record = Record {
-            seq,
-            hash: Record::digest(&prev, seq, kind, actor, body),
-            prev,
-            kind: kind.to_owned(),
-            actor: actor.clone(),
-            body: body.to_owned(),
+    /// As [`Self::file`].
+    pub async fn file_waiting(self, dir: impl AsRef<Path>) -> Result<Store, JournalError> {
+        let dir = dir.as_ref().to_path_buf();
+        let mut waited = std::time::Duration::ZERO;
+        let journal = loop {
+            match self.factlog_options().open(&dir) {
+                Err(factlog::Error::Locked(_)) if waited < LOCK_WAIT => {
+                    tokio::time::sleep(LOCK_POLL).await;
+                    waited += LOCK_POLL;
+                }
+                opened => {
+                    break opened.map_err(|error| {
+                        JournalError::from_factlog(&dir.display().to_string(), error)
+                    })?;
+                }
+            }
         };
-        let mut line = serde_json::to_string(&record).map_err(|source| JournalError::Encoding {
+        let location = dir.display().to_string();
+        self.finish(
+            Box::new(Directory {
+                journal,
+                dir,
+                _temporary: None,
+            }),
+            location,
+        )
+    }
+
+    /// Open the journal at `location`: a directory, or a prefix on an object
+    /// store (`s3://bucket/prefix`, `file:///path`). On an object store the
+    /// open claims the journal from any other writer; see [`Lease`] for when
+    /// an instance should.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::file`], and when the store cannot be reached.
+    pub fn at(self, location: &Location) -> Result<Store, JournalError> {
+        match location {
+            Location::Directory(dir) => self.file(dir),
+            Location::Object { .. } => {
+                let backing = object::open(location, self.factlog_object_options())?;
+                self.finish(Box::new(backing), location.to_string())
+            }
+        }
+    }
+
+    /// A journal in a temporary directory that is removed when it drops: the
+    /// real format and the real chain, for a test or a daemon told to keep
+    /// nothing.
+    ///
+    /// # Panics
+    ///
+    /// When no temporary directory can be created.
+    #[must_use]
+    pub fn memory(mut self) -> Store {
+        let temporary = tempfile::tempdir().expect("a temporary directory");
+        let dir = temporary.path().to_path_buf();
+        if self.spooling.is_none() {
+            let mut seed = [0_u8; 32];
+            aws_lc_rs::rand::fill(&mut seed).expect("the system RNG");
+            self.spooling = Some(Arc::new(DataKey::from_bytes(&seed)));
+        }
+        let journal = self
+            .factlog_options()
+            .open(&dir)
+            .expect("a fresh journal in a temporary directory");
+        let location = dir.display().to_string();
+        self.finish(
+            Box::new(Directory {
+                journal,
+                dir,
+                _temporary: Some(temporary),
+            }),
+            location,
+        )
+        .expect("a fresh journal has no signed head to check")
+    }
+
+    /// Verify a cold cut — a copy of a journal's `journal.jsonl` — and open it
+    /// as a disposable journal with these keys. Appends affect only the copy.
+    ///
+    /// # Errors
+    ///
+    /// When the copy does not end on a complete line or does not verify.
+    pub fn cold_cut(self, bytes: &[u8]) -> Result<Store, JournalError> {
+        self.cold_cut_with(bytes, None)
+    }
+
+    /// As [`Self::cold_cut`], with the copy's spool entries from `spool`: each
+    /// is checked against its reference when it is read.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::cold_cut`], and when an entry cannot be copied.
+    pub fn cold_cut_with(self, bytes: &[u8], spool: Option<&Path>) -> Result<Store, JournalError> {
+        if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+            return Err(JournalError::Broken {
+                seq: 0,
+                reason: "the copy does not end on a complete line".to_owned(),
+            });
+        }
+        let temporary = tempfile::tempdir().map_err(|source| JournalError::Io {
+            path: std::env::temp_dir(),
+            doing: "created",
+            source,
+        })?;
+        let dir = temporary.path().to_path_buf();
+        std::fs::write(dir.join("journal.jsonl"), bytes).map_err(|source| JournalError::Io {
+            path: dir.clone(),
             doing: "written",
             source,
         })?;
-        line.push('\n');
-
-        let mut file = std::fs::OpenOptions::new()
-            .append(true)
-            .open(&self.path)
-            .map_err(|source| JournalError::Io {
-                path: self.path.clone(),
-                doing: "opened",
+        if let Some(spool) = spool.filter(|spool| spool.is_dir()) {
+            let copy = |source| JournalError::Io {
+                path: spool.to_path_buf(),
+                doing: "copied",
                 source,
-            })?;
-        file.write_all(line.as_bytes())
-            .map_err(|source| JournalError::Io {
-                path: self.path.clone(),
-                doing: "appended to",
-                source,
-            })?;
-        // The decision is not made until it is on the disk. A caller told
-        // `Ok` by a buffered write and then killed has an invoice number spent
-        // in a file that does not mention it.
-        file.sync_all().map_err(|source| JournalError::Io {
-            path: self.path.clone(),
-            doing: "flushed",
-            source,
-        })?;
-        drop(held);
-        Ok(record)
+            };
+            std::fs::create_dir_all(dir.join("spool")).map_err(copy)?;
+            for entry in std::fs::read_dir(spool).map_err(copy)? {
+                let entry = entry.map_err(copy)?;
+                if entry.file_type().map_err(copy)?.is_file() {
+                    std::fs::copy(entry.path(), dir.join("spool").join(entry.file_name()))
+                        .map_err(copy)?;
+                }
+            }
+        }
+        // The copy is disposable: what is appended to it is signed by a key
+        // made for it and thrown away, never by the daemon's. Who signed the
+        // original is the caller's check (the drill compares the signed head
+        // and the witness); the copy trusts the keys it carries, which factlog
+        // reads off the verified bytes (`signers`).
+        let carried = factlog::Journal::options()
+            .open_bytes(bytes.to_vec())
+            .map_err(|error| JournalError::from_factlog("the cold cut", error))?;
+        let throwaway = factlog::SigningKey::generate()
+            .map_err(|error| JournalError::from_factlog("the cold cut", error))?;
+        let mut options = factlog::Journal::options().trust(throwaway.public_key());
+        for key in carried.signers() {
+            options = options.trust(*key);
+        }
+        let journal = options
+            .sign_with(throwaway)
+            .open(&dir)
+            .map_err(|error| JournalError::from_factlog("the cold cut", error))?;
+        let mut opening = self;
+        // A copy is never re-signed: its head is the original's.
+        opening.signing = None;
+        opening.finish(
+            Box::new(Directory {
+                journal,
+                dir,
+                _temporary: Some(temporary),
+            }),
+            "the cold cut".to_owned(),
+        )
     }
 
-    fn records(&self) -> Result<Vec<Record>, JournalError> {
-        let text = self.read()?;
-        let mut records = Vec::new();
-        for line in std::io::Cursor::new(text.as_bytes()).lines() {
-            let line = line.map_err(|source| JournalError::Io {
-                path: self.path.clone(),
+    fn factlog_options(&self) -> factlog::OpenOptions {
+        let options = factlog::Journal::options().create(true);
+        match &self.signing {
+            Some(key) => {
+                let key = key.journal_key();
+                let public = key.public_key();
+                options.sign_with(key).trust(public)
+            }
+            None => options,
+        }
+    }
+
+    fn factlog_object_options(&self) -> factlog::object::ObjectOptions {
+        let options = factlog::object::ObjectJournal::options().create(true);
+        match &self.signing {
+            Some(key) => {
+                let key = key.journal_key();
+                let public = key.public_key();
+                options.sign_with(key).trust(public)
+            }
+            None => options,
+        }
+    }
+
+    fn finish(
+        self,
+        mut backing: Box<dyn Backing>,
+        location: String,
+    ) -> Result<Store, JournalError> {
+        let latest = self.signing.as_ref().map(Latest::for_key);
+        if let Some(key) = &self.signing {
+            let note_path = PathBuf::from(format!("{location}/{NOTE}"));
+            let note = backing.read_note().map_err(|source| JournalError::Io {
+                path: note_path.clone(),
                 doing: "read",
                 source,
             })?;
-            if line.trim().is_empty() {
+            if let Some(note) = note {
+                let signed =
+                    key.verifier()
+                        .open(&note)
+                        .map_err(|error| JournalError::HeadUnreadable {
+                            path: note_path.clone(),
+                            reason: error.to_string(),
+                        })?;
+                if let Some(signed) = signed.factlog() {
+                    backing
+                        .check(&signed)
+                        .map_err(|error| JournalError::from_factlog(&location, error))?;
+                }
+            }
+        }
+        let store = Store {
+            daemon: self.daemon,
+            location,
+            backing: Mutex::new(backing),
+            signing: self.signing,
+            latest,
+            sealing: self.sealing,
+            spooling: self.spooling,
+            index: Mutex::new(Index::default()),
+            retention: self.retention,
+            deposed: self.deposed,
+        };
+        store.sign_head()?;
+        Ok(store)
+    }
+}
+
+/// A daemon's journal, on factlog.
+pub struct Store {
+    daemon: &'static str,
+    location: String,
+    backing: Mutex<Box<dyn Backing>>,
+    signing: Option<SigningKey>,
+    latest: Option<Latest>,
+    sealing: Option<(Arc<DataKey>, &'static str)>,
+    spooling: Option<Arc<DataKey>>,
+    index: Mutex<Index>,
+    retention: Option<i32>,
+    deposed: Option<Deposed>,
+}
+
+impl core::fmt::Debug for Store {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Store")
+            .field("location", &self.location)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A journal that keeps nothing past the process: a [`Store`] in a
+/// temporary directory.
+pub type Memory = Store;
+
+impl Default for Store {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[derive(serde::Serialize)]
+struct Line<'a> {
+    actor: &'a Actor,
+    body: &'a RawValue,
+}
+
+#[derive(serde::Deserialize)]
+struct Read {
+    actor: Actor,
+    body: Box<RawValue>,
+}
+
+impl Store {
+    /// How to open one.
+    pub const fn options() -> Opening {
+        Opening {
+            daemon: "journal",
+            signing: None,
+            sealing: None,
+            spooling: None,
+            retention: None,
+            deposed: None,
+        }
+    }
+
+    /// An empty journal that keeps nothing past the process.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::options().memory()
+    }
+
+    /// Open, or create, an unsigned, unsealed journal in `dir`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Opening::file`].
+    pub fn open(dir: impl AsRef<Path>) -> Result<Self, JournalError> {
+        Self::options().file(dir)
+    }
+
+    /// Verify a cold cut of an unsealed journal; see [`Opening::cold_cut`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Opening::cold_cut`].
+    pub fn from_cold_cut(bytes: &[u8]) -> Result<Self, JournalError> {
+        Self::options().cold_cut(bytes)
+    }
+
+    /// The journal's records as its file holds them: a cold cut, for a
+    /// recovery drill or a test.
+    ///
+    /// # Errors
+    ///
+    /// When the file cannot be read.
+    pub fn copy(&self) -> Result<Vec<u8>, JournalError> {
+        lock(&self.backing)
+            .bytes()
+            .map_err(|source| JournalError::Io {
+                path: PathBuf::from(&self.location),
+                doing: "copied",
+                source,
+            })
+    }
+
+    /// Where it is.
+    #[must_use]
+    pub fn location(&self) -> &str {
+        &self.location
+    }
+
+    /// The last signed head, for [`crate::head::router`].
+    ///
+    /// # Panics
+    ///
+    /// When the journal was opened without a signing key.
+    #[must_use]
+    pub fn latest(&self) -> Latest {
+        self.latest
+            .clone()
+            .expect("a journal opened with Opening::signed")
+    }
+
+    fn sign_head(&self) -> Result<(), JournalError> {
+        let (Some(key), Some(latest)) = (&self.signing, &self.latest) else {
+            return Ok(());
+        };
+        let mut backing = lock(&self.backing);
+        let head = Head::of(backing.head());
+        let note = key.sign(&head);
+        backing
+            .write_note(&note)
+            .map_err(|source| JournalError::Io {
+                path: PathBuf::from(format!("{}/{NOTE}", self.location)),
+                doing: "written",
+                source,
+            })?;
+        drop(backing);
+        latest.set(note);
+        Ok(())
+    }
+
+    fn aad(purpose: &str, kind: &str) -> String {
+        format!("{purpose}/{kind}")
+    }
+
+    fn fail(&self, error: factlog::Error) -> JournalError {
+        JournalError::from_factlog(&self.location, error)
+    }
+
+    fn spool_key(&self) -> Result<&DataKey, JournalError> {
+        self.spooling.as_deref().ok_or(JournalError::Unspooled)
+    }
+
+    /// Move every [`Personal`] value of `body` into the spool.
+    fn spool(&self, body: &str) -> Result<String, JournalError> {
+        if !body.contains(personal::MARK) {
+            return Ok(body.to_owned());
+        }
+        let key = self.spool_key()?;
+        let mut value: serde_json::Value =
+            serde_json::from_str(body).map_err(|source| JournalError::Encoding {
+                doing: "read for its personal data",
+                source,
+            })?;
+        let mut backing = lock(&self.backing);
+        let mut index = lock(&self.index);
+        let until = self.retention.and_then(|years| {
+            let year = time::OffsetDateTime::now_utc().year() + years;
+            time::Date::from_calendar_date(year, time::Month::December, 31).ok()
+        });
+        personal::spool(
+            &mut value,
+            key,
+            until,
+            |bytes| backing.put(bytes),
+            &mut index,
+        )
+        .map_err(|error| self.fail(error))?;
+        serde_json::to_string(&value).map_err(|source| JournalError::Encoding {
+            doing: "written",
+            source,
+        })
+    }
+
+    fn unspool(&self, body: String, index: &mut Index) -> Result<String, JournalError> {
+        if !body.contains(personal::MARK) {
+            return Ok(body);
+        }
+        let key = self.spooling.as_deref();
+        let mut value: serde_json::Value =
+            serde_json::from_str(&body).map_err(|source| JournalError::Encoding {
+                doing: "read back",
+                source,
+            })?;
+        let mut backing = lock(&self.backing);
+        personal::unspool(&mut value, key, |at| backing.get(at), index)
+            .map_err(|error| self.fail(error))?;
+        serde_json::to_string(&value).map_err(|source| JournalError::Encoding {
+            doing: "read back",
+            source,
+        })
+    }
+
+    fn append_raw(&self, kind: &str, actor: &Actor, body: &str) -> Result<Record, JournalError> {
+        let started = std::time::Instant::now();
+        // An erasure names only tags, a count and a reason: kept readable, so an
+        // auditor sees what went without the key that could open the rest.
+        let body = match self.sealing.as_ref().filter(|_| kind != PERSONAL_ERASED) {
+            Some((key, purpose)) => serde_json::to_string(
+                &key.seal_str(&Self::aad(purpose, kind), body),
+            )
+            .map_err(|source| JournalError::Encoding {
+                doing: "sealed",
+                source,
+            })?,
+            None => body.to_owned(),
+        };
+        let raw = RawValue::from_string(body).map_err(|source| JournalError::Encoding {
+            doing: "written",
+            source,
+        })?;
+        let fact = factlog::Fact::json(kind, &Line { actor, body: &raw }).map_err(|error| {
+            JournalError::Store {
+                location: self.location.clone(),
+                reason: error.to_string(),
+            }
+        })?;
+        let head = lock(&self.backing).append(fact).map_err(|error| {
+            if matches!(error, factlog::Error::Deposed { .. })
+                && let Some(deposed) = &self.deposed
+            {
+                deposed();
+            }
+            self.fail(error)
+        })?;
+        self.sign_head()?;
+        crate::metrics::appended(self.daemon, started.elapsed());
+        let signed = u64::from(self.signing.is_some());
+        Ok(Record {
+            seq: head.seq.saturating_sub(signed),
+            prev: String::new(),
+            hash: head.digest.to_string(),
+            kind: kind.to_owned(),
+            actor: actor.clone(),
+            body: raw.get().to_owned(),
+        })
+    }
+
+    fn erased(
+        &self,
+        refs: &[(String, factlog::SpoolRef)],
+        by: &Actor,
+        reason: &str,
+    ) -> Result<usize, JournalError> {
+        if refs.is_empty() {
+            return Ok(0);
+        }
+        for (_, at) in refs {
+            lock(&self.backing)
+                .forget(at)
+                .map_err(|error| self.fail(error))?;
+            lock(&self.index).remove(at);
+        }
+        let tags: BTreeSet<&str> = refs.iter().map(|(tag, _)| tag.as_str()).collect();
+        let body = serde_json::json!({ "tags": tags, "refs": refs.len(), "reason": reason });
+        self.append_raw(PERSONAL_ERASED, by, &body.to_string())?;
+        Ok(refs.len())
+    }
+}
+
+impl Journal for Store {
+    fn append(&self, kind: &str, actor: &Actor, body: &str) -> Result<Record, JournalError> {
+        let body = self.spool(body)?;
+        self.append_raw(kind, actor, &body)
+    }
+
+    fn records(&self) -> Result<Vec<Record>, JournalError> {
+        let raw = lock(&self.backing)
+            .records()
+            .map_err(|error| self.fail(error))?;
+        let mut index = Index::default();
+        let mut records = Vec::with_capacity(raw.len());
+        for record in raw {
+            if record.is_reserved() || record.kind() == PERSONAL_ERASED {
                 continue;
             }
-            // A line that does not parse is the tail of a killed process, and
-            // the only lawful one is the last. One in the middle is a file
-            // somebody edited, which the chain reports on the next record.
-            let Ok(record) = serde_json::from_str::<Record>(&line) else {
-                break;
-            };
-            records.push(record);
+            let seq = record.seq();
+            let read: Read = record.json().map_err(|error| JournalError::Broken {
+                seq,
+                reason: format!("not an emob record ({error})"),
+            })?;
+            let mut body = read.body.get().to_owned();
+            if let Some((key, purpose)) = &self.sealing {
+                let refused = |reason: String| JournalError::Sealed { seq, reason };
+                let sealed: Sealed = serde_json::from_str(&body)
+                    .map_err(|error| refused(format!("not a sealed record ({error})")))?;
+                body = key
+                    .open_str(&Self::aad(purpose, record.kind()), &sealed)
+                    .map_err(|error| refused(error.to_string()))?;
+            }
+            let body = self.unspool(body, &mut index)?;
+            records.push(Record {
+                seq,
+                prev: record.prev().to_string(),
+                hash: record.digest().to_string(),
+                kind: record.kind().to_owned(),
+                actor: read.actor,
+                body,
+            });
         }
-        verify(&records)?;
+        *lock(&self.index) = index;
         Ok(records)
+    }
+
+    fn head(&self) -> Result<Head, JournalError> {
+        Ok(Head::of(lock(&self.backing).head()))
+    }
+
+    fn erase(&self, subject: &str, by: &Actor) -> Result<usize, JournalError> {
+        let tag = personal::tag(self.spool_key()?, subject);
+        let refs: Vec<_> = lock(&self.index)
+            .by_tag
+            .get(&tag)
+            .map(|refs| refs.iter().map(|at| (tag.clone(), *at)).collect())
+            .unwrap_or_default();
+        self.erased(&refs, by, "request")
+    }
+
+    fn sweep(&self, today: time::Date, by: &Actor) -> Result<usize, JournalError> {
+        let refs: Vec<_> = lock(&self.index)
+            .by_until
+            .range(..today)
+            .flat_map(|(_, refs)| refs.iter().cloned())
+            .collect();
+        self.erased(&refs, by, "retention")
     }
 }
 
@@ -623,6 +1125,9 @@ pub struct Folded<S, E, J> {
     state: S,
     journal: J,
     apply: fn(&mut S, E),
+    /// The day retention was last swept: a daemon that runs past midnight
+    /// sweeps again before its first append of the new day.
+    swept: time::Date,
 }
 
 impl<S, E, J> core::fmt::Debug for Folded<S, E, J>
@@ -641,18 +1146,25 @@ where
     E: Serialize + DeserializeOwned + Kinded,
     J: Journal,
 {
-    /// Rebuild the state by folding every record in the journal over `apply`.
+    /// Rebuild the state by folding every record in the journal over `apply`,
+    /// after erasing every [`Personal`] value whose retention has ended.
     ///
     /// # Errors
     ///
-    /// [`JournalError::Broken`] when the chain does not hold — a journal that
-    /// was edited is not a record of what this service decided, and starting
-    /// from it would be inventing one — and [`JournalError::Encoding`] when a
-    /// record's body is not an event this build understands, which is a
+    /// When the journal does not verify — a journal that was edited is not a
+    /// record of what this service decided — and [`JournalError::Encoding`]
+    /// when a record's body is not an event this build understands, which is a
     /// downgrade rather than a corruption and is refused for the same reason.
     pub fn open(empty: S, journal: J, apply: fn(&mut S, E)) -> Result<Self, JournalError> {
         let mut state = empty;
-        for record in journal.records()? {
+        let mut records = journal.records()?;
+        // What passed its retention is erased before the fold, so the state
+        // never holds it again.
+        let today = time::OffsetDateTime::now_utc().date();
+        if journal.sweep(today, &Actor::Timer)? > 0 {
+            records = journal.records()?;
+        }
+        for record in records {
             let event: E =
                 serde_json::from_str(&record.body).map_err(|source| JournalError::Encoding {
                     doing: "read back",
@@ -664,7 +1176,19 @@ where
             state,
             journal,
             apply,
+            swept: today,
         })
+    }
+
+    /// Erase what passed its retention, once a day, before the day's first
+    /// append. The state already folded keeps its copy until the next open.
+    fn sweep_daily(&mut self) -> Result<(), JournalError> {
+        let today = time::OffsetDateTime::now_utc().date();
+        if today > self.swept {
+            self.journal.sweep(today, &Actor::Timer)?;
+            self.swept = today;
+        }
+        Ok(())
     }
 
     /// Record a fact `by` its actor and fold it in.
@@ -678,6 +1202,7 @@ where
             doing: "written",
             source,
         })?;
+        self.sweep_daily()?;
         let record = self.journal.append(event.kind(), by, &body)?;
         (self.apply)(&mut self.state, event);
         Ok(record)
@@ -687,12 +1212,9 @@ where
     ///
     /// The other order, for a service whose decision and mutation are one call
     /// — which is most of them, because the checks a decision makes read the
-    /// state it is about to change. The caller owes one `note` per fact and the
-    /// obligation is not mechanisable here; what is, and what matters, is what
-    /// happens when this fails. The state has advanced and the journal has not,
-    /// so the caller's answer is to **stop**, not to retry: a service that made
-    /// a second decision from a state its journal cannot reproduce is one whose
-    /// books nobody can reconstruct.
+    /// state it is about to change. When this fails the state has advanced and
+    /// the journal has not, so the caller's answer is to **stop**, not to
+    /// retry.
     ///
     /// # Errors
     ///
@@ -702,6 +1224,7 @@ where
             doing: "written",
             source,
         })?;
+        self.sweep_daily()?;
         self.journal.append(event.kind(), by, &body)
     }
 
@@ -710,20 +1233,13 @@ where
         &self.state
     }
 
-    /// The folded state, to decide on and change in one call.
-    ///
-    /// Every change made through this has to be followed by [`Self::note`], or
-    /// the service holds a fact its journal does not and the next restart
-    /// forgets it.
+    /// The folded state, to decide on and change in one call. Every change
+    /// made through this has to be followed by [`Self::note`].
     pub const fn state_mut(&mut self) -> &mut S {
         &mut self.state
     }
 
-    /// The folded state, for a caller that only reads through it.
-    ///
-    /// Deliberately not a `&mut`: a service that mutated its aggregate directly
-    /// would hold a fact its journal does not, which is the whole failure this
-    /// type exists to prevent.
+    /// The journal underneath.
     pub const fn journal(&self) -> &J {
         &self.journal
     }
@@ -738,184 +1254,15 @@ pub trait Kinded {
     fn kind(&self) -> &'static str;
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
-    enum Fact {
-        Added(u32),
-        Removed(u32),
-    }
-
-    impl Kinded for Fact {
-        fn kind(&self) -> &'static str {
-            match self {
-                Self::Added(_) => "added",
-                Self::Removed(_) => "removed",
-            }
-        }
-    }
-
-    fn apply(total: &mut i64, fact: Fact) {
-        match fact {
-            Fact::Added(n) => *total += i64::from(n),
-            Fact::Removed(n) => *total -= i64::from(n),
-        }
-    }
-
-    #[test]
-    fn a_fold_over_a_memory_journal_is_the_sum_of_its_facts() {
-        let mut folded = Folded::open(0_i64, Memory::new(), apply).expect("an empty journal folds");
-        folded
-            .record(&Actor::Timer, Fact::Added(7))
-            .expect("recorded");
-        folded
-            .record(&Actor::Timer, Fact::Added(5))
-            .expect("recorded");
-        folded
-            .record(&Actor::Timer, Fact::Removed(2))
-            .expect("recorded");
-        assert_eq!(*folded.state(), 10);
-    }
-
-    #[test]
-    fn a_file_journal_folds_to_the_same_state_after_a_restart() {
-        let dir = std::env::temp_dir().join(format!("emob-journal-{}", std::process::id()));
-        let path = dir.join("restart.ndjson");
-        let _ = std::fs::remove_file(&path);
-
-        {
-            let mut folded = Folded::open(0_i64, File::open(&path).expect("opened"), apply)
-                .expect("an empty journal folds");
-            folded
-                .record(&Actor::Timer, Fact::Added(41))
-                .expect("recorded");
-            folded
-                .record(&Actor::Timer, Fact::Added(1))
-                .expect("recorded");
-            assert_eq!(*folded.state(), 42);
-        }
-
-        // The process is gone. Everything it decided is in the file.
-        let reopened = Folded::open(0_i64, File::open(&path).expect("reopened"), apply)
-            .expect("the journal folds");
-        assert_eq!(*reopened.state(), 42, "a restart is a replay");
-        assert_eq!(reopened.journal().records().expect("chained").len(), 2);
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn an_edited_record_breaks_the_chain_and_the_service_refuses_to_start() {
-        let dir = std::env::temp_dir().join(format!("emob-journal-edit-{}", std::process::id()));
-        let path = dir.join("edited.ndjson");
-        let _ = std::fs::remove_file(&path);
-        {
-            let mut folded =
-                Folded::open(0_i64, File::open(&path).expect("opened"), apply).expect("folds");
-            folded
-                .record(&Actor::Timer, Fact::Added(10))
-                .expect("recorded");
-            folded
-                .record(&Actor::Timer, Fact::Added(10))
-                .expect("recorded");
-            folded
-                .record(&Actor::Timer, Fact::Added(10))
-                .expect("recorded");
-        }
-        // Somebody edits the middle of the file — the amount, not the digest,
-        // which is what an edit made to change an answer looks like.
-        let text = std::fs::read_to_string(&path).expect("read");
-        let tampered = text.replacen("{\\\"Added\\\":10}", "{\\\"Added\\\":99}", 1);
-        assert_ne!(tampered, text, "the fixture must actually change a body");
-        std::fs::write(&path, tampered).expect("written");
-
-        let refused = Folded::open(0_i64, File::open(&path).expect("opened"), apply)
-            .expect_err("a rewritten journal is not a record of what was decided");
-        assert!(
-            matches!(refused, JournalError::Broken { seq: 1, .. }),
-            "{refused:?}"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn sr_100_an_edited_actor_breaks_the_chain() {
-        let journal = Memory::new();
-        let station = Actor::station("CP-1").unwrap();
-        journal.append("added", &station, "{}").unwrap();
-        journal.append("added", &Actor::Timer, "{}").unwrap();
-        let mut records = journal.records().unwrap();
-        records[0].actor = Actor::operator("somebody else").unwrap();
-        let refused = verify(&records).expect_err("the actor is inside the digest");
-        assert!(
-            matches!(refused, JournalError::Broken { seq: 1, .. }),
-            "{refused:?}"
-        );
-    }
-
-    #[test]
-    fn sr_100_a_record_without_an_actor_does_not_read_back() {
-        let line = r#"{"seq":1,"prev":"0000000000000000000000000000000000000000000000000000000000000000","hash":"ab","kind":"added","body":"{}"}"#;
-        assert!(serde_json::from_str::<Record>(line).is_err());
-    }
-
-    #[test]
-    fn sr_101_an_actor_is_a_closed_kind_and_a_narrow_alphabet() {
-        for text in [
-            "station:CP-1",
-            "partner:DE*MSP",
-            "operator:demo operator",
-            "service:csmsd",
-            "timer",
-            "estate",
-            "station:urn:emob:cp=1",
-        ] {
-            let actor: Actor = text.parse().unwrap();
-            assert_eq!(actor.to_string(), text);
-            let json = serde_json::to_string(&actor).unwrap();
-            assert_eq!(serde_json::from_str::<Actor>(&json).unwrap(), actor);
-        }
-        for refused in [
-            "station:",
-            "user:alice",
-            "operator:Bearer abc/def",
-            "station:CP-1\nforged",
-            "operator:\"quoted\"",
-            "timer:x",
-            &format!("station:{}", "x".repeat(65)),
-        ] {
-            assert!(refused.parse::<Actor>().is_err(), "{refused}");
-        }
-    }
-
-    #[test]
-    fn a_half_written_line_is_a_decision_that_did_not_happen() {
-        let dir = std::env::temp_dir().join(format!("emob-journal-tail-{}", std::process::id()));
-        let path = dir.join("killed.ndjson");
-        let _ = std::fs::remove_file(&path);
-        {
-            let mut folded =
-                Folded::open(0_i64, File::open(&path).expect("opened"), apply).expect("folds");
-            folded
-                .record(&Actor::Timer, Fact::Added(3))
-                .expect("recorded");
-        }
-        // The process died with half a record on the disk.
-        let mut text = std::fs::read_to_string(&path).expect("read");
-        text.push_str("{\"seq\":2,\"prev\":\"ab\",\"ha");
-        std::fs::write(&path, text).expect("written");
-
-        let journal = File::open(&path).expect("opened");
-        assert_eq!(journal.records().expect("chained").len(), 1);
-        assert!(
-            journal.fragment().expect("measured") > 0,
-            "the tail is named"
-        );
-
-        let folded = Folded::open(0_i64, journal, apply).expect("the complete records fold");
-        assert_eq!(*folded.state(), 3);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
+/// Where a daemon's journal lives, from the environment: `EMOB_JOURNAL_DIR`.
+///
+/// The default is deliberately **not** a temporary directory: a service that
+/// silently journalled to `/tmp` would come back from a reboot with an empty
+/// ledger and no error. `./var` is a path an operator notices.
+#[must_use]
+pub fn dir() -> PathBuf {
+    std::env::var_os("EMOB_JOURNAL_DIR").map_or_else(|| PathBuf::from("var"), PathBuf::from)
 }
+
+#[cfg(test)]
+mod tests;

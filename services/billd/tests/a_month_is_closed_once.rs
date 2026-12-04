@@ -903,7 +903,7 @@ fn the_books_hold_under_any_order_of_calls() {
 
 use billd::Books;
 use emob_service::Actor;
-use emob_service::journal::{File, Journal};
+use emob_service::journal::{Journal, Store};
 
 /// Who the decisions below are recorded as: an operator's hand, which is what
 /// a closing, a correction or a platform's answer typed in by somebody is.
@@ -918,17 +918,22 @@ impl Scratch {
     fn new(name: &str) -> Self {
         let path = std::env::temp_dir()
             .join(format!("emob-billd-{}-{name}", std::process::id()))
-            .join("billd.ndjson");
+            .join("billd");
         let _ = std::fs::remove_dir_all(path.parent().expect("a parent"));
         Self(path)
     }
 
-    fn books(&self) -> Books<File> {
+    /// The journal's file of records.
+    fn file(&self) -> std::path::PathBuf {
+        self.0.join("journal.jsonl")
+    }
+
+    fn books(&self) -> Books<Store> {
         Books::open(
             "emob",
             Numbering::series("R", 2026),
             ChartOfAccounts::new(),
-            File::open(&self.0).expect("the journal opens"),
+            Store::open(&self.0).expect("the journal opens"),
         )
         .expect("the journal folds")
     }
@@ -1084,26 +1089,24 @@ fn a_journal_somebody_edited_is_refused_rather_than_folded() {
     let june = month("0.49");
     {
         let mut books = scratch.books();
-        books
+        let number = books
             .issue(&ops(), "2026-06", closing(&june, driver()))
             .expect("June closes");
+        books
+            .accepted(&ops(), &number, date!(2026 - 07 - 02), None)
+            .expect("taken");
     }
 
-    // The amount on the recorded document is changed and the digest is not —
-    // which is what an edit made to change an answer looks like.
-    let text = std::fs::read_to_string(&scratch.0).expect("read");
+    // The number on the recorded document is changed and the next record's
+    // link is not — which is what an edit made to change an answer looks like.
+    let text = std::fs::read_to_string(scratch.file()).expect("read");
     let edited = text.replacen("R-2026-0001", "R-2026-9999", 1);
     assert_ne!(edited, text, "the fixture must actually change the record");
-    std::fs::write(&scratch.0, edited).expect("written");
+    std::fs::write(scratch.file(), edited).expect("written");
 
-    let refused = Books::open(
-        "emob",
-        Numbering::series("R", 2026),
-        ChartOfAccounts::new(),
-        File::open(&scratch.0).expect("opens"),
-    )
-    .expect_err("a rewritten journal is not a record of what this service decided");
-    assert!(refused.to_string().contains("does not chain"), "{refused}");
+    let refused = Store::open(&scratch.0)
+        .expect_err("a rewritten journal is not a record of what this service decided");
+    assert!(refused.to_string().contains("is broken"), "{refused}");
 }
 
 #[test]
@@ -1201,8 +1204,8 @@ mod sealed {
     use billd::Books;
     use emob_billing::invoice::PaymentDetails;
     use emob_service::Actor;
-    use emob_service::journal::File;
-    use emob_service::vault::{DataKey, Sealing};
+    use emob_service::journal::Store;
+    use emob_service::vault::DataKey;
 
     use super::{ChartOfAccounts, Numbering, Scratch, cpo, date, dec, driver, month, ops};
 
@@ -1210,16 +1213,15 @@ mod sealed {
     const IBAN: &str = "DE89370400440532013000";
     const RECEIPT: &str = "http://127.0.0.1:9001/r/receipt-token-of-the-driver";
 
-    fn books(scratch: &Scratch, key: &Arc<DataKey>) -> Result<Books<Sealing<File>>, String> {
+    fn books(scratch: &Scratch, key: &Arc<DataKey>) -> Result<Books<Store>, String> {
         Books::open(
             "emob",
             Numbering::series("R", 2026),
             ChartOfAccounts::new(),
-            Sealing::new(
-                File::open(&scratch.0).expect("the journal opens"),
-                Arc::clone(key),
-                "billd/journal",
-            ),
+            Store::options()
+                .sealed(Arc::clone(key), "billd/journal")
+                .file(&scratch.0)
+                .expect("the journal opens"),
         )
         .map_err(|error| error.to_string())
     }
@@ -1267,9 +1269,9 @@ mod sealed {
             .expect("June closes");
         }
 
-        let text = std::fs::read_to_string(&scratch.0).expect("the journal is on disk");
+        let text = std::fs::read_to_string(scratch.file()).expect("the journal is on disk");
         for secret in [UID, IBAN, "Erika Mustermann", "Nebenweg 7", RECEIPT] {
-            assert!(!text.contains(secret), "billd.ndjson holds {secret}");
+            assert!(!text.contains(secret), "billd's journal holds {secret}");
         }
         // The kinds stay readable: the file says what happened, not to whom.
         assert!(text.contains(r#""received""#) && text.contains(r#""issued""#));
@@ -1278,6 +1280,7 @@ mod sealed {
         let back = books(&scratch, &key).expect("the journal folds under its key");
         assert_eq!(back.state().received().count(), 3);
         assert_eq!(back.state().documents().count(), 1);
+        drop(back);
 
         // Under another key they do not come back at all.
         let foreign = Arc::new(DataKey::from_bytes(&[5; 32]));
@@ -1300,6 +1303,7 @@ mod sealed {
         });
         let refused = billd::daemon::run(billd::daemon::Options {
             http: "127.0.0.1:0".parse().unwrap(),
+            ops: "127.0.0.1:0".parse().unwrap(),
             journal: scratch.0.clone(),
             estate,
             env,
@@ -1324,26 +1328,20 @@ mod signed {
     use std::sync::Arc;
 
     use billd::Books;
-    use emob_service::head::{self, Signing, SigningKey};
-    use emob_service::journal::File;
-    use emob_service::vault::{DataKey, Sealing};
+    use emob_service::head::SigningKey;
+    use emob_service::journal::Store;
+    use emob_service::vault::DataKey;
 
     use super::{ChartOfAccounts, Numbering, Scratch, closing, date, driver, month, ops};
 
     const SEED: [u8; 32] = [7; 32];
 
     fn books(scratch: &Scratch) -> Result<Books<billd::daemon::Journal>, String> {
-        let sealed = Sealing::new(
-            File::open(&scratch.0).expect("the journal opens"),
-            Arc::new(DataKey::from_bytes(&[4; 32])),
-            "billd/journal",
-        );
-        let journal = Signing::open(
-            sealed,
-            SigningKey::from_seed(&SEED, "billd"),
-            head::beside(&scratch.0),
-        )
-        .map_err(|error| error.to_string())?;
+        let journal = Store::options()
+            .signed(SigningKey::from_seed(&SEED, "billd"))
+            .sealed(Arc::new(DataKey::from_bytes(&[4; 32])), "billd/journal")
+            .file(&scratch.0)
+            .map_err(|error| error.to_string())?;
         Books::open(
             "emob",
             Numbering::series("R", 2026),
@@ -1369,15 +1367,15 @@ mod signed {
         }
         drop(books(&scratch).expect("a whole journal opens again"));
 
-        // The last record goes; every record left still chains.
-        let text = std::fs::read_to_string(&scratch.0).expect("read");
+        // The last fact and its signature go; every record left still chains.
+        let text = std::fs::read_to_string(scratch.file()).expect("read");
         let kept: Vec<&str> = text.lines().collect();
-        assert_eq!(kept.len(), 3);
-        std::fs::write(&scratch.0, format!("{}\n", kept[..2].join("\n"))).expect("cut");
+        assert_eq!(kept.len(), 6, "three facts, each signed");
+        std::fs::write(scratch.file(), format!("{}\n", kept[..4].join("\n"))).expect("cut");
 
         let refused = books(&scratch).expect_err("a cut journal is not the history billd signed");
         assert!(
-            refused.contains("holds 2 records") && refused.contains("signed a head at 3"),
+            refused.contains("ends at 4") && refused.contains("signed a head at 6"),
             "{refused}"
         );
     }
@@ -1413,6 +1411,7 @@ mod signed {
         });
         let running = billd::daemon::run(billd::daemon::Options {
             http: "127.0.0.1:0".parse().unwrap(),
+            ops: "127.0.0.1:0".parse().unwrap(),
             journal: scratch.0.clone(),
             estate,
             env,
@@ -1781,7 +1780,6 @@ mod an_invoice_reaches_its_recipient {
     #[tokio::test]
     async fn retry_preserves_issued_xml_after_restart_with_a_new_syntax() {
         use emob_service::estate::{EnvRef, InvoiceDelivery, InvoiceSyntax};
-        use emob_service::journal::Journal as _;
 
         let (url, held) = receiver(vec![(503, ""), (204, "")]).await;
         let mut first = estate(true);
@@ -1795,11 +1793,7 @@ mod an_invoice_reaches_its_recipient {
         let sender = dispatcher(&url);
         assert_eq!(sender.drain(&books, &invoices).await, 0);
 
-        let mut cut = Vec::new();
-        for record in books.lock().unwrap().journal().records().unwrap() {
-            serde_json::to_writer(&mut cut, &record).unwrap();
-            cut.push(b'\n');
-        }
+        let cut = books.lock().unwrap().journal().copy().unwrap();
         drop(books);
         let restored = Books::open(
             "emob",
@@ -1872,6 +1866,7 @@ mod an_invoice_reaches_its_recipient {
         });
         let options = |estate| billd::daemon::Options {
             http: "127.0.0.1:0".parse().unwrap(),
+            ops: "127.0.0.1:0".parse().unwrap(),
             journal: scratch.0.clone(),
             estate,
             env: Arc::clone(&env),

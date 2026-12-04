@@ -1,6 +1,6 @@
 [package]
 name        = "agentd"
-description = "The advisory plane for emob: specialists that correlate across many exact answers, on a runtime whose journal is the plan of record — and which cannot move money, by construction"
+description = "Read-only advisory specialists for evidence, tariffs and compliance; journalled, and unable to move money"
 publish     = false
 version.workspace      = true
 authors.workspace      = true

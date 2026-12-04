@@ -1,6 +1,6 @@
 [package]
 name        = "emob-pnc"
-description = "ISO 15118 Plug & Charge contract lifecycle: OPCP pools as plural from day one, contract certificates validated against the pool that issued them, and the revocation answer the protocol libraries leave to their callers"
+description = "ISO 15118 Plug & Charge from the platform side: contract certificates validated against their pool's roots, revocation, and the eMAID read off the certificate"
 keywords    = ["iso15118", "plug-and-charge", "ev-charging", "pki", "emaid"]
 categories  = ["cryptography", "authentication"]
 readme      = "README.md"

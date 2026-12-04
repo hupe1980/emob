@@ -122,7 +122,7 @@ the grid average only when the electricity comes directly from a plant behind
 the same grid connection point **and** the metering point operator's
 quarter-hourly measurements prove simultaneous consumption.
 `EmissionsBasis::renewable` returns the missing condition by name; the remedy is
-`EmissionsBasis::grid_average`. Wind and solar count now; biomass, landfill gas,
+`EmissionsBasis::grid_average`. Wind and solar count from 2024; biomass, landfill gas,
 sewage gas and biogas only from 2028:
 
 ```rust

@@ -1,5 +1,8 @@
-//! `POST /v1/deliveries` — a `de.emob.cdr.issued` `CloudEvent` from `csmsd`,
-//! partner whose contract it was charged under.
+//! `POST /v1/deliveries` — the `CloudEvents` `csmsd` emits, routed by
+//! `dataschema`: a `de.emob.cdr.issued` is consigned to the partner whose
+//! contract it was charged under; a `de.emob.session.changed` goes to the
+//! card's issuer as an OCPI Session, and a `de.emob.point.changed` to every
+//! partner as an EVSE status (spec 051).
 //!
 //! The same order as `billd`'s receiver: capped before read (SR-038), signed
 //! and fresh before parsed (SR-029, SR-030), journalled before answered. A
@@ -79,6 +82,8 @@ pub struct Shared<J: Journal> {
     pub csmsd: String,
     /// Deliveries refused before the journal.
     pub refused: Arc<AtomicU64>,
+    /// The CPO side, which takes sessions and point changes.
+    pub cpo: crate::cpo::Cpo<J>,
 }
 
 impl<J: Journal> Clone for Shared<J> {
@@ -89,8 +94,68 @@ impl<J: Journal> Clone for Shared<J> {
             locations: Arc::clone(&self.locations),
             csmsd: self.csmsd.clone(),
             refused: Arc::clone(&self.refused),
+            cpo: self.cpo.clone(),
         }
     }
+}
+
+/// A live update from `csmsd`: a partner's session, or a point's status.
+fn live_update<J: Journal>(
+    shared: &Shared<J>,
+    body: &[u8],
+    id: &str,
+    dataschema: &str,
+) -> Option<Response> {
+    use emob_service::cloudevent::open_as;
+    use emob_service::events::{point, session};
+    let from_csmsd = |source: &str, event_id: &str| source == shared.csmsd && event_id == id;
+    if dataschema == session::CHANGED.dataschema() {
+        let event = match open_as::<session::Changed>(body, &session::CHANGED) {
+            Ok(event) if from_csmsd(&event.source, &event.id) => event,
+            Ok(_) => {
+                return Some(refuse(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "unexpected source or event id",
+                ));
+            }
+            Err(refusal) => {
+                return Some(refuse(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    refusal.to_string(),
+                ));
+            }
+        };
+        return Some(match shared.cpo.session_changed(&event.data) {
+            Ok(()) => Json(serde_json::json!({ "sent": true })).into_response(),
+            Err(error) => {
+                // A session of a card no registered partner issues is taken
+                // and dropped: no retry would change who issued it.
+                tracing::info!(%error, "a session was not sent to a partner");
+                Json(serde_json::json!({ "sent": false, "reason": error.to_string() }))
+                    .into_response()
+            }
+        });
+    }
+    if dataschema == point::CHANGED.dataschema() {
+        let event = match open_as::<point::Changed>(body, &point::CHANGED) {
+            Ok(event) if from_csmsd(&event.source, &event.id) => event,
+            Ok(_) => {
+                return Some(refuse(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "unexpected source or event id",
+                ));
+            }
+            Err(refusal) => {
+                return Some(refuse(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    refusal.to_string(),
+                ));
+            }
+        };
+        shared.cpo.point_changed(&event.data);
+        return Some(Json(serde_json::json!({ "sent": true })).into_response());
+    }
+    None
 }
 
 fn lock<T>(held: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -149,6 +214,13 @@ async fn deliveries<J: Journal>(
             return refuse(StatusCode::UNAUTHORIZED, refusal.to_string());
         }
     };
+    let dataschema = serde_json::from_slice::<serde_json::Value>(&body)
+        .ok()
+        .and_then(|event| event["dataschema"].as_str().map(str::to_owned))
+        .unwrap_or_default();
+    if let Some(answered) = live_update(&shared, &body, &id, &dataschema) {
+        return answered;
+    }
     let body: Body = match emob_service::cloudevent::open_cdr(&body, &id, &shared.csmsd) {
         Ok(Some(data)) => data,
         Ok(None) => {
@@ -170,11 +242,16 @@ async fn deliveries<J: Journal>(
             ),
         );
     }
-    if lock(&shared.node)
+    let held = lock(&shared.node)
         .state()
         .consignment(&body.cdr.key)
-        .is_some()
-    {
+        .map(|consignment| consignment.ended_at);
+    if let Some(ended_at) = held {
+        // A retry is answered as a duplicate; another record under the same
+        // key is a conflict, never a silent success (SR-134).
+        if ended_at != body.cdr.ended_at {
+            return refuse(StatusCode::CONFLICT, "conflicting delivery");
+        }
         return Json(serde_json::json!({ "duplicate": true })).into_response();
     }
     let carried = body

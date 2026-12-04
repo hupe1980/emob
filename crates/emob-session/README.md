@@ -212,7 +212,7 @@ use emob_session::success::{Cause, Ending, Tally};
 let mut tally = Tally::default();
 tally.record("CP-1", Ending::Billed);
 tally.record("CP-2", Ending::Failed(Cause::Evidence));
-tally.estate.percent();   // Some(50.0) — exact, half-even to one place
+tally.estate.percent();   // Some(Decimal 50.0) — exact, half-even to one place
 tally.worst(1);           // [("CP-2", …)]
 ```
 

@@ -11,15 +11,15 @@ use emob_billing::{Counterparty, PaymentDetails, Specification, TaxStatus};
 use emob_service::estate::{
     Billing, BillingSection, Env, InvoiceSpecification, Operator, Parties, Partner, Services,
 };
-use emob_service::head::{self, Signing, SigningKey};
-use emob_service::journal::{File, Journal as _};
-use emob_service::vault::{DataKey, Sealing};
+use emob_service::head::SigningKey;
+use emob_service::journal::{Journal as _, Store};
+use emob_service::vault::DataKey;
 use emob_service::{Actor, Identity, Readiness, Server, Shutdown};
 use serde::Deserialize;
 
 use crate::{Books, ChartOfAccounts, Closing, Numbering};
 
-/// The probe `/health/ready` names while it waits.
+/// The probe `/readyz` names while it waits.
 pub const NUMBERING: &str = "numbering";
 
 /// The variable holding the data key billd's journal is sealed under
@@ -34,7 +34,7 @@ pub const DATA_KEY: &str = "BILLD_DATA_KEY";
 /// Signed over that: after every append the head is signed under
 /// `BILLD_SIGNING_KEY` into `<journal>.head`, so a journal cut at its end —
 /// the one edit the chain cannot see — is refused at start (SR-096).
-pub type Journal = Signing<Sealing<File>>;
+pub type Journal = Store;
 
 /// How often the calendar looks for a month that has ended.
 const TICK: std::time::Duration = std::time::Duration::from_hours(1);
@@ -167,6 +167,8 @@ pub fn closing(
 pub struct Options {
     /// The HTTP address.
     pub http: SocketAddr,
+    /// The operations listener: `/livez`, `/readyz`, `/metrics` (port `0` in a test).
+    pub ops: SocketAddr,
     /// The journal file.
     pub journal: PathBuf,
     /// The estate.
@@ -183,6 +185,8 @@ pub struct Options {
 pub struct Running {
     /// Where it answers.
     pub http: SocketAddr,
+    /// Where the probes and metrics answer.
+    pub ops: SocketAddr,
     /// The books.
     pub books: Arc<Mutex<Books<Journal>>>,
     /// The key the invoice pages are linked under (spec 010).
@@ -351,7 +355,7 @@ fn announcing(
 }
 
 /// billd's journal, sealed and signed, folded into its books.
-fn open_books(
+async fn open_books(
     journal: &std::path::Path,
     estate: &Estate,
     env: &Env,
@@ -359,16 +363,14 @@ fn open_books(
 ) -> Result<Books<Journal>> {
     let year = time::OffsetDateTime::now_utc().year();
     let signing = SigningKey::for_daemon("billd", env)?;
-    let file = Signing::open(
-        Sealing::new(
-            File::open(journal).context("opening billd's journal")?,
-            key,
-            "billd/journal",
-        ),
-        signing,
-        head::beside(journal),
-    )
-    .context("opening billd's journal against its signed head")?;
+    let file = Store::options()
+        .named("billd")
+        .signed(signing)
+        .sealed(key, "billd/journal")
+        .retained(8)
+        .file_waiting(journal)
+        .await
+        .context("opening billd's journal against its signed head")?;
     let books = Books::open(
         "emob",
         Numbering::series(estate.billing.series.clone(), year),
@@ -407,6 +409,7 @@ pub async fn run(options: Options) -> Result<Running> {
 pub async fn run_with_clock(options: Options, clock: emob_service::Clock) -> Result<Running> {
     let Options {
         http,
+        ops,
         journal,
         estate,
         env,
@@ -415,7 +418,6 @@ pub async fn run_with_clock(options: Options, clock: emob_service::Clock) -> Res
     } = options;
     let secret = emob_service::estate::webhook_secret(&estate.services, &env)?;
     let operators = emob_service::estate::operator_tokens(&estate.operators, &env)?;
-
     let list = emob_service::estate::subscriptions(&estate.subscribers, &env)?;
     emob_service::estate::separate_subscriber_keys(&list, &secret)?;
     let dispatcher = dispatcher(&estate, &env, &list, &secret)?;
@@ -426,16 +428,15 @@ pub async fn run_with_clock(options: Options, clock: emob_service::Clock) -> Res
     )?;
     let readiness = Readiness::new().expecting(NUMBERING);
     let key = Arc::new(DataKey::from_env(DATA_KEY, &env)?);
-    let books = open_books(&journal, &estate, &env, Arc::clone(&key))?
+    let books = open_books(&journal, &estate, &env, Arc::clone(&key))
+        .await?
         .delivering_to(subscribers.names(), delivery_syntax(&estate));
+    let beside = journal
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."));
     let invoices = Arc::new(
-        crate::invoice_page::Invoices::open(
-            journal
-                .parent()
-                .unwrap_or_else(|| std::path::Path::new(".")),
-            estate.billing.public_url.as_deref(),
-        )
-        .context("opening billd's invoice.key")?,
+        crate::invoice_page::Invoices::open(beside, estate.billing.public_url.as_deref())
+            .context("opening billd's invoice.key")?,
     );
 
     readiness.up(NUMBERING);
@@ -448,6 +449,7 @@ pub async fn run_with_clock(options: Options, clock: emob_service::Clock) -> Res
             secret,
             partners: estate.billing_issuers(),
             csmsd: estate.deployment.source("csmsd"),
+            roamd: estate.deployment.source("roamd"),
             refused: Arc::new(AtomicU64::new(0)),
         },
         latest,
@@ -465,10 +467,8 @@ pub async fn run_with_clock(options: Options, clock: emob_service::Clock) -> Res
         Arc::clone(&books),
         Arc::clone(&invoices),
     ));
-    let listener = tokio::net::TcpListener::bind(http)
-        .await
-        .with_context(|| format!("binding {http}"))?;
-    let addr = listener.local_addr()?;
+    let bound = emob_service::serve::Listeners::bind(http, ops).await?;
+    let (addr, ops) = (bound.public_addr, bound.ops_addr);
 
     let mut tasks = Vec::new();
     let calendar = Arc::clone(&books);
@@ -495,12 +495,13 @@ pub async fn run_with_clock(options: Options, clock: emob_service::Clock) -> Res
         .with(routes)
         .draining_for(std::time::Duration::from_secs(3));
     tasks.push(tokio::spawn(async move {
-        if let Err(error) = server.serve_on(listener).await {
+        if let Err(error) = server.serve_with_ops(bound.public, bound.ops).await {
             tracing::error!(%error, "billd stopped");
         }
     }));
     Ok(Running {
         http: addr,
+        ops,
         books,
         invoices,
         estate,

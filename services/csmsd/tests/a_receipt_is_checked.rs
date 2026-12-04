@@ -66,6 +66,7 @@ impl Authorize for Provider {
                 }),
                 retail: None,
                 reference: Some("a".repeat(64)),
+                authorization_reference: None,
             }
         })
     }
@@ -470,11 +471,7 @@ async fn sr_060_sr_062_the_journal_holds_the_digest_and_never_the_token() {
 
     // An incomplete restore has the facts but a different receipt key.
     // A freshly minted token under that key cannot open the original receipt.
-    let mut cut = Vec::new();
-    for record in csmsd.with_journal(|journal| journal.records().unwrap()) {
-        serde_json::to_writer(&mut cut, &record).unwrap();
-        cut.push(b'\n');
-    }
+    let cut = csmsd.with_journal(|journal| journal.copy().unwrap());
     let restored = with_journal(registry(OCA_KEY_HEX), Memory::from_cold_cut(&cut).unwrap());
     assert!(restored.receipt_path(&key).is_none());
     assert!(restored.receipt_url_for_record(&delivery.id).is_none());

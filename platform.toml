@@ -6,14 +6,14 @@ fills = ["charge-point-operator", "mobility-service-provider"]
 
 [contracts]
 openapi = "schemas/openapi.json"
-event_schemas = ["schemas/events/v1/envelope.json", "schemas/events/v1/de.emob.cdr.issued.json", "schemas/events/v1/de.emob.invoice.issued.json", "schemas/contracts/erasure@1.schema.json"]
+event_schemas = ["schemas/events/v1/envelope.json", "schemas/events/v1/de.emob.cdr.issued.json", "schemas/events/v1/de.emob.cdr.received.json", "schemas/events/v1/de.emob.invoice.issued.json", "schemas/events/v1/de.emob.card.changed.json", "schemas/events/v1/de.emob.session.changed.json", "schemas/events/v1/de.emob.point.changed.json", "schemas/contracts/erasure@1.schema.json", "schemas/contracts/order@1.schema.json", "schemas/contracts/product-lifecycle@1.schema.json"]
 mcp = ["emob", "mcp"]
 conformance = "just interfaces"
-images = "docker-bake.hcl"
+images = "deploy/docker-bake.hcl"
 
 [ports]
 authorize = ["empd"]
 receiver = ["billd", "roamd"]
-tariff = ["tarifd"]
+tariff = ["tariffd"]
 recover = ["csmsd", "billd"]
 mcp = ["emob"]

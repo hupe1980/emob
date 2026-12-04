@@ -126,6 +126,47 @@ impl PointStatus {
         }
     }
 
+    /// The status a station's OCPP connector word reports, in 1.6 and 2.x
+    /// (`Available`, `Charging`, `Preparing`, `SuspendedEV`, `Faulted`, …);
+    /// `None` for a word that names no status here, which a caller reads as
+    /// [`PointStatus::Unknown`] rather than a guess.
+    #[must_use]
+    pub fn from_ocpp(word: &str) -> Option<Self> {
+        Some(match word {
+            "Available" => Self::Available,
+            "Charging" => Self::Charging,
+            "Occupied" | "Preparing" | "Finishing" | "SuspendedEV" | "SuspendedEVSE" => {
+                Self::Occupied
+            }
+            "Reserved" => Self::Reserved,
+            "Faulted" => Self::Faulted,
+            "Unavailable" => Self::Unavailable,
+            _ => return None,
+        })
+    }
+
+    /// The status [`as_profile_str`](Self::as_profile_str) spells `word` as.
+    #[must_use]
+    pub fn from_profile_str(word: &str) -> Option<Self> {
+        [
+            Self::Unknown,
+            Self::Available,
+            Self::Blocked,
+            Self::Charging,
+            Self::Faulted,
+            Self::Inoperative,
+            Self::Occupied,
+            Self::OutOfOrder,
+            Self::OutOfStock,
+            Self::Planned,
+            Self::Removed,
+            Self::Reserved,
+            Self::Unavailable,
+        ]
+        .into_iter()
+        .find(|status| status.as_profile_str() == word)
+    }
+
     /// Whether this status would send a driver here.
     ///
     /// The question a route planner asks, and the reason a wrong status costs
@@ -201,6 +242,20 @@ mod tests {
         );
         point.lifecycle = lifecycle;
         point
+    }
+
+    #[test]
+    fn an_ocpp_word_and_a_profile_word_name_one_status() {
+        assert_eq!(
+            PointStatus::from_ocpp("SuspendedEV"),
+            Some(PointStatus::Occupied)
+        );
+        assert_eq!(PointStatus::from_ocpp("Bogus"), None);
+        for word in ["available", "outOfOrder", "unknown", "reserved"] {
+            let status = PointStatus::from_profile_str(word).unwrap();
+            assert_eq!(status.as_profile_str(), word);
+        }
+        assert_eq!(PointStatus::from_profile_str("Available"), None);
     }
 
     #[test]

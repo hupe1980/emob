@@ -6,10 +6,12 @@ The CSMS (charging station management system) daemon: an OCPP 1.6J / 2.0.1 / 2.1
 
 | | |
 |---|---|
-| ✅ estate | stations (OCPP version, security profile, password hash), meter keys with their provenance, and tariffs come from `estate.toml`. An empty key registry keeps `/health/ready` at `503` naming `key-registry`, because every signed session would be refused |
-| ✅ journal | the CDR ledger, outcomes, in-flight transaction events, the OCPP 1.6 transaction counter, every authorisation answer and the outbox are a fold of `csmsd.ndjson` — a restart loses nothing. Record bodies are sealed under `CSMSD_DATA_KEY`, so the card UIDs they carry are not readable on disk. Every record names its actor (`station:<identity>` for what a station sent); the head is signed under `CSMSD_SIGNING_KEY` after every append, and a journal shorter than its signed head refuses the start |
-| ✅ authorisation | `Authorize` and every transaction start are asked of `empd` (`POST /v1/authorize`, service token). A timeout, an unreachable `empd` or a non-`200` answers `Invalid` with the reason journalled — fail closed; a refused start opens no transaction |
-| ✅ outbox | each settled session with a provider is a `de.emob.cdr.issued` CloudEvent, delivered to `billd` and `roamd` (`POST /v1/deliveries`) and to every `[[subscribers]]` entry that takes it, signed per Standard Webhooks (a subscriber with its own secret), retried every `retry_secs`, recorded delivered only after a `2xx`; a final `4xx` is recorded as refused |
+| ✅ estate | stations (OCPP version, security profile, password hash), meter keys with their provenance, and tariffs come from `estate.toml`. An empty key registry keeps `/readyz` at `503` naming `key-registry`, because every signed session would be refused |
+| ✅ journal | the CDR ledger, outcomes, in-flight transaction events, the OCPP 1.6 transaction counter, every authorisation answer and the outbox are a fold of its [factlog](https://hupe1980.github.io/factlog/) journal — a restart loses nothing. Record bodies are sealed under `CSMSD_DATA_KEY`; card UIDs and CDR bodies sit in the journal's spool and are erased after the eight-year retention. Every record names its actor (`station:<identity>` for what a station sent); every append is signed under `CSMSD_SIGNING_KEY`, and a journal shorter than its signed head refuses the start |
+| ✅ failover | with `[journal] store` on an object store (`s3://…`, `file://…`) a second instance stands by while the writer renews its lease and takes over within `lease_seconds` (15 by default) by claiming the next segment; a writer taken over stops at once and exits 75. A standby binds no port, so the stations and the load balancer follow the writer |
+| ✅ authorisation | `Authorize` and every transaction start are asked of `empd` (`POST /v1/authorize`, service token), and — only for a card `empd` answers `Unknown`, one it never issued — of `roamd` (`POST /v1/roamd/authorize`), which answers for roaming partners' cards. Both share one `authorize_timeout_ms`. A timeout, an unreachable authority or a non-`200` answers `Invalid` with the reason journalled — fail closed; a refused start opens no transaction |
+| ✅ outbox | each settled session with a provider is a `de.emob.cdr.issued` CloudEvent, delivered to `billd` and `roamd` (`POST /v1/deliveries`) and to every `[[subscribers]]` entry that takes it, signed per Standard Webhooks (a subscriber with its own secret), retried every `retry_secs`, recorded delivered only after a `2xx`; a final `4xx` is recorded as refused. Two live updates go the same way to `roamd` and subscribers that take them, and leave the outbox once delivered: `de.emob.session.changed` for a roaming partner's card (start, every five minutes while it charges, end) and `de.emob.point.changed` when a point's status or presence changes |
+| ✅ remote | behind the service token, for `roamd` acting on a partner's command: `POST /v1/csmsd/stations/{identity}/start` and `/stop` (OCPP 1.6 `RemoteStartTransaction`/`RemoteStopTransaction`, 2.x `RequestStartTransaction`/`RequestStopTransaction`), `/holds` and `/holds/{number}/release` (the reservation an operator makes, for the partner), and `GET /v1/csmsd/points` (the public points as Locations are built from them) |
 | ✅ stations known | presence as transitions (`online`, `offline` after silence past the heartbeat, found by a sweep every minute, `booted`), what each station says at boot (vendor, model, serial, firmware), what its meter signs about itself in a billed session's records, and its `FirmwareStatusNotification` and `SecurityEventNotification` — each journalled once, on change. A firmware change is the intervention record `[MessEG §31(2) Nr. 4]` asks for |
 | ✅ station edge | OCPP security profiles 1–3 with TLS, a connection cap, a per-connection message budget and an idle timeout (below) |
 | ✅ receipt | with receipts enabled, a recorded session gets a driver receipt at `<public_url>/r/<token>` (below), optionally shown on the station's own display |
@@ -125,7 +127,7 @@ S.A.F.E. transparency file, and **Selbst prüfen**: a WebAssembly build of
 
 A station with `receipt_display_minutes` (1–15) in its `[[stations]]` entry is
 sent one `SetDisplayMessage` `[OCPP 2.0.1 Part 2 §O]` when a receipt is filed:
-`Beleg: <link>`, in German, shown in front until now plus those minutes. It is
+`Beleg: <link>`, in German, shown in front for those minutes. It is
 **off by default** because a screen is public — whoever stands there next can
 read the link — which is also why the window is bounded and the receipt it
 opens shows no name, card or contract.
@@ -135,6 +137,14 @@ after the receipt is journalled; never retried, never journalled, and logged
 with the station and the outcome only, never the link. OCPP 1.6 has no display
 message, so a 1.6 station with the option is named once at start-up and
 skipped; a value outside 1–15 refuses the start, naming the key.
+
+### Public provider prices
+
+At a publicly accessible EVSE the price page lists the provider plans explicitly published for that point. A driver can open `GET /p/{evse}/providers/{party}/{plan}` without a card or login, and save `GET /p/offers/{reference}` to reproduce the published terms after a change. The page distinguishes the operator's gross price, the provider's energy and session fees, the e-roaming fee and the monthly subscription. The worked example assumes 10 kWh over one hour at 10 kW. A session spanning an upcoming change has no quoted total. A saved reference attests to the public terms; an individual page view is never journalled.
+
+The provider can read the same current terms as JSON at `GET /v1/csmsd/retail-offers/{point}/{provider}/{plan}`. The response pairs the full archive reference with the point, operator tariff, provider fee schedule and effective bounds. Amounts use decimal strings. A withdrawn or private point returns 404. An eligible point with a gap in its published prices returns 503. A caller that binds an agreement to this offer must check the current reference again before acceptance. The archived driver page remains available for inspecting the original terms.
+
+Use the `[[public_plans]]` and `[[public_plans.schedules]]` example in [the estate](../../deploy/estate.example.toml). Each public code must denote the same terms for every contract with that code. Points are opt-in. A point that is private or retired has no current quote. A configured plan with a coverage gap or an unsupported tariff returns 503. Codes and fee versions admit 1–40 lowercase ASCII letters, digits and hyphens. Effective intervals are half-open. Publishing a later start supersedes an open-ended fee version. An explicit end can leave a gap. Reusing a published fee version with different terms refuses startup. Gross EUR terms with a common known VAT rate, unrestricted energy/time/session components and unit steps are eligible. A non-loopback public origin requires HTTPS and deployment TLS termination. The public routes have their own 60 requests/second budget.
 
 ### Graceful shutdown
 
@@ -156,8 +166,8 @@ event is recorded before the station hears back.
 | `EMOB_WEBHOOK_SECRET`, `EMOB_SERVICE_TOKEN`, `EMOB_OPERATOR_TOKEN`, `EMOB_DESK_READ_TOKEN` | **required** | the variables the estate names: delivery signatures, the token for `empd`, the example estate’s named operator and background read credentials |
 | `CSMSD_BIND` | `127.0.0.1:9000` | the OCPP WebSocket stations dial |
 | `CSMSD_HTTP_BIND` / `EMOB_HTTP_BIND` | `127.0.0.1:9001` | the shell: probes, read model, receipts |
-| `EMOB_JOURNAL_DIR` | `var` | where `csmsd.ndjson`, its `.head` and `receipt.key` live |
-| `EMOB_LOG_FORMAT` | JSON | `text` for a terminal. Each OCPP call's span carries `station:<identity>` |
+| `EMOB_JOURNAL_DIR` | `var` | where the journal directory `csmsd/` and `receipt.key` live (without `[journal] store`) |
+| `LOG_FORMAT` | JSON | `text` for a terminal. Each OCPP call's span carries `station:<identity>` |
 | `RUST_LOG` | `info,csmsd=debug` | log filter |
 
 ## Running
@@ -187,17 +197,20 @@ In the example estate `CP-1` is a profile-2 station whose `AuthorizationKey` is
 | `GET /v1/csmsd/sessions/{position}` | Operator-only evidence for the decision linked by Heute or a station’s recent sessions. Shows the station’s first start and last end frames if retained, the CSMS decision time, observed and missing frame counts, the provider’s keyed card reference when known, and the receipt issued for that decision. A retired station’s history remains readable. |
 | `POST /v1/csmsd/sessions/search` | Operator-only exact lookup. Send JSON with `transaction`, optional `before` and `limit` (1–200). Each match names its station and stable position. Results use `{total, items, older}`. A later decision can reuse the same local transaction reference. |
 | `GET /v1/csmsd/today?limit=&refused=&silent=` | operator token: registry size, the charging success rate for **today** and the **last 7 days** in `[desk] time_zone` (each with causes and weakest points), seven dated daily rates, refused sessions with typed, cited `findings` and a stable decision position, silent stations with their mobile network, and `networks` (silent and total stations per network with a silent one) — each list `{ total, items, older }` — the newest `limit` (default 50, max 200; anything else is `400`), with `older` the cursor for the next page. Its size depends on `limit` and the number of stations, never on the history |
+| `GET /v1/csmsd/public-points` | operator token: publicly accessible registry entries with timestamped connector observations, paged under one revision; restart the read on conflict |
+| `GET /p/{evse}/providers/{party}/{plan}`, `GET /p/offers/{reference}` | public: a provider plan published for the point, and an archived offer by reference (below) |
+| `GET /v1/csmsd/retail-offers/{point}/{provider}/{plan}` | the provider's current terms as JSON (below) |
 | `GET /v1/csmsd/head` | operator token: the journal's signed head, `text/plain`, verifier key in `Emob-Verifier-Key` |
 | `GET /r/{token}`, `GET /r/{token}/transparenz.xml` | the driver receipt and its transparency file |
 | `GET /r/verify.js`, `GET /r/verify.wasm` | the in-browser verifier |
-| `GET /health/live` | `200` while the process runs |
-| `GET /health/ready` | `200` once everything it waits for is loaded; `503` naming what is missing |
+| `GET /livez` (operations port) | `200` while the process runs |
+| `GET /readyz` (operations port) | `200` once everything it waits for is loaded; `503` naming what is missing |
 | `GET /about` | name and version |
 
 ## Built on
 
 `emob-ocpp`, `emob-eichrecht`, `emob-session`, `emob-tariff`, `emob-cdr`,
-`emob-service`, `emob-verify` (the receipt's verifier), and [`ocpp-kit`](https://crates.io/crates/ocpp-kit) 0.7 for
+`emob-service`, `emob-verify` (the receipt's verifier), and [`ocpp-kit`](https://crates.io/crates/ocpp-kit) 0.9 for
 transport and the operational ledger. See
 [The OCPP seam](https://hupe1980.github.io/emob/docs/ocpp/) and the
 [workspace README](../../README.md).
@@ -205,14 +218,3 @@ transport and the operational ledger. See
 ## License
 
 MIT OR Apache-2.0
-
-The operator-only `GET /v1/csmsd/public-points` serves publicly accessible registry entries and timestamped connector observations. Use the returned revision for every following page. Restart the read on conflict.
-
-### Public provider prices
-
-At a publicly accessible EVSE the price page lists the provider plans explicitly published for that point. A driver can open `GET /p/{evse}/providers/{party}/{plan}` without a card or login, and save `GET /p/offers/{reference}` to reproduce the published terms after a change. The page distinguishes the operator's gross price, the provider's energy and session fees, the e-roaming fee and the monthly subscription. The worked example assumes 10 kWh over one hour at 10 kW. A session spanning an upcoming change has no quoted total. A saved reference attests to the public terms; an individual page view is never journalled.
-
-The provider can read the same current terms as JSON at `GET /v1/csmsd/retail-offers/{point}/{provider}/{plan}`. The response pairs the full archive reference with the point, operator tariff, provider fee schedule and effective bounds. Amounts use decimal strings. A withdrawn or private point returns 404. An eligible point with a gap in its published prices returns 503. A caller that binds an agreement to this offer must check the current reference again before acceptance. The archived driver page remains available for inspecting the original terms.
-
-
-Use the `[[public_plans]]` and `[[public_plans.schedules]]` example in [the estate](../../deploy/estate.example.toml). Each public code must denote the same terms for every contract with that code. Points are opt-in. A point that is private or retired has no current quote. A configured plan with a coverage gap or an unsupported tariff returns 503. Codes and fee versions admit 1–40 lowercase ASCII letters, digits and hyphens. Effective intervals are half-open. Publishing a later start supersedes an open-ended fee version. An explicit end can leave a gap. Reusing a published fee version with different terms refuses startup. Gross EUR terms with a common known VAT rate, unrestricted energy/time/session components and unit steps are eligible. A non-loopback public origin requires HTTPS and deployment TLS termination. The public routes have their own 60 requests/second budget.

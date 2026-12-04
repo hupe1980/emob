@@ -69,7 +69,7 @@ first, with the paragraph and the finding:
 Each refusal is also available as a typed finding — `Evidence::findings` gives
 the kind of fault, what it disqualifies and the paragraph it rests on (for
 example a signature mismatch under `[MessEG §33]`) — which the operator page
-shows under "Warum?". Next steps for a verified quantity are covered in
+shows under "Warum?". How a verified quantity is priced and invoiced:
 [Sessions and settlement](@/docs/settlement.md) and
 [Tariffs](@/docs/pricing.md).
 

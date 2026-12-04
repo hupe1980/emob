@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use emob_cdr::{Cdr, CdrLedger};
 use emob_core::{ContractId, EvseId, PartyId};
 use emob_ocpp::{Transaction, TransactionEvent};
-use emob_service::journal::Kinded;
+use emob_service::journal::{Kinded, Personal};
 use serde::{Deserialize, Serialize};
 
 use emob_core::TimeZone;
@@ -76,8 +76,9 @@ pub enum Event {
         station: String,
         /// The transaction it was asked for, when it was asked at a start.
         transaction: Option<String>,
-        /// What was answered, with its reason.
-        answer: Answer,
+        /// What was answered, with its reason. It names the card: kept in
+        /// the spool under the contract it bills, erased with it.
+        answer: Personal<Box<Answer>>,
         /// When `csmsd` decided it — the instant that dates the attempt it
         /// ends (spec 007).
         #[serde(with = "time::serde::rfc3339")]
@@ -103,6 +104,12 @@ pub enum Event {
         station: String,
         /// Which transaction.
         transaction: String,
+    },
+    /// Live updates owed to `roamd` and subscribers: a partner's session, a
+    /// point's status (spec 051).
+    Announced {
+        /// What is owed.
+        deliveries: Vec<Delivery>,
     },
     /// A transaction reached a record — and, when somebody pays for it, the
     /// deliveries it owes, in the same fact so no restart can separate them.
@@ -328,6 +335,7 @@ impl Kinded for Event {
             Self::Observed { .. } => "observed",
             Self::Retried { .. } => "retried",
             Self::Settled { .. } => "settled",
+            Self::Announced { .. } => "announced",
             Self::Receipted { .. } => "receipted",
             Self::Noted { .. } => "noted",
             Self::Delivered { .. } => "delivered",
@@ -419,16 +427,53 @@ impl Target {
     }
 }
 
-/// One record owed to one daemon.
+/// An authorisation answer as the journal keeps it: about the contract the
+/// card bills against.
+#[must_use]
+pub fn answered(answer: Answer) -> Personal<Box<Answer>> {
+    let subject = answer
+        .token
+        .as_ref()
+        .map(|token| token.contract_id.to_string())
+        .unwrap_or_default();
+    Personal::new(subject, Box::new(answer))
+}
+
+/// One event owed to one daemon.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Delivery {
-    /// The CDR key — the event's `id`, the `webhook-id` and the receiver's
-    /// idempotency key.
+    /// The event's `id`, the `webhook-id` and the receiver's idempotency key:
+    /// for a record, its CDR key.
     pub id: String,
     /// To whom.
     pub to: Target,
+    /// The event's `type`. A record (`de.emob.cdr.issued`) is kept after it is
+    /// delivered, so it can be fetched again; any other type is a live update,
+    /// gone from the outbox once delivered or refused (spec 051).
+    #[serde(default = "record_kind", skip_serializing_if = "is_record")]
+    pub kind: String,
     /// The `CloudEvent`, already encoded, so every attempt sends the same bytes.
+    /// It carries the card's UID: kept in the spool for the record's
+    /// retention, and empty once erased.
+    #[serde(with = "emob_service::journal::kept")]
     pub body: String,
+}
+
+fn record_kind() -> String {
+    emob_service::events::cdr::ISSUED.kind.to_owned()
+}
+
+/// A record's delivery is written as it always was: the type is implied.
+fn is_record(kind: &str) -> bool {
+    kind == emob_service::events::cdr::ISSUED.kind
+}
+
+impl Delivery {
+    /// Whether it is a live update rather than a record.
+    #[must_use]
+    pub fn is_transient(&self) -> bool {
+        self.kind != emob_service::events::cdr::ISSUED.kind
+    }
 }
 
 /// Where a delivery stands.
@@ -1060,6 +1105,10 @@ pub fn apply(state: &mut State, event: Event) {
             answer,
             at,
         } => {
+            // Past its retention the answer is erased and nothing remains to fold.
+            let Some(answer) = answer.into_value().map(|answer| *answer) else {
+                return;
+            };
             if let Some(transaction) = transaction {
                 let key = (station.clone(), transaction);
                 if answer.is_accepted() {
@@ -1264,13 +1313,35 @@ pub fn apply(state: &mut State, event: Event) {
             state.keep(outcome);
         }
         Event::Delivered { id, to, at } => {
-            if let Some(entry) = state.outbox.get_mut(&(id, to)) {
+            let key = (id, to);
+            if state
+                .outbox
+                .get(&key)
+                .is_some_and(|(sent, _)| sent.is_transient())
+            {
+                state.outbox.remove(&key);
+            } else if let Some(entry) = state.outbox.get_mut(&key) {
                 entry.1 = DeliveryState::Delivered { at };
             }
         }
         Event::Refused { id, to, reason, .. } => {
-            if let Some(entry) = state.outbox.get_mut(&(id, to)) {
+            let key = (id, to);
+            if state
+                .outbox
+                .get(&key)
+                .is_some_and(|(sent, _)| sent.is_transient())
+            {
+                state.outbox.remove(&key);
+            } else if let Some(entry) = state.outbox.get_mut(&key) {
                 entry.1 = DeliveryState::Refused { reason };
+            }
+        }
+        Event::Announced { deliveries } => {
+            for delivery in deliveries {
+                state.outbox.insert(
+                    (delivery.id.clone(), delivery.to.clone()),
+                    (delivery, DeliveryState::Pending),
+                );
             }
         }
     }
@@ -1496,7 +1567,7 @@ mod tests {
             Event::Authorized {
                 station: "CP-1".into(),
                 transaction: None,
-                answer: Answer::invalid("blocked"),
+                answer: answered(Answer::invalid("blocked")),
                 at: AT,
             },
         );
@@ -1505,7 +1576,7 @@ mod tests {
             Event::Authorized {
                 station: "CP-1".into(),
                 transaction: Some("6".into()),
-                answer: Answer::invalid("blocked"),
+                answer: answered(Answer::invalid("blocked")),
                 at: AT,
             },
         );

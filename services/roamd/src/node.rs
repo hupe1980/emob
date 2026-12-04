@@ -23,7 +23,7 @@ use emob_cdr::{Cdr, CdrKey};
 use std::sync::Arc;
 
 use emob_service::Actor;
-use emob_service::journal::{Folded, Journal, JournalError, Kinded};
+use emob_service::journal::{Folded, Journal, JournalError, Kinded, Personal};
 use emob_service::vault::{DataKey, Digest, KeyId};
 
 use crate::{Answer, Consignment, Delivery, DispatchError, Roamd, Verdict};
@@ -41,8 +41,9 @@ pub enum Event {
         /// The document, rendered once at this moment. See `Roamd`'s outbox:
         /// the account of what the crossing cost points **into this copy**, so
         /// a re-rendering at send time would describe a document nobody
-        /// received.
-        document: Option<Box<emob_roam::ocpi::cdr::Outbound>>,
+        /// received. It carries the card's UID: kept in the spool for the
+        /// record's retention, erased after.
+        document: Option<Personal<Box<emob_roam::ocpi::cdr::Outbound>>>,
     },
     /// A receiver answered.
     Delivered {
@@ -73,13 +74,71 @@ pub enum Event {
         /// Which platform.
         peer_id: String,
     },
+    /// A partner's station reported a session's state (OCPI Sessions); the
+    /// latest of each is kept, its token in the spool.
+    SessionReceived {
+        /// The CPO it runs under.
+        owner: emob_core::PartyId,
+        /// The session as the partner sent it.
+        session: Personal<Box<ocpi_kit::v2_3_0::sessions::Session>>,
+    },
+    /// A partner eMSP's card is held, as it pushed or listed it (spec 051).
+    /// The card names a person: it is in the spool.
+    CardHeld {
+        /// The platform that sent it.
+        peer_id: String,
+        /// The card.
+        card: Personal<Box<ocpi_kit::v2_3_0::tokens::Token>>,
+    },
+    /// A partner's card list was read up to this instant.
+    CardsPulled {
+        /// The platform.
+        peer_id: String,
+        /// Where the next pull starts (`date_from`).
+        #[serde(with = "time::serde::rfc3339")]
+        at: time::OffsetDateTime,
+    },
+    /// A partner sent a command, and it passed the gate (SR-394, SR-399).
+    Commanded {
+        /// What, for whom, where.
+        command: Personal<Box<crate::cpo::Commanded>>,
+    },
+    /// What came of a command.
+    CommandAnswered {
+        /// The command's reference.
+        reference: String,
+        /// `ACCEPTED`, `REJECTED`, `FAILED`, …
+        outcome: String,
+    },
+    /// A session at an emob point, as it was sent to its card's issuer.
+    SessionSent {
+        /// The issuer.
+        issuer: emob_core::PartyId,
+        /// The station and its transaction, for a stop.
+        station: String,
+        /// The transaction.
+        transaction: String,
+        /// The session, in the spool.
+        session: Personal<Box<ocpi_kit::v2_3_0::sessions::Session>>,
+    },
     /// A partner's record was accepted into this node's inbound ledger.
     Received {
         /// The record, as this side re-built it.
         cdr: Box<Cdr>,
         /// …and the document it arrived as, kept so a sender can `GET` back
-        /// what it sent rather than a rebuild of it.
-        document: Box<ocpi_kit::v2_3_0::Cdr>,
+        /// what it sent rather than a rebuild of it — in the spool, for the
+        /// record's retention, because it carries the card's UID.
+        document: Personal<Box<ocpi_kit::v2_3_0::Cdr>>,
+        /// For a charge by this provider's driver, the signed
+        /// `de.emob.cdr.received` owed to billing — in the same fact, so no
+        /// restart separates the record from its handoff (spec 043).
+        #[serde(default)]
+        owed: Option<Personal<String>>,
+    },
+    /// Billing took a record's handoff.
+    HandedOver {
+        /// Which record.
+        key: CdrKey,
     },
 }
 
@@ -92,6 +151,13 @@ impl Kinded for Event {
             Self::Registered { .. } => "registered",
             Self::Unregistered { .. } => "unregistered",
             Self::Received { .. } => "received",
+            Self::HandedOver { .. } => "handed_over",
+            Self::SessionReceived { .. } => "session_received",
+            Self::CardHeld { .. } => "card_held",
+            Self::CardsPulled { .. } => "cards_pulled",
+            Self::Commanded { .. } => "commanded",
+            Self::CommandAnswered { .. } => "command_answered",
+            Self::SessionSent { .. } => "session_sent",
         }
     }
 }
@@ -252,6 +318,7 @@ impl<J: Journal> Node<J> {
         context: Option<&emob_roam::ocpi::cdr::Context<'_>>,
     ) -> Result<CdrKey, NodeError> {
         self.guard()?;
+        let known = self.folded.state().consignment(&cdr.key).is_some();
         let consignment = self.folded.state_mut().consign(cdr, token)?.clone();
         let key = consignment.key.clone();
 
@@ -262,12 +329,18 @@ impl<J: Journal> Node<J> {
         let document = match context {
             None => None,
             Some(context) => {
-                let rendered = self
-                    .folded
-                    .state()
-                    .prepare(&key, cdr, context)
-                    .map_err(NodeError::from)?
-                    .value;
+                // A document that cannot be built takes the routing back with
+                // it: a consignment in memory and not in the journal would sit
+                // in the queue with nothing to send until the next restart.
+                let rendered = match self.folded.state().prepare(&key, cdr, context) {
+                    Ok(crossing) => crossing.value,
+                    Err(error) => {
+                        if !known {
+                            self.folded.state_mut().unfile(&key);
+                        }
+                        return Err(NodeError::from(error));
+                    }
+                };
                 // Into the outbox now as well as into the record: this type
                 // decides and mutates in one call and *then* journals, so a
                 // fact that only `apply` wrote would exist on the way up and
@@ -277,7 +350,7 @@ impl<J: Journal> Node<J> {
                 self.folded
                     .state_mut()
                     .hold_document(&key, rendered.clone());
-                Some(Box::new(rendered))
+                Some(Personal::new(key.to_string(), Box::new(rendered)))
             }
         };
         self.commit(
@@ -388,6 +461,41 @@ impl<J: Journal> Node<J> {
         Ok(())
     }
 
+    /// Record the latest state of a partner's session.
+    ///
+    /// # Errors
+    ///
+    /// [`NodeError::Journal`] where it could not be recorded.
+    pub fn receive_session(
+        &mut self,
+        by: &Actor,
+        owner: &emob_core::PartyId,
+        session: ocpi_kit::v2_3_0::sessions::Session,
+    ) -> Result<(), NodeError> {
+        self.guard()?;
+        let id = session.id.as_str().to_owned();
+        let event = Event::SessionReceived {
+            owner: owner.clone(),
+            session: Personal::new(format!("{owner}/{id}"), Box::new(session)),
+        };
+        self.commit(by, &event, &id)?;
+        self.folded.state_mut().apply(event);
+        Ok(())
+    }
+
+    /// Append a fact this node decided and fold it in: the CPO side's facts
+    /// (spec 051), which change nothing a record depends on.
+    ///
+    /// # Errors
+    ///
+    /// [`NodeError::Journal`] where it could not be recorded.
+    pub fn note(&mut self, by: &Actor, event: Event) -> Result<(), NodeError> {
+        self.guard()?;
+        self.commit(by, &event, event.kind())?;
+        self.folded.state_mut().apply(event);
+        Ok(())
+    }
+
     /// Forget a platform.
     ///
     /// # Errors
@@ -455,12 +563,33 @@ impl<J: Journal> Node<J> {
         evidence: Option<emob_cdr::EvidenceRef>,
         at: time::OffsetDateTime,
     ) -> Result<Verdict, NodeError> {
+        self.receive_handing(by, from, document, evidence, at, |_| None)
+    }
+
+    /// As [`Self::receive`], owing billing what `handoff` makes of an
+    /// accepted record — `None` for a record that is not this provider's
+    /// driver's (spec 043).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::receive`].
+    pub fn receive_handing(
+        &mut self,
+        by: &Actor,
+        from: &emob_service::Principal,
+        document: &ocpi_kit::v2_3_0::Cdr,
+        evidence: Option<emob_cdr::EvidenceRef>,
+        at: time::OffsetDateTime,
+        handoff: impl FnOnce(&emob_roam::ocpi::inbound::Inbound) -> Option<String>,
+    ) -> Result<Verdict, NodeError> {
         self.guard()?;
         let verdict = self.state().evaluate_received(from, document, evidence, at);
         if let Verdict::Accepted(inbound) = &verdict {
+            let key = inbound.cdr.key.to_string();
             let event = Event::Received {
                 cdr: Box::new(inbound.cdr.clone()),
-                document: Box::new(document.clone()),
+                document: Personal::new(key.clone(), Box::new(document.clone())),
+                owed: handoff(inbound).map(|body| Personal::new(key, body)),
             };
             self.commit(by, &event, &inbound.cdr.key.to_string())?;
             self.folded.state_mut().apply(event);
@@ -477,7 +606,7 @@ impl Roamd {
                 consignment,
                 document,
             } => {
-                if let Some(document) = document {
+                if let Some(document) = document.and_then(Personal::into_value) {
                     self.outbox.insert(consignment.key.clone(), *document);
                 }
                 let key = consignment.key.clone();
@@ -492,11 +621,59 @@ impl Roamd {
             }
             Event::Offered { peer_id, token } => self.peers.offer(peer_id, token),
             Event::Registered { registration } => self.peers.register(*registration),
-            Event::Unregistered { peer_id } => self.peers.unregister(&peer_id),
-            Event::Received { cdr, document } => {
-                self.received
-                    .insert(crate::inbound::receipt_key(&cdr.key), document);
+            Event::Unregistered { peer_id } => {
+                // A partner that leaves takes its cards with it.
+                self.cpo.drop_partner(&peer_id);
+                self.peers.unregister(&peer_id);
+            }
+            Event::CardHeld { peer_id, card } => {
+                if let Some(card) = card.into_value() {
+                    self.cpo.hold(peer_id, *card);
+                }
+            }
+            Event::CardsPulled { peer_id, at } => {
+                self.cpo.pulled.insert(peer_id, at);
+            }
+            Event::Commanded { command } => {
+                if let Some(command) = command.into_value() {
+                    self.cpo.command(*command);
+                }
+            }
+            Event::CommandAnswered { reference, outcome } => {
+                self.cpo.answered(&reference, outcome);
+            }
+            Event::SessionSent {
+                issuer,
+                station,
+                transaction,
+                session,
+            } => {
+                if let Some(session) = session.into_value() {
+                    self.cpo.sent(issuer, station, transaction, *session);
+                }
+            }
+            Event::SessionReceived { owner, session } => {
+                if let Some(session) = session.into_value() {
+                    self.sessions
+                        .insert((owner, session.id.as_str().to_owned()), *session);
+                }
+            }
+            Event::Received {
+                cdr,
+                document,
+                owed,
+            } => {
+                if let Some(document) = document.into_value() {
+                    self.received
+                        .insert(crate::inbound::receipt_key(&cdr.key), document);
+                }
+                if let Some(body) = owed.and_then(Personal::into_value) {
+                    self.owed.insert(cdr.key.clone(), body);
+                }
                 let _ = self.inbound.accept(*cdr);
+            }
+            Event::HandedOver { key } => {
+                self.owed.remove(&key);
             }
         }
     }

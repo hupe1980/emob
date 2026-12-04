@@ -1,6 +1,6 @@
 [package]
 name        = "roamd"
-description = "The roaming node: it decides who a record goes to, when it is late, and what to do with one that arrives — and never what a record says"
+description = "The roaming node: OCPI as eMSP and CPO, routing records to partners and handling the ones that arrive"
 publish     = false
 version.workspace      = true
 authors.workspace      = true
@@ -10,6 +10,7 @@ repository.workspace   = true
 rust-version.workspace = true
 
 [dependencies]
+reqwest      = { version = "0.13", default-features = false, features = ["json", "rustls", "query"] }
 rust_decimal = { workspace = true }
 emob-cdr     = { workspace = true }
 emob-core    = { workspace = true }
@@ -19,8 +20,12 @@ emob-roam    = { workspace = true }
 # onboarded while the node runs, and what an operator wants to say about one is
 # not a set of dotted capability patterns. No other daemon turns it on, and the
 # hundred and eight crates behind it stay out of their graphs.
-emob-service = { workspace = true, features = ["policy"] }
+emob-service = { workspace = true, features = ["policy", "meter-keys", "webhook-client"] }
 emob-tariff  = { workspace = true }
+# A partner's signed values verified against the meter keys emob provisioned,
+# before its record can bill one of emob's drivers (spec 043).
+emob-eichrecht = { workspace = true }
+ocmf         = { workspace = true }
 
 # The sockets, both ways: `client` pushes a record to a peer, `server` is the
 # credentials module `[OCPI 2.3.0]` makes mandatory and the CDRs receiver. No
@@ -58,3 +63,4 @@ p256           = { workspace = true }
 rust_decimal   = { workspace = true }
 sha2           = { workspace = true }
 time           = { workspace = true, features = ["macros"] }
+tracing-subscriber = { workspace = true }

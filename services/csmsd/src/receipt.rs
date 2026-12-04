@@ -124,7 +124,7 @@ impl Receipts {
         Ok(Self::with_key(fresh()?, public_url))
     }
 
-    fn with_key(key: [u8; 32], public_url: &str) -> Self {
+    pub(crate) fn with_key(key: [u8; 32], public_url: &str) -> Self {
         Self {
             key,
             public_url: public_url.trim_end_matches('/').to_owned(),

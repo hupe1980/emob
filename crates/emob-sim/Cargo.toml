@@ -1,6 +1,6 @@
 [package]
 name        = "emob-sim"
-description = "A deterministic e-mobility fleet simulator: virtual charging stations that sign genuine OCMF, seeded faults, and a reconciliation that proves every kilowatt-hour either billed or was refused with a reason"
+description = "A deterministic e-mobility fleet simulator: virtual stations that sign genuine OCMF, seeded faults, and a reconciliation of every kilowatt-hour billed or refused"
 keywords    = ["ev-charging", "simulation", "ocmf", "testing", "eichrecht"]
 categories  = ["simulation", "development-tools::testing"]
 readme      = "README.md"

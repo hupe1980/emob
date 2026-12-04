@@ -1,6 +1,6 @@
 [package]
 name        = "emob-billing"
-description = "Rated EV charging records turned into money: invoice lines whose rounding is stated rather than discovered, the German VAT treatment of a roaming settlement as an executable rule, an EN 16931 e-invoice, a SEPA collection and balanced double-entry postings"
+description = "Rated EV charging records to money: invoice lines with stated rounding, the VAT treatment of roaming settlements, EN 16931 e-invoices, SEPA collections and double-entry postings"
 keywords    = ["ev-charging", "invoice", "en16931", "sepa", "vat"]
 categories  = ["finance", "data-structures"]
 readme      = "README.md"

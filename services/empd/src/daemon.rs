@@ -7,14 +7,15 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Context as _, Result};
 use emob_service::estate::{ContractSeed, Env, Operator, Parties, Services};
-use emob_service::head::{self, Signing, SigningKey};
-use emob_service::journal::{File, Journal as _};
+use emob_service::head::{self, SigningKey};
+use emob_service::journal::{Journal as _, Store};
+use emob_service::vault::DataKey;
 use emob_service::{Identity, Readiness, Server, Shutdown, Token};
 use serde::Deserialize;
 
 use crate::{Book, Empd};
 
-/// The probe `/health/ready` names while it waits.
+/// The probe `/readyz` names while it waits.
 pub const CONTRACTS: &str = "contracts";
 
 /// The variable holding the data key token references are derived and UIDs
@@ -53,8 +54,6 @@ pub struct Estate {
     /// Public retail selections for signed agreements.
     #[serde(default)]
     pub public_plans: Vec<emob_service::estate::PublicPlan>,
-    /// Address of the local CSMS that owns price publication.
-    pub desk: Option<emob_service::estate::Desk>,
     /// Who may read the read model.
     #[serde(default)]
     pub operators: Vec<Operator>,
@@ -81,6 +80,8 @@ pub fn validate_enrolment(estate: &Estate) -> Result<()> {
 pub struct Options {
     /// The HTTP address.
     pub http: SocketAddr,
+    /// The operations listener: `/livez`, `/readyz`, `/metrics` (port `0` in a test).
+    pub ops: SocketAddr,
     /// The journal file.
     pub journal: PathBuf,
     /// Current key store, managed independently of the journal backup.
@@ -97,12 +98,14 @@ pub struct Options {
 
 /// The journal `empd` keeps: a file whose head is signed after every append, so
 /// a copy cut short by a restored backup or an edit refuses to start (SR-096).
-pub type Journal = Signing<File>;
+pub type Journal = Store;
 
 /// An `empd` that is running.
 pub struct Running {
     /// Where it answers.
     pub http: SocketAddr,
+    /// Where the probes and metrics answer.
+    pub ops: SocketAddr,
     /// The book.
     pub book: Arc<Mutex<Book<Journal>>>,
     shutdown: Shutdown,
@@ -145,6 +148,7 @@ pub async fn run(options: Options) -> Result<Running> {
 pub async fn run_with_clock(options: Options, clock: emob_service::Clock) -> Result<Running> {
     let Options {
         http,
+        ops,
         journal,
         custody,
         estate,
@@ -158,19 +162,14 @@ pub async fn run_with_clock(options: Options, clock: emob_service::Clock) -> Res
 
     let catalog = Arc::new(crate::enrol::Catalog::from_estate(&estate)?);
     let Erasures {
+        announcer,
         senders,
         announce,
         dispatcher,
     } = erasures(&estate, &env)?;
     let owed = Arc::new(tokio::sync::Notify::new());
     let readiness = Readiness::new().expecting(CONTRACTS);
-    let signing = SigningKey::for_daemon("empd", &env)?;
-    let file = Signing::open(
-        File::open(&journal).context("opening empd's journal")?,
-        signing,
-        head::beside(&journal),
-    )
-    .context("opening empd's journal against its signed head")?;
+    let file = open_journal(&journal, &env).await?;
     let latest = file.latest();
     let custody_dir = independent_directory(&journal, &custody)?;
     let provider = Empd::new(estate.parties.provider.clone(), key);
@@ -200,7 +199,7 @@ pub async fn run_with_clock(options: Options, clock: emob_service::Clock) -> Res
         "the book is what the journal says it is"
     );
     readiness.up(CONTRACTS);
-    let book = Arc::new(Mutex::new(book));
+    let book = Arc::new(Mutex::new(book.announcing(announcer)));
 
     let routes = crate::http::router(
         crate::http::Shared {
@@ -223,21 +222,20 @@ pub async fn run_with_clock(options: Options, clock: emob_service::Clock) -> Res
         head::router("empd", latest),
         operators,
     ));
-    let listener = tokio::net::TcpListener::bind(http)
-        .await
-        .with_context(|| format!("binding {http}"))?;
-    let addr = listener.local_addr()?;
+    let bound = emob_service::serve::Listeners::bind(http, ops).await?;
+    let (addr, ops) = (bound.public_addr, bound.ops_addr);
     let server = Server::new(identity, readiness, shutdown.clone())
         .with(routes)
         .draining_for(std::time::Duration::from_secs(3));
     let outbox = spawn_outbox(dispatcher, Arc::clone(&book), owed, shutdown.clone());
     let task = tokio::spawn(async move {
-        if let Err(error) = server.serve_on(listener).await {
+        if let Err(error) = server.serve_with_ops(bound.public, bound.ops).await {
             tracing::error!(%error, "empd stopped");
         }
     });
     Ok(Running {
         http: addr,
+        ops,
         book,
         shutdown,
         task,
@@ -247,6 +245,7 @@ pub async fn run_with_clock(options: Options, clock: emob_service::Clock) -> Res
 
 /// What the erasure seam needs from the estate (spec 045).
 struct Erasures {
+    announcer: Option<Arc<crate::announce::Announcer>>,
     senders: Vec<emob_service::estate::Sending>,
     announce: Vec<String>,
     dispatcher: crate::outbox::Dispatcher,
@@ -255,22 +254,47 @@ struct Erasures {
 /// The senders `empd` takes `erasure@1` from, the subscribers it announces an
 /// erasure to, and the dispatcher for both.
 fn erasures(estate: &Estate, env: &emob_service::estate::Env) -> Result<Erasures> {
-    use emob_service::events::{customer, erasure};
+    use emob_service::events::{agreement, card, customer, erasure, order};
     let subscriptions = emob_service::estate::subscriptions(&estate.subscribers, env)?;
     let senders = emob_service::estate::senders(&estate.senders, &subscriptions, env)?;
-    let announce = subscriptions
-        .iter()
-        .filter(|s| s.takes(customer::ERASED.kind))
-        .map(|s| s.name.clone())
-        .collect();
+    let taking = |kind: &str| -> Vec<String> {
+        subscriptions
+            .iter()
+            .filter(|s| s.takes(kind))
+            .map(|s| s.name.clone())
+            .collect()
+    };
+    let announce = taking(customer::ERASED.kind);
+    let (agreements, cards, orders) = (
+        taking(agreement::CHANGED.kind),
+        taking(card::CHANGED.kind),
+        taking(order::CHANGED.kind),
+    );
+    let announcer =
+        (!agreements.is_empty() || !cards.is_empty() || !orders.is_empty()).then(|| {
+            Arc::new(crate::announce::Announcer {
+                emitter: emob_service::cloudevent::Emitter::new(&estate.deployment, "empd"),
+                agreements,
+                cards,
+                orders,
+            })
+        });
+    let ours = [
+        customer::ERASED.kind,
+        erasure::ANSWERED.kind,
+        agreement::CHANGED.kind,
+        card::CHANGED.kind,
+        order::CHANGED.kind,
+    ];
     let dispatcher = crate::outbox::Dispatcher::new(
         subscriptions
             .into_iter()
-            .filter(|s| s.takes(customer::ERASED.kind) || s.takes(erasure::ANSWERED.kind))
+            .filter(|s| ours.iter().any(|kind| s.takes(kind)))
             .collect(),
         std::time::Duration::from_secs(10),
     )?;
     Ok(Erasures {
+        announcer,
         senders,
         announce,
         dispatcher,
@@ -322,6 +346,17 @@ fn attach_custody(provider: Empd, file: &Journal, path: &Path) -> Result<Empd> {
     Ok(provider.with_custody(custody))
 }
 
+/// empd's journal: signed, its personal data spooled under the data key.
+async fn open_journal(journal: &Path, env: &Env) -> Result<Store> {
+    Store::options()
+        .named("empd")
+        .signed(SigningKey::for_daemon("empd", env)?)
+        .spooled(Arc::new(DataKey::from_env(DATA_KEY, env)?))
+        .file_waiting(journal)
+        .await
+        .context("opening empd's journal against its signed head")
+}
+
 fn independent_directory(journal: &Path, dir: &Path) -> Result<PathBuf> {
     anyhow::ensure!(
         !dir.as_os_str().is_empty(),
@@ -365,15 +400,13 @@ mod tests {
             std::process::id(),
             time::OffsetDateTime::now_utc().unix_timestamp_nanos()
         ));
-        let journal = root.join("journals/empd.ndjson");
+        let journal = root.join("journals/empd");
         let dir = root.join("custody");
         let journal_file = || {
-            Signing::open(
-                File::open(&journal).unwrap(),
-                SigningKey::from_seed(&[2; 32], "empd"),
-                head::beside(&journal),
-            )
-            .unwrap()
+            Store::options()
+                .signed(SigningKey::from_seed(&[2; 32], "empd"))
+                .file(&journal)
+                .unwrap()
         };
         let provider = || Empd::new("DE*MSP".parse().unwrap(), DataKey::from_bytes(&[1; 32]));
         let file = journal_file();
@@ -384,7 +417,7 @@ mod tests {
         let records = file.records().unwrap();
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].kind, "custody_bound");
-        let bytes = std::fs::read(&journal).unwrap();
+        let bytes = std::fs::read(journal.join("journal.jsonl")).unwrap();
         let copy = Memory::from_cold_cut(&bytes).unwrap();
         assert!(Book::open(provider(), copy).is_err());
         assert!(Book::open(bound, Memory::from_cold_cut(&bytes).unwrap()).is_ok());

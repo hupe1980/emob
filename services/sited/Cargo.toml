@@ -1,6 +1,6 @@
 [package]
 name        = "sited"
-description = "The site controller: a grid operator's § 14a setpoint off the EEBUS wire, shared out under a ceiling nothing can raise, and sent to the charge points as OCPP charging profiles"
+description = "The § 14a site controller: reads a grid operator's EEBUS limit, tracks the LPC state and allocates it under the site ceiling"
 publish     = false
 version.workspace      = true
 authors.workspace      = true

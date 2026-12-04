@@ -1,6 +1,6 @@
 [package]
 name        = "emob-tariff"
-description = "EV charging tariffs where the price shown to the driver is derived from the tariff that rates the session, components ordered as AFIR prescribes, and a conformance check that knows a per-minute-only tariff is unlawful above 50 kW"
+description = "EV charging tariffs: period-based rating with VAT, the driver price display derived from the same tariff, and AFIR and PAngV conformance checks"
 keywords    = ["ev-charging", "tariff", "pricing", "afir", "ocpi"]
 categories  = ["science", "data-structures"]
 readme      = "README.md"

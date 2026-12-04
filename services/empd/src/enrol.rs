@@ -67,11 +67,7 @@ impl Catalog {
                 });
             }
         }
-        let base = estate
-            .desk
-            .as_ref()
-            .map(|desk| reqwest::Url::parse(&desk.csmsd))
-            .transpose()?;
+        let base = Some(reqwest::Url::parse(&estate.services.csmsd)?);
         anyhow::ensure!(
             base.as_ref().is_some_and(|url| {
                 matches!(url.scheme(), "http" | "https")
@@ -81,7 +77,7 @@ impl Catalog {
                     && url.query().is_none()
                     && url.fragment().is_none()
             }),
-            "native card stock requires the CSMS service address in desk.csmsd"
+            "native card stock requires the CSMS service address in services.csmsd"
         );
         Ok((base, selections))
     }
@@ -313,6 +309,11 @@ impl Agreements {
         Emaid::parse(contract.as_str()).is_ok_and(|id| self.native_accounts.contains(&id))
     }
 
+    /// The agreement a contract was issued under.
+    pub(crate) fn for_contract(&self, contract: &ContractId) -> Option<&Agreement> {
+        self.all().find(|agreement| &agreement.emaid == contract)
+    }
+
     pub(crate) fn for_card(&self, reference: &TokenRef) -> Option<&Agreement> {
         self.by_card
             .get(reference)
@@ -530,6 +531,7 @@ impl<J: Journal> Book<J> {
             .ok_or(StatusCode::CONFLICT)
     }
 
+    #[cfg(test)]
     pub(crate) fn enrol(
         &mut self,
         actor: &Actor,
@@ -538,10 +540,27 @@ impl<J: Journal> Book<J> {
         current: &RetailOffer,
         now: OffsetDateTime,
     ) -> Result<Agreement, StatusCode> {
+        self.enrol_ordered(actor, id, uid, current, now, None)
+    }
+
+    /// Enrol, fulfilling `order`'s `add` item when another platform ordered it.
+    pub(crate) fn enrol_ordered(
+        &mut self,
+        actor: &Actor,
+        id: &str,
+        uid: &str,
+        current: &RetailOffer,
+        now: OffsetDateTime,
+        order: Option<crate::order::Link>,
+    ) -> Result<Agreement, StatusCode> {
         if let Some(prior) = self.own_receipt(actor, id)? {
             return Ok(prior);
         }
         let review = self.pending_agreement(actor, id, now)?;
+        let ordered = match &order {
+            Some(link) => Some(self.ordered(link, review)?),
+            None => None,
+        };
         self.check_profile(&review.account, &review.profile)?;
         let terms = &review.offer.terms;
         if !current.matches(&terms.point, self.state().party(), &terms.code, now)
@@ -579,17 +598,94 @@ impl<J: Journal> Book<J> {
             actor: actor.clone(),
             at: now,
         };
+        let owed = self.enrolment_events(&agreement, ordered.as_ref(), order.as_ref(), now);
         self.record_fact(
             actor,
             Event::Enrolled {
                 profile: Some(review.profile.clone()),
                 agreement: Box::new(agreement.clone()),
                 held: Box::new(held),
+                order,
+                owed,
             },
         )
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         self.enrol_reviews.remove(actor);
         Ok(agreement)
+    }
+
+    /// The order an enrolment fulfils: its `add` item must still wait, and ask
+    /// for exactly the account, point and plan reviewed.
+    fn ordered(
+        &self,
+        link: &crate::order::Link,
+        review: &Review,
+    ) -> Result<crate::order::Order, StatusCode> {
+        let order = self
+            .state()
+            .orders
+            .find(&link.sender, &link.client_reference)
+            .ok_or(StatusCode::NOT_FOUND)?;
+        let item = order
+            .items
+            .iter()
+            .find(|i| i.id == link.item && i.action == "add" && i.state == "inProgress")
+            .ok_or(StatusCode::CONFLICT)?;
+        let offer = item.offer.as_ref().ok_or(StatusCode::CONFLICT)?;
+        let terms = &review.offer.terms;
+        if offer.account != review.account
+            || offer.point != terms.point.to_string()
+            || offer.plan != terms.code
+        {
+            return Err(StatusCode::CONFLICT);
+        }
+        Ok(order.clone())
+    }
+
+    /// `product-lifecycle@1` (active), the card's activation and, for an
+    /// ordered one, the order's outcome.
+    fn enrolment_events(
+        &self,
+        agreement: &Agreement,
+        ordered: Option<&crate::order::Order>,
+        link: Option<&crate::order::Link>,
+        now: OffsetDateTime,
+    ) -> Vec<crate::outbox::Owed> {
+        let Some(announcer) = self.announcer.as_deref() else {
+            return Vec::new();
+        };
+        let key = &self.state().key;
+        let caused = ordered.map(|order| crate::announce::Caused {
+            client_reference: &order.client_reference,
+            correlation: &order.correlation,
+        });
+        let mut owed = announcer.agreement(
+            key,
+            &crate::announce::Change {
+                agreement: &agreement.agreement,
+                account: &agreement.account,
+                card: &agreement.card,
+                state: "active",
+                previous: None,
+                card_state: "activated",
+                reason: None,
+                by: &agreement.actor,
+                at: now,
+            },
+            caused,
+        );
+        if let (Some(order), Some(link)) = (ordered, link) {
+            let mut done = order.clone();
+            for item in &mut done.items {
+                if item.id == link.item {
+                    "completed".clone_into(&mut item.state);
+                    item.agreement = Some(agreement.agreement.clone());
+                }
+            }
+            done.revision += 1;
+            owed.extend(announcer.order(key, &done, now));
+        }
+        owed
     }
 }
 

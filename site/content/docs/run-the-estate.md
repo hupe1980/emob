@@ -7,7 +7,7 @@ description = "Run the emob EV charging estate: just demo, one estate.toml, OCPP
 nav = "Run the estate"
 +++
 
-The standalone demo starts seven services, three simulated charging stations and a loopback OCPI peer. Its seeded morning includes a signed meter record that billing refuses. You can investigate that refusal with the same operator desk and receipt pages used on a persistent estate. Use `just run` to run all eleven services from one estate file.
+The standalone demo starts seven services, three simulated charging stations and a loopback OCPI peer. Its seeded morning includes a signed meter record that billing refuses. You can investigate that refusal with the same operator desk and receipt pages used on a persistent estate. Use `just dev` to run all eleven services from one estate file.
 
 ## Try it: `just demo`
 
@@ -90,7 +90,7 @@ The timeline and search work with JavaScript disabled. Printing the timeline pre
 1. In **Heute**, open **Driver contracts** with the example writer. Choose the private or fleet billing account, select the **standard** offer at the demo point and enter the sleeve code `STOCK-1004`. Use a different stock code for each additional driver under the same payer.
 2. Select **Review contract**. Check the charging point, provider, gross component prices, monthly fee, validity and offer reference. The card is still unissued at this stage.
 3. Select **Confirm enrolment**. Keep the agreement reference from the receipt. It reopens the original terms, eMAID, masked card label and issuing operator. If the provider’s reply is lost, use the same operation or reopen the agreement.
-4. The new card can now start an online charge at the selected point while that offer remains current. A different point or a withdrawn offer refuses the card. Open its agreement to review and confirm a replacement card or termination. Replacing preserves the eMAID and payer. Ending retires the active card. A read-only operator can use **Open agreement**.
+4. The new card can start an online charge at the selected point while that offer remains current. A different point or a withdrawn offer refuses the card. Open its agreement to review and confirm a replacement card or termination. Replacing preserves the eMAID and payer. Ending retires the active card. A read-only operator can use **Open agreement**.
 
 The agreement receipt documents card issuance and the agreed price. The driver's charging receipt reports the station-side meter and price evidence. To replay the issuance and charge using simulated equipment, run `just e2e`. To provision your own unissued card, add a unique uppercase inventory code and its hexadecimal RFID UID to `[[card_stock]]`. Protect the estate file containing those identifiers.
 
@@ -107,10 +107,10 @@ The agreement receipt documents card issuance and the agreed price. The driver's
 
 Configure the provider in `[billing.retail_seller]` and each bill-to party in `[[retail_accounts]]`. The native workflow supports domestic German EUR invoices. A staff download records neither delivery to the customer nor consent to electronic delivery.
 
-## Without Rust: the `emob` image
+## Without Rust: the `emob-tools` image
 
 On a machine without `cargo`, `just demo` runs the released
-`ghcr.io/hupe1980/emob` image instead, on the host's network (the demo binds
+`ghcr.io/hupe1980/emob-tools` image instead, on the host's network (the demo binds
 loopback only, and the links it prints are the host's) and as your user, with
 the TLS directory from `just dev-ca` mounted read-only:
 
@@ -198,6 +198,10 @@ In Heute, open **Customer access** with a named writer account. Enter the sign-i
 
 ## What runs: eleven daemons
 
+Each daemon also answers `/livez`, `/readyz` and `/metrics` on its operations
+port — the public port plus 100 on loopback (`:9101` for `csmsd`), `:8180` in
+a container (published as `:818x`) — and never on the public one.
+
 | Daemon | Role | Loopback | Compose |
 |---|---|---|---|
 | `csmsd` | the CSMS stations connect to; settles sessions; serves receipts | OCPP `:9000`, shell `:9001` | `:9000`, `:8080` |
@@ -205,7 +209,7 @@ In Heute, open **Customer access** with a named writer account. Enter the sign-i
 | `billd` | receives CDRs, closes each partner's month into an EN 16931 invoice | `:9584` | `:8082` |
 | `empd` | the provider: contracts, tokens, authorisation | `:9585` | `:8083` |
 | `poid` | the charge point inventory for the national access point | `:9582` | `:8084` |
-| `tarifd` | publishes the estate's tariffs | `:9581` | `:8085` |
+| `tariffd` | publishes the estate's tariffs | `:9581` | `:8085` |
 | `agentd` | advisory specialists; cannot move money | `:9580` | `:8086` |
 | `sited` | the § 14a site controller | `:9586` | `:8087` |
 | `deskd` | the operator page Heute; the witness | `:9587` | `:8088` |
@@ -219,7 +223,8 @@ flowchart LR
     CSMS -->|"CloudEvents outbox"| BILL["billd"]
     CSMS -->|"CloudEvents outbox"| ROAM["roamd"]
     CSMS & BILL -.->|"CloudEvents"| SUB["your subscribers"]
-    ROAM <-->|"OCPI 2.3.0"| P["roaming partner"]
+    ROAM <-->|"OCPI: credentials, tokens, sessions, CDRs"| P["roaming partner"]
+    ROAM -->|"tokens · authorise"| EMP
     DESK --> CASH["accountingd · Receivables"]
     CASH -->|"issued retail documents"| BILL
     PORTAL["portald · Customer portal"] -->|"customer session"| EMP & BILL
@@ -259,14 +264,20 @@ complete keys, show what each means and flag a typo as you type.
 
 | Section | Read by | Holds |
 |---|---|---|
+| `[deployment]` | all | `origin` and `tenant`, which every event's `source` names |
 | `[parties]` | all | the operator (CPO) and provider (eMSP) party ids |
 | `[[stations]]` | `csmsd`, `poid`, `roamd` | identity, OCPP version, `security_profile`, `password_hash`, EVSE id, power, tariff, location; optional `receipt_display_minutes` and `commissioned` (`YYYY-MM-DD`, the station page shows its age) |
 | `[[meter_keys]]` | `csmsd` | each meter's public key and where it came from — never the key a station sends itself |
-| `[[tariffs]]` | `csmsd`, `tarifd` | the tariff that rates and the one that is published, built by one function |
+| `[[tariffs]]` | `csmsd`, `tariffd` | the tariff that rates and the one that is published, built by one function |
 | `[[partners]]`, `[billing]` | `billd`, `roamd` | roaming partners, their Token A, billing address, invoice `specification`, `buyer_reference` and `mandate`; the invoice series, seller, `iban`, `creditor_id`, `contact`, `public_url` and `[billing.delivery]` |
 | `[[contracts]]` | `empd` | contracts and their tokens, seeded once |
 | `[[card_stock]]` | `empd` | unissued RFID inventory. Enrolling one creates the agreement and activates the card together. |
-| `[[operators]]` | all | named accounts that may read the desk. Set `write = true` to grant card and station actions. Every resulting operator fact records the account name |
+| `[[public_plans]]` | `csmsd`, `empd` | the provider's offers per point, with dated price schedules |
+| `[[retail_accounts]]`, `[billing.retail_seller]` | `billd`, `empd`, `accountingd` | private and fleet payers; the provider as retail seller |
+| `[portal]`, `[[portal_users]]` | `portald`, `empd` | the portal's public URL; customer sign-in subjects and their secret variables |
+| `[[subscribers]]`, `[[senders]]` | emitting daemons; `empd` | event recipients; platforms that send `erasure@1` or `order@1` |
+| `[mobilithek]` | `poid` | the national access point's offer URLs and client certificate |
+| `[[operators]]` | all | named accounts that may read the desk; `write = true` grants card and station actions, `finance = true` receivables and UBL downloads, `privacy = true` customer erasure. Every operator fact records the account name |
 | `[csms]` | `csmsd` | TLS certificate, key and client CA; `max_connections`, `messages_per_minute`, `idle_timeout_secs` |
 | `[receipts]` | `csmsd` | `public_url`, where a driver's phone reaches the receipts |
 | `[desk]` | `deskd` | the CSMS address, the dedicated read-only token variable and the page’s time zone |
@@ -283,23 +294,62 @@ variable:
 | `EMOB_OPERATOR_TOKEN` | the example named writer’s password for Heute and bearer for authorized owner APIs |
 | `EMOB_DESK_READ_TOKEN` | the dedicated read-only credential for background queries |
 | `EMOB_PARTNER_DE_MSP_TOKEN_A` | the Token A the example partner registers with |
-| `CSMSD_DATA_KEY`, `ROAMD_DATA_KEY`, `EMPD_DATA_KEY`, `BILLD_DATA_KEY` | 32 random bytes, base64: each daemon's data key |
-| `CSMSD_SIGNING_KEY`, `ROAMD_SIGNING_KEY`, `EMPD_SIGNING_KEY`, `BILLD_SIGNING_KEY`, `POID_SIGNING_KEY` | 32 random bytes, base64: the Ed25519 seed that signs where each journal ends |
+| `CSMSD_DATA_KEY`, `ROAMD_DATA_KEY`, `EMPD_DATA_KEY`, `BILLD_DATA_KEY`, `ACCOUNTINGD_DATA_KEY` | 32 random bytes, base64: each daemon's data key |
+| `CSMSD_SIGNING_KEY`, `ROAMD_SIGNING_KEY`, `EMPD_SIGNING_KEY`, `BILLD_SIGNING_KEY`, `POID_SIGNING_KEY`, `ACCOUNTINGD_SIGNING_KEY` | 32 random bytes, base64: the Ed25519 seed that signs where each journal ends |
 | the variable `[billing.delivery] secret_env` names | `whsec_<base64>`: signs each invoice `billd` hands to the operator system |
 | `POID_NAP_IDENTIFIER` | the identifier the national access point issued; `poid` refuses to start without it |
-| `EMOB_LOG_FORMAT` | `text` for a terminal; JSON lines otherwise |
+| `LOG_FORMAT` | `text` for a terminal; JSON lines otherwise |
 
-### Data keys and sealed journals
+### Journals, data keys and personal data
 
-Each daemon with a ledger rebuilds its state from an append-only, hash-chained
-journal. Because a journal is the file most likely to leave the building in a
-backup, a daemon never writes a credential or a card UID into it in clear: it
-seals record bodies with AES-256-GCM under its own data key, and keeps tokens it
-only needs to recognise as keyed digests. The hash chain runs over the sealed
-bytes, so it verifies without the key.
+Each daemon with a ledger rebuilds its state from a
+[factlog](https://hupe1980.github.io/factlog/) journal: a directory
+`<EMOB_JOURNAL_DIR>/<daemon>/` holding `journal.jsonl` (JSON lines, each
+chained to the one before), the `spool/`, and `head.note`. Anyone can check it
+without emob:
+
+```console
+cargo install factlog
+factlog verify var/csmsd --head "$(curl -s -H "Authorization: Bearer $EMOB_OPERATOR_TOKEN" \
+  http://127.0.0.1:9001/v1/csmsd/head | sed -n 2p)"
+```
+
+A daemon never writes a credential or a card UID into a record in clear. It
+seals record bodies with AES-256-GCM under its own data key and keeps tokens it
+only needs to recognise as keyed digests. A value that names a person — a card
+UID, an invoice's buyer and IBAN, an erasure request — goes to the spool,
+sealed, under a blinded tag and a retention date. Invoices and the charge
+records behind them are kept until 31 December of their year plus 8 years
+(`§ 147 AO`, `§ 14b UStG`); an erasure answer once delivered. At every start a
+daemon erases what passed its retention before it folds, and journals that it
+did (`emob.personal-erased`: the tags, the count, the reason — never what).
 
 `eval "$(just dev-keys)"` prints a fresh set of data and signing keys; `just
-up` and compose require these keys. Recover each journal with its original key. The provider also needs its current customer key store. [Customer custody and recovery](#erase-customer-portal-access)
+up` and compose require these keys. Recover each journal with its original key
+and its `spool/`. The provider also needs its current customer key store.
+[Customer custody and recovery](#erase-customer-portal-access)
+
+### `csmsd` on a shared store, with a standby
+
+`csmsd` can keep its journal on an object store, where a second instance takes
+over within seconds when the first dies (RTO under a minute, nothing
+acknowledged lost):
+
+```toml
+[journal]
+store = "s3://emob-journals/musterstadt"   # credentials from AWS_* variables; or file:///mnt/shared
+lease_seconds = 15                          # how long the writer may go unrenewed
+```
+
+Run two instances behind one address. The writer renews a lease every third
+of `lease_seconds`; the other one stands by, binding no port, so the load
+balancer and the stations reach only the writer. Once the lease is older than
+`lease_seconds` the standby claims the journal's next segment and starts. The
+store's create-only writes, not the lease, guarantee one chain: an old writer
+that comes back is refused at its next decision, reports not ready, and exits
+`75`, so the orchestrator restarts it as a standby. Both instances need the
+same `CSMSD_DATA_KEY` and `CSMSD_SIGNING_KEY`; receipt links stay valid across
+a takeover because the receipt key is derived from the data key.
 
 ### Every fact names its actor
 
@@ -314,13 +364,14 @@ author `[NIS2 Art. 21(2)]`.
 | `partner:<party>` | a roaming partner, by the OCPI party its credential belongs to |
 | `operator:<name>` | an operator, by the estate's `[[operators]] name` — never the token |
 | `service:<daemon>` | another daemon of the estate (a signed delivery or the service token) |
+| `subscriber:<name>` | a configured sender: an `erasure@1` or an order it handed over |
 | `timer` | the daemon's own loop: a calendar, a drain, a retry |
 | `estate` | the estate file, read at start |
 
 The actor is outside the sealed body, so it reads without the data key:
 
 ```console
-jq -r .actor "$EMOB_JOURNAL_DIR/billd.ndjson" | sort | uniq -c
+jq -r .json.actor "$EMOB_JOURNAL_DIR/billd/journal.jsonl" | grep -v null | sort | uniq -c
 ```
 
 An operator `name` is 1–64 characters of `[A-Za-z0-9*._:=+|@ -]`; a daemon
@@ -333,7 +384,8 @@ that nothing was cut off the end — a journal missing its last record looks lik
 one whose process was killed mid-append. So after **every** append, each
 journalled daemon (`csmsd`, `billd`, `roamd`, `empd`, `poid`, `accountingd`) signs its head —
 the position and the hash there — with its Ed25519 signing key, and keeps it in
-`<journal>.head`. The head is a [C2SP signed note](https://c2sp.org/signed-note),
+`head.note` beside the journal. The same key signs every append inside the
+journal, so a record written without it is never read. The head is a [C2SP signed note](https://c2sp.org/signed-note),
 readable with `curl` and checkable by any signed-note verifier:
 
 ```console
@@ -346,24 +398,23 @@ q1Iot…=
 ```
 
 The verifier key is in the `Emob-Verifier-Key` response header. At start, a
-daemon **refuses** a journal shorter than its head, one that diverges at the
-head's position, one more than one record past it (a crash between append and
-signature leaves at most one), and one longer than one record with no head at
-all — naming both positions. A head signed under another key also stops it.
-After an intended reset, moving `.head` aside is the deliberate operator step.
+daemon **refuses** a journal that ends before its head or holds another record
+at that position, naming both positions; a head or a record signed under
+another key also stops it. After an intended reset, moving `head.note` aside is
+the deliberate operator step.
 
 ### The witness: a copy no daemon holds
 
-Whoever can cut a journal can delete its `.head` too, and a restore from last
+Whoever can cut a journal can delete its `head.note` too, and a restore from last
 week's backup brings last week's head. A **witness** keeps the copy: it reads
 each head, remembers the highest position and its hash, and alarms on a head
 that went **backwards** (regressed), one at the same position with another hash
 (a **fork**), or one signed by another key (a **rekey**). Each observation is a
-record in the witness's own chained file, so an alarm stays until somebody
-moves that file aside.
+record in the witness's own journal, so an alarm stays until somebody moves
+that journal aside.
 
 `deskd` witnesses `csmsd`, `billd`, `roamd`, `empd` and the configured `accountingd` every 30 seconds into
-`witness.ndjson` beside its journals (in compose, its own `deskd` volume).
+the journal `witness/` beside the others (in compose, its own `deskd` volume).
 Anyone else can run one from their own machine — including for `poid`, which
 `deskd` does not read:
 
@@ -371,7 +422,7 @@ Anyone else can run one from their own machine — including for `poid`, which
 EMOB_OPERATOR_TOKEN=… cargo xtask witness [--file PATH] http://127.0.0.1:9001 http://127.0.0.1:9584
 ```
 
-It reads `/about` and `/v1/<name>/head`, records into `./witness.ndjson` by
+It reads `/about` and `/v1/<name>/head`, records into `./witness/` by
 default, and checks each head against the key in the estate's `[witness] keys`
 or, for a daemon not named there, the key it pinned at first sight. Exit status:
 `0` every head witnessed · `1` an alarm, now or on record · `2` a daemon could
@@ -379,10 +430,25 @@ not be read · `64` usage. A head that moved forward is accepted as it is: the
 journal is a chain, not a Merkle tree, so a history rewritten **and** extended
 past the witnessed position is out of the witness's reach.
 
+### Probes, metrics and traces
+
+| On the operations port | Answers |
+|---|---|
+| `GET /livez` | `200` while the process runs |
+| `GET /readyz` | `200` once every dependency the daemon declared is up; `503` naming the rest |
+| `GET /metrics` | OpenMetrics: `emob_http_server_requests_total` and `emob_http_server_request_duration_seconds` by daemon, method, route template and status class; `emob_journal_append_duration_seconds`; `emob_outbox_owed` |
+
+A label is a route template (`/p/{evse}`) or `unmatched`, never a path, so no
+card, contract or receipt token reaches a metric. Set
+`OTEL_EXPORTER_OTLP_ENDPOINT` (and the other standard `OTEL_*` variables) to
+export spans over OTLP/HTTP; unset, nothing is exported. An inbound W3C
+`traceparent` continues its trace, and each event carries the trace that
+started its chain.
+
 ### Logs: JSON lines with a request id
 
 Daemons log JSON by default, with the daemon's name and version on each line;
-`EMOB_LOG_FORMAT=text` switches to a human format, `RUST_LOG` filters. Each
+`LOG_FORMAT=text` switches to a human format, `RUST_LOG` filters. Each
 HTTP request runs in a span with its `id`, `method`, the matched `route` and,
 once admitted, the `actor`. The id is the inbound `x-request-id` when it is 1–64
 characters of `[A-Za-z0-9._-]`, otherwise a fresh one, and is echoed in the
@@ -431,7 +497,8 @@ decides nothing, and the only thing it keeps is the witness file.
 - **Silent stations** beyond their heartbeat, **records a partner has not
   taken**, **invoices awaiting acceptance**, and the compliance calendar's
   duties for the next 90 days.
-- **Journale** — for `csmsd`, `billd`, `roamd` and `empd`: the last witnessed
+- **Journale** — for `csmsd`, `billd`, `roamd`, `empd` and a configured
+  `accountingd`: the last witnessed
   position, when, and where the key came from (*Schlüssel aus dem Estate* or
   *beim ersten Mal gemerkt*, pinned at first sight). A regression, fork or rekey
   is a red row naming both positions; it stays until the witness file is moved
@@ -653,17 +720,28 @@ types = ["de.emob.cdr.issued", "de.emob.invoice.*"]
 | Type | From | Subject | `dataschema` | `data` |
 |---|---|---|---|---|
 | `de.emob.cdr.issued` | `csmsd` | `cdr/<key>` | [`…/v1/de.emob.cdr.issued.json`](https://hupe1980.github.io/emob/schemas/events/v1/de.emob.cdr.issued.json) | the record, the token it bills, the signed meter values, the station, the receipt link (JSON) |
+| `de.emob.cdr.received` | `roamd` | `cdr/<key>` | [`…/v1/de.emob.cdr.received.json`](https://hupe1980.github.io/emob/schemas/events/v1/de.emob.cdr.received.json) | a partner CPO's record of this provider's driver's charge, its signed values checked against emob's meter keys; `billd` rates the retail line from it |
 | `de.emob.invoice.issued` | `billd` | `invoice/<number>` | [`…/v1/de.emob.invoice.issued.json`](https://hupe1980.github.io/emob/schemas/events/v1/de.emob.invoice.issued.json) | the invoice file (`application/xml`); the page link as `invoiceurl` |
 | `de.emob.customer.erased` | `empd` | `account/<id>` or `contract/<id>` | `urn:open-utility-stack:erasure:1` | the [`erasure@1`](https://hupe1980.github.io/emob/schemas/contracts/erasure@1.schema.json) document: the customer's accounts, agreements and eMAIDs, why, and what emob keeps until when |
 | `de.emob.erasure.answered` | `empd` | `erasure/<id>` | `urn:open-utility-stack:erasure:1#/$defs/Confirmation` | emob's answer to another platform's erasure |
+| `de.emob.order.changed` | `empd` | the order's `client_reference` | `urn:open-utility-stack:order:1` | an order another platform handed over: acknowledged, in progress, completed or failed |
+| `de.emob.agreement.changed` | `empd` | `agreement/<id>` | `urn:open-utility-stack:product-lifecycle:1` | a charging agreement became active, was suspended, resumed or terminated |
+| `de.emob.card.changed` | `empd` | `agreement/<id>` | [`…/v1/de.emob.card.changed.json`](https://hupe1980.github.io/emob/schemas/events/v1/de.emob.card.changed.json) | a card was activated, first used, blocked, unblocked or ended (named by its printed label) |
+| `de.emob.session.changed` | `csmsd` | `session/<station>-<transaction>` | [`…/v1/de.emob.session.changed.json`](https://hupe1980.github.io/emob/schemas/events/v1/de.emob.session.changed.json) | a roaming partner's card started, charged (at most every five minutes) or ended a session at an emob point; `roamd` sends it to the card's issuer |
+| `de.emob.point.changed` | `csmsd` | `point/<evse>` | [`…/v1/de.emob.point.changed.json`](https://hupe1980.github.io/emob/schemas/events/v1/de.emob.point.changed.json) | a point's status changed, or its station came or went (`unknown` while offline); `roamd` sends it to partners as the EVSE status |
 
 Every event is a structured-mode CloudEvent 1.0 (`application/cloudevents+json`)
 whose `source` names the deployment: `<origin>/tenants/<tenant>/emob/<daemon>`,
-from the estate's `[deployment]`. Deduplicate on `source` and `id`. Route by
-`dataschema`, not by `type`. Every event names a person or their contract, so
-every one carries `dataclassification: confidential`, `dataregulation: GDPR`
-and `datacategory: standard`. An emitter may raise that, never lower it, and
-emob's own receivers refuse an event without it. The envelope has its own
+from the estate's `[deployment]`. Deduplicate on `source` and `id`. Every event
+names its aggregate in `partitionkey` (events with one key are ordered), its
+chain in `correlationid` and, when another event caused it, that event in
+`causationid`; `authtype`/`authid` say who acted, and `traceparent` carries the
+trace that started the chain. Route by
+`dataschema`, not by `type`. Every event that names a person or their contract
+carries `dataclassification: confidential`, `dataregulation: GDPR` and
+`datacategory: standard`; `de.emob.point.changed`, which names nobody, is
+`internal`. An emitter may raise a classification, never lower it, and emob's
+own receivers refuse an event without one. The envelope has its own
 schema, [`envelope.json`](https://hupe1980.github.io/emob/schemas/events/v1/envelope.json).
 Each attempt carries the event's `id` as `webhook-id` and a fresh signature
 with the attempt's timestamp. [Standard Webhooks specification](https://github.com/standard-webhooks/standard-webhooks/blob/main/spec/standard-webhooks.md)
@@ -694,11 +772,10 @@ Each invocation sends one signed sample per subscribed type. Every sample carrie
 `emobtest: true` and a fresh `test-` id so a receiver can exercise deduplication
 without booking a real document.
 
-Billd records the selected XML syntax at issue. Switching the estate from UBL to
-CII affects newly issued invoices. Pending deliveries and recovered invoices
+`billd` records the selected XML syntax at issue. Switching the estate from UBL
+to CII affects newly issued invoices; pending deliveries and recovered invoices
 keep the original document and event id. Links to the receipt or invoice page
-use the configured public origin when served. An earlier journal whose issued
-invoice facts lack the delivery syntax requires a fresh estate with this version.
+use the configured public origin when served.
 
 `de.emob.cdr.issued` carries the card UID and the station's location: a
 subscriber receives personal data, and the estate file is where that decision
@@ -744,6 +821,46 @@ receives an `erasure@1` naming the customer by the accounts and agreements it
 was bound to, never by its sign-in subject. Answers and announcements go
 through `empd`'s journalled outbox, so a restart loses neither.
 
+### Taking orders from a sales or account platform
+
+A platform that sells emob's charging contracts, or bills them, hands orders
+over as `order@1` requests. Name it in `[[senders]]` with
+`urn:open-utility-stack:order:1#/$defs/Request` and give it a `[[subscribers]]`
+entry of the same name that takes `de.emob.order.changed`, where the outcomes go.
+
+```toml
+[[senders]]
+name = "esales"
+secret_env = "ESALES_ORDER_SECRET"
+dataschemas = ["urn:open-utility-stack:order:1#/$defs/Request"]
+
+[[subscribers]]
+name = "esales"
+url = "https://esales.example.com/events"
+secret_env = "ESALES_EVENTS_SECRET"
+types = ["de.emob.order.changed", "de.emob.agreement.changed", "de.emob.card.changed"]
+```
+
+The sender posts to `POST /v1/empd/orders`, signed with its key, the
+`webhook-id` and `Idempotency-Key` set to the order's `client_reference`:
+
+| Item | emob does | The item is |
+|---|---|---|
+| `add` | checks the `account` and the plan in `extensions["de.emob"]` (`point`, `plan`); the order waits on the enrolment queue until an operator issues the card | `inProgress`, then `completed` with the agreement |
+| `suspend` | refuses every card of an agreement this sender ordered, at once | `completed` |
+| `resume` | lifts that suspension | `completed` |
+| `delete` | ends the agreement and retires its card | `completed` |
+| `modify`, `noChange` | nothing | `failed`, `order.invalid` |
+
+The same `client_reference` and body answer the same; another body under it is
+`409`. `extensions["de.emob"].probe = true` is assessed, answered, and leaves
+nothing behind. On the desk, **Driver contracts** lists the orders waiting for a
+card. **Enrol for this order** carries the order through the review, and
+**Confirm enrolment** fulfils it and tells the sender. Over the API, name the
+order on `POST /v1/empd/contracts/confirm` as
+`{"operation": …, "order": {"sender", "client_reference", "item"}}`;
+`GET /v1/empd/orders` lists the ones waiting.
+
 ### Handing the invoice to the operator system
 
 `billd` writes the invoice and does not transmit it — no SMTP, no Peppol access
@@ -775,10 +892,10 @@ From source, with the example estate, in three commands:
 ```console
 just dev-keys > .env     # every secret the estate names, fresh, for this machine (gitignored)
 just dev-ca              # loopback TLS for csmsd
-just run                 # checks the estate, starts all eleven, waits until each is ready
+just dev                 # checks the estate, starts all eleven, waits until each is ready
 ```
 
-`just run` prints where Heute is (user `demo operator`, password
+`just dev` prints where Heute is (user `demo operator`, password
 `EMOB_OPERATOR_TOKEN` from `.env`), writes each daemon's log to `var/`, and
 stops them all on Ctrl-C. The desk reads with its own `EMOB_DESK_READ_TOKEN`. With the example writer you can query the read models directly:
 
@@ -790,27 +907,22 @@ curl -H "Authorization: Bearer $EMOB_OPERATOR_TOKEN" http://127.0.0.1:9001/v1/cs
 In containers, with a named volume per journal:
 
 ```console
-just up          # build and start all eleven; shells on :8080…:8090, OCPP on wss://localhost:9000
-just down        # stop, keeping the journals
-just images      # build the eleven daemon images and the emob image from one Dockerfile
+just up           # the released images of this version; `just up --build` builds them here
+just demo-down   # stop and forget the journals
+just images      # build the eleven daemon images, emob and emob-tools from one Dockerfile
 ```
 
 `just up` refuses without the data and signing keys and mints the TLS
 certificates when they are missing; compose refuses without the shared secrets.
 `deskd` has a volume too, for its witness file. Release images are published as
 `ghcr.io/hupe1980/emob-<daemon>:<version>`, plus `ghcr.io/hupe1980/emob` (the
-`emob` command line, for the Docker-only demo), for `linux/amd64` only, with
-build provenance.
+`emob` command line) and `ghcr.io/hupe1980/emob-tools` (the Docker-only demo),
+for `linux/amd64` and `linux/arm64`, with build provenance.
 
 ## What the daemons do not do
 
-⏳ The OICP (Hubject) push client, SEPA runs
-from `billd`, the OCPI tokens endpoint, and the SHIP/EEBUS session for § 14a. The
-libraries do each of these and are tested; no daemon calls them.
-
-**Related:** [Getting started](@/docs/getting-started.md) ·
-[The Eichrecht chain](@/docs/eichrecht.md) · [OCPP](@/docs/ocpp.md) ·
-[Architecture](@/docs/architecture.md)
+No daemon sends OICP to Hubject, writes a SEPA pain.008 file, or runs the
+SHIP/EEBUS session for § 14a. The libraries do each of these and are tested.
 
 ## Rehearse a recovery
 
@@ -819,7 +931,7 @@ Rehearse a cold restore of the standalone estate with the included synthetic rec
 Run from a checkout with Python 3 and a local Linux Docker engine connected by Unix socket, including Docker Desktop on macOS. The launcher refuses remote Docker contexts. Use one CLI image for both capture and recovery. The build digest is part of the cut. The temporary directory below contains private synthetic material and the report is created exclusively.
 
 ```bash
-docker build --build-arg DAEMON=xtask -t emob-recovery:pilot .
+docker build -f deploy/Dockerfile --build-arg DAEMON=xtask -t emob-recovery:pilot .
 drill_dir=$(mktemp -d)
 drill_dir=$(cd "$drill_dir" && pwd -P)
 docker run --rm --read-only --network=none --user "$(id -u):$(id -g)" \
@@ -835,3 +947,7 @@ From a checkout, `cargo xtask recovery-drill` accepts the same arguments. Use `-
 The fixture writer stops all six writers before capturing the cut. For the custody rehearsal, place the copy, independent witness and expectations, and escrowed keys in separately controlled locations and supply their real directory paths to the launcher. Three sibling folders on a single disk only exercise the mechanics. The launcher mounts inputs read-only and uses a private, network-isolated container. The replay and both retries run entirely in memory. A receipt-link key, invoice-page key, external partner state, station TLS configuration and access to real card or payment systems are outside the six-journal result. Portal grant erasure has a separate cold-restore test in `just e2e`.
 
 Exit 0 means every check passed, 1 means a contradiction or unsafe input, and 2 means evidence, isolation or a completed run is missing. A fresh output path is required for each attempt. Share only the redacted report. It records the measured duration and the witnessed cutoff. To set recovery objectives for an installation, measure restore time on its hardware using a representative backup and record the age of its last independently held witness.
+
+**Related:** [Getting started](@/docs/getting-started.md) ·
+[The Eichrecht chain](@/docs/eichrecht.md) · [OCPP](@/docs/ocpp.md) ·
+[Architecture](@/docs/architecture.md)

@@ -1,6 +1,6 @@
 # Only send the inputs consumed by the workspace Dockerfile to the builder.
 **
-!Dockerfile
+!deploy/Dockerfile
 !Cargo.toml
 !Cargo.lock
 !rust-toolchain.toml

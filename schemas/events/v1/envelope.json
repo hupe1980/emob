@@ -4,31 +4,139 @@
   "title": "emob event envelope, v1",
   "description": "Every event emob emits: a structured-mode CloudEvent 1.0, signed per Standard Webhooks (webhook-id equals id). Route by dataschema, deduplicate on source and id, and refuse an event without a known classification. data follows the schema dataschema names: emob's own under /schemas/events/v1/, or an Open Utility Stack role contract by URN.",
   "type": "object",
-  "required": ["specversion", "id", "source", "type", "dataschema", "datacontenttype", "dataclassification", "data"],
+  "required": [
+    "specversion",
+    "id",
+    "source",
+    "type",
+    "dataschema",
+    "datacontenttype",
+    "dataclassification",
+    "partitionkey",
+    "correlationid",
+    "data"
+  ],
   "properties": {
-    "specversion": { "const": "1.0" },
-    "id": { "type": "string", "minLength": 1, "maxLength": 256 },
+    "specversion": {
+      "const": "1.0"
+    },
+    "id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
+    },
     "source": {
       "type": "string",
       "pattern": "^https?://[^/]+/tenants/[a-z0-9][a-z0-9-]{0,62}/emob/[a-z]+$",
       "description": "<origin>/tenants/<tenant>/emob/<daemon>: names the deployment, so source and id are unique across estates."
     },
-    "type": { "type": "string", "pattern": "^de\\.emob\\.[a-z-]+(\\.[a-z-]+)+$" },
-    "dataschema": { "type": "string", "format": "uri" },
-    "subject": { "type": "string", "minLength": 1 },
-    "time": { "type": "string", "format": "date-time" },
-    "datacontenttype": { "enum": ["application/json", "application/xml"] },
-    "dataclassification": { "enum": ["public", "internal", "confidential", "restricted"] },
-    "dataregulation": { "const": "GDPR" },
-    "datacategory": { "enum": ["standard", "sensitive", "special-category"] },
-    "emobtest": { "type": "boolean", "description": "true on a signed sample: acknowledge it and book nothing." },
-    "invoiceurl": { "type": "string", "format": "uri" },
+    "type": {
+      "type": "string",
+      "pattern": "^de\\.emob\\.[a-z-]+(\\.[a-z-]+)+$"
+    },
+    "dataschema": {
+      "type": "string",
+      "format": "uri"
+    },
+    "subject": {
+      "type": "string",
+      "minLength": 1
+    },
+    "time": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "datacontenttype": {
+      "enum": [
+        "application/json",
+        "application/xml"
+      ]
+    },
+    "dataclassification": {
+      "enum": [
+        "public",
+        "internal",
+        "confidential",
+        "restricted"
+      ]
+    },
+    "dataregulation": {
+      "const": "GDPR"
+    },
+    "datacategory": {
+      "enum": [
+        "standard",
+        "sensitive",
+        "special-category"
+      ]
+    },
+    "partitionkey": {
+      "type": "string",
+      "minLength": 1,
+      "description": "The aggregate the event is about (session/<id>, invoice/<number>, agreement/<id>, erasure/<id>): events with one key are ordered."
+    },
+    "correlationid": {
+      "type": "string",
+      "minLength": 1,
+      "description": "The chain this event belongs to: the first event's id, carried through every event it caused."
+    },
+    "causationid": {
+      "type": "string",
+      "minLength": 1,
+      "description": "The id of the event that directly caused this one."
+    },
+    "authtype": {
+      "enum": [
+        "user",
+        "service_account",
+        "system"
+      ],
+      "description": "Who acted: a named operator, another system or a partner, or emob itself."
+    },
+    "authid": {
+      "type": "string",
+      "minLength": 1,
+      "description": "The acting party as kind:id (operator:leitstelle, service:empd, station:CP-1) or timer."
+    },
+    "traceparent": {
+      "type": "string",
+      "pattern": "^00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$",
+      "description": "W3C trace context of the trace that started the chain; never rewritten per hop."
+    },
+    "emobtest": {
+      "type": "boolean",
+      "description": "true on a signed sample: acknowledge it and book nothing."
+    },
+    "invoiceurl": {
+      "type": "string",
+      "format": "uri"
+    },
     "data": {}
   },
   "dependentRequired": {
-    "dataregulation": ["datacategory"],
-    "datacategory": ["dataregulation"]
+    "dataregulation": [
+      "datacategory"
+    ],
+    "datacategory": [
+      "dataregulation"
+    ],
+    "authtype": [
+      "authid"
+    ]
   },
-  "if": { "required": ["dataregulation"] },
-  "then": { "properties": { "dataclassification": { "enum": ["confidential", "restricted"] } } }
+  "if": {
+    "required": [
+      "dataregulation"
+    ]
+  },
+  "then": {
+    "properties": {
+      "dataclassification": {
+        "enum": [
+          "confidential",
+          "restricted"
+        ]
+      }
+    }
+  }
 }

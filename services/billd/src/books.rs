@@ -29,7 +29,7 @@
 
 use emob_billing::invoice::Invoice;
 use emob_service::Actor;
-use emob_service::journal::{Folded, Journal, JournalError, Kinded};
+use emob_service::journal::{Folded, Journal, JournalError, Kinded, Personal};
 
 use crate::{Billd, ChartOfAccounts, ClosingError, Issued, Numbering, Recorded, Submission};
 
@@ -89,11 +89,11 @@ pub enum Event {
         number: String,
     },
     /// Immutable retail invoice, with the credit document when a late record corrected an issue.
-    RetailIssued(Box<crate::retail::Issue>),
+    RetailIssued(Personal<Box<crate::retail::Issue>>),
     /// A separately authorized credit against one fully attributable retail invoice.
-    WithdrawalCredited(Box<crate::retail::WithdrawalCredit>),
+    WithdrawalCredited(Personal<Box<crate::retail::WithdrawalCredit>>),
     /// A numbered, reviewed credit against one attributable original UBL line.
-    LineCredited(Box<crate::retail::LineCredit>),
+    LineCredited(Personal<Box<crate::retail::LineCredit>>),
     /// A rated record arrived from `csmsd`, owed by `partner` for `period`.
     Received {
         /// Authorization binding supplied only to the private billing receiver.
@@ -108,6 +108,9 @@ pub enum Event {
         /// The driver's receipt link, which the invoice line carries (spec 003).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         receipt: Option<String>,
+        /// A partner CPO's record, as `roamd` handed it over (spec 043).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        roamed: Option<crate::Roamed>,
     },
 }
 
@@ -526,10 +529,44 @@ impl<J: Journal> Books<J> {
         receipt: Option<String>,
         retail: Option<crate::retail::Binding>,
     ) -> Result<bool, BooksError> {
+        self.receive_record(by, cdr, partner, receipt, retail, None)
+    }
+
+    /// Take a partner CPO's record of this provider's driver's charge, as
+    /// `roamd` handed it over (spec 043): once, like a `csmsd` record.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::receive`], and [`BooksError::ConflictingDelivery`] for
+    /// another record under a key already held.
+    pub fn receive_roamed(
+        &mut self,
+        by: &Actor,
+        cdr: emob_cdr::Cdr,
+        partner: emob_core::PartyId,
+        retail: crate::retail::Binding,
+        roamed: crate::Roamed,
+    ) -> Result<bool, BooksError> {
+        self.receive_record(by, cdr, partner, None, Some(retail), Some(roamed))
+    }
+
+    fn receive_record(
+        &mut self,
+        by: &Actor,
+        cdr: emob_cdr::Cdr,
+        partner: emob_core::PartyId,
+        receipt: Option<String>,
+        retail: Option<crate::retail::Binding>,
+        roamed: Option<crate::Roamed>,
+    ) -> Result<bool, BooksError> {
         self.guard()?;
         let key = cdr.key.to_string();
         if let Some(prior) = self.state().received.get(&key) {
-            if prior.cdr != cdr || prior.partner != partner || prior.retail != retail {
+            if prior.cdr != cdr
+                || prior.partner != partner
+                || prior.retail != retail
+                || prior.roamed != roamed
+            {
                 return Err(BooksError::ConflictingDelivery);
             }
             return Ok(false);
@@ -541,6 +578,7 @@ impl<J: Journal> Books<J> {
             partner,
             period,
             receipt,
+            roamed,
         };
         self.commit(by, &event, &key)?;
         self.folded.state_mut().apply(event);
@@ -554,7 +592,8 @@ impl<J: Journal> Books<J> {
     ) -> Result<(), BooksError> {
         self.guard()?;
         let number = issue.document.number.clone();
-        let event = Event::RetailIssued(Box::new(issue));
+        // It names the payer: kept for the voucher's retention, then erased.
+        let event = Event::RetailIssued(Personal::new(issue.account().to_owned(), Box::new(issue)));
         self.commit(by, &event, &number)?;
         self.folded.state_mut().apply(event);
         Ok(())
@@ -567,7 +606,10 @@ impl<J: Journal> Books<J> {
         number: &str,
     ) -> Result<(), BooksError> {
         self.guard()?;
-        let event = Event::LineCredited(Box::new(credit));
+        let event = Event::LineCredited(Personal::new(
+            credit.original().to_owned(),
+            Box::new(credit),
+        ));
         self.commit(actor, &event, number)?;
         self.folded.state_mut().apply(event);
         Ok(())
@@ -580,7 +622,8 @@ impl<J: Journal> Books<J> {
     ) -> Result<(), BooksError> {
         self.guard()?;
         let number = credit.number.clone();
-        let event = Event::WithdrawalCredited(Box::new(credit));
+        let event =
+            Event::WithdrawalCredited(Personal::new(credit.original.clone(), Box::new(credit)));
         self.commit(actor, &event, &number)?;
         self.folded.state_mut().apply(event);
         Ok(())
@@ -671,9 +714,22 @@ impl Billd {
     /// ruled out by checking the chain.
     pub(crate) fn apply(&mut self, event: Event) {
         match event {
-            Event::RetailIssued(issue) => self.retail.apply(*issue),
-            Event::LineCredited(credit) => self.retail.apply_line_credit(*credit),
-            Event::WithdrawalCredited(credit) => self.retail.apply_credit(*credit),
+            // Past its retention a document is erased, and folds to nothing.
+            Event::RetailIssued(issue) => {
+                if let Some(issue) = issue.into_value() {
+                    self.retail.apply(*issue);
+                }
+            }
+            Event::LineCredited(credit) => {
+                if let Some(credit) = credit.into_value() {
+                    self.retail.apply_line_credit(*credit);
+                }
+            }
+            Event::WithdrawalCredited(credit) => {
+                if let Some(credit) = credit.into_value() {
+                    self.retail.apply_credit(*credit);
+                }
+            }
             Event::Issued {
                 period,
                 number,
@@ -729,6 +785,7 @@ impl Billd {
                 partner,
                 period,
                 receipt,
+                roamed,
             } => {
                 let key = cdr.key.to_string();
                 if let Some(binding) = retail.as_ref().filter(|b| !b.agreement.is_empty())
@@ -747,6 +804,7 @@ impl Billd {
                     crate::Received {
                         cdr: *cdr,
                         retail,
+                        roamed,
                         partner,
                         period,
                         receipt,

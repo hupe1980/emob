@@ -1,6 +1,6 @@
 [package]
 name        = "deskd"
-description = "The operator's page: Heute — what needs a person today, headed by the charging success rate, rendered from the read models of the daemons that decided it"
+description = "Heute, the operator desk: what needs a person today, from the read models of the daemons that decided it"
 publish     = false
 version.workspace      = true
 authors.workspace      = true

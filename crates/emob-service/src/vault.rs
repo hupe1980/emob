@@ -387,85 +387,6 @@ impl DataKey {
     }
 }
 
-/// A journal whose record bodies are sealed under a [`DataKey`].
-///
-/// For a daemon whose facts carry personal data in many places — `csmsd`'s
-/// authorisation answers, CDRs and delivery bodies all hold the card's UID —
-/// sealing each field is a list somebody forgets to extend. So the whole body
-/// is sealed (the AEAD's associated data is `purpose` and the record's kind),
-/// and the chain is kept over the **sealed** bytes: it verifies without the
-/// key, and an edited record still breaks it. The kind stays readable, so the
-/// file still says what happened, just not to whom.
-pub struct Sealing<J> {
-    inner: J,
-    key: std::sync::Arc<DataKey>,
-    purpose: &'static str,
-}
-
-impl<J> Sealing<J> {
-    /// `inner`, with every body sealed under `key` for `purpose`.
-    #[must_use]
-    pub const fn new(inner: J, key: std::sync::Arc<DataKey>, purpose: &'static str) -> Self {
-        Self {
-            inner,
-            key,
-            purpose,
-        }
-    }
-
-    /// The journal underneath, as it is on disk.
-    #[must_use]
-    pub const fn inner(&self) -> &J {
-        &self.inner
-    }
-
-    fn aad(&self, kind: &str) -> String {
-        format!("{}/{kind}", self.purpose)
-    }
-}
-
-impl<J: crate::journal::Journal> crate::journal::Journal for Sealing<J> {
-    fn append(
-        &self,
-        kind: &str,
-        actor: &crate::journal::Actor,
-        body: &str,
-    ) -> Result<crate::journal::Record, crate::journal::JournalError> {
-        let sealed = self.key.seal_str(&self.aad(kind), body);
-        let text = serde_json::to_string(&sealed).map_err(|source| {
-            crate::journal::JournalError::Encoding {
-                doing: "sealed",
-                source,
-            }
-        })?;
-        let mut record = self.inner.append(kind, actor, &text)?;
-        body.clone_into(&mut record.body);
-        Ok(record)
-    }
-
-    fn records(&self) -> Result<Vec<crate::journal::Record>, crate::journal::JournalError> {
-        let mut records = self.inner.records()?;
-        for record in &mut records {
-            let refused = |reason: String| crate::journal::JournalError::Sealed {
-                seq: record.seq,
-                reason,
-            };
-            let sealed: Sealed = serde_json::from_str(&record.body)
-                .map_err(|error| refused(format!("not a sealed record ({error})")))?;
-            let body = self
-                .key
-                .open_str(&self.aad(&record.kind), &sealed)
-                .map_err(|error| refused(error.to_string()))?;
-            record.body = body;
-        }
-        Ok(records)
-    }
-
-    fn head(&self) -> Result<crate::journal::Head, crate::journal::JournalError> {
-        self.inner.head()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -514,33 +435,40 @@ mod tests {
 
     #[test]
     fn sr_048_a_sealed_journal_keeps_its_chain_and_never_its_plaintext() {
-        use crate::journal::{Journal as _, Memory};
-        let key = std::sync::Arc::new(key());
-        let journal = Sealing::new(Memory::new(), std::sync::Arc::clone(&key), "csmsd/journal");
+        use crate::journal::{Journal as _, Store};
+        let dir = std::env::temp_dir().join(format!("emob-vault-sealed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         let station = crate::journal::Actor::station("CP-1").unwrap();
-        journal
-            .append("authorized", &station, r#"{"uid":"04A1B2C3D4E5F6"}"#)
-            .unwrap();
-        let on_disk = journal.inner().records().unwrap();
-        assert!(!on_disk[0].body.contains("04A1B2C3D4E5F6"), "{on_disk:?}");
-        assert_eq!(on_disk[0].kind, "authorized", "the kind stays readable");
+        {
+            let journal = Store::options()
+                .sealed(std::sync::Arc::new(key()), "csmsd/journal")
+                .file(&dir)
+                .unwrap();
+            journal
+                .append("authorized", &station, r#"{"uid":"04A1B2C3D4E5F6"}"#)
+                .unwrap();
+            assert!(
+                journal.records().unwrap()[0]
+                    .body
+                    .contains("04A1B2C3D4E5F6")
+            );
+        }
+        let on_disk = std::fs::read_to_string(dir.join("journal.jsonl")).unwrap();
+        assert!(!on_disk.contains("04A1B2C3D4E5F6"), "{on_disk}");
         assert!(
-            journal.records().unwrap()[0]
-                .body
-                .contains("04A1B2C3D4E5F6")
+            on_disk.contains("\"kind\":\"authorized\""),
+            "the kind stays readable"
         );
-
-        let other = Sealing::new(
-            Memory::new(),
-            std::sync::Arc::new(DataKey::from_bytes(&[9; 32])),
-            "csmsd/journal",
-        );
-        other
-            .inner()
-            .append("authorized", &station, &on_disk[0].body)
+        let other = Store::options()
+            .sealed(
+                std::sync::Arc::new(DataKey::from_bytes(&[9; 32])),
+                "csmsd/journal",
+            )
+            .file(&dir)
             .unwrap();
         let error = other.records().unwrap_err();
         assert!(error.to_string().contains("does not open"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

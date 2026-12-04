@@ -48,7 +48,11 @@ async fn main() -> Result<()> {
 
     let running = run(Options {
         http: emob_service::serve::bind_address("billd", "127.0.0.1:9584")?,
-        journal: journal::dir().join("billd.ndjson"),
+        ops: emob_service::serve::ops_address(
+            "billd",
+            emob_service::serve::bind_address("billd", "127.0.0.1:9584")?,
+        )?,
+        journal: journal::dir().join("billd"),
         estate,
         env: estate::process_env(),
         shutdown,

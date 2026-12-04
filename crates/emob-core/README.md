@@ -37,7 +37,13 @@ for finding in report.failing() {
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-For a public charge point, `data.static_data` and `data.dynamic_data` are independent operator declarations. From 14 April 2025 both apply to paid and free charging. Static data include whether the electricity is 100% renewable. Dynamic data include operational status, availability and ad-hoc price. An unknown tariff cannot establish a free price. The report retains the point, assessment date and applicable Article 20(2) paragraph. [Regulation (EU) 2025/671](https://eur-lex.europa.eu/eli/reg_del/2025/671/oj/eng)
+For a public charge point, `data.static_data` and `data.dynamic_data` are
+separate operator declarations; from 14 April 2025 both apply to paid and free
+charging ([Regulation (EU) 2025/671](https://eur-lex.europa.eu/eli/reg_del/2025/671/oj/eng)).
+Static data include whether the electricity is 100% renewable; dynamic data
+include operational status, availability and ad-hoc price. An unknown tariff
+cannot establish a free price. The report keeps the point, the assessment date
+and the applicable Article 20(2) paragraph.
 
 ## What it guarantees
 
@@ -239,8 +245,8 @@ How the calendar reads the law:
 
 - **Applicability and satisfaction are separate.** A private depot is not
   *failing* the ad-hoc payment duty; the duty does not bind it. Reports that
-  conflate the two cry wolf. `starting_between` answers the planning question:
-  what lands between now and 2028.
+  conflate the two cry wolf. `starting_between` lists the duties that begin in
+  a date window.
 - **A renovation is not a deployment.** Article 5 uses three wordings: "deployed
   from 13 April 2024" (`commissioned_on`), "built after … or renovated after …"
   (both dates), and "installed or renovated from …"

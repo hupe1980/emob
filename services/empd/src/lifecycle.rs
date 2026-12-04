@@ -143,6 +143,58 @@ impl Empd {
 }
 
 impl<J: Journal> Book<J> {
+    /// The events an operator's change owes: an ended agreement is
+    /// `terminated` with its card ended; a replaced card ends and the next one
+    /// is activated.
+    fn change_events(
+        &self,
+        change: &AgreementChange,
+        agreement: &Agreement,
+    ) -> Vec<crate::outbox::Owed> {
+        let Some(announcer) = self.announcer.as_deref() else {
+            return Vec::new();
+        };
+        let key = &self.state().key;
+        match change.action {
+            ChangeKind::End => announcer.agreement(
+                key,
+                &crate::announce::Change {
+                    agreement: &change.agreement,
+                    account: &agreement.account,
+                    card: &change.previous_card,
+                    state: "terminated",
+                    previous: Some("active"),
+                    card_state: "ended",
+                    reason: None,
+                    by: &change.actor,
+                    at: change.at,
+                },
+                None,
+            ),
+            ChangeKind::Replace => {
+                let mut owed = announcer.card(
+                    key,
+                    &change.agreement,
+                    &change.previous_card,
+                    "ended",
+                    &change.actor,
+                    change.at,
+                );
+                if let Some(next) = &change.current_card {
+                    owed.extend(announcer.card(
+                        key,
+                        &change.agreement,
+                        next,
+                        "activated",
+                        &change.actor,
+                        change.at,
+                    ));
+                }
+                owed
+            }
+        }
+    }
+
     pub(crate) fn preview_lifecycle(
         &mut self,
         actor: &Actor,
@@ -267,12 +319,14 @@ impl<J: Journal> Book<J> {
             actor: actor.clone(),
             at: now,
         };
+        let owed = self.change_events(&change, &agreement);
         self.record_fact(
             actor,
             Event::AgreementChanged {
                 change: Box::new(change.clone()),
                 previous: prior.clone(),
                 replacement: next.map(Box::new),
+                owed,
             },
         )
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;

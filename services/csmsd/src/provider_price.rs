@@ -79,14 +79,33 @@ impl<J: Journal> Csmsd<J> {
         self
     }
 
+    /// Partner CPOs' points a plan may be offered at (spec 043).
+    pub(crate) fn with_external_points(
+        mut self,
+        points: &[emob_service::estate::ExternalPoint],
+    ) -> Self {
+        self.external_points = points
+            .iter()
+            .map(|point| (point.evse.to_string(), point.clone()))
+            .collect();
+        self
+    }
+
     pub(crate) fn snapshots_for(&self, station: &Station) -> Vec<RetailTerms> {
         if !station.publicly_accessible {
             return Vec::new();
         }
-        let Some(plans) = self.public_plans.get(&station.evse.to_string()) else {
+        self.snapshots_at(&station.evse, &self.party, &station.tariff)
+    }
+
+    /// Every offer a plan makes at a point operated by `operator`, whose base
+    /// is tariff `tariff`: an own station, or a partner's point the estate
+    /// names, where the base is the partner's published ad-hoc tariff.
+    fn snapshots_at(&self, evse: &EvseId, operator: &PartyId, tariff: &str) -> Vec<RetailTerms> {
+        let Some(plans) = self.public_plans.get(&evse.to_string()) else {
             return vec![];
         };
-        let Some(history) = self.tariff(&station.tariff) else {
+        let Some(history) = self.tariff(tariff) else {
             return vec![];
         };
         let mut snapshots = Vec::new();
@@ -94,9 +113,9 @@ impl<J: Journal> Csmsd<J> {
             for fees in &plan.schedules {
                 for base in history.versions() {
                     let snapshot = RetailTerms {
-                        point: station.evse.clone(),
+                        point: evse.clone(),
                         provider: plan.provider.clone(),
-                        operator: self.party.clone(),
+                        operator: operator.clone(),
                         code: plan.code.clone(),
                         name: plan.name.clone(),
                         base: base.clone(),
@@ -149,6 +168,11 @@ impl<J: Journal> Csmsd<J> {
             .registry
             .values()
             .flat_map(|s| self.snapshots_for(s))
+            .chain(
+                self.external_points
+                    .values()
+                    .flat_map(|x| self.snapshots_at(&x.evse, &x.operator, &x.tariff)),
+            )
             .filter(|s| !folded.state().offer_archive.contains(s))
             .collect();
         for snapshot in snapshots {
@@ -176,14 +200,25 @@ impl<J: Journal> Csmsd<J> {
             .and_then(|p| p.get(&(party.to_string(), code.to_owned())))
             .ok_or(StatusCode::NOT_FOUND)?;
         self.with_state(|state| {
-            let station = state
+            // An own public station, or a partner's point (spec 043), whose
+            // base is the partner's published ad-hoc tariff.
+            let (operator, tariff) = match state
                 .evse_registry
                 .get(&point)
                 .and_then(|id| state.registry.get(id))
-                .filter(|s| s.publicly_accessible)
-                .ok_or(StatusCode::NOT_FOUND)?;
+            {
+                Some(station) if station.publicly_accessible => {
+                    (self.party.clone(), station.tariff.clone())
+                }
+                Some(_) => return Err(StatusCode::NOT_FOUND),
+                None => self
+                    .external_points
+                    .get(&point)
+                    .map(|x| (x.operator.clone(), x.tariff.clone()))
+                    .ok_or(StatusCode::NOT_FOUND)?,
+            };
             let base = self
-                .tariff(&station.tariff)
+                .tariff(&tariff)
                 .and_then(|h| h.in_force_at(now))
                 .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
             let fees = plan
@@ -195,7 +230,7 @@ impl<J: Journal> Csmsd<J> {
                 .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
             let terms = RetailTerms {
                 point: evse.clone(),
-                operator: self.party.clone(),
+                operator,
                 provider: party.clone(),
                 code: plan.code.clone(),
                 name: plan.name.clone(),
@@ -508,7 +543,7 @@ mod tests {
     use crate::authorize::{Answer, Authorize};
     use axum::body::{Body, to_bytes};
     use axum::http::Request;
-    use emob_service::journal::File;
+    use emob_service::journal::Store;
     use std::path::Path as FsPath;
     use time::macros::datetime;
     use tower_service::Service as _;
@@ -533,6 +568,7 @@ mod tests {
                     }),
                     retail: None,
                     reference: Some("a".repeat(64)),
+                    authorization_reference: None,
                 }
             })
         }
@@ -541,13 +577,16 @@ mod tests {
         estate: &crate::estate::Estate,
         path: &FsPath,
         at: OffsetDateTime,
-    ) -> Arc<Csmsd<File>> {
+    ) -> Arc<Csmsd<Store>> {
         Arc::new(
             Csmsd::open(
                 estate.parties.operator.clone(),
                 emob_eichrecht::KeyRegistry::new(),
                 Arc::new(TestAuthority),
-                File::open(path).unwrap(),
+                Store::options()
+                    .spooled(Arc::new(emob_service::vault::DataKey::from_bytes(&[6; 32])))
+                    .file(path)
+                    .unwrap(),
                 emob_core::TimeZone::utc(),
                 emob_service::cloudevent::Emitter::new(&estate.deployment, "csmsd"),
             )
@@ -589,7 +628,7 @@ mod tests {
         let mut estate = fixture();
         let path =
             std::env::temp_dir().join(format!("emob-public-offers-replay-{}", std::process::id()));
-        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir_all(&path);
         estate.public_plans[0].name = "Muster <Plan>".into();
         let boundary = datetime!(2026-11-25 12:00 UTC);
         let mut next = estate.public_plans[0].schedules[0].clone();
@@ -662,7 +701,7 @@ mod tests {
         let csmsd = start(&estate, &path, boundary);
         assert!(csmsd.activate_public_plans().is_err());
         drop(csmsd);
-        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir_all(path).unwrap();
     }
 
     // native-driver-enrolment/SR-302. The owner only offers the active, complete public terms.
@@ -674,7 +713,7 @@ mod tests {
         let now = datetime!(2026-11-25 12:00 UTC);
         let path =
             std::env::temp_dir().join(format!("emob-enrolment-offer-{}", std::process::id()));
-        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir_all(&path);
         let csmsd = start(&estate, &path, now);
         csmsd.seed(&estate.stations).unwrap();
         let mut routes = router(Arc::clone(&csmsd));
@@ -746,7 +785,7 @@ mod tests {
                 .is_none()
         );
         drop((routes, csmsd));
-        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir_all(path).unwrap();
     }
 
     #[tokio::test]
@@ -765,7 +804,7 @@ mod tests {
         estate.public_plans[0].schedules[0].until = Some(time);
         let path =
             std::env::temp_dir().join(format!("emob-public-offers-gap-{}", std::process::id()));
-        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir_all(&path);
         let csmsd = start(&estate, &path, time);
         csmsd.seed(&estate.stations).unwrap();
         let mut routes = router(Arc::clone(&csmsd));
@@ -791,7 +830,7 @@ mod tests {
             StatusCode::NOT_FOUND
         );
         drop((routes, csmsd));
-        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir_all(&path).unwrap();
         estate.public_plans.clear();
         let csmsd = start(&estate, &path, time);
         csmsd.seed(&estate.stations).unwrap();
@@ -801,7 +840,7 @@ mod tests {
         let (status, ad_hoc, _) = read(&mut routes, "/p/DE*ABC*E00001").await;
         assert_eq!(status, StatusCode::OK);
         assert!(!ad_hoc.contains("/providers/"));
-        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir_all(path).unwrap();
     }
 
     #[tokio::test]
@@ -818,7 +857,7 @@ mod tests {
         let estate = fixture();
         let path =
             std::env::temp_dir().join(format!("emob-public-offers-log-{}", std::process::id()));
-        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir_all(&path);
         let csmsd = start(&estate, &path, datetime!(2026-11-25 12:00 UTC));
         csmsd.seed(&estate.stations).unwrap();
         let mut routes = emob_service::Server::new(
@@ -847,7 +886,7 @@ mod tests {
         ] {
             assert!(!logs.contains(needle));
         }
-        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir_all(path).unwrap();
     }
 
     #[tokio::test]
@@ -856,7 +895,7 @@ mod tests {
         let estate = fixture();
         let path =
             std::env::temp_dir().join(format!("emob-public-offers-budget-{}", std::process::id()));
-        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir_all(&path);
         let csmsd = start(&estate, &path, datetime!(2026-11-25 12:00 UTC));
         let mut routes = router(Arc::clone(&csmsd));
         let before = csmsd.with_journal(|j| j.records().unwrap().len());
@@ -888,6 +927,6 @@ mod tests {
             csmsd.with_journal(|j| j.records().unwrap().len()),
             before + 1
         );
-        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir_all(path).unwrap();
     }
 }

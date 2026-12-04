@@ -260,6 +260,19 @@ artefacts the CRA's vulnerability-handling duties ask of a manufacturer:
 | Provenance | a build-provenance attestation over every `.crate` and the SBOM; images carry BuildKit provenance |
 | Known advisories | decided in `deny.toml` with the exposure analysis and a review date, so `cargo deny` stays green |
 
+## AI Act Art. 50: no AI talks to a driver
+
+No emob page, letter or event is written by a language model, and no surface
+talks to a person as an assistant: the customer portal, the receipt, the invoice
+and Heute render emob's own records, and `agentd`'s specialists are deterministic
+functions. So the transparency duties of Art. 50(1) and 50(2) AI Act (in force
+since 2 August 2026) bind nothing emob ships.
+
+An operator who puts an AI assistant in front of the desk's MCP tools or
+`emob mcp` provides that assistant: the notice to the person, and the
+machine-readable marking of what it generates, are that operator's. The tools
+answer from emob's records and treat text written by others as data.
+
 ## Which date AFIR means: deployed, built, installed or renovated
 
 Article 5 uses three wordings, and they are not interchangeable:
@@ -458,10 +471,10 @@ power of `Ziff. 4.5` holds under failsafe too. Applicability lives in
 `emob-core`; the power arithmetic is in `emob-smart` — see
 [§ 14a and the grid](@/docs/smart-charging.md).
 
-## Planning ahead and sweeping an estate
+## Upcoming duties and sweeping an estate
 
 ```rust
-// What lands on the fleet between now and the end of 2027?
+// What lands on the fleet between September 2026 and the end of 2027?
 for o in starting_between(date!(2026-09-01), date!(2027-12-31)) {
     println!("{}  {}  {}", o.applies_from, o.citation, o.title);
 }
@@ -472,9 +485,10 @@ against every duty, grouped by duty (four hundred posts without a CSMS
 connection is one firmware programme, not four hundred findings), and every
 upcoming duty judged at its own start date against the estate as it stands. A
 point due for renovation in March 2027 that speaks only ISO 15118-2 is compliant
-today and is flagged now as a breach from the day it is renovated. The date is an argument, so a run
-replays to the same answer. The specialist runs in the `agentd` daemon under
-the read-only advisory principal; ⏳ nothing in the estate triggers a run.
+today and is flagged as a breach from the day it is renovated. The date is an
+argument, so a run replays to the same answer. The specialist runs in the
+`agentd` daemon under the read-only advisory principal; nothing in the estate
+starts a run on its own.
 
 ## Limits
 

@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://hupe1980.github.io/emob/schemas/events/v1/de.emob.point.changed.json",
+  "title": "de.emob.point.changed data, v1",
+  "description": "A charging point's status or presence changed. Names no person. The status is the national access point profile's word; an offline station's point is unknown.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["station", "evse", "status", "at"],
+  "properties": {
+    "station": { "type": "string", "minLength": 1 },
+    "evse": { "type": "string", "minLength": 1, "examples": ["DE*EMB*E0001"] },
+    "status": { "enum": ["available", "charging", "occupied", "reserved", "faulted", "unavailable", "unknown"] },
+    "at": { "type": "string", "format": "date-time" }
+  }
+}

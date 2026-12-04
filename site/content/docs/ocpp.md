@@ -14,7 +14,7 @@ lifts **signed meter values** out of OCPP transaction events for the Eichrecht
 chain, takes the session's *shape* (start, stop, charging or idle) from the
 events, and sends the **tariff** back to the charge point's display through
 OCPP 2.1. It supports OCPP 1.6, 2.0.1 and 2.1 through
-[`ocpp-kit`](https://crates.io/crates/ocpp-kit) 0.7.
+[`ocpp-kit`](https://crates.io/crates/ocpp-kit) 0.9.
 
 ```mermaid
 flowchart LR
@@ -185,7 +185,7 @@ never the reverse.
 
 `csmsd` is the endpoint a station connects to — OCPP 1.6J, 2.0.1 and 2.1 over
 WebSocket — and it routes every transaction event into the Eichrecht chain
-described above. ✅
+described above.
 
 - **Who the station is.** Each station has an OCPP security profile
   `[OCPP 2.0.1 Part 2 §A00]`: Basic against an Argon2id hash (profile 1, or 2
@@ -195,8 +195,10 @@ described above. ✅
   known identity supersedes the older one — the credential check is what tells
   an impostor from a reconnect.
 - **Authorisation.** `Authorize`, and every transaction start, is answered by
-  `empd`. A timeout or an unreachable `empd` answers `Invalid`: it fails closed,
-  and a refused start opens no transaction.
+  `empd`; a card `empd` never issued is asked of `roamd`
+  ([Roaming](@/docs/roaming.md#onboarding-an-emsp-partner)). A timeout or an
+  unreachable `empd` answers `Invalid`: it fails closed, and a refused start
+  opens no transaction.
 - **Nothing is lost on restart.** The CDR ledger, outcomes, in-flight events and
   the OCPP 1.6 transaction counter are folded from `csmsd`'s journal; each
   settled session is delivered to `billd` and `roamd` from a journalled outbox.
@@ -213,7 +215,7 @@ See [Run the estate](@/docs/run-the-estate.md) and
   [§ 14a and the grid](@/docs/smart-charging.md)).
 - The OCPP 2.1 tariff object has no expiry field, so a version's expiry is
   reported in the crossing's notes and retiring a version is a separate
-  `ClearTariffs` call. When a version takes effect is `tarifd`'s decision.
+  `ClearTariffs` call. When a version takes effect is `tariffd`'s decision.
 
 **Related:** [Eichrecht](@/docs/eichrecht.md) ·
 [Tariffs and price transparency](@/docs/pricing.md) ·

@@ -11,7 +11,7 @@ The point-of-interest daemon: publishes a charge point operator's static and dyn
 | ✅ estate | the live source is the paged public CSMS registry. The example estate seeds stations. Each distinct location becomes one site with exact decimal coordinates |
 | ✅ prices | each point's rate is the version of its station's tariff in force at the moment of publication, from the same history `csmsd` rates with, addressed on the live feed by the stable `<EVSE>-ADHOC` rate ID |
 | ✅ push | with `[mobilithek]` (`url`, `dynamic_url`, `client_cert`, `client_key`), the table goes to the Mobilithek at start and hourly over mutual TLS; only a direct `2xx` advances the accepted position, and each documented refusal is named — `400` document, `401`/`403` certificate, `404` publication, anything else retried next round (`tests/the_table_reaches_the_access_point.rs`) |
-| Dynamic offer | Public registry from the CSMS, complete snapshots and timestamped deltas. The operator view records receiver acknowledgement and deadline misses. |
+| ✅ dynamic offer | the public registry from `csmsd` as complete snapshots and timestamped deltas over `dynamic_url`; the operator view records receiver acknowledgement and missed deadlines |
 
 ## What it owns
 
@@ -60,18 +60,24 @@ daemon checks against a one-hour cadence. `informationStatus` is the same hazard
 a production feed marked `test` is invisible, a test feed marked `real` sends
 drivers to a fiction.
 
+### The dynamic offer
+
+Public registry rows are paged at a single revision. The dynamic offer receives a complete snapshot after table changes, after six hours or at the 3,500-delta-message threshold. Other rounds send changed source facts only. Inspect `dynamic` in the operator view for the last acceptance, overdue changes and missing data. Receiver acceptance and on-site visibility require separate evidence.
+
+When the last public point retires, `poid` sends an empty dynamic snapshot and prompts the operator to withdraw the static offer. The German static profile requires at least one site.
+
 ## Configuration
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `EMOB_ESTATE` | `./estate.toml` | `[parties]`, `[[stations]]`, `[[operators]]` |
+| `EMOB_ESTATE` | `./estate.toml` | `[parties]`, `[[stations]]`, `[[tariffs]]`, `[mobilithek]`, `[services]`, `[desk]`, `[[operators]]` |
 | `EMOB_OPERATOR_TOKEN`, `EMOB_DESK_READ_TOKEN` | **required** | the example estate’s named operator and background read credentials |
 | `POID_HTTP_BIND` | `127.0.0.1:9582` | health/readiness shell |
 | `EMOB_HTTP_BIND` | — | estate-wide shell address, used when `POID_HTTP_BIND` is unset; defaults are loopback, unreachable inside a container |
 | `POID_NAP_IDENTIFIER` | **required** | the identifier the national access point issued this operator, carried by every publication; `poid` refuses to start without it |
 | `EMOB_JOURNAL_DIR` | `var` | journal directory — deliberately not a temp directory |
 | `POID_SIGNING_KEY` | **required** | 32 random bytes, base64 (an Ed25519 seed); signs the journal head. A `.head` signed under another key refuses the start |
-| `EMOB_LOG_FORMAT` | JSON | `text` for a terminal |
+| `LOG_FORMAT` | JSON | `text` for a terminal |
 | `RUST_LOG` | `info,poid=debug` | log filter |
 
 ## Running
@@ -90,8 +96,8 @@ Or `just up` for the whole estate (`poid`'s shell on `localhost:8084`).
 | `GET /v1/poid/dynamic` | operator token: source change time, latest attempt, outstanding age, receiver acknowledgement and cumulative missed deadlines |
 | `GET /v1/poid/head` | operator token: the journal's signed head, `text/plain`, verifier key in `Emob-Verifier-Key`. deskd does not read it; witness it with `cargo xtask witness` |
 | `GET /v1/poid` | operator token: the points (EVSE, location) and the last accepted snapshot |
-| `GET /health/live` | `200` while the process runs |
-| `GET /health/ready` | `200` once the last accepted snapshot is restored; `503` listing `inventory` until then |
+| `GET /livez` (operations port) | `200` while the process runs |
+| `GET /readyz` (operations port) | `200` once the last accepted snapshot is restored; `503` listing `inventory` until then |
 | `GET /about` | name and version |
 
 ## Built on
@@ -103,7 +109,3 @@ Or `just up` for the whole estate (`poid`'s shell on `localhost:8084`).
 ## License
 
 MIT OR Apache-2.0
-
-Public registry rows are paged at a single revision. The dynamic offer receives a complete snapshot after table changes, after six hours or at the 3,500-delta-message threshold. Other rounds send changed source facts only. Inspect `dynamic` in the operator view for the last acceptance, overdue changes and missing data. Receiver acceptance and on-site visibility require separate evidence.
-
-When the final point retires the worker sends an empty dynamic snapshot and prompts the operator to withdraw the static offer. The German static profile requires at least one site.

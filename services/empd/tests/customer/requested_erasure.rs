@@ -233,7 +233,7 @@ async fn a_peers_erasure_is_answered_reviewed_answered_again_and_announced() {
 
     // SR-111: a repeat is answered the same and journals nothing.
     let requested = || {
-        std::fs::read_to_string(&path)
+        std::fs::read_to_string(path.join("journal.jsonl"))
             .unwrap()
             .matches(r#""kind":"erasure_requested""#)
             .count()
@@ -363,7 +363,8 @@ async fn a_peers_erasure_is_answered_reviewed_answered_again_and_announced() {
         .iter()
         .find(|e| e["data"]["outcome"] == "pending")
         .unwrap();
-    assert_eq!(first_answer["authtype"], "system");
+    assert_eq!(first_answer["authtype"], "service_account");
+    assert_eq!(first_answer["authid"], "service:empd");
     let announced = konto
         .iter()
         .find(|e| e["type"] == events::customer::ERASED.kind)
@@ -381,7 +382,7 @@ async fn a_peers_erasure_is_answered_reviewed_answered_again_and_announced() {
     assert_eq!(inbox.to("esales").len(), 1);
 
     // SR-109: the sign-in subject is nowhere in the journal or any event.
-    let journal = std::fs::read_to_string(&path).unwrap();
+    let journal = std::fs::read_to_string(path.join("journal.jsonl")).unwrap();
     assert!(!journal.contains(DRIVER));
     for (_, body) in inbox.to("konto").iter().chain(&inbox.to("esales")) {
         assert!(!body.contains(DRIVER), "{body}");

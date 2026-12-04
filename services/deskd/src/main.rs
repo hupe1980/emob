@@ -24,13 +24,17 @@ async fn main() -> Result<()> {
         // Loopback unless told otherwise: Basic sends the operator token with
         // every request (SR-050).
         http: emob_service::serve::bind_address("deskd", "127.0.0.1:9587")?,
+        ops: emob_service::serve::ops_address(
+            "deskd",
+            emob_service::serve::bind_address("deskd", "127.0.0.1:9587")?,
+        )?,
         estate,
         env: estate::process_env(),
         shutdown,
         identity: me,
         clock: deskd::system_clock(),
         // On deskd's own volume, never one of the daemons' it watches.
-        witness: emob_service::journal::dir().join("witness.ndjson"),
+        witness: emob_service::journal::dir().join("witness"),
     })
     .await?;
     running.wait().await;

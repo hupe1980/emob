@@ -172,6 +172,7 @@ empd = "{url}"
 billd = "{url}"
 accountingd = "{url}"
 roamd = "{url}"
+csmsd = "{url}"
 webhook_secret_env = "UNUSED_WEBHOOK"
 service_token_env = "UNUSED_SERVICE"
 [portal]
@@ -182,6 +183,7 @@ public_url = "https://receipts.example"
         );
         let running = portald::run(Options {
             http: "127.0.0.1:0".parse().unwrap(),
+            ops: "127.0.0.1:0".parse().unwrap(),
             estate: estate::from_str(&config).unwrap(),
             identity: Identity::new("portald", "test"),
             shutdown: Shutdown::new(),
@@ -468,7 +470,7 @@ fn public_http_is_limited_to_loopback() {
     let estate = serde_json::json!({
         "portal":{"public_url":"http://outside.example"},
         "services":{"empd":"http://127.0.0.1:9585","billd":"http://127.0.0.1:9584",
-            "roamd":"http://127.0.0.1:9583","webhook_secret_env":"WEBHOOK","service_token_env":"SERVICE"}
+            "roamd":"http://127.0.0.1:9583","csmsd":"http://127.0.0.1:9001","webhook_secret_env":"WEBHOOK","service_token_env":"SERVICE"}
     });
     let mut config: Estate = serde_json::from_value(estate).unwrap();
     assert!(config.validate().is_err());

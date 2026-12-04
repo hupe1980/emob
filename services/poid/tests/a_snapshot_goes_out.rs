@@ -403,7 +403,7 @@ fn a_price_update_addressed_to_a_rate_no_table_named_is_refused() {
 // ledgers, and it is journalled last for exactly that reason.
 
 use emob_service::Actor;
-use emob_service::journal::{File, Journal as _};
+use emob_service::journal::{Journal as _, Store};
 use poid::Ledger;
 
 struct Scratch(std::path::PathBuf);
@@ -412,13 +412,13 @@ impl Scratch {
     fn new(name: &str) -> Self {
         let path = std::env::temp_dir()
             .join(format!("emob-poid-{}-{name}", std::process::id()))
-            .join("poid.ndjson");
+            .join("poid");
         let _ = std::fs::remove_dir_all(path.parent().expect("a parent"));
         Self(path)
     }
 
-    fn ledger(&self) -> Ledger<File> {
-        Ledger::open(File::open(&self.0).expect("the journal opens")).expect("the journal folds")
+    fn ledger(&self) -> Ledger<Store> {
+        Ledger::open(Store::open(&self.0).expect("the journal opens")).expect("the journal folds")
     }
 }
 
@@ -498,12 +498,13 @@ fn a_journal_edited_in_the_middle_will_not_start_the_publisher() {
         assert_eq!(ledger.journal().records().expect("chained").len(), 3);
     }
 
-    let text = std::fs::read_to_string(&scratch.0).expect("read");
+    let file = scratch.0.join("journal.jsonl");
+    let text = std::fs::read_to_string(&file).expect("read");
     let mut lines: Vec<&str> = text.lines().collect();
     lines.remove(1);
-    std::fs::write(&scratch.0, format!("{}\n", lines.join("\n"))).expect("written");
+    std::fs::write(&file, format!("{}\n", lines.join("\n"))).expect("written");
 
-    let refused = Ledger::open(File::open(&scratch.0).expect("opens"))
+    let refused = Store::open(&scratch.0)
         .expect_err("a journal with a record removed is not this publisher's ledger");
-    assert!(refused.to_string().contains("does not chain"), "{refused}");
+    assert!(refused.to_string().contains("is broken"), "{refused}");
 }

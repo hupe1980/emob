@@ -89,21 +89,21 @@ impl Dispatcher {
     /// Where a delivery goes and what it is signed with; `None` for a
     /// subscriber the estate no longer names — it stays owed, and is sent if
     /// the subscriber comes back.
-    fn route(&self, to: &Target) -> Option<(String, &webhook::Secret)> {
-        match to {
+    fn route(&self, delivery: &Delivery) -> Option<(String, &webhook::Secret)> {
+        match &delivery.to {
             Target::Billd => Some((format!("{}/v1/deliveries", self.billd), &self.secret)),
             Target::Roamd => Some((format!("{}/v1/deliveries", self.roamd), &self.secret)),
             Target::Subscriber(name) => self
                 .subscribers
                 .iter()
-                .find(|s| &s.name == name && s.takes(emob_service::events::cdr::ISSUED.kind))
+                .find(|s| &s.name == name && s.takes(&delivery.kind))
                 .map(|s| (s.url.clone(), &s.secret)),
         }
     }
 
     /// Send one delivery once.
     pub async fn attempt(&self, delivery: &Delivery, at: time::OffsetDateTime) -> Attempt {
-        let Some((url, secret)) = self.route(&delivery.to) else {
+        let Some((url, secret)) = self.route(delivery) else {
             return Attempt::Again(format!(
                 "the estate names no subscriber {}",
                 delivery.to.name()
@@ -127,6 +127,7 @@ impl Dispatcher {
     /// Send every pending delivery once, and record each answer that ends one.
     pub async fn drain<J: Journal>(&self, csmsd: &Csmsd<J>) {
         let pending: Vec<Delivery> = csmsd.with_state(|state| state.pending().cloned().collect());
+        emob_service::metrics::owed("csmsd", pending.len());
         for delivery in pending {
             let at = time::OffsetDateTime::now_utc();
             let sent = with_receipt(csmsd, &delivery);

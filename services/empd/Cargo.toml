@@ -1,6 +1,6 @@
 [package]
 name        = "empd"
-description = "The provider side: the token store two domain crates deliberately refuse to be, whether a contract authorises a session now, what the driver is quoted before it starts, and the fee that is owed whether or not they charged"
+description = "The provider daemon: driver cards and agreements, authorisation, the price quoted before a session, and customer access"
 publish     = false
 
 version.workspace      = true

@@ -7,7 +7,6 @@
 use std::collections::BTreeMap;
 
 use emob_eichrecht::KeyRegistry;
-use emob_eichrecht::registry::{ComponentRef, RegisteredKey};
 use emob_service::estate::{
     Csms, EstateError, MeterKey, Ocpp, Operator, Parties, Services, Station, TariffSpec,
 };
@@ -35,6 +34,9 @@ pub struct Estate {
     /// Explicitly approved public provider plans (AFIR Art. 5(5)).
     #[serde(default)]
     pub public_plans: Vec<emob_service::estate::PublicPlan>,
+    /// Partner CPOs' points a plan may be offered at (spec 043).
+    #[serde(default)]
+    pub external_points: Vec<emob_service::estate::ExternalPoint>,
     /// Who may read the read model.
     #[serde(default)]
     pub operators: Vec<Operator>,
@@ -50,6 +52,9 @@ pub struct Estate {
     /// Systems outside the estate that receive events.
     #[serde(default)]
     pub subscribers: Vec<emob_service::estate::Subscriber>,
+    /// A shared journal store, for a standby instance.
+    #[serde(default)]
+    pub journal: Option<emob_service::estate::JournalStore>,
     /// The seller, whom the price page names as the operator (spec 015).
     #[serde(default)]
     pub billing: Option<emob_service::estate::BillingSection>,
@@ -173,50 +178,9 @@ pub fn tariffs(
 ///
 /// # Errors
 ///
-/// [`EstateError::Invalid`] naming `meter_keys[index].<field>` for a curve
-/// `[OCMF Tab. 23]` does not name, a key that does not decode, a window that is
-/// not RFC 3339, or two keys for one component whose windows overlap.
+/// As [`emob_service::estate::key_registry`].
 pub fn registry(keys: &[MeterKey]) -> Result<KeyRegistry, EstateError> {
-    let mut registry = KeyRegistry::new();
-    for (index, entry) in keys.iter().enumerate() {
-        let at = |field: &str| format!("meter_keys[{index}].{field}");
-        let curve = ocmf::Curve::ALL
-            .into_iter()
-            .find(|curve| curve.name() == entry.curve)
-            .ok_or_else(|| invalid(at("curve"), format!("{} is not an OCMF curve", entry.curve)))?;
-        let key = ocmf::PublicKey::from_text(&entry.key, Some(curve))
-            .map_err(|e| invalid(at("key"), e))?;
-        let instant = |field: &str, value: Option<&String>| {
-            value
-                .map(|text| {
-                    time::OffsetDateTime::parse(
-                        text,
-                        &time::format_description::well_known::Rfc3339,
-                    )
-                    .map_err(|e| invalid(at(field), e))
-                })
-                .transpose()
-        };
-        let registered = RegisteredKey {
-            key,
-            valid_from: instant("valid_from", entry.valid_from.as_ref())?,
-            valid_until: instant("valid_until", entry.valid_until.as_ref())?,
-            provenance: entry.provenance.clone(),
-        };
-        let component = match &entry.gateway {
-            Some(gateway) => ComponentRef::GatewayAndMeter {
-                gateway: gateway.clone(),
-                meter: entry.meter.clone(),
-            },
-            None => ComponentRef::Meter {
-                serial: entry.meter.clone(),
-            },
-        };
-        registry
-            .insert(component, registered)
-            .map_err(|e| invalid(at("key"), e))?;
-    }
-    Ok(registry)
+    emob_service::estate::key_registry(keys)
 }
 
 #[cfg(test)]

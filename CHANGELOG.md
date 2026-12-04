@@ -7,6 +7,59 @@ breaking one. Every publishable crate carries the one workspace version.
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-04
+
+### Added
+
+- **Hot standby for `csmsd`.** With `[journal] store = "s3://…"` (or `file://…`) the writer holds a lease, renewed every `lease_seconds / 3`. A standby binds no port until the lease lapses, then takes over; a deposed writer exits with status 75.
+- **Personal data kept apart in journals.** A field that names a person is sealed in the journal's spool with its subject and retention date. Erasure or the retention sweep deletes the value and journals the deletion; the fact chain stays verifiable. Retail invoices and credits are kept for eight years.
+- **Probes, metrics and traces.** Every daemon serves `/livez`, `/readyz` and `/metrics` (Prometheus, prefix `emob_`, labelled by route template) on its operations port: `<DAEMON>_OPS_BIND`, else `EMOB_OPS_BIND`, else the public port + 100 (8180 in the image). With `OTEL_EXPORTER_OTLP_ENDPOINT` set, traces go out over OTLP/HTTP; an incoming `traceparent` is continued.
+- **Orders.** A `[[senders]]` entry may post `order@1` to `POST /v1/empd/orders`. Each `client_reference` is accepted once with the same body; an order fulfils, suspends or ends an agreement, and its outcome goes back as `de.emob.order.changed`. Agreement and card changes are announced as `de.emob.agreement.changed` (`product-lifecycle@1`) and `de.emob.card.changed`. The desk lists orders waiting for a card; enrolling a card fulfils the order.
+- **OCPI as eMSP.** `roamd` serves a CPO partner the provider's tokens and real-time authorisation (from `empd`, 20 a second per partner) and takes its sessions (`GET /v1/roamd/sessions`). A partner with `register = { versions, token_env }` is registered at start, with backoff; `GET /v1/roamd/registrations` shows the last attempt. Version details that leave the partner's origin or use `http` are refused before Token B is sent.
+- **Charging at a partner CPO under an emob agreement.** `[[external_points]]` names the point and the partner's ad-hoc tariff; the plan's fees are added. The partner's authorisation gets a 36-character reference to echo. `roamd` verifies the CDR's signed values against `[[meter_keys]]` and hands it to `billd` as `de.emob.cdr.received`; the month close bills the retail price with the partner's claim beside it. Unverifiable or restated partner records are listed, not billed, and do not hold the month.
+- **OCPI as CPO.** A partner eMSP's drivers charge at emob's stations. `roamd` serves Locations (one per site, from the same register as the national access point feed, EVSE status patched within seconds) and Tariffs, holds the partner's cards (Tokens receiver plus an hourly `date_from` pull), sends each session to its card's issuer, lets the partner read back its CDRs, and takes `START_SESSION`, `STOP_SESSION`, `RESERVE_NOW` and `CANCEL_RESERVATION` (at most 10 a minute per partner; results posted only where the reach-back guard allows).
+- **Foreign cards at emob's stations.** A card `empd` never issued is asked of `roamd` within `csmsd`'s authorisation timeout: `ALWAYS` from the held list, `ALLOWED` and `ALLOWED_OFFLINE` from the issuer in real time with the list as fallback, `NEVER` from the issuer only.
+- `csmsd` emits `de.emob.session.changed` (confidential) and `de.emob.point.changed` (internal), and starts, stops and holds a charge for `roamd` (OCPP `RemoteStartTransaction`, `RequestStartTransaction` and their stops) behind the service token.
+- Desk page **More → Roaming partners**: each partner's roles, registration, cards held and last push; re-opens a spent registration without a restart (`POST /v1/roamd/partners/{party}/reopen`).
+- `emobtest ocpi cpo` plays a CPO against emob. `emobtest ocpi emsp` plays an eMSP against any CPO, emob or not: registers, checks every location and tariff, pushes cards, starts a charge with `--start`, takes sessions, CDRs and status pushes, and unregisters. `--probe` only reads.
+- Release images for `linux/amd64` and `linux/arm64`, each with an SBOM and provenance attestation.
+- `AGENTS.md`: how a coding agent works in this repository.
+
+### Changed
+
+- **Breaking:** journals are [factlog](https://crates.io/crates/factlog) v1: each fact is signed and the head is a C2SP signed note. Old journals do not open. `emob_service::journal::Store` replaces `File`, `Memory`, `Sealing` and `Signing`.
+- **Breaking:** `/health/live` and `/health/ready` are `/livez` and `/readyz`, on the operations port only. `EMOB_LOG_FORMAT` is `LOG_FORMAT`.
+- **Breaking:** every event carries `partitionkey` and `correlationid`, plus `causationid`, `authtype`, `authid` and `traceparent` when it has them (`schemas/events/v1/envelope.json`). `Emitter::event` takes the partition key and a `Cause`.
+- **Breaking:** `tarifd` is renamed `tariffd`: binary, image, environment prefix `TARIFFD_`, routes `/v1/tariffd/…`.
+- **Breaking:** `Dockerfile`, `compose.yaml` and `docker-bake.hcl` moved to `deploy/`; `emobtest` moved to `tools/emobtest`. `just run` is `just dev`, `just down` is `just demo-down`, and `just up` pulls the released images unless given `--build`.
+- **Breaking:** `csmsd`'s address moved from `[desk] csmsd` to `[services] csmsd`; `empd`, `poid`, `deskd` and `roamd` read it there.
+- **Breaking:** the authorise answer has a fifth status, `Unknown`, for a card the provider never issued (`schemas/openapi/authorize-answer.json`); a station still hears `Invalid`. `emobtest conformance authorize` expects it.
+- **Breaking:** an OCPI CDR location numbers connectors from 1, as OCPP and Locations do, and writes coordinates with five to seven decimals; a register position with more is refused, not rounded.
+- `tariffd` checks that each version reaches all three audiences and names the daemon that delivers it, instead of logging "would publish" and reporting every version late.
+- ocpi-kit 0.7: command results go out through the kit's typed `post_result` under its URL policy and egress guard; a partner over 20 real-time authorisations a second gets HTTP `429` with `Retry-After`; a registration emob starts grants only the roles the partner declared; redirects to anything but `http`/`https` are refused (RUSTSEC-2026-0592).
+- factlog 0.2: the recovery drill learns a copied journal's keys from factlog's `signers()`.
+- `order@1`, `product-lifecycle@1` and the common reference schemas are vendored from the Open Utility Stack (`schemas/contracts/SOURCE`).
+- `empd` accepts unknown fields in an erasure reference.
+
+### Fixed
+
+- A partner that rejected emob's credentials `POST` and echoed the request had Token A and Token B shown on the desk and written to the log. `roamd` repeats no partner text in a registration or push failure, only the HTTP or OCPI status.
+- An OCPI Session's id is the station's transaction id, the `session_id` its CDR carries, so a partner can match the two.
+- A record from an OCPP 2.x station with a UUID transaction id could not be sent to a roaming partner (`<station>-<transaction>` exceeds OCPI's 36 characters). Such a record's id is `R` plus 35 hex digits of its SHA-256; shorter ids are unchanged.
+- `roamd` kept a consignment whose document could not be built in its queue until a restart. It takes the routing back and refuses the delivery with the reason.
+- A daemon on a public port above 65435 took 65535 as its operations port, so two such daemons collided. It now refuses and names `<DAEMON>_OPS_BIND`.
+- `just e2e` could not start: the clock-pinned `empd` and `billd` bound their probes to a random port, and the runner looked for tests in the old `emobtest/` directory. A daemon that does not become ready shows its probe answer and log; `EMOB_E2E_ONLY=<pytest -k>` runs one estate test.
+
+### Upgrading
+
+- Start every daemon from an empty journal directory (`var/`): earlier journals do not open.
+- Point probes at the operations port (`/livez`, `/readyz`); rename `EMOB_LOG_FORMAT` to `LOG_FORMAT`.
+- Rename `tarifd` to `tariffd` in images, routes and environment (`TARIFFD_`).
+- Move `csmsd = "…"` from `[desk]` to `[services]`.
+- Build images with `-f deploy/Dockerfile` or `just images`; use `just dev` and `just demo-down` in scripts.
+- Event consumers: partition by `partitionkey` and follow `correlationid`.
+- An eMSP backend that answers `csmsd`'s authorisation returns `Unknown` for a card it never issued.
+
 ## [0.9.1] - 2026-11-30
 
 ### Added
@@ -530,7 +583,8 @@ could not.
 First release: fifteen crates from the signed meter value to the ledger posting,
 and eight daemons.
 
-[Unreleased]: https://github.com/hupe1980/emob/compare/v0.9.1...HEAD
+[Unreleased]: https://github.com/hupe1980/emob/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/hupe1980/emob/compare/v0.9.1...v0.10.0
 [0.9.1]: https://github.com/hupe1980/emob/compare/v0.9.0...v0.9.1
 [0.9.0]: https://github.com/hupe1980/emob/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/hupe1980/emob/compare/v0.7.0...v0.8.0

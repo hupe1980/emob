@@ -12,7 +12,11 @@ async fn main() -> Result<()> {
     tokio::spawn(async move { signal.on_signal().await });
     run(Options {
         http: serve::bind_address("accountingd", "127.0.0.1:9591")?,
-        journal: journal::dir().join("accountingd.ndjson"),
+        ops: serve::ops_address(
+            "accountingd",
+            serve::bind_address("accountingd", "127.0.0.1:9591")?,
+        )?,
+        journal: journal::dir().join("accountingd"),
         estate: estate::load(&estate::path())?,
         env: estate::process_env(),
         shutdown,

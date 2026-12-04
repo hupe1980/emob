@@ -16,14 +16,14 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, ensure};
 use emob_core::PartyId;
 use emob_service::estate::{Env, Operator, Parties, RetailAccount, Services};
-use emob_service::head::{self, Signing, SigningKey};
-use emob_service::journal::{File, Journal};
-use emob_service::vault::{DataKey, Sealing};
+use emob_service::head::{self, SigningKey};
+use emob_service::journal::Store;
+use emob_service::vault::DataKey;
 use emob_service::{Identity, Readiness, Server, Shutdown, serve};
 use serde::Deserialize;
 
 const PURPOSE: &str = "accountingd/receivables/v1";
-type Disk = Sealing<Signing<File>>;
+type Disk = Store;
 
 /// Provider, invoice owner and named finance operators for this estate.
 #[derive(Clone, Debug, Deserialize)]
@@ -75,6 +75,8 @@ fn validate_origin(field: &'static str, raw: &str) -> Result<()> {
 pub struct Options {
     /// Address on which the owner listens.
     pub http: SocketAddr,
+    /// The operations listener: `/livez`, `/readyz`, `/metrics` (port `0` in a test).
+    pub ops: SocketAddr,
     /// Accounting's own sealed journal path.
     pub journal: PathBuf,
     /// Sections read by accounting.
@@ -91,6 +93,8 @@ pub struct Options {
 pub struct Running {
     /// Address assigned by the OS.
     pub http: SocketAddr,
+    /// Where the probes and metrics answer.
+    pub ops: SocketAddr,
     task: tokio::task::JoinHandle<Result<()>>,
 }
 
@@ -116,12 +120,14 @@ impl Running {
 /// # Errors
 ///
 /// Returns an error for invalid, unreadable or inconsistent accounting records.
-pub fn recovery_proof<J: Journal>(
-    journal: J,
+pub fn recovery_proof(
+    cold_cut: &[u8],
     key: Arc<DataKey>,
     issuer: &PartyId,
 ) -> Result<serde_json::Value> {
-    let sealed = Sealing::new(journal, Arc::clone(&key), PURPOSE);
+    let sealed = Store::options()
+        .sealed(Arc::clone(&key), PURPOSE)
+        .cold_cut(cold_cut)?;
     let book = ledger::Book::open(
         issuer.clone(),
         sealed,
@@ -139,6 +145,7 @@ pub fn recovery_proof<J: Journal>(
 pub async fn run(options: Options) -> Result<Running> {
     let Options {
         http,
+        ops,
         journal,
         estate,
         env,
@@ -148,19 +155,15 @@ pub async fn run(options: Options) -> Result<Running> {
     estate.validate()?;
     let operators = emob_service::estate::operator_tokens(&estate.operators, &env)?;
     let key = Arc::new(DataKey::from_env("ACCOUNTINGD_DATA_KEY", &env)?);
-    let signed = Signing::open(
-        File::open(&journal)?,
-        SigningKey::for_daemon("accountingd", &env)?,
-        head::beside(&journal),
-    )?;
+    let signed = Store::options()
+        .named("accountingd")
+        .signed(SigningKey::for_daemon("accountingd", &env)?)
+        .sealed(Arc::clone(&key), PURPOSE)
+        .file_waiting(&journal)
+        .await?;
     let latest = signed.latest();
     let ready = Readiness::new().expecting("ledger");
-    let book = ledger::Book::open(
-        estate.parties.provider,
-        Sealing::new(signed, Arc::clone(&key), PURPOSE),
-        key,
-        ready.clone(),
-    )?;
+    let book = ledger::Book::open(estate.parties.provider, signed, key, ready.clone())?;
     let owner = api::Owner {
         client: reqwest::Client::builder()
             .no_proxy()
@@ -179,8 +182,11 @@ pub async fn run(options: Options) -> Result<Running> {
     let service = Server::new(identity, ready, shutdown).with(routes);
     let listener = tokio::net::TcpListener::bind(http).await?;
     let http = listener.local_addr()?;
-    let task = tokio::spawn(async move { Ok(service.serve_on(listener).await?) });
-    Ok(Running { http, task })
+    let ops_listener = tokio::net::TcpListener::bind(ops).await?;
+    let ops = ops_listener.local_addr()?;
+    let task =
+        tokio::spawn(async move { Ok(service.serve_with_ops(listener, ops_listener).await?) });
+    Ok(Running { http, ops, task })
 }
 
 #[cfg(test)]

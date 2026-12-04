@@ -52,9 +52,12 @@ impl Client {
     ) -> Result<Reply, SendError> {
         let delivery = Delivery::new(id, at, body.as_bytes());
         let signature = sign(&delivery, secret)?;
-        let mut response = self
-            .0
-            .post(url)
+        let mut request = self.0.post(url);
+        // This hop's trace context (CE-8): the envelope keeps the chain's origin.
+        if let Some(traceparent) = crate::cloudevent::trace::current() {
+            request = request.header("traceparent", traceparent);
+        }
+        let mut response = request
             .header(ID_HEADER, id)
             .header(TIMESTAMP_HEADER, delivery.timestamp.to_string())
             .header(SIGNATURE_HEADER, signature)

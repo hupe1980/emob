@@ -500,7 +500,7 @@ fn the_fee_is_owed_by_a_contract_that_never_charged() {
 // past the credit limit that was the point of holding it.
 
 use emob_service::Actor;
-use emob_service::journal::{File, Journal};
+use emob_service::journal::{Journal, Store};
 use empd::{Book, BookError};
 
 struct Scratch(std::path::PathBuf);
@@ -509,15 +509,15 @@ impl Scratch {
     fn new(name: &str) -> Self {
         let path = std::env::temp_dir()
             .join(format!("emob-empd-{}-{name}", std::process::id()))
-            .join("empd.ndjson");
+            .join("empd");
         let _ = std::fs::remove_dir_all(path.parent().expect("a parent"));
         Self(path)
     }
 
-    fn book(&self) -> Book<File> {
+    fn book(&self) -> Book<Store> {
         Book::open(
             Empd::new(me(), emob_service::vault::DataKey::from_bytes(&[1; 32])),
-            File::open(&self.0).expect("the journal opens"),
+            Store::open(&self.0).expect("the journal opens"),
         )
         .expect("the journal folds")
     }
@@ -694,17 +694,15 @@ fn a_journal_edited_in_the_middle_will_not_start_the_provider() {
         }
     }
 
-    let text = std::fs::read_to_string(&scratch.0).expect("read");
+    let file = scratch.0.join("journal.jsonl");
+    let text = std::fs::read_to_string(&file).expect("read");
     let mut lines: Vec<&str> = text.lines().collect();
     lines.remove(2);
-    std::fs::write(&scratch.0, format!("{}\n", lines.join("\n"))).expect("written");
+    std::fs::write(&file, format!("{}\n", lines.join("\n"))).expect("written");
 
-    let refused = Book::open(
-        Empd::new(me(), emob_service::vault::DataKey::from_bytes(&[1; 32])),
-        File::open(&scratch.0).expect("opens"),
-    )
-    .expect_err("a journal with a record removed is not this provider's ledger");
-    assert!(refused.to_string().contains("does not chain"), "{refused}");
+    let refused = Store::open(&scratch.0)
+        .expect_err("a journal with a record removed is not this provider's ledger");
+    assert!(refused.to_string().contains("is broken"), "{refused}");
 }
 
 #[test]
@@ -814,7 +812,7 @@ fn sr_046_destroying_the_key_erases_every_uid_and_keeps_the_chain() {
     // The deployment's key is destroyed and replaced.
     let reopened = Book::open(
         Empd::new(me(), emob_service::vault::DataKey::from_bytes(&[42; 32])),
-        File::open(&scratch.0).expect("opens"),
+        Store::open(&scratch.0).expect("opens"),
     )
     .expect("the chain still verifies and folds");
     assert!(

@@ -1,14 +1,11 @@
 //! The estate's stations as the sites `poid` publishes, and `GET /v1/poid`.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::State;
 use axum::routing::get;
-use emob_poi::site::{
-    Address, ChargingPoint, Connector, Coordinates, Facility, Site, Station as PoiStation,
-};
+use emob_poi::site::Site;
 use emob_service::Operators;
 use emob_service::estate::{EstateError, Operator, Parties, Station};
 use serde::{Deserialize, Serialize};
@@ -20,8 +17,10 @@ use crate::Accepted;
 pub struct Estate {
     /// The operator the stations are published under.
     pub parties: Parties,
-    /// Internal CSMS origin and operator credential reference.
+    /// The operator credential reference.
     pub desk: emob_service::estate::Desk,
+    /// Where `csmsd` is.
+    pub services: emob_service::estate::Services,
     /// The stations.
     pub stations: Vec<Station>,
     /// Who may read the read model.
@@ -60,80 +59,7 @@ pub fn sites(estate: &Estate) -> Result<Vec<Site>, EstateError> {
             observation: None,
         })
         .collect();
-    registry_sites(&estate.parties, &points)
-}
-
-/// Assemble a table from one complete CSMS registry revision.
-///
-/// # Errors
-/// Reports an invalid site zone or conflicting definitions of one site.
-pub fn registry_sites(
-    parties: &Parties,
-    points: &[emob_service::publication::PublicPoint],
-) -> Result<Vec<Site>, EstateError> {
-    let mut sites: BTreeMap<String, Site> = BTreeMap::new();
-    for (index, station) in points.iter().enumerate() {
-        let place = &station.location;
-        let mut point = ChargingPoint::new(
-            Facility::new(station.evse.to_string()).at_version(station.version),
-            station.evse.clone(),
-            Connector::new(station.connector, station.rated_power_kw),
-        );
-        point.fully_renewable = station.fully_renewable;
-        if !sites.contains_key(&place.id) {
-            let time_zone = emob_core::TimeZone::new(&place.time_zone).map_err(|error| {
-                EstateError::Invalid {
-                    key: format!("stations[{index}].location.time_zone"),
-                    reason: error.to_string(),
-                }
-            })?;
-            sites.insert(
-                place.id.clone(),
-                Site {
-                    facility: Facility::new(&place.id).at_version(station.site_version),
-                    name: place.name.clone(),
-                    coordinates: Coordinates {
-                        latitude: place.latitude,
-                        longitude: place.longitude,
-                    },
-                    address: Address {
-                        street: place.street.clone(),
-                        house_number: place.house_number.clone(),
-                        postcode: place.postal_code.clone(),
-                        city: place.city.clone(),
-                        country_code: place.country.clone(),
-                    },
-                    time_zone,
-                    stations: Vec::new(),
-                },
-            );
-        }
-        let site = sites
-            .get_mut(&place.id)
-            .unwrap_or_else(|| unreachable!("inserted above"));
-        if site.facility.version != station.site_version
-            || site.name != place.name
-            || site.time_zone.name() != place.time_zone
-            || site.coordinates.latitude != place.latitude
-            || site.coordinates.longitude != place.longitude
-            || site.address.street != place.street
-            || site.address.house_number != place.house_number
-            || site.address.postcode != place.postal_code
-            || site.address.city != place.city
-            || site.address.country_code != place.country
-        {
-            return Err(EstateError::Invalid {
-                key: format!("stations[{index}].location"),
-                reason: "two points disagree about a shared site".to_owned(),
-            });
-        }
-        site.stations.push(PoiStation::new(
-            Facility::new(&station.identity).at_version(station.version),
-            parties.operator.clone(),
-            vec![point],
-        ));
-    }
-    Ok(sites.into_values().collect())
+    emob_service::publication::sites(&estate.parties, &points)
 }
 
 /// One published point.

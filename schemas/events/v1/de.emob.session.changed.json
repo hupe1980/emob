@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://hupe1980.github.io/emob/schemas/events/v1/de.emob.session.changed.json",
+  "title": "de.emob.session.changed data, v1",
+  "description": "A roaming partner's card started a session at one of this estate's points, the session charged, or it ended. Sent to the card's issuer as an OCPI Session; the priced record follows as de.emob.cdr.issued under the same session id.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["session", "station", "location", "evse", "card", "state", "started_at", "kwh", "currency", "at"],
+  "properties": {
+    "session": { "type": "string", "minLength": 1, "maxLength": 36, "description": "The station's transaction id, which the record carries as session_id." },
+    "station": { "type": "string", "minLength": 1 },
+    "location": { "type": "string", "minLength": 1, "maxLength": 36, "description": "The site the station stands at: the OCPI Location id." },
+    "evse": { "type": "string", "minLength": 1, "examples": ["DE*EMB*E0001"] },
+    "card": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["issuer", "uid", "token_type", "contract_id"],
+      "properties": {
+        "issuer": { "type": "string", "pattern": "^[A-Za-z]{2}[-*]?[A-Za-z0-9]{3}$" },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 36 },
+        "token_type": { "type": "string", "minLength": 1 },
+        "contract_id": { "type": "string", "minLength": 1 }
+      }
+    },
+    "authorization_reference": { "type": ["string", "null"], "maxLength": 36 },
+    "state": { "enum": ["active", "completed", "invalid"] },
+    "started_at": { "type": "string", "format": "date-time" },
+    "ended_at": { "type": ["string", "null"], "format": "date-time" },
+    "kwh": { "type": "string", "pattern": "^[0-9]+(\\.[0-9]+)?$", "description": "Energy so far from the signed readings, as an exact decimal." },
+    "currency": { "type": "string", "pattern": "^[A-Z]{3}$" },
+    "at": { "type": "string", "format": "date-time" }
+  }
+}

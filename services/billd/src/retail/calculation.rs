@@ -36,6 +36,8 @@ struct Item<'a> {
     agreement: &'a Agreement,
     source: String,
     monthly: bool,
+    /// A partner record's CPO and stated gross (spec 043).
+    roamed: Option<&'a crate::Roamed>,
     gross: Decimal,
     net: Decimal,
 }
@@ -55,10 +57,26 @@ fn rated(
     let original = &received.cdr;
     let terms = &agreement.offer.terms;
     let bound = received.retail.as_ref().ok_or("missing_authorization")?;
-    if bound.agreement != agreement.id
-        || bound.emaid != agreement.emaid
-        || bound.reference != agreement.offer.reference
-        || &received.partner != provider
+    // A partner's record names the agreement only through the reference
+    // emob gave the partner when it authorised the card (spec 043); a local
+    // record carries the agreement and its offer from `csmsd`.
+    let named = if received.roamed.is_some() {
+        bound.emaid == agreement.emaid
+            && original.authorization_reference.as_deref()
+                == Some(emob_service::estate::roaming_reference(&agreement.id).as_str())
+    } else {
+        bound.agreement == agreement.id
+            && bound.emaid == agreement.emaid
+            && bound.reference == agreement.offer.reference
+    };
+    if !named {
+        return Err(if received.roamed.is_some() {
+            "unknown_authorization"
+        } else {
+            "authorization_mismatch"
+        });
+    }
+    if &received.partner != provider
         || original.key.party != terms.operator
         || agreement.at > original.started_at
         || agreement
@@ -70,7 +88,8 @@ fn rated(
             &terms.code,
             original.started_at,
         )
-        || !original.was_priced_with(&terms.base)
+        // A partner's record is unpriced here: its own amount is kept beside it.
+        || (received.roamed.is_none() && !original.was_priced_with(&terms.base))
     {
         return Err("authorization_mismatch");
     }
@@ -91,6 +110,28 @@ fn rated(
     original
         .rerated_with(&terms.retail_tariff().map_err(|_| "unsupported_offer")?)
         .map_err(|_| "unrateable_evidence")
+}
+
+/// Rate a record whose signed values were not billed yet this month, and
+/// remember them: one signed measurement bills once, so a second record
+/// restating it under another id is set aside (spec 043, SR-030).
+fn once(
+    measured: &mut std::collections::BTreeSet<[u8; 32]>,
+    received: &crate::Received,
+    rate: impl FnOnce() -> Result<Cdr, &'static str>,
+) -> Result<Cdr, &'static str> {
+    let digests = received
+        .cdr
+        .evidence
+        .as_ref()
+        .map(|e| e.payload_digests.clone())
+        .unwrap_or_default();
+    if digests.iter().any(|d| measured.contains(d)) {
+        return Err("measurement_already_billed");
+    }
+    let record = rate()?;
+    measured.extend(digests);
+    Ok(record)
 }
 
 fn unsupported_account(seller: &Billing, profile: &Profile, expected_account: &str) -> bool {
@@ -146,6 +187,10 @@ pub(super) fn prepare(
             Err(reason) => summary.hold(&ag.id, reason),
         }
     }
+    // One signed measurement bills once: a second record carrying the same
+    // signed values under another id is a partner restating a charge
+    // (spec 043, SR-030).
+    let mut measured = std::collections::BTreeSet::new();
     for received in state.received().filter(|r| period.contains(r.cdr.ended_at)) {
         let Some(binding) = received.retail.as_ref() else {
             continue;
@@ -157,7 +202,9 @@ pub(super) fn prepare(
             continue;
         };
         let key = received.cdr.key.to_string();
-        match rated(ag, received, provider, rate) {
+        match once(&mut measured, received, || {
+            rated(ag, received, provider, rate)
+        }) {
             Ok(record) => {
                 let gross = record
                     .cost
@@ -170,11 +217,15 @@ pub(super) fn prepare(
                     agreement: ag,
                     source: key,
                     monthly: false,
+                    roamed: received.roamed.as_ref(),
                     gross: rounded(gross),
                     net: Decimal::ZERO,
                 });
                 records.push(record);
             }
+            // A partner's record that does not hold is not billed and does
+            // not stop the month; a local one needs a person first.
+            Err(reason) if received.roamed.is_some() => summary.set_aside(&key, reason),
             Err(reason) => summary.hold(&key, reason),
         }
     }
@@ -227,6 +278,8 @@ fn totals(summary: &mut Summary, items: &[Item<'_>], rate: Decimal, invoice: &In
             net: money(item.net),
             tax: money(tax),
             gross: money(item.net + tax),
+            cpo: item.roamed.map(|r| r.cpo.to_string()),
+            cpo_gross: item.roamed.map(|r| money(r.stated_gross)),
         });
         net_running = next_net;
     }
@@ -275,6 +328,7 @@ fn monthly(
             agreement: ag,
             source: ag.id.clone(),
             monthly: true,
+            roamed: None,
             gross: fee,
             net,
         },

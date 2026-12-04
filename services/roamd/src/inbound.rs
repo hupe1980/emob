@@ -179,6 +179,156 @@ impl<J: emob_service::journal::Journal> Handshake<J> {
     }
 }
 
+impl<J: emob_service::journal::Journal> Handshake<J> {
+    /// Register with a partner from this side `[OCPI 2.3.0 §credentials]`:
+    /// read its versions and details with the Token A it handed over, send
+    /// this node's credentials with a fresh Token B, and keep the Token C it
+    /// answers with. Every endpoint must be on the versions URL's origin, and
+    /// on `https` unless it is loopback, before Token B is sent (SR-152).
+    ///
+    /// # Errors
+    ///
+    /// The clause that failed, never a token (SR-151).
+    pub async fn initiate(
+        &self,
+        peer_id: &str,
+        versions: &str,
+        token_a: &str,
+    ) -> Result<(), String> {
+        self.reach.admit(versions).await?;
+        let url = Url::new_lenient(versions.to_owned());
+        let token = CredentialsToken::new(token_a)
+            .map_err(|_| "credentials: Token A is not a token".to_owned())?;
+        let selected = ocpi_kit::client::Registration::new(url, token)
+            .discover(self.client.transport())
+            .await
+            .map_err(|error| format!("versions: {}", clause(&error)))?
+            .select_best(self.client.transport())
+            .await
+            .map_err(|error| format!("version details: {}", clause(&error)))?;
+        let origin = origin(versions).ok_or("versions: not an absolute URL")?;
+        for endpoint in &selected.details().endpoints {
+            let at = endpoint.url.as_str();
+            if origin_of(at) != Some(origin.clone()) {
+                return Err(format!(
+                    "version details: the {} endpoint is outside {origin}",
+                    endpoint.identifier
+                ));
+            }
+            if at.starts_with("http://") && !loopback(at) {
+                return Err(format!(
+                    "version details: the {} endpoint is not https",
+                    endpoint.identifier
+                ));
+            }
+        }
+        let issued = (self.mint)(peer_id);
+        let mut mine = self.me.clone();
+        mine.token = issued.clone().into();
+        let endpoints = selected
+            .details()
+            .endpoints
+            .iter()
+            .map(|endpoint| crate::peering::Endpoint {
+                module: endpoint.identifier.to_string(),
+                role: endpoint.role.to_string(),
+                url: endpoint.url.as_str().to_owned(),
+            })
+            .collect();
+        let version = selected.version().to_string();
+        let peer = selected
+            .register(self.client.transport(), &mine)
+            .await
+            .map_err(|error| format!("credentials: {}", clause(&error)))?;
+        let mut node = lock(&self.node);
+        let roles = granted_roles(node.state(), peer_id, peer.roles())?;
+        let key = node.key();
+        let registration = Registration {
+            peer_id: peer_id.to_owned(),
+            incoming: key.digest(crate::peering::INCOMING, issued.as_bytes()),
+            outgoing: key.seal_str(crate::peering::OUTGOING, peer.token().expose_secret()),
+            versions_url: versions.to_owned(),
+            version,
+            endpoints,
+            roles,
+        };
+        node.register(&Actor::Estate, registration)
+            .map_err(|error| format!("this node could not record the registration: {error}"))
+    }
+}
+
+/// An OCPI error as the clause it failed, without anything it carried.
+pub(crate) fn clause(error: &OcpiError) -> String {
+    match error {
+        OcpiError::Remote { status_code, .. } => format!("the partner answered OCPI {status_code}"),
+        OcpiError::Unauthorized(_) => "the partner refused the token".to_owned(),
+        // The partner's own words are not repeated: a body can echo the token
+        // it was sent (SR-151).
+        OcpiError::MalformedJson(_) => "the partner answered HTTP 400".to_owned(),
+        OcpiError::Status { code, .. } => format!("the partner answered HTTP {code}"),
+        OcpiError::Decode { path, .. } => format!("the partner's answer does not decode at {path}"),
+        OcpiError::Invalid(_) => "the partner's answer does not conform to OCPI".to_owned(),
+        other => {
+            let text = other.to_string();
+            text.chars().take(200).collect()
+        }
+    }
+}
+
+fn origin(url: &str) -> Option<String> {
+    origin_of(url)
+}
+
+fn origin_of(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    let host = rest.split('/').next()?;
+    Some(format!("{scheme}://{host}"))
+}
+
+fn loopback(url: &str) -> bool {
+    origin_of(url).is_some_and(|o| {
+        o.starts_with("http://127.")
+            || o.starts_with("http://localhost")
+            || o.starts_with("http://[::1]")
+    })
+}
+
+/// The roles a partner declared that the estate grants it: what this side
+/// approves when it starts the registration. A role the partner did not
+/// declare is not granted, however the estate would allow it.
+fn granted_roles(
+    state: &crate::Roamd,
+    peer_id: &str,
+    declared: &[ocpi_kit::v2_3_0::credentials::PartyRole],
+) -> Result<Vec<(emob_core::PartyId, emob_core::Role)>, String> {
+    let grant = peer_id
+        .parse()
+        .ok()
+        .and_then(|party| state.registry().get(&party))
+        .ok_or_else(|| format!("{peer_id} is not a partner in the estate"))?;
+    let mut roles = Vec::new();
+    for held in declared {
+        let Ok(party) = emob_core::PartyId::new(
+            held.party.country_code.as_str(),
+            held.party.party_id.as_str(),
+        ) else {
+            continue;
+        };
+        let role = match held.role {
+            ocpi_kit::v2_3_0::types::Role::Cpo => emob_core::Role::Cpo,
+            ocpi_kit::v2_3_0::types::Role::Emsp => emob_core::Role::Emsp,
+            _ => continue,
+        };
+        if grant.permits_role(&party, role) && !roles.contains(&(party.clone(), role)) {
+            roles.push((party, role));
+        }
+    }
+    if roles.is_empty() {
+        return Err("credentials: the partner registered no party the estate grants".to_owned());
+    }
+    Ok(roles)
+}
+
 fn approved_roles(
     state: &crate::Roamd,
     peer_id: &str,
@@ -319,6 +469,90 @@ impl<J: emob_service::journal::Journal> CredentialsHandler for Handshake<J> {
 pub struct Inbox<J: emob_service::journal::Journal> {
     node: Arc<Mutex<Node<J>>>,
     base: Url,
+    handoff: Arc<Handoff>,
+}
+
+/// What a received record owes billing, for a charge by this provider's
+/// driver (spec 043).
+pub struct Handoff {
+    /// This deployment's `roamd`, which emits `de.emob.cdr.received`.
+    pub emitter: emob_service::cloudevent::Emitter,
+    /// The provider whose drivers' records billing rates.
+    pub provider: emob_core::PartyId,
+    /// The meter keys emob provisioned: a partner's signed values count as
+    /// evidence only against these, never against the key the record carries.
+    pub keys: Arc<emob_eichrecht::KeyRegistry>,
+}
+
+impl Handoff {
+    /// The signed-event body owed to billing for `inbound`, when its card is
+    /// this provider's.
+    #[must_use]
+    pub fn owed(
+        &self,
+        by: &emob_service::Actor,
+        document: &ocpi_kit::v2_3_0::cdrs::Cdr,
+        inbound: &emob_roam::ocpi::inbound::Inbound,
+        at: time::OffsetDateTime,
+    ) -> Option<String> {
+        let token = &document.cdr_token;
+        let issuer =
+            emob_core::PartyId::new(token.country_code.as_str(), token.party_id.as_str()).ok()?;
+        if issuer != self.provider {
+            return None;
+        }
+        let key = inbound.cdr.key.to_string();
+        let data = serde_json::json!({
+            "cdr": inbound.cdr,
+            "token": { "issuer": issuer, "contract_id": token.contract_id.as_str() },
+            "partner": inbound.cdr.key.party,
+            "stated_gross": inbound.stated_total.amount().to_string(),
+            "currency": inbound.stated_total.currency().to_string(),
+        });
+        let event = self
+            .emitter
+            .event(
+                key.clone(),
+                &emob_service::events::cdr::RECEIVED,
+                format!("cdr/{key}"),
+                &emob_service::cloudevent::Cause::by(by),
+                data,
+            )
+            .ok()?
+            .about(format!("cdr/{key}"))
+            .at(at);
+        serde_json::to_string(&event).ok()
+    }
+}
+
+/// What a partner's signed values prove, verified against emob's own key
+/// registry; `None` when none verify (spec 043, SR-030).
+fn evidence(
+    keys: &emob_eichrecht::KeyRegistry,
+    cdr: &ocpi_kit::v2_3_0::cdrs::Cdr,
+) -> Option<emob_cdr::EvidenceRef> {
+    let records: Vec<ocmf::RecordBuf> = emob_roam::ocpi::cdr::inbound_payloads(cdr)
+        .into_iter()
+        .filter_map(|payload| {
+            ocmf::RecordBuf::new(
+                payload.signed_data,
+                ocmf::Profile::Interop,
+                ocmf::Limits::default(),
+            )
+            .ok()
+        })
+        .collect();
+    if records.is_empty() {
+        return None;
+    }
+    let borrowed: Vec<ocmf::Record<'_>> = records.iter().filter_map(|r| r.record().ok()).collect();
+    let started =
+        time::OffsetDateTime::from_unix_timestamp(cdr.start_date_time.unix_timestamp()).ok()?;
+    let verified = emob_eichrecht::Evidence::assemble(&borrowed, keys, started);
+    // Values emob cannot verify are the partner's claim, not evidence against it.
+    verified
+        .is_billable()
+        .then(|| emob_cdr::EvidenceRef::from_evidence(&verified, "OCMF"))
 }
 
 // OCPI CDR ids are CiString<39>. Keep the original spelling in the document.
@@ -382,7 +616,7 @@ fn cpo_principal(
         || !registered
             .roles
             .contains(&(owner.clone(), emob_core::Role::Cpo))
-        || !peer.parties.iter().any(matches_owner)
+        || !peer.parties().any(matches_owner)
         || context
             .routing
             .as_ref()
@@ -448,11 +682,21 @@ impl<J: emob_service::journal::Journal> CdrsReceiver for Inbox<J> {
                     "the credential has no emob.cdr.write grant for {owner}"
                 ))
             })?;
-            node.receive(&by, &principal, &cdr, None, at)
-                .map_err(|error| OcpiError::Remote {
-                    status_code: ocpi_kit::transport::StatusCode::new(3000),
-                    status_message: Some(error.to_string()),
-                })?
+            let handoff = Arc::clone(&self.handoff);
+            let document = cdr.clone();
+            let actor = by.clone();
+            node.receive_handing(
+                &by,
+                &principal,
+                &cdr,
+                evidence(&self.handoff.keys, &cdr),
+                at,
+                move |inbound| handoff.owed(&actor, &document, inbound, at),
+            )
+            .map_err(|error| OcpiError::Remote {
+                status_code: ocpi_kit::transport::StatusCode::new(3000),
+                status_message: Some(error.to_string()),
+            })?
         };
         let key = match &verdict {
             Verdict::Accepted(inbound) => &inbound.cdr.key,
@@ -497,8 +741,10 @@ pub fn router<J: emob_service::journal::Journal>(
     base: Url,
     path: &str,
     node: Arc<Mutex<Node<J>>>,
-    registry: Registry<J>,
     handshake: Handshake<J>,
+    tokens: crate::emsp::Tokens<J>,
+    cpo: crate::cpo::Cpo<J>,
+    handoff: Handoff,
 ) -> axum::Router {
     debug_assert!(
         served().contains(&ocpi_kit::ModuleId::Cdrs)
@@ -510,6 +756,7 @@ pub fn router<J: emob_service::journal::Journal>(
         "the path this router is nested at and the URL it advertises have to agree, or every \
          peer reads a document pointing at 404s: base {base:?} does not end with {path:?}"
     );
+    let registry = Registry::new(Arc::clone(&node));
     let config = ServerConfig::default();
     // The one place the Receiver's own URL is worked out. `version_details`
     // advertises `base / prefix / module` for a Receiver endpoint, so the
@@ -518,15 +765,28 @@ pub fn router<J: emob_service::journal::Journal>(
     if let Some(prefix) = &config.receiver_path_prefix {
         receiver = receiver.join(prefix);
     }
+    let sessions = crate::emsp::Sessions::new(Arc::clone(&node));
     let inbox = Inbox {
         node,
         base: receiver.join(ocpi_kit::ModuleId::Cdrs.as_str()),
+        handoff: Arc::new(handoff),
     };
     let accept_unencoded = config.quirks.accept_unencoded_token;
     let inner = OcpiRouter::new(VersionNumber::V2_3_0, base, Arc::new(registry))
         .with_config(config)
         .credentials(handshake)
         .cdrs_receiver(inbox)
+        .tokens_sender(tokens)
+        .sessions_receiver(sessions)
+        // The CPO side (spec 051): a partner eMSP's app reads emob's
+        // stations and prices, pushes its cards, reads its sessions and
+        // records, and starts and stops a charge.
+        .locations_sender(cpo.clone())
+        .tariffs_sender(cpo.clone())
+        .tokens_receiver(cpo.clone())
+        .sessions_sender(cpo.clone())
+        .cdrs_sender(cpo.clone())
+        .commands_receiver(cpo)
         .build()
         .route_layer(axum::middleware::from_fn(
             move |request: axum::extract::Request, next: axum::middleware::Next| async move {

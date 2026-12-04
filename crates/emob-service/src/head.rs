@@ -5,13 +5,11 @@
 //! [`crate::journal`] proves nothing was rewritten and nothing removed from
 //! the middle, and cannot prove nothing was removed from the end: a journal
 //! with its last record cut off is the file a process killed mid-append
-//! leaves. So after **every** append, [`Signing`] signs the head — position
-//! and digest — with the daemon's Ed25519 key, keeps it beside the journal in
-//! `<journal>.head`, and serves it at `GET /v1/<name>/head` for a
+//! leaves. So after **every** append the [`crate::journal::Store`] signs its
+//! head — position and digest — with the daemon's Ed25519 key, keeps it beside
+//! the journal as `head.note`, and serves it at `GET /v1/<name>/head` for a
 //! [`crate::witness`]. At start it refuses a journal shorter than the head it
-//! signed, one whose record at that position is not the one it signed, and one
-//! that runs past it by more than the single record a crash between the append
-//! and the signature can leave.
+//! signed, and one whose record at that position is not the one it signed.
 //!
 //! # The format is a C2SP signed note
 //!
@@ -33,7 +31,6 @@
 //! [checkpoint]: https://c2sp.org/tlog-checkpoint
 
 use core::fmt;
-use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use aws_lc_rs::signature::{ED25519, Ed25519KeyPair, KeyPair as _, UnparsedPublicKey};
@@ -41,7 +38,7 @@ use base64::Engine as _;
 use sha2::{Digest as _, Sha256};
 
 use crate::estate::Env;
-use crate::journal::{Actor, Head, Journal, JournalError, Record};
+use crate::journal::Head;
 
 const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
 
@@ -94,6 +91,7 @@ pub fn variable(daemon: &str) -> String {
 pub struct SigningKey {
     name: String,
     pair: Ed25519KeyPair,
+    seed: [u8; 32],
 }
 
 impl fmt::Debug for SigningKey {
@@ -144,7 +142,13 @@ impl SigningKey {
             name: format!("emob/{daemon}"),
             pair: Ed25519KeyPair::from_seed_unchecked(seed)
                 .unwrap_or_else(|_| unreachable!("any 32 bytes are an Ed25519 seed")),
+            seed: *seed,
         }
+    }
+
+    /// The same key as factlog signs every append with.
+    pub(crate) fn journal_key(&self) -> factlog::SigningKey {
+        factlog::SigningKey::from_bytes(&self.seed)
     }
 
     /// A fresh random seed, as base64 — what `just dev-keys` and tests use.
@@ -337,155 +341,19 @@ impl Latest {
     pub const fn verifier(&self) -> &VerifierKey {
         &self.verifier
     }
-}
 
-/// Where a journal's signed head is kept: beside it, as `<journal>.head`.
-#[must_use]
-pub fn beside(journal: &Path) -> PathBuf {
-    let mut name = journal.file_name().unwrap_or_default().to_os_string();
-    name.push(".head");
-    journal.with_file_name(name)
-}
-
-/// A journal that signs where it ends after every append, and will not open
-/// from a history shorter than one it signed.
-pub struct Signing<J> {
-    inner: J,
-    key: SigningKey,
-    path: PathBuf,
-    latest: Latest,
-}
-
-impl<J> fmt::Debug for Signing<J> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Signing")
-            .field("path", &self.path)
-            .finish_non_exhaustive()
-    }
-}
-
-impl<J: Journal> Signing<J> {
-    /// Open `inner` against the head signed at `path` (see [`beside`]).
-    ///
-    /// # Errors
-    ///
-    /// [`JournalError::Truncated`], [`JournalError::Diverged`],
-    /// [`JournalError::Unsigned`] and [`JournalError::HeadUnreadable`] — each
-    /// a reason not to start — and whatever reading `inner` could not do.
-    pub fn open(inner: J, key: SigningKey, path: PathBuf) -> Result<Self, JournalError> {
-        let records = inner.records()?;
-        let count = u64::try_from(records.len()).unwrap_or(u64::MAX);
-        let signed =
-            match std::fs::read_to_string(&path) {
-                Ok(note) => Some(key.verifier().open(&note).map_err(|error| {
-                    JournalError::HeadUnreadable {
-                        path: path.clone(),
-                        reason: error.to_string(),
-                    }
-                })?),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-                Err(source) => {
-                    return Err(JournalError::Io {
-                        path,
-                        doing: "read",
-                        source,
-                    });
-                }
-            };
-        let signed = signed.unwrap_or_else(Head::genesis);
-        if count < signed.position {
-            return Err(JournalError::Truncated {
-                journal: count,
-                signed: signed.position,
-                missing: signed.position - count,
-            });
-        }
-        if signed.position > 0 {
-            let at = usize::try_from(signed.position - 1).unwrap_or(usize::MAX);
-            if records
-                .get(at)
-                .is_none_or(|record| record.hash != signed.hash)
-            {
-                return Err(JournalError::Diverged {
-                    position: signed.position,
-                });
-            }
-        }
-        // One record past the head is the crash between an append and its
-        // signature; more is somebody else's writing, or a removed head.
-        if count > signed.position.saturating_add(1) {
-            return Err(JournalError::Unsigned {
-                journal: count,
-                signed: signed.position,
-            });
-        }
-        let head = records.last().map_or_else(Head::genesis, |record| Head {
-            position: record.seq,
-            hash: record.hash.clone(),
-        });
-        let latest = Latest {
+    pub(crate) fn for_key(key: &SigningKey) -> Self {
+        Self {
             note: Arc::new(RwLock::new(String::new())),
             verifier: key.verifier(),
-        };
-        let signing = Self {
-            inner,
-            key,
-            path,
-            latest,
-        };
-        signing.sign(&head)?;
-        Ok(signing)
+        }
     }
 
-    /// The last signed note, for [`router`].
-    #[must_use]
-    pub fn latest(&self) -> Latest {
-        self.latest.clone()
-    }
-
-    /// The journal underneath.
-    #[must_use]
-    pub const fn inner(&self) -> &J {
-        &self.inner
-    }
-
-    fn sign(&self, head: &Head) -> Result<(), JournalError> {
-        let note = self.key.sign(head);
-        let io = |doing, source| JournalError::Io {
-            path: self.path.clone(),
-            doing,
-            source,
-        };
-        // Written aside and renamed, so a crash leaves the old head or the
-        // new one, never half of either.
-        let partial = self.path.with_extension("head.partial");
-        std::fs::write(&partial, &note).map_err(|source| io("written", source))?;
-        std::fs::rename(&partial, &self.path).map_err(|source| io("replaced", source))?;
+    pub(crate) fn set(&self, note: String) {
         *self
-            .latest
             .note
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = note;
-        Ok(())
-    }
-}
-
-impl<J: Journal> Journal for Signing<J> {
-    fn append(&self, kind: &str, actor: &Actor, body: &str) -> Result<Record, JournalError> {
-        let record = self.inner.append(kind, actor, body)?;
-        self.sign(&Head {
-            position: record.seq,
-            hash: record.hash.clone(),
-        })?;
-        Ok(record)
-    }
-
-    fn records(&self) -> Result<Vec<Record>, JournalError> {
-        self.inner.records()
-    }
-
-    fn head(&self) -> Result<Head, JournalError> {
-        self.inner.head()
     }
 }
 
@@ -522,7 +390,7 @@ pub fn router(daemon: &str, latest: Latest) -> axum::Router {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::journal::{File, Memory};
+    use std::path::PathBuf;
 
     fn key() -> SigningKey {
         SigningKey::from_seed(&[3; 32], "testd")
@@ -532,7 +400,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("emob-head-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        dir.join("testd.ndjson")
+        dir.join("testd")
     }
 
     /// The signed-note example `golang.org/x/mod/sumdb/note` documents: a
@@ -583,111 +451,6 @@ mod tests {
     }
 
     #[test]
-    fn sr_096_a_journal_shorter_than_its_signed_head_does_not_open() {
-        let path = scratch("short");
-        {
-            let journal = Signing::open(File::open(&path).unwrap(), key(), beside(&path)).unwrap();
-            for _ in 0..3 {
-                journal.append("added", &Actor::Timer, "{}").unwrap();
-            }
-            assert!(journal.latest().note().contains("\n3\n"));
-        }
-        // The last record is cut off.
-        let text = std::fs::read_to_string(&path).unwrap();
-        let kept: Vec<&str> = text.lines().take(2).collect();
-        std::fs::write(&path, format!("{}\n", kept.join("\n"))).unwrap();
-
-        let refused = Signing::open(File::open(&path).unwrap(), key(), beside(&path))
-            .expect_err("a cut journal is refused");
-        assert!(
-            matches!(
-                refused,
-                JournalError::Truncated {
-                    journal: 2,
-                    signed: 3,
-                    missing: 1
-                }
-            ),
-            "{refused:?}"
-        );
-        let message = refused.to_string();
-        assert!(
-            message.contains("2 records") && message.contains("at 3"),
-            "{message}"
-        );
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
-    }
-
-    #[test]
-    fn sr_096_a_removed_head_or_an_unsigned_tail_does_not_open() {
-        let path = scratch("unsigned");
-        {
-            let journal = Signing::open(File::open(&path).unwrap(), key(), beside(&path)).unwrap();
-            journal.append("added", &Actor::Timer, "{}").unwrap();
-            journal.append("added", &Actor::Timer, "{}").unwrap();
-        }
-        std::fs::remove_file(beside(&path)).unwrap();
-        let refused = Signing::open(File::open(&path).unwrap(), key(), beside(&path)).unwrap_err();
-        assert!(
-            matches!(
-                refused,
-                JournalError::Unsigned {
-                    journal: 2,
-                    signed: 0
-                }
-            ),
-            "{refused:?}"
-        );
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
-    }
-
-    #[test]
-    fn sr_096_a_rewritten_history_or_a_foreign_head_does_not_open() {
-        let path = scratch("diverged");
-        {
-            let journal = Signing::open(File::open(&path).unwrap(), key(), beside(&path)).unwrap();
-            journal.append("added", &Actor::Timer, "{\"n\":1}").unwrap();
-        }
-        // Somebody rebuilds the journal from scratch with another fact.
-        std::fs::remove_file(&path).unwrap();
-        File::open(&path)
-            .unwrap()
-            .append("added", &Actor::Timer, "{\"n\":2}")
-            .unwrap();
-        let refused = Signing::open(File::open(&path).unwrap(), key(), beside(&path)).unwrap_err();
-        assert!(
-            matches!(refused, JournalError::Diverged { position: 1 }),
-            "{refused:?}"
-        );
-
-        let foreign = SigningKey::from_seed(&[9; 32], "testd");
-        let refused =
-            Signing::open(File::open(&path).unwrap(), foreign, beside(&path)).unwrap_err();
-        assert!(
-            matches!(refused, JournalError::HeadUnreadable { .. }),
-            "{refused:?}"
-        );
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
-    }
-
-    #[test]
-    fn a_crash_between_the_append_and_the_signature_still_opens() {
-        let path = scratch("crash");
-        {
-            let journal = Signing::open(File::open(&path).unwrap(), key(), beside(&path)).unwrap();
-            journal.append("added", &Actor::Timer, "{}").unwrap();
-        }
-        // The record reached the disk and the process died before signing.
-        File::open(&path)
-            .unwrap()
-            .append("added", &Actor::Timer, "{}")
-            .unwrap();
-        let journal = Signing::open(File::open(&path).unwrap(), key(), beside(&path)).unwrap();
-        assert!(journal.latest().note().contains("\n2\n"));
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
-    }
-
-    #[test]
     fn sr_105_a_daemon_without_a_32_byte_signing_key_refuses_naming_the_variable() {
         let unset: Env = Arc::new(|_| None);
         let error = SigningKey::from_env("CSMSD_SIGNING_KEY", "csmsd", &unset).unwrap_err();
@@ -696,14 +459,14 @@ mod tests {
         let error = SigningKey::from_env("CSMSD_SIGNING_KEY", "csmsd", &short).unwrap_err();
         assert!(error.to_string().contains("5 bytes, not 32"), "{error}");
         assert!(!format!("{:?}", key()).contains("seed"));
-        let _ = Memory::new();
     }
 
     #[tokio::test]
     async fn sr_103_the_head_is_served_with_its_verifier_key() {
+        use crate::journal::{Actor, Journal as _, Store};
         use tower_service::Service as _;
         let path = scratch("route");
-        let journal = Signing::open(File::open(&path).unwrap(), key(), beside(&path)).unwrap();
+        let journal = Store::options().signed(key()).file(&path).unwrap();
         journal.append("added", &Actor::Timer, "{}").unwrap();
         let mut routes = router("testd", journal.latest());
         let response = routes
@@ -726,7 +489,7 @@ mod tests {
         let head = verifier
             .open(core::str::from_utf8(&bytes).unwrap())
             .unwrap();
-        assert_eq!(head.position, 1);
+        assert_eq!(head, journal.head().unwrap());
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }

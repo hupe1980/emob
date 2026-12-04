@@ -34,7 +34,9 @@ pub struct Request {
     pub evse: Option<EvseId>,
 }
 
-/// The four answers a station understands.
+/// The answers: the four a station understands, and `Unknown` — a uid this
+/// provider never issued, which `csmsd` may then ask a roaming partner about
+/// (spec 051). The station hears `Unknown` as `Invalid`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Status {
     /// Charge.
@@ -43,8 +45,10 @@ pub enum Status {
     Blocked,
     /// The contract is not in force.
     Expired,
-    /// Anything else.
+    /// This provider's card, refused for another reason.
     Invalid,
+    /// Not this provider's card.
+    Unknown,
 }
 
 /// The token as this provider presents it to a crossing.
@@ -74,6 +78,11 @@ pub struct Answer {
     /// For a native card, the current CSMS offer must match this binding before charging.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub retail: Option<crate::RetailBinding>,
+    /// For a card under an agreement, the reference a roaming partner echoes
+    /// in its session and record, so the charge reaches the frozen offer and
+    /// payer (spec 043).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub authorization_reference: Option<String>,
 }
 
 fn answer(status: Status, reason: impl Into<String>) -> Answer {
@@ -83,6 +92,7 @@ fn answer(status: Status, reason: impl Into<String>) -> Answer {
         token: None,
         reference: None,
         retail: None,
+        authorization_reference: None,
     }
 }
 
@@ -102,31 +112,36 @@ fn decide_at<J: Journal>(
         .guard()
         .and_then(|()| Ok(book.state().authorize_at(&reference, at, evse)?))
     {
-        Ok(Allowed::Allowed) => match book.state().present(&reference) {
-            Ok(token) => Answer {
-                status: Status::Accepted,
-                reason: "the contract is in force and the token is not blocked".to_owned(),
-                token: Some(Presented {
-                    issuer: token.issuer,
-                    uid: token.uid,
-                    token_type: token.token_type,
-                    contract_id: token.contract_id,
-                }),
-                reference: Some(reference.as_str().to_owned()),
-                retail: book
-                    .state()
-                    .agreements
-                    .for_card(&reference)
-                    .map(crate::Agreement::binding),
-            },
-            Err(error) => answer(Status::Invalid, error.to_string()),
-        },
+        Ok(Allowed::Allowed) => {
+            match book.state().present(&reference) {
+                Ok(token) => Answer {
+                    status: Status::Accepted,
+                    reason: "the contract is in force and the token is not blocked".to_owned(),
+                    token: Some(Presented {
+                        issuer: token.issuer,
+                        uid: token.uid,
+                        token_type: token.token_type,
+                        contract_id: token.contract_id,
+                    }),
+                    reference: Some(reference.as_str().to_owned()),
+                    retail: book
+                        .state()
+                        .agreements
+                        .for_card(&reference)
+                        .map(crate::Agreement::binding),
+                    authorization_reference: book.state().agreements.for_card(&reference).map(
+                        |agreement| emob_service::estate::roaming_reference(&agreement.agreement),
+                    ),
+                },
+                Err(error) => answer(Status::Invalid, error.to_string()),
+            }
+        }
         Ok(Allowed::Blocked) => answer(Status::Blocked, "the token is blocked"),
         Ok(Allowed::Expired) => answer(Status::Expired, "the contract is not in force on this day"),
         Ok(other) => answer(Status::Invalid, other.as_str()),
         Err(BookError::Provider(error)) if matches!(*error, ProviderError::UnknownToken { .. }) => {
             answer(
-                Status::Invalid,
+                Status::Unknown,
                 "this provider issued no token with that uid",
             )
         }
@@ -194,6 +209,40 @@ async fn authorize<J: Journal>(
         request.evse.as_ref(),
         (shared.clock)(),
     )))
+}
+
+#[derive(Deserialize)]
+struct TokenPage {
+    #[serde(default)]
+    offset: usize,
+    #[serde(default = "page_limit")]
+    limit: usize,
+}
+
+const fn page_limit() -> usize {
+    100
+}
+
+/// `GET /v1/empd/tokens` behind the service token: the cards `roamd` sends a
+/// roaming partner's CPO in the OCPI Tokens module, a page at a time.
+async fn tokens<J: Journal>(
+    State(shared): State<Shared<J>>,
+    headers: HeaderMap,
+    axum::extract::Query(page): axum::extract::Query<TokenPage>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let offered = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "));
+    if !offered.is_some_and(|offered| shared.service.verify(offered)) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let (total, tokens) = lock(&shared.book)
+        .state()
+        .roaming_tokens(page.offset, page.limit.min(page_limit()));
+    Ok(Json(
+        serde_json::json!({ "total": total, "tokens": tokens }),
+    ))
 }
 
 /// The read model.
@@ -338,6 +387,9 @@ struct EnrolRequest {
 #[serde(deny_unknown_fields)]
 struct EnrolConfirmation {
     operation: String,
+    /// The order item this card fulfils, when another platform ordered it.
+    #[serde(default)]
+    order: Option<crate::order::Link>,
 }
 
 #[derive(Deserialize)]
@@ -402,7 +454,15 @@ async fn enrol_confirm<J: Journal>(
     // Recheck operation, time, current terms and remaining stock under the lock
     // after I/O. Two simultaneous confirms can append at most one agreement.
     let mut book = lock(&shared.book);
-    let issued = book.enrol(&actor, &input.operation, uid, &offer, (shared.clock)())?;
+    let issued = book.enrol_ordered(
+        &actor,
+        &input.operation,
+        uid,
+        &offer,
+        (shared.clock)(),
+        input.order,
+    )?;
+    shared.owed.notify_one();
     Ok(Json(AgreementView::of(&book, issued)))
 }
 
@@ -458,7 +518,10 @@ async fn lifecycle_confirm<J: Journal>(
             &shared.catalog,
             (shared.clock)(),
         )
-        .map(Json)
+        .map(|change| {
+            shared.owed.notify_one();
+            Json(change)
+        })
 }
 
 #[derive(Serialize)]
@@ -516,6 +579,7 @@ pub fn router<J: Journal>(shared: Shared<J>, operators: Operators) -> axum::Rout
                 post(lookup::<J>).layer(DefaultBodyLimit::max(2048)),
             )
             .route("/v1/empd/contracts/options", get(options::<J>))
+            .route("/v1/empd/orders", get(crate::order::open::<J>))
             .route(
                 "/v1/empd/contracts/billing-agreements",
                 post(billing_agreements::<J>).layer(DefaultBodyLimit::max(2048)),
@@ -546,7 +610,12 @@ pub fn router<J: Journal>(shared: Shared<J>, operators: Operators) -> axum::Rout
             "/v1/authorize",
             post(authorize::<J>).layer(DefaultBodyLimit::max(2048)),
         )
-        // Signed by a configured sender; no operator credential (SR-106).
+        .route("/v1/empd/tokens", get(tokens::<J>))
+        // Signed by a configured sender; no operator credential (SR-106, SR-140).
+        .route(
+            "/v1/empd/orders",
+            post(crate::order::intake::<J>).layer(DefaultBodyLimit::max(crate::order::BODY_LIMIT)),
+        )
         .route(
             "/v1/empd/erasures",
             post(crate::customer::request::intake::<J>)

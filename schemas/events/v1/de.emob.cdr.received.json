@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://hupe1980.github.io/emob/schemas/events/v1/de.emob.cdr.received.json",
+  "title": "de.emob.cdr.received data, v1",
+  "description": "A partner CPO's record for a charge by one of this provider's drivers, received by roamd. The record is emob's canonical CDR, unpriced, with the evidence its signed values give against emob's own meter keys; the partner's stated gross travels beside it. billd rates the driver's retail line from it.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["cdr", "token", "partner", "stated_gross", "currency"],
+  "properties": {
+    "cdr": { "type": "object", "description": "The canonical record, as in de.emob.cdr.issued, without a cost." },
+    "token": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["issuer", "contract_id"],
+      "properties": {
+        "issuer": { "type": "string", "pattern": "^[A-Za-z]{2}[-*]?[A-Za-z0-9]{3}$" },
+        "contract_id": { "type": "string", "minLength": 1 }
+      }
+    },
+    "partner": { "type": "string", "pattern": "^[A-Za-z]{2}[-*]?[A-Za-z0-9]{3}$", "description": "The CPO whose record it is." },
+    "stated_gross": { "type": "string", "pattern": "^-?[0-9]+(\\.[0-9]+)?$", "description": "What the partner's record says the charge came to, gross." },
+    "currency": { "type": "string", "pattern": "^[A-Z]{3}$" }
+  }
+}

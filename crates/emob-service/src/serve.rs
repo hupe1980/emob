@@ -2,8 +2,10 @@
 //!
 //! # What is here and what is not
 //!
-//! Three routes, and they are the three an orchestrator needs: `/health/live`,
-//! `/health/ready` and `/about`. A daemon adds its own router beside them.
+//! Two listeners. The public one carries the daemon's own routes and `/about`.
+//! The operations one carries what an orchestrator and a scraper need —
+//! `/livez`, `/readyz` and `/metrics` (OPS-1) — and nothing else, so a probe
+//! or a metric is never reachable where a station or a browser is.
 //!
 //! There is no route here that answers a question about charging, because a
 //! route that answered one would be a rule living in the shell — and a rule in
@@ -73,6 +75,78 @@ pub fn bind_socket(variable: &str, fallback: &str) -> Result<SocketAddr, ServerE
         .map_err(|_| ServerError::BadAddress { from, text })
 }
 
+/// Where a daemon's operations listener binds.
+///
+/// `<DAEMON>_OPS_BIND`, then `EMOB_OPS_BIND`, else the public address with its
+/// port plus 100 — so every daemon has a predictable one, and never the public
+/// port. A public port of `0` (a test) gives an operations port of `0`.
+///
+/// # Errors
+///
+/// [`ServerError::BadAddress`] when a variable is not a socket address;
+/// [`ServerError::NoOpsPort`] when the default would pass port 65535.
+pub fn ops_address(daemon: &str, public: SocketAddr) -> Result<SocketAddr, ServerError> {
+    let specific = format!("{}_OPS_BIND", daemon.to_ascii_uppercase());
+    let found = std::env::var(&specific)
+        .map(|value| (specific.clone(), value))
+        .or_else(|_| {
+            std::env::var("EMOB_OPS_BIND").map(|value| ("EMOB_OPS_BIND".to_owned(), value))
+        });
+    if let Ok((from, text)) = found {
+        return text
+            .parse()
+            .map_err(|_| ServerError::BadAddress { from, text });
+    }
+    let port = match public.port() {
+        0 => 0,
+        port => port.checked_add(100).ok_or(ServerError::NoOpsPort {
+            variable: specific,
+            public: port,
+        })?,
+    };
+    Ok(SocketAddr::new(public.ip(), port))
+}
+
+/// A daemon's two listeners, bound before it says it runs.
+#[derive(Debug)]
+pub struct Listeners {
+    /// The public one.
+    pub public: tokio::net::TcpListener,
+    /// Where it is bound.
+    pub public_addr: SocketAddr,
+    /// The operations one: `/livez`, `/readyz`, `/metrics`.
+    pub ops: tokio::net::TcpListener,
+    /// Where it is bound.
+    pub ops_addr: SocketAddr,
+}
+
+impl Listeners {
+    /// Bind the public address and the operations address.
+    ///
+    /// # Errors
+    ///
+    /// [`ServerError::Bind`] naming the address that could not be bound.
+    pub async fn bind(public: SocketAddr, ops: SocketAddr) -> Result<Self, ServerError> {
+        let bind = |addr| async move {
+            let listener = tokio::net::TcpListener::bind(addr)
+                .await
+                .map_err(|source| ServerError::Bind { addr, source })?;
+            let bound = listener
+                .local_addr()
+                .map_err(|source| ServerError::Bind { addr, source })?;
+            Ok::<_, ServerError>((listener, bound))
+        };
+        let (public, public_addr) = bind(public).await?;
+        let (ops, ops_addr) = bind(ops).await?;
+        Ok(Self {
+            public,
+            public_addr,
+            ops,
+            ops_addr,
+        })
+    }
+}
+
 /// What the infrastructure routes read.
 #[derive(Debug, Clone)]
 struct Infra {
@@ -121,25 +195,36 @@ impl Server {
         self
     }
 
-    /// The finished router, for a test that wants to call it without a socket.
+    /// The public router, for a test that wants to call it without a socket.
     pub fn router(&self) -> Router {
-        let infra = Infra {
-            identity: self.identity,
-            readiness: self.readiness.clone(),
-        };
-        // The infrastructure routes carry their own state and are resolved to a
+        let infra = self.infra();
+        // The infrastructure route carries its own state and is resolved to a
         // stateless router *before* the merge, so a daemon's routes keep whatever
-        // state they were built with. A shell that imposed its state on the
-        // daemon above it would be a shell nothing could mount.
-        let shell: Router = Router::new()
-            .route("/health/live", get(live))
-            .route("/health/ready", get(ready))
-            .route("/about", get(about))
-            .with_state(infra);
+        // state they were built with.
+        let shell: Router = Router::new().route("/about", get(about)).with_state(infra);
+        let daemon = self.identity.name;
         self.routes
             .clone()
             .merge(shell)
-            .layer(axum::middleware::from_fn(traced))
+            .layer(axum::middleware::from_fn(move |request, next| {
+                traced(daemon, request, next)
+            }))
+    }
+
+    /// The operations router: `/livez`, `/readyz`, `/metrics`.
+    pub fn ops_router(&self) -> Router {
+        Router::new()
+            .route("/livez", get(live))
+            .route("/readyz", get(ready))
+            .route("/metrics", get(metrics))
+            .with_state(self.infra())
+    }
+
+    fn infra(&self) -> Infra {
+        Infra {
+            identity: self.identity,
+            readiness: self.readiness.clone(),
+        }
     }
 
     /// Bind and serve until the shutdown signal, then drain.
@@ -156,14 +241,40 @@ impl Server {
     }
 
     /// Serve on a listener the caller bound — what a daemon started in-process
-    /// on port `0` uses, so it can say which port it got.
+    /// on port `0` uses, so it can say which port it got. The operations
+    /// listener binds at [`ops_address`].
     ///
     /// # Errors
     ///
-    /// [`ServerError::Serve`] when the server stops with one.
+    /// [`ServerError`] when the operations address cannot be bound or a server
+    /// stops with one.
     pub async fn serve_on(self, listener: tokio::net::TcpListener) -> Result<(), ServerError> {
+        let public = listener
+            .local_addr()
+            .map_err(|source| ServerError::Serve { source })?;
+        let addr = ops_address(self.identity.name, public)?;
+        let ops = tokio::net::TcpListener::bind(addr)
+            .await
+            .map_err(|source| ServerError::Bind { addr, source })?;
+        self.serve_with_ops(listener, ops).await
+    }
+
+    /// Serve the public routes on `listener` and the operations routes on `ops`.
+    ///
+    /// # Errors
+    ///
+    /// [`ServerError::Serve`] when a server stops with one.
+    pub async fn serve_with_ops(
+        self,
+        listener: tokio::net::TcpListener,
+        ops: tokio::net::TcpListener,
+    ) -> Result<(), ServerError> {
         let router = self.router();
+        let ops_router = self.ops_router();
         let addr = listener
+            .local_addr()
+            .map_err(|source| ServerError::Serve { source })?;
+        let ops_addr = ops
             .local_addr()
             .map_err(|source| ServerError::Serve { source })?;
 
@@ -171,6 +282,7 @@ impl Server {
             daemon = self.identity.name,
             version = self.identity.version,
             %addr,
+            operations = %ops_addr,
             "listening"
         );
 
@@ -191,12 +303,56 @@ impl Server {
             tracing::info!(?drain, "draining");
             tokio::time::sleep(drain).await;
         };
-
-        axum::serve(listener, router)
-            .with_graceful_shutdown(signal)
-            .await
-            .map_err(|source| ServerError::Serve { source })
+        let stopped = self.shutdown.clone();
+        let operations = connections(ops, ops_router, async move { stopped.wait().await });
+        let public = connections(listener, router, signal);
+        tokio::join!(public, operations);
+        Ok(())
     }
+}
+
+/// Serve `router` on `listener` until `signal`, then let open requests finish.
+///
+/// Every connection is a task of this future's own: when the future is dropped
+/// — the daemon's task aborted, as a crash — its connections go with it, and so
+/// does every handle they held on the daemon's state and journal. A server
+/// whose connections outlived it would keep a journal locked that a restarted
+/// instance needs.
+async fn connections(
+    listener: tokio::net::TcpListener,
+    router: Router,
+    signal: impl core::future::Future<Output = ()>,
+) {
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    use hyper_util::server::conn::auto;
+    use hyper_util::service::TowerToHyperService;
+
+    let graceful = hyper_util::server::graceful::GracefulShutdown::new();
+    let mut open = tokio::task::JoinSet::new();
+    let mut signal = core::pin::pin!(signal);
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => {
+                let Ok((stream, _)) = accepted else { continue };
+                let service = TowerToHyperService::new(router.clone());
+                let connection = auto::Builder::new(TokioExecutor::new())
+                    .serve_connection_with_upgrades(TokioIo::new(stream), service)
+                    .into_owned();
+                let connection = graceful.watch(connection);
+                open.spawn(async move {
+                    let _ = connection.await;
+                });
+            }
+            Some(_) = open.join_next(), if !open.is_empty() => {}
+            () = &mut signal => break,
+        }
+    }
+    drop(listener);
+    tokio::select! {
+        () = graceful.shutdown() => {}
+        () = tokio::time::sleep(std::time::Duration::from_secs(30)) => {}
+    }
+    open.shutdown().await;
 }
 
 /// The header a request id travels in, both ways.
@@ -231,37 +387,69 @@ fn request_id(headers: &axum::http::HeaderMap) -> String {
 /// once a gate admitted somebody — the actor. Never the raw path: for
 /// `/r/{token}` that is a capability, and a query string can hold anything.
 async fn traced(
+    daemon: &'static str,
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     use tracing::Instrument as _;
+    let started = std::time::Instant::now();
     let id = request_id(request.headers());
     let route = request
         .extensions()
         .get::<axum::extract::MatchedPath>()
-        .map_or("(unrouted)", axum::extract::MatchedPath::as_str)
-        .to_owned();
-    let probe = route.starts_with("/health/");
+        .map(|path| path.as_str().to_owned());
+    let method = request.method().clone();
     let span = tracing::info_span!(
         "request",
         id = %id,
-        method = %request.method(),
-        route = %route,
+        method = %method,
+        route = route.as_deref().unwrap_or("unmatched"),
         actor = tracing::field::Empty,
     );
+    continue_trace(&span, request.headers());
     let mut response = next.run(request).instrument(span.clone()).await;
     let status = response.status().as_u16();
-    span.in_scope(|| {
-        if probe {
-            tracing::debug!(status, "answered");
-        } else {
-            tracing::info!(status, "answered");
-        }
-    });
+    span.in_scope(|| tracing::info!(status, "answered"));
+    crate::metrics::request(
+        daemon,
+        method.as_str(),
+        route.as_deref(),
+        status,
+        started.elapsed(),
+    );
     if let Ok(value) = axum::http::HeaderValue::from_str(&id) {
         response.headers_mut().insert(REQUEST_ID, value);
     }
     response
+}
+
+/// The longest `tracestate` a request may carry into a span (SR-133).
+const MAX_TRACESTATE: usize = 512;
+
+/// Continue the caller's trace: a well-formed W3C `traceparent` becomes the
+/// request span's parent (CE-8 allows that for an inbound request outside any
+/// other span). A malformed one, or a `tracestate` over 512 bytes, is dropped,
+/// never stored (SR-133).
+fn continue_trace(span: &tracing::Span, headers: &axum::http::HeaderMap) {
+    use tracing_opentelemetry::OpenTelemetrySpanExt as _;
+    let Some(traceparent) = headers
+        .get("traceparent")
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| crate::cloudevent::trace::is_traceparent(v))
+    else {
+        return;
+    };
+    let mut carrier = std::collections::HashMap::new();
+    carrier.insert("traceparent".to_owned(), traceparent.to_owned());
+    if let Some(state) = headers
+        .get("tracestate")
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| v.len() <= MAX_TRACESTATE)
+    {
+        carrier.insert("tracestate".to_owned(), state.to_owned());
+    }
+    let context = opentelemetry::global::get_text_map_propagator(|p| p.extract(&carrier));
+    let _ = span.set_parent(context);
 }
 
 /// Say who a request is acting as: the [`crate::Actor`] a gate authenticated,
@@ -297,6 +485,17 @@ pub enum ServerError {
         /// What it said.
         text: String,
     },
+    /// The public port leaves no room for the default operations port.
+    #[error(
+        "the operations port defaults to the public port plus 100, and {public} \
+         leaves no room: set {variable} or EMOB_OPS_BIND"
+    )]
+    NoOpsPort {
+        /// The daemon's own variable.
+        variable: String,
+        /// The public port.
+        public: u16,
+    },
     /// The server stopped with an error.
     #[error("the server stopped: {source}")]
     Serve {
@@ -327,6 +526,17 @@ async fn ready(State(infra): State<Infra>) -> (StatusCode, String) {
     (
         StatusCode::SERVICE_UNAVAILABLE,
         infra.readiness.blockers().join("\n"),
+    )
+}
+
+/// `/metrics`: the process's metrics as `OpenMetrics` text.
+async fn metrics() -> ([(axum::http::header::HeaderName, &'static str); 1], String) {
+    (
+        [(
+            axum::http::header::CONTENT_TYPE,
+            crate::metrics::CONTENT_TYPE,
+        )],
+        crate::metrics::render(),
     )
 }
 
@@ -361,6 +571,34 @@ pub async fn read_bounded(
         .await
         .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
     Ok((parts.headers, bytes))
+}
+
+/// Put routes behind the estate's service token: one daemon calling another,
+/// never an operator and never anybody else (spec 051, SR-397).
+///
+/// `401` without a body for any other bearer, an operator's included —
+/// [`crate::estate::service_credential`] already refuses a service token
+/// equal to an operator's.
+pub fn service_only(routes: Router, service: crate::Token) -> Router {
+    let service = std::sync::Arc::new(service);
+    routes.layer(axum::middleware::from_fn(
+        move |request: axum::extract::Request, next: axum::middleware::Next| {
+            let service = std::sync::Arc::clone(&service);
+            async move {
+                let admitted = request
+                    .headers()
+                    .get(axum::http::header::AUTHORIZATION)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.strip_prefix("Bearer "))
+                    .is_some_and(|offered| service.verify(offered));
+                if admitted {
+                    next.run(request).await
+                } else {
+                    axum::response::IntoResponse::into_response(StatusCode::UNAUTHORIZED)
+                }
+            }
+        },
+    ))
 }
 
 /// Put a daemon's read model behind the estate's operator tokens.
@@ -461,16 +699,52 @@ mod tests {
         // The distinction that stops a restart being the cure for a dependency
         // being down.
         let readiness = Readiness::new().expecting("registry");
-        let mut router = server(readiness.clone()).router();
+        let mut router = server(readiness.clone()).ops_router();
 
-        assert_eq!(call(&mut router, "/health/live").await.0, StatusCode::OK);
+        assert_eq!(call(&mut router, "/livez").await.0, StatusCode::OK);
 
-        let (status, body) = call(&mut router, "/health/ready").await;
+        let (status, body) = call(&mut router, "/readyz").await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert!(body.contains("registry"), "{body}");
 
         readiness.up("registry");
-        assert_eq!(call(&mut router, "/health/ready").await.0, StatusCode::OK);
+        assert_eq!(call(&mut router, "/readyz").await.0, StatusCode::OK);
+    }
+
+    // 048-stack-conformance/SR-132
+    #[tokio::test]
+    async fn sr_132_probes_and_metrics_are_never_on_the_public_port() {
+        let readiness = Readiness::new().expecting("x");
+        readiness.up("x");
+        let server = server(readiness);
+        let mut public = server.router();
+        for path in ["/livez", "/readyz", "/metrics", "/health/ready"] {
+            assert_eq!(
+                call(&mut public, path).await.0,
+                StatusCode::NOT_FOUND,
+                "{path}"
+            );
+        }
+        let mut ops = server.ops_router();
+        let (status, text) = call(&mut ops, "/metrics").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(text.contains("emob_http_server_requests_total{daemon=\"testd\",method=\"GET\",route=\"unmatched\",status=\"4xx\"}"), "{text}");
+    }
+
+    #[test]
+    fn the_operations_port_follows_the_public_one() {
+        let public: SocketAddr = "127.0.0.1:9584".parse().unwrap();
+        assert_eq!(ops_address("nobodyd", public).unwrap().port(), 9684);
+        assert_eq!(
+            ops_address("nobodyd", "127.0.0.1:0".parse().unwrap())
+                .unwrap()
+                .port(),
+            0
+        );
+        let refused = ops_address("nobodyd", "127.0.0.1:65500".parse().unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("NOBODYD_OPS_BIND"), "{refused}");
     }
 
     #[tokio::test]
@@ -484,7 +758,6 @@ mod tests {
             call(&mut router, "/sessions").await,
             (StatusCode::OK, "none".to_owned())
         );
-        assert_eq!(call(&mut router, "/health/ready").await.0, StatusCode::OK);
         assert_eq!(
             call(&mut router, "/about").await.1,
             "testd 0.1.0",
@@ -530,5 +803,29 @@ mod tests {
             status(unconfigured.call(request(Some(""))).await.unwrap()),
             StatusCode::UNAUTHORIZED
         );
+    }
+
+    // 051-ocpi-cpo-side/SR-397
+    #[tokio::test]
+    async fn sr_397_a_service_route_answers_the_service_token_and_nobody_else() {
+        use crate::authority::Token;
+        let model = Router::new().route("/v1/testd/authorize", get(|| async { "{}" }));
+        let mut guarded = service_only(model, Token::new("service-secret"));
+        let request = |token: Option<&str>| {
+            let mut builder = Request::builder().uri("/v1/testd/authorize");
+            if let Some(token) = token {
+                builder = builder.header("authorization", format!("Bearer {token}"));
+            }
+            builder.body(Body::empty()).unwrap()
+        };
+        for (offered, want) in [
+            (None, StatusCode::UNAUTHORIZED),
+            (Some("ops"), StatusCode::UNAUTHORIZED),
+            (Some("service-secre"), StatusCode::UNAUTHORIZED),
+            (Some("service-secret"), StatusCode::OK),
+        ] {
+            let answer = guarded.call(request(offered)).await.unwrap();
+            assert_eq!(answer.status(), want, "{offered:?}");
+        }
     }
 }

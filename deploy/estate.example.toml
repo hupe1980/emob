@@ -150,9 +150,9 @@ retail_seller = { name = "MSP Mobility GmbH", street = "Ring 9", post_code = "10
 # syntax = "ubl"   # or "cii"
 
 # Optional, any number. A system outside the estate that receives emob's
-# events as signed CloudEvents: de.emob.cdr.issued (csmsd) and
-# de.emob.invoice.issued (billd). Its own secret; https, or http on loopback.
-# A pattern that admits no emitted type refuses the start.
+# de.emob.* events as signed CloudEvents, filtered by `types`. Its own secret;
+# https, or http on loopback. A pattern that admits no emitted type refuses
+# the start.
 # [[subscribers]]
 # name = "warehouse"
 # url = "https://dwh.example.org/emob/events"
@@ -235,11 +235,10 @@ max_connections = 1024
 messages_per_minute = 120
 idle_timeout_secs = 900
 
-# What the operator page (deskd) reads, with which of the operator tokens. billd
-# and roamd are read at their [services] addresses.
+# What the operator page (deskd) reads with, and which operator token. The
+# daemons are read at their [services] addresses.
 [desk]
 poid = "http://127.0.0.1:9582"
-csmsd = "http://127.0.0.1:9001"
 token_env = "EMOB_DESK_READ_TOKEN"
 time_zone = "Europe/Berlin"   # the page's "today" and its clock
 ocpp_url = "wss://127.0.0.1:9000/ocpp"   # printed on the installer sheet a new station gets
@@ -263,6 +262,7 @@ accountingd = "http://127.0.0.1:9591"
 billd = "http://127.0.0.1:9584"
 roamd = "http://127.0.0.1:9583"
 empd = "http://127.0.0.1:9585"
+csmsd = "http://127.0.0.1:9001"
 webhook_secret_env = "EMOB_WEBHOOK_SECRET"   # whsec_<base64>
 service_token_env = "EMOB_SERVICE_TOKEN"
 authorize_timeout_ms = 2000

@@ -88,7 +88,8 @@ pub struct LineCredit {
 }
 
 impl LineCredit {
-    pub(super) fn original(&self) -> &str {
+    /// The invoice it credits.
+    pub(crate) fn original(&self) -> &str {
         &self.receipt.choice.number
     }
 }
@@ -154,7 +155,10 @@ impl Ledger {
             .credit
             .as_ref()
             .expect("issued credit has a number");
-        let issue = &self.issues[&choice.number];
+        // An original past its retention was erased with it; so is the credit.
+        let Some(issue) = self.issues.get(&choice.number) else {
+            return;
+        };
         self.document_numbers.push(number.clone());
         self.account_documents
             .entry((issue.provider.clone(), issue.summary.account.clone()))

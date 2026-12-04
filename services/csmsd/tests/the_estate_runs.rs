@@ -154,7 +154,8 @@ impl Estate {
         empd::daemon::run_with_clock(
             empd::daemon::Options {
                 http: self.empd,
-                journal: self.dir.join("journals/empd.ndjson"),
+                ops: "127.0.0.1:0".parse().unwrap(),
+                journal: self.dir.join("journals/empd"),
                 custody: self.dir.join("custody"),
                 estate: self.sections(),
                 env: env(),
@@ -170,7 +171,8 @@ impl Estate {
     async fn billd(&self) -> billd::daemon::Running {
         billd::daemon::run(billd::daemon::Options {
             http: self.billd,
-            journal: self.dir.join("journals/billd.ndjson"),
+            ops: "127.0.0.1:0".parse().unwrap(),
+            journal: self.dir.join("journals/billd"),
             estate: self.sections(),
             env: env(),
             shutdown: Shutdown::new(),
@@ -183,7 +185,8 @@ impl Estate {
     async fn roamd(&self) -> roamd::daemon::Running {
         roamd::daemon::run(roamd::daemon::Options {
             http: self.roamd,
-            journal: self.dir.join("journals/roamd.ndjson"),
+            ops: "127.0.0.1:0".parse().unwrap(),
+            journal: self.dir.join("journals/roamd"),
             estate: self.sections(),
             env: env(),
             shutdown: Shutdown::new(),
@@ -206,7 +209,8 @@ impl Estate {
         csmsd::daemon::run(csmsd::daemon::Options {
             ocpp: "127.0.0.1:0".parse().unwrap(),
             http: self.csmsd_http,
-            journal: self.dir.join("journals/csmsd.ndjson"),
+            ops: "127.0.0.1:0".parse().unwrap(),
+            journal: self.dir.join("journals/csmsd"),
             estate,
             env: env(),
             shutdown: Shutdown::new(),
@@ -350,7 +354,13 @@ async fn partner() -> (MockPeer, SocketAddr) {
     let tokens = Arc::new(InMemoryTokenStore::new());
     tokens.insert(
         CredentialsToken::new(TOKEN_B).unwrap(),
-        ocpi_kit::testkit::registered_peer("DE*ABC", vec![PartyRef::new("DE", "ABC").unwrap()]),
+        ocpi_kit::testkit::registered_peer(
+            "DE*ABC",
+            vec![ocpi_kit::v2_3_0::credentials::PartyRole::new(
+                PartyRef::new("DE", "ABC").unwrap(),
+                ocpi_kit::v2_3_0::types::Role::Cpo,
+            )],
+        ),
     );
     let app = axum::Router::new().nest(
         "/ocpi",
@@ -434,11 +444,13 @@ fn consignments(roamd: &roamd::daemon::Running) -> Vec<roamd::Consignment> {
         .collect()
 }
 
+/// The records owed: the outbox without the live updates (spec 051).
 fn outbox(csmsd: &csmsd::daemon::Running) -> Vec<(Target, DeliveryState)> {
     csmsd.csmsd.with_state(|state| {
         state
             .outbox
             .values()
+            .filter(|(delivery, _)| !delivery.is_transient())
             .map(|(delivery, state)| (delivery.to.clone(), state.clone()))
             .collect()
     })
@@ -679,7 +691,8 @@ async fn a_session_becomes_an_invoice_line_and_a_consignment_with_the_same_energ
         }
         assert!(limited, "the price page is rate-limited");
         let token = path.trim_start_matches("/r/");
-        let journal = std::fs::read_to_string(estate.dir.join("journals/csmsd.ndjson")).unwrap();
+        let journal =
+            std::fs::read_to_string(estate.dir.join("journals/csmsd/journal.jsonl")).unwrap();
         assert!(
             !journal.contains(token),
             "SR-060: csmsd's journal never holds the token"
@@ -795,15 +808,16 @@ async fn a_session_becomes_an_invoice_line_and_a_consignment_with_the_same_energ
         // roamd, and no journal holds it — nor the partner's tokens — in the
         // clear.
         for journal in ["csmsd", "empd", "roamd", "billd"] {
-            let text =
-                std::fs::read_to_string(estate.dir.join(format!("journals/{journal}.ndjson")))
-                    .expect("the journal is on disk");
+            let text = std::fs::read_to_string(
+                estate.dir.join(format!("journals/{journal}/journal.jsonl")),
+            )
+            .expect("the journal is on disk");
             assert!(
                 !text.contains(GOOD_CARD),
-                "{journal}.ndjson holds the card's uid"
+                "{journal}'s journal holds the card's uid"
             );
             for token in [TOKEN_A, TOKEN_B] {
-                assert!(!text.contains(token), "{journal}.ndjson holds {token}");
+                assert!(!text.contains(token), "{journal}'s journal holds {token}");
             }
         }
 
@@ -904,9 +918,14 @@ async fn sr_030_a_receiver_restarted_after_the_receipt_takes_a_redelivery_as_a_d
         1,
         "roamd folded its consignment"
     );
-    let deliveries: Vec<csmsd::Delivery> = csmsd
-        .csmsd
-        .with_state(|state| state.outbox.values().map(|(d, _)| d.clone()).collect());
+    let deliveries: Vec<csmsd::Delivery> = csmsd.csmsd.with_state(|state| {
+        state
+            .outbox
+            .values()
+            .map(|(d, _)| d.clone())
+            .filter(|d| !d.is_transient())
+            .collect()
+    });
     let dispatcher = csmsd::outbox::Dispatcher::new(
         &format!("http://{}", estate.billd),
         &format!("http://{}", estate.roamd),
@@ -954,6 +973,7 @@ async fn sr_029_a_delivery_signed_with_another_secret_is_refused_and_counted() {
                 &csmsd::Delivery {
                     id: "DE*ABC/CP-1-1".to_owned(),
                     to,
+                    kind: emob_service::events::cdr::ISSUED.kind.to_owned(),
                     body: "{}".to_owned(),
                 },
                 time::OffsetDateTime::now_utc(),
@@ -1195,6 +1215,7 @@ async fn sr_032_an_empd_that_does_not_answer_is_an_invalid_with_the_reason_journ
         let Event::Authorized { answer, .. } = event else {
             unreachable!("filtered by kind")
         };
+        let answer = answer.into_value().expect("held");
         assert_eq!(answer.status, Status::Invalid);
         assert!(answer.reason.contains("empd"), "{}", answer.reason);
     }
@@ -1210,7 +1231,8 @@ async fn sr_036_an_estate_with_no_meter_keys_is_not_ready_and_says_why() {
     sections.meter_keys.clear();
     let csmsd = estate.csmsd_with(sections).await;
     assert!(!csmsd.readiness.is_ready());
-    let (status, body) = get(&format!("http://{}/health/ready", estate.csmsd_http), None).await;
+    let ops = csmsd.ops;
+    let (status, body) = get(&format!("http://{ops}/readyz"), None).await;
     assert_eq!(status, 503);
     assert!(body.contains("key registry is empty"), "{body}");
     csmsd.kill().await;
@@ -1447,7 +1469,7 @@ async fn sr_144_sr_147_a_station_is_onboarded_and_retired_without_a_restart() {
 
     // SR-144: the journal holds the hash and never the password; the facts
     // name the operator.
-    let journal = std::fs::read_to_string(estate.dir.join("journals/csmsd.ndjson")).unwrap();
+    let journal = std::fs::read_to_string(estate.dir.join("journals/csmsd/journal.jsonl")).unwrap();
     assert!(
         !journal.contains(&password),
         "the password is not journalled"
@@ -1804,8 +1826,13 @@ async fn native_billing_attribution_survives_restart_and_excludes_stop_credentia
             tx_2x(&station, frame).await;
         }
         restarted.csmsd.with_state(|state| {
-            assert_eq!(state.outbox.len(), 3);
-            for ((_, target), (delivery, _)) in &state.outbox {
+            let records: Vec<_> = state
+                .outbox
+                .iter()
+                .filter(|(_, (delivery, _))| !delivery.is_transient())
+                .collect();
+            assert_eq!(records.len(), 3);
+            for ((_, target), (delivery, _)) in records {
                 let body: serde_json::Value = serde_json::from_str(&delivery.body).unwrap();
                 if *target == Target::Billd {
                     assert_eq!(body["data"]["retail"], expected);
@@ -1847,7 +1874,14 @@ async fn native_billing_attribution_survives_restart_and_excludes_stop_credentia
             "{:?}",
             restarted.csmsd.outcomes()
         );
-        assert_eq!(restarted.csmsd.with_state(|s| s.outbox.len()), 3);
+        assert_eq!(
+            restarted.csmsd.with_state(|s| s
+                .outbox
+                .values()
+                .filter(|(d, _)| !d.is_transient())
+                .count()),
+            3
+        );
         station.shutdown(Duration::from_secs(1)).await;
         restarted.kill().await;
         provider.kill().await;
@@ -1966,4 +2000,343 @@ fn signed_events_2x(transaction: &str, card: &str) -> Vec<serde_json::Value> {
         events.push(frame);
     }
     events
+}
+
+/// SR-120, SR-121, SR-126: on a shared journal store a second instance stands
+/// by while the writer renews its lease, takes over once the writer is gone
+/// with everything it acknowledged, and an instance another one took the
+/// journal from stops at its next decision.
+// 047-journal-on-factlog/SR-120
+// 047-journal-on-factlog/SR-121
+// 047-journal-on-factlog/SR-126
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sr_120_sr_121_a_standby_takes_over_a_dead_writer_and_loses_nothing() {
+    let estate = Estate::new("failover");
+    let store = format!("file://{}", estate.dir.join("shared").display());
+    let mut sections: csmsd::estate::Estate = estate.sections();
+    sections.journal = Some(
+        serde_json::from_value(serde_json::json!({ "store": store, "lease_seconds": 1 })).unwrap(),
+    );
+    let start = |sections: csmsd::estate::Estate| {
+        csmsd::daemon::run(csmsd::daemon::Options {
+            ocpp: "127.0.0.1:0".parse().unwrap(),
+            http: "127.0.0.1:0".parse().unwrap(),
+            ops: "127.0.0.1:0".parse().unwrap(),
+            journal: estate.dir.join("journals/unused"),
+            estate: sections,
+            env: env(),
+            shutdown: Shutdown::new(),
+            identity: Identity::new("csmsd", "test"),
+            clock: emob_service::system_clock(),
+        })
+    };
+    let operator = emob_service::Actor::operator("leitstelle").unwrap();
+
+    let first = start(sections.clone())
+        .await
+        .expect("the first instance writes");
+    first
+        .csmsd
+        .note(&operator, "CP-1", "Kabel getauscht")
+        .expect("a note is a decision");
+    let held = first.csmsd.with_journal(|j| j.records().unwrap().len());
+    assert!(held >= 1, "a decision was journalled");
+
+    let second = tokio::spawn(start(sections.clone()));
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(
+        !second.is_finished(),
+        "a standby while the writer renews its lease"
+    );
+
+    first.kill().await;
+    let second = tokio::time::timeout(Duration::from_secs(10), second)
+        .await
+        .expect("the standby takes over within the lease")
+        .unwrap()
+        .expect("and starts");
+    assert_eq!(
+        second.csmsd.with_journal(|j| j.records().unwrap().len()),
+        held,
+        "nothing the first instance acknowledged is lost"
+    );
+
+    // A third claims the journal behind the second's back: the second stops
+    // at its next decision.
+    let env = env();
+    let location = emob_service::journal::Location::parse(&store).of("csmsd");
+    let third = emob_service::journal::Store::options()
+        .signed(emob_service::head::SigningKey::for_daemon("csmsd", &env).unwrap())
+        .sealed(
+            Arc::new(emob_service::vault::DataKey::from_env("CSMSD_DATA_KEY", &env).unwrap()),
+            "csmsd/journal",
+        )
+        .at(&location)
+        .unwrap();
+    assert!(
+        second.csmsd.note(&operator, "CP-1", "noch einmal").is_err(),
+        "the deposed writer decides nothing"
+    );
+    assert!(
+        second.deposed.load(std::sync::atomic::Ordering::SeqCst),
+        "the deposed writer knows it"
+    );
+    assert!(!second.readiness.is_ready(), "and is no longer ready");
+    drop(third);
+    second.kill().await;
+}
+
+/// SR-130, SR-131, SR-132: the operations listener counts every request under
+/// its route template — never the path, which can carry an identifier — and
+/// the public port serves no probe and no metric.
+// 048-stack-conformance/SR-130
+// 048-stack-conformance/SR-131
+// 048-stack-conformance/SR-132
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sr_130_metrics_name_routes_never_paths_and_only_on_the_ops_port() {
+    let estate = Estate::new("metrics");
+    let csmsd = estate.csmsd().await;
+    let evse = "DE*EMO*E0001*1";
+    let _ = get(&format!("http://{}/p/{evse}", estate.csmsd_http), None).await;
+    let _ = get(
+        &format!("http://{}/p/04A1B2C3D4E5F6", estate.csmsd_http),
+        None,
+    )
+    .await;
+    let _ = get(
+        &format!("http://{}/no/such/04A1B2C3D4E5F6", estate.csmsd_http),
+        None,
+    )
+    .await;
+    let (status, metrics) = get(&format!("http://{}/metrics", csmsd.ops), None).await;
+    assert_eq!(status, 200);
+    assert!(metrics.contains("route=\"/p/{evse}\""), "{metrics}");
+    assert!(metrics.contains("route=\"unmatched\""), "{metrics}");
+    assert!(metrics.contains("emob_http_server_request_duration_seconds_bucket"));
+    for raw in [evse, "04A1B2C3D4E5F6", "/no/such"] {
+        assert!(!metrics.contains(raw), "a raw path reached a label: {raw}");
+    }
+    for path in ["/metrics", "/readyz", "/livez"] {
+        let (status, _) = get(&format!("http://{}{path}", estate.csmsd_http), None).await;
+        assert_eq!(status, 404, "{path} on the public port");
+    }
+    csmsd.kill().await;
+}
+
+/// Whether anything accepts a connection at `addr`.
+async fn listening(addr: SocketAddr) -> bool {
+    tokio::net::TcpStream::connect(addr).await.is_ok()
+}
+
+/// SR-121: a standby waiting for the writer's lease binds none of its OCPP,
+/// public or operations ports — a station cannot connect and no probe
+/// answers — until it has taken the journal over; then all three answer.
+// 047-journal-on-factlog/SR-121
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sr_121_a_standby_binds_no_port_until_it_writes() {
+    let estate = Estate::new("standby-ports");
+    let store = format!("file://{}", estate.dir.join("shared").display());
+    let mut sections: csmsd::estate::Estate = estate.sections();
+    sections.journal = Some(
+        serde_json::from_value(serde_json::json!({ "store": store, "lease_seconds": 1 })).unwrap(),
+    );
+    let start = |sections: csmsd::estate::Estate,
+                 (ocpp, http, ops): (SocketAddr, SocketAddr, SocketAddr)| {
+        csmsd::daemon::run(csmsd::daemon::Options {
+            ocpp,
+            http,
+            ops,
+            journal: estate.dir.join("journals/unused"),
+            estate: sections,
+            env: env(),
+            shutdown: Shutdown::new(),
+            identity: Identity::new("csmsd", "test"),
+            clock: emob_service::system_clock(),
+        })
+    };
+    let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let writer = start(sections.clone(), (any, any, any))
+        .await
+        .expect("the first instance writes");
+
+    let ports = (free_port(), free_port(), free_port());
+    let standby = tokio::spawn(start(sections, ports));
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(!standby.is_finished(), "a standby while the writer renews");
+    for (name, addr) in [
+        ("OCPP", ports.0),
+        ("public", ports.1),
+        ("operations", ports.2),
+    ] {
+        assert!(
+            !listening(addr).await,
+            "the standby's {name} port {addr} is bound"
+        );
+    }
+    let station =
+        MockStation::connect(&format!("ws://{}/ocpp", ports.0), "CP-1").expect("a client");
+    let booted = tokio::time::timeout(
+        Duration::from_secs(2),
+        station.boot(ocpp_kit::Version::V1_6),
+    )
+    .await;
+    assert!(
+        !matches!(booted, Ok(Ok(_))),
+        "no station boots at a standby"
+    );
+
+    writer.kill().await;
+    let standby = tokio::time::timeout(Duration::from_secs(10), standby)
+        .await
+        .expect("the standby takes over within the lease")
+        .unwrap()
+        .expect("and starts");
+    for (name, addr) in [
+        ("OCPP", ports.0),
+        ("public", ports.1),
+        ("operations", ports.2),
+    ] {
+        assert!(
+            listening(addr).await,
+            "the writer's {name} port {addr} answers"
+        );
+    }
+    let (status, _) = get(&format!("http://{}/readyz", ports.2), None).await;
+    assert_eq!(status, 200, "ready once it writes");
+    standby.kill().await;
+}
+
+/// SR-120: the real `csmsd` binary, writing to a shared store, is deposed by
+/// another instance claiming the journal: the station's next Authorize is not
+/// accepted, an operator's HTTP decision is not taken, and the process exits
+/// 75 so an orchestrator restarts it as a standby.
+// 047-journal-on-factlog/SR-120
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sr_120_a_deposed_csmsd_refuses_ocpp_and_http_and_exits_non_zero() {
+    let estate = Estate::new("deposed-binary");
+    let empd = estate.empd().await;
+    std::fs::create_dir_all(&estate.dir).unwrap();
+    let store = format!("file://{}", estate.dir.join("shared").display());
+    let path = estate.dir.join("estate.toml");
+    std::fs::write(
+        &path,
+        format!(
+            "{}\n[journal]\nstore = \"{store}\"\nlease_seconds = 1\n",
+            estate.text
+        ),
+    )
+    .unwrap();
+    let (ocpp, http, ops) = (free_port(), estate.csmsd_http, free_port());
+    let values = env();
+    let log = std::fs::File::create(estate.dir.join("csmsd.log")).unwrap();
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_csmsd"))
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .envs(
+            [
+                "EMOB_WEBHOOK_SECRET",
+                "WAREHOUSE_SIGNING_KEY",
+                "EMOB_SERVICE_TOKEN",
+                "EMOB_DESK_READ_TOKEN",
+                "EMOB_OPERATOR_TOKEN",
+                "EMPD_DATA_KEY",
+                "ROAMD_DATA_KEY",
+                "CSMSD_DATA_KEY",
+                "BILLD_DATA_KEY",
+                "EMOB_PARTNER_DE_MSP_TOKEN_A",
+                "CSMSD_SIGNING_KEY",
+                "BILLD_SIGNING_KEY",
+                "ROAMD_SIGNING_KEY",
+                "EMPD_SIGNING_KEY",
+            ]
+            .map(|name| (name, values(name).expect(name))),
+        )
+        .env(emob_service::estate::PATH_VARIABLE, &path)
+        .env("EMOB_JOURNAL_DIR", estate.dir.join("journals"))
+        .env("CSMSD_BIND", ocpp.to_string())
+        .env("CSMSD_HTTP_BIND", http.to_string())
+        .env("CSMSD_OPS_BIND", ops.to_string())
+        .stdout(log.try_clone().unwrap())
+        .stderr(log)
+        .spawn()
+        .expect("the csmsd binary runs");
+    let mut ready = false;
+    for _ in 0..200 {
+        if reqwest::get(format!("http://{ops}/readyz"))
+            .await
+            .is_ok_and(|r| r.status() == 200)
+        {
+            ready = true;
+            break;
+        }
+        assert!(child.try_wait().unwrap().is_none(), "csmsd exited early");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(ready, "csmsd became ready");
+
+    let station = station(ocpp).await;
+    let handle = station.handle();
+    let before = handle
+        .call(v1_6::AuthorizeRequest::new(GOOD_CARD))
+        .await
+        .expect("the writer answers Authorize");
+    assert_eq!(
+        before.id_tag_info.status,
+        v1_6::AuthorizationStatus::Accepted
+    );
+
+    // Another instance claims the journal.
+    let location = emob_service::journal::Location::parse(&store).of("csmsd");
+    let other = emob_service::journal::Store::options()
+        .signed(emob_service::head::SigningKey::for_daemon("csmsd", &values).unwrap())
+        .sealed(
+            Arc::new(emob_service::vault::DataKey::from_env("CSMSD_DATA_KEY", &values).unwrap()),
+            "csmsd/journal",
+        )
+        .at(&location)
+        .unwrap();
+
+    let after = handle.call(v1_6::AuthorizeRequest::new(GOOD_CARD)).await;
+    assert!(
+        !after
+            .as_ref()
+            .is_ok_and(|a| a.id_tag_info.status == v1_6::AuthorizationStatus::Accepted),
+        "a deposed writer accepts no card: {after:?}"
+    );
+    let noted = reqwest::Client::new()
+        .post(format!("http://{http}/v1/csmsd/stations/CP-1/notes"))
+        .bearer_auth(OPERATOR)
+        .json(&serde_json::json!({ "text": "nach der Übernahme" }))
+        .send()
+        .await;
+    assert!(
+        !noted.as_ref().is_ok_and(|r| r.status().is_success()),
+        "a deposed writer takes no HTTP decision: {noted:?}"
+    );
+
+    let mut exit = None;
+    // It stops at once and exits after the drain window, while the station
+    // is still connected.
+    for _ in 0..1200 {
+        if let Some(status) = child.try_wait().unwrap() {
+            exit = Some(status);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let Some(exit) = exit else {
+        let _ = child.kill();
+        panic!(
+            "a deposed csmsd kept running: {}",
+            std::fs::read_to_string(estate.dir.join("csmsd.log")).unwrap_or_default()
+        );
+    };
+    assert_eq!(
+        exit.code(),
+        Some(75),
+        "{}",
+        std::fs::read_to_string(estate.dir.join("csmsd.log")).unwrap_or_default()
+    );
+    drop(other);
+    empd.kill().await;
 }

@@ -24,8 +24,8 @@ use emob_core::{Currency, PartyId};
 use emob_eichrecht::registry::{ComponentRef, KeyRegistry, RegisteredKey};
 use emob_ocpp::fixtures::{OCA_1_6_SAMPLED_VALUE, OCA_KEY_HEX};
 use emob_service::Actor;
-use emob_service::head::{self, Signing, SigningKey};
-use emob_service::journal::{File, Journal, Memory};
+use emob_service::head::SigningKey;
+use emob_service::journal::{Journal, Memory, Store};
 use emob_tariff::{Dimension, PriceComponent, Tariff, TariffKind};
 use ocmf::PublicKey;
 use ocpp_kit::transport::{
@@ -73,6 +73,7 @@ impl Authorize for Provider {
                 }),
                 retail: None,
                 reference: Some("a".repeat(64)),
+                authorization_reference: None,
             }
         })
     }
@@ -710,13 +711,12 @@ async fn sr_096_a_journal_cut_by_one_record_does_not_start() {
         std::process::id(),
         time::OffsetDateTime::now_utc().unix_timestamp_nanos()
     ));
-    let path = dir.join("csmsd.ndjson");
+    let path = dir.join("csmsd");
     let open = || {
-        Signing::open(
-            File::open(&path).expect("a journal file"),
-            SigningKey::from_seed(&SEED, "csmsd"),
-            head::beside(&path),
-        )
+        Store::options()
+            .signed(SigningKey::from_seed(&SEED, "csmsd"))
+            .spooled(Arc::new(emob_service::vault::DataKey::from_bytes(&[6; 32])))
+            .file(&path)
     };
 
     let first = csmsd_over(registry(), open().expect("a fresh journal opens"));
@@ -724,22 +724,20 @@ async fn sr_096_a_journal_cut_by_one_record_does_not_start() {
     run_one_session(&connect(&addr, "CP-1")).await;
     server.abort();
     assert_eq!(first.settled(), 1);
-    let held = first.with_journal(|journal| journal.records().expect("the chain holds").len());
+    let held = first.with_journal(|journal| journal.head().expect("the chain holds").position);
     drop(first);
     assert!(open().is_ok(), "the journal as written opens");
 
-    // The last line removed: what is left still chains.
-    let text = std::fs::read_to_string(&path).expect("the journal");
-    let cut = text
-        .trim_end_matches('\n')
-        .rfind('\n')
-        .map_or(0, |at| at + 1);
-    std::fs::write(&path, &text[..cut]).expect("the journal, cut");
+    // The last fact and its signature removed: what is left still chains.
+    let file = path.join("journal.jsonl");
+    let text = std::fs::read_to_string(&file).expect("the journal");
+    let lines: Vec<&str> = text.lines().collect();
+    std::fs::write(&file, lines[..lines.len() - 2].join("\n") + "\n").expect("the journal, cut");
 
     let refused = open().expect_err("a journal one record short of its head does not open");
     let message = refused.to_string();
     assert!(
-        message.contains(&format!("holds {} records", held - 1)),
+        message.contains(&format!("ends at {}", held - 2)),
         "{message}"
     );
     assert!(

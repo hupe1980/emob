@@ -85,9 +85,7 @@ did arrive. `et.assert_event(…)` holds any event to its published schema.
 
 ## Conformance
 
-The [integration guide](@/docs/interfaces.md) includes the downloadable OpenAPI contract, the MCP verifier and signed historical event recovery.
-
-The [integration OpenAPI document](https://hupe1980.github.io/emob/schemas/openapi.json) describes the service operations and outbound webhooks. Run the suite for the port your system provides.
+Run the suite for the port your system provides. The [integration guide](@/docs/interfaces.md) links the [OpenAPI document](https://hupe1980.github.io/emob/schemas/openapi.json), the MCP probe and signed event recovery.
 
 ```console
 emobtest conformance receiver https://erp.example/emob --secret-env EMOB_WEBHOOK_SECRET
@@ -111,13 +109,46 @@ emobtest conformance authorize https://emsp.example --token-env EMOB_SERVICE_TOK
 The tariff suite fetches the current public price, checks the published JSON Schema, follows its fingerprint and requires the same document. In pytest:
 `conformance.receiver(url, secret).assert_passed()`.
 
+## Roaming partners: `emobtest ocpi`
+
+Rehearse a partnership from either side. Each failed step names the OCPI clause
+it broke.
+
+- `ocpi cpo` plays a CPO against emob: registration with Token A, the token
+  list, an authorisation that must be `ALLOWED` and one that must be `BLOCKED`,
+  and a session `PUT` and `PATCH`.
+- `ocpi emsp` plays an eMSP against a CPO: a partner's platform **with no emob
+  running**, or emob's own CPO side. emobtest registers with the CPO's Token A,
+  reads and checks every location and tariff, and pushes its cards
+  (`--whitelist` says whether the CPO may let them charge without asking).
+  `--start EVSE` starts a charge by command and waits for the station's result.
+  During `--wait` it takes the sessions, CDRs and status pushes and checks
+  each one. Then it unregisters. The CPO reaches it at `--public-url`; off
+  loopback that is HTTPS through a proxy or tunnel. `--probe` registers
+  nothing.
+
+```console
+emobtest ocpi cpo http://127.0.0.1:9583/ocpi/versions --token-a "$TOKEN_A" --allowed 04A1B2 --blocked 04FFEE
+emobtest ocpi emsp https://ocpi.cpo.example/versions --token-a "$THEIR_TOKEN_A" \
+  --listen 0.0.0.0:9790 --public-url https://emsp.test.example --card 04A1B2 --wait 900
+emobtest ocpi emsp http://127.0.0.1:9583/ocpi/versions --token-a "$EMOB_TOKEN_A" \
+  --party DE*EMT --card 04EE0000000001 --start DE*ABC*E00001 --wait 120
+```
+
+In pytest: `with ocpi.Cpo(party="NL*TNM") as cpo: assert cpo.rehearse(url, token_a).passed`,
+and `with ocpi.Emsp(cards={"04A1B2": True}) as emsp: emsp.rehearse(url, token_a, wait=60)`.
+[Onboarding a CPO partner](@/docs/roaming.md#onboarding-a-cpo-partner) ·
+[Onboarding an eMSP partner](@/docs/roaming.md#onboarding-an-emsp-partner)
+
 ## On the command line
 
 ```console
 emobtest verify 'OCMF|…' 3059…          does this key sign this record?
 emobtest price --energy 0.59 --kwh 30   what does a session cost?
-emobtest feed table.json                will the Mobilithek take it?
+emobtest feed table.json                does the Mobilithek take it?
 emobtest inbox --port 9199              emob's events, live and checked
+emobtest ocpi cpo <versions> --token-a  a CPO against emob
+emobtest ocpi emsp <versions> --token-a an eMSP against a CPO, no emob needed
 ```
 
 **Related:** [Eichrecht](@/docs/eichrecht.md) ·

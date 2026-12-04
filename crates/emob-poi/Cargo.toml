@@ -1,6 +1,6 @@
 [package]
 name        = "emob-poi"
-description = "The charge point register and its national access point feed: a DATEX II AFIR Recharging publication generated from the same tariff that prices the session, so the price a route planner shows and the price on the invoice cannot disagree"
+description = "The charge point register and its DATEX II AFIR feed for the national access point, built from the tariff that prices the session"
 keywords    = ["ev-charging", "afir", "datex2", "mobilithek", "open-data"]
 categories  = ["science", "data-structures"]
 readme      = "README.md"

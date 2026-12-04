@@ -14,9 +14,12 @@ LAUNCHER = Path(__file__).resolve().parents[2] / "deploy" / "recovery-drill.py"
 
 def snapshot(inputs):
     return {
-        (directory.name, path.name): hashlib.sha256(path.read_bytes()).hexdigest()
+        (directory.name, str(path.relative_to(directory))): hashlib.sha256(
+            path.read_bytes()
+        ).hexdigest()
         for directory in inputs
-        for path in directory.iterdir()
+        for path in directory.rglob("*")
+        if path.is_file()
     }
 
 
@@ -116,7 +119,7 @@ def qualify(image, report_file, root):
     assert "wrong_data_key" in bad["reasons"]
     assert all(row["replay"] == "unchecked" for row in bad["services"].values())
     keyfile.write_bytes(original_keys)
-    sidecar = cold / "poid.ndjson.head"
+    sidecar = cold / "poid.head"
     original_head = sidecar.read_bytes()
     sidecar.unlink()
     missing = run(root / "missing-head.json", 2)
@@ -126,7 +129,7 @@ def qualify(image, report_file, root):
     assert snapshot((cold, evidence, keys)) == initial
     print(
         f"Two isolated passes, two expected refusals. First run {first['elapsed_ms']} ms, "
-        f"{sum(p.stat().st_size for p in cold.glob('*.ndjson'))} journal bytes."
+        f"{sum(p.stat().st_size for p in cold.glob('*.jsonl'))} journal bytes."
     )
 
 

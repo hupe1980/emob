@@ -60,6 +60,12 @@ struct Line {
     net: String,
     tax: String,
     gross: String,
+    /// For a charge at a partner CPO's point: that CPO, and what its own
+    /// record says the charge came to, gross (spec 043).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cpo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cpo_gross: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -85,6 +91,11 @@ struct Summary {
     payable: String,
     lines: Vec<Line>,
     withheld: Vec<Hold>,
+    /// Partner records not billed this month, each with its reason. Unlike
+    /// `withheld`, they do not stop the month: the partner's claim is not this
+    /// provider's charge until its evidence holds (spec 043).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    set_aside: Vec<Hold>,
 }
 
 impl Summary {
@@ -105,8 +116,16 @@ impl Summary {
             payable: money(Decimal::ZERO),
             lines: Vec::new(),
             withheld: Vec::new(),
+            set_aside: Vec::new(),
         }
     }
+    fn set_aside(&mut self, source: &str, reason: &str) {
+        self.set_aside.push(Hold {
+            source: source.to_owned(),
+            reason: reason.to_owned(),
+        });
+    }
+
     fn hold(&mut self, source: &str, reason: &str) {
         self.withheld.push(Hold {
             source: source.to_owned(),
@@ -137,6 +156,13 @@ pub struct Issue {
     content: String,
     confirmation: String,
     confirmed_by: emob_service::Actor,
+}
+
+impl Issue {
+    /// The bill-to account it was issued to: whom it names.
+    pub(crate) fn account(&self) -> &str {
+        &self.summary.account
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

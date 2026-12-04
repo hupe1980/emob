@@ -18,7 +18,7 @@ use super::{Issue, Ledger, http::Shared};
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WithdrawalCredit {
     pub(crate) number: String,
-    pub(super) original: String,
+    pub(crate) original: String,
     agreement: String,
     operation: String,
     review: String,
@@ -29,7 +29,10 @@ pub struct WithdrawalCredit {
 impl Ledger {
     pub(crate) fn apply_credit(&mut self, credit: WithdrawalCredit) {
         // Only issued facts can be credited. Both events are folded in journal order.
-        let original = &self.issues[&credit.original];
+        // An original past its retention was erased with it; so is the credit.
+        let Some(original) = self.issues.get(&credit.original) else {
+            return;
+        };
         self.document_numbers.push(credit.number.clone());
         self.account_documents
             .entry((original.provider.clone(), original.summary.account.clone()))

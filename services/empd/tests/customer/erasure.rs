@@ -5,8 +5,6 @@ use super::{
 };
 use emob_service::{
     estate::{EnvRef, Operator},
-    head,
-    journal::Record,
     vault::DataKey,
 };
 use serde_json::{Value, json};
@@ -61,9 +59,10 @@ fn assert_envelopes_under_subject_keys(cut: &str) {
     let master = DataKey::from_bytes(&[1; 32]);
     let mut seen = 0;
     for line in cut.lines() {
-        let record: Record = serde_json::from_str(line).unwrap();
-        if record.kind == "customer_grant" {
-            let event: empd::Event = serde_json::from_str(&record.body).unwrap();
+        let record: Value = serde_json::from_str(line).unwrap();
+        if record["kind"] == "customer_grant" {
+            let event: empd::Event =
+                serde_json::from_value(record["json"]["body"].clone()).unwrap();
             let empd::Event::CustomerGrant { change, .. } = event else {
                 panic!("expected customer grant")
             };
@@ -85,6 +84,7 @@ async fn reject_rolled_back_custody(path: &std::path::Path, obsolete: &[u8]) {
     std::fs::write(&registry, obsolete).unwrap();
     let result = empd::daemon::run(empd::daemon::Options {
         http: "127.0.0.1:0".parse().unwrap(),
+        ops: "127.0.0.1:0".parse().unwrap(),
         journal: path.to_owned(),
         custody: super::fixture_root(path).join("custody"),
         estate: estate(),
@@ -103,12 +103,12 @@ async fn reject_rolled_back_custody(path: &std::path::Path, obsolete: &[u8]) {
 #[tokio::test]
 async fn erasure_survives_a_pre_erasure_journal_and_preserves_the_other_customer() {
     let path = journal_path("customer-erasure");
-    let signed_head = head::beside(&path);
+    let signed_head = path.join("head.note");
     let first = start_with(&path, estate()).await;
     let addr = first.http;
     assert_eq!(change(addr, DRIVER, 0, true).await, 200);
     assert_eq!(change(addr, OTHER, 0, true).await, 200);
-    let cut = std::fs::read_to_string(&path).unwrap();
+    let cut = std::fs::read_to_string(path.join("journal.jsonl")).unwrap();
     let stale_custody = std::fs::read(
         super::fixture_root(&path)
             .join("custody")
@@ -143,10 +143,13 @@ async fn erasure_survives_a_pre_erasure_journal_and_preserves_the_other_customer
     assert_eq!(change(addr, DRIVER, 0, true).await, 404);
     // Advance the unaffected grant journal after the cut to exercise a real rollback.
     assert_eq!(change(addr, OTHER, 1, false).await, 200);
-    assert_ne!(std::fs::read_to_string(&path).unwrap(), cut);
+    assert_ne!(
+        std::fs::read_to_string(path.join("journal.jsonl")).unwrap(),
+        cut
+    );
     first.kill().await;
     assert_eq!(
-        std::fs::read_to_string(&path)
+        std::fs::read_to_string(path.join("journal.jsonl"))
             .unwrap()
             .lines()
             .filter(|row| row.contains(r#""kind":"customer_erased""#))
@@ -154,7 +157,7 @@ async fn erasure_survives_a_pre_erasure_journal_and_preserves_the_other_customer
         1
     );
     reject_rolled_back_custody(&path, &stale_custody).await;
-    std::fs::write(&path, cut).unwrap();
+    std::fs::write(path.join("journal.jsonl"), cut).unwrap();
     std::fs::write(&signed_head, head).unwrap();
     let restored = start_with(&path, estate()).await;
     let addr = restored.http;

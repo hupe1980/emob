@@ -17,11 +17,13 @@ PROBED_SERVICES = {
     "authorize": {"empd"},
     "receiver": {"billd", "roamd"},
     "recover": {"csmsd", "billd"},
-    "tariff": {"tarifd"},
+    "tariff": {"tariffd"},
     "mcp": {"emob"},
 }
 SCHEMA_BASE = "https://hupe1980.github.io/emob/schemas/"
 ERASURE = "urn:open-utility-stack:erasure:1"
+ORDER = "urn:open-utility-stack:order:1"
+PRODUCT_LIFECYCLE = "urn:open-utility-stack:product-lifecycle:1"
 # Webhook name: (operationId, event type, dataschema, published schema files).
 WEBHOOKS = {
     "chargeDetailRecordIssued": (
@@ -40,9 +42,24 @@ WEBHOOKS = {
         "de.emob.erasure.answered",
         ERASURE + "#/$defs/Confirmation",
     ),
+    "orderChanged": ("deliverOrderChanged", "de.emob.order.changed", ORDER),
+    "agreementChanged": (
+        "deliverAgreementChanged",
+        "de.emob.agreement.changed",
+        PRODUCT_LIFECYCLE,
+    ),
+    "cardChanged": (
+        "deliverCardChanged",
+        "de.emob.card.changed",
+        SCHEMA_BASE + "events/v1/de.emob.card.changed.json",
+    ),
 }
 ENVELOPE = "schemas/events/v1/envelope.json"
-CONTRACTS = {ERASURE: "schemas/contracts/erasure@1.schema.json"}
+CONTRACTS = {
+    ERASURE: "schemas/contracts/erasure@1.schema.json",
+    ORDER: "schemas/contracts/order@1.schema.json",
+    PRODUCT_LIFECYCLE: "schemas/contracts/product-lifecycle@1.schema.json",
+}
 METHODS = {"get", "put", "post", "delete", "options", "head", "patch", "trace"}
 EVENT_MEDIA = "application/cloudevents+json"
 
@@ -171,7 +188,7 @@ def check():
     expect("release target", manifest["interface"], "L4")
     expect("MCP command", contracts["mcp"], ["emob", "mcp"])
     expect("release recipe", contracts["conformance"], "just interfaces")
-    expect("image definition", contracts["images"], "docker-bake.hcl")
+    expect("image definition", contracts["images"], "deploy/docker-bake.hcl")
     if not Path(contracts["images"]).is_file():
         raise ValueError(f"missing image definition {contracts['images']}")
     print(

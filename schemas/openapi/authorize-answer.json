@@ -5,7 +5,10 @@
   "type": "object",
   "required": ["status", "reason"],
   "properties": {
-    "status": { "enum": ["Accepted", "Blocked", "Expired", "Invalid"] },
+    "status": {
+      "description": "Unknown: this provider never issued the uid, so the CSMS may ask a roaming partner. A station hears Invalid.",
+      "enum": ["Accepted", "Blocked", "Expired", "Invalid", "Unknown"]
+    },
     "reason": { "type": "string", "minLength": 1 },
     "token": {
       "type": ["object", "null"],
@@ -16,6 +19,11 @@
         "token_type": { "enum": ["Rfid", "AppUser", "Emaid", "AdHocUser", "Other"] },
         "contract_id": { "type": "string", "pattern": "\\S" }
       }
+    },
+    "authorization_reference": {
+      "description": "For a card under an agreement: what a roaming partner echoes in its session and record (OCPI authorization_reference, at most 36 characters).",
+      "type": ["string", "null"],
+      "maxLength": 36
     },
     "reference": {
       "description": "Pseudonymous token reference suitable for a session journal when supplied.",
@@ -36,7 +44,7 @@
   },
   "if": { "properties": { "status": { "const": "Accepted" } } },
   "then": { "required": ["token"], "properties": { "token": { "type": "object" } } },
-  "else": { "properties": { "token": { "type": "null" }, "reference": { "type": "null" }, "retail": { "type": "null" } } },
+  "else": { "properties": { "token": { "type": "null" }, "reference": { "type": "null" }, "retail": { "type": "null" }, "authorization_reference": { "type": "null" } } },
   "$defs": {
     "party": { "type": "string", "pattern": "^[A-Za-z]{2}[-*]?[A-Za-z0-9]{3}$", "examples": ["DE*EMT"] },
     "digest": { "type": "string", "pattern": "^[0-9a-f]{64}$" }

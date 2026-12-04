@@ -178,6 +178,9 @@ struct InvoiceSummary {
     payable: String,
     lines: Vec<Line>,
     withheld: Vec<Withheld>,
+    /// Partner records not billed this month (spec 043).
+    #[serde(default)]
+    set_aside: Vec<Withheld>,
     supersedes: Option<String>,
     credit: Option<String>,
 }
@@ -198,6 +201,11 @@ struct Line {
     source: String,
     offer: String,
     gross: String,
+    /// At a partner CPO's point: that CPO and its own record's gross.
+    #[serde(default)]
+    cpo: Option<String>,
+    #[serde(default)]
+    cpo_gross: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -243,6 +251,8 @@ fn reason(code: &str, lang: Lang) -> &'static str {
         "unverified_evidence" | "unrateable_evidence" => lang.pick("Die Messnachweise reichen für die Abrechnung nicht aus.", "The meter evidence is insufficient to bill this session."),
         "cdr_correction_requires_review" => lang.pick("Die Korrektur des Ladedatensatzes muss geprüft werden.", "The corrected charge detail record needs review."),
         "conflicting_agreement" => lang.pick("Die Vertragszuordnung ist widersprüchlich.", "The agreement assignment is inconsistent."),
+        "unknown_authorization" => lang.pick("Der Partner nennt keine Freigabe, die emob für diesen Vertrag erteilt hat.", "The partner names no authorisation emob gave for this agreement."),
+        "measurement_already_billed" => lang.pick("Dieselben signierten Messwerte wurden bereits abgerechnet.", "The same signed meter values were already billed."),
         _ => lang.pick("Der Abrechnungsdienst kann diese Position nicht freigeben.", "The billing service could not validate this item."),
     }
 }
@@ -255,13 +265,29 @@ fn evidence(body: &mut String, r: &InvoiceSummary, lang: Lang) {
             lang.pick("Rechnungspositionen", "Invoice lines")
         );
         for line in &r.lines {
-            let kind = match line.kind {
-                LineKind::Monthly => lang.pick("Monatsbeitrag", "Monthly fee"),
-                LineKind::Session => lang.pick("Ladevorgang", "Charging session"),
+            let kind = match (&line.kind, &line.cpo) {
+                (LineKind::Monthly, _) => lang.pick("Monatsbeitrag", "Monthly fee"),
+                (LineKind::Session, None) => lang.pick("Ladevorgang", "Charging session"),
+                (LineKind::Session, Some(_)) => lang.pick(
+                    "Ladevorgang bei einem Partner",
+                    "Charging session at a partner",
+                ),
+            };
+            // Two prices for one charge: what the partner's record says, and
+            // what the driver's accepted offer makes of the same signed values.
+            let partner = match (&line.cpo, &line.cpo_gross) {
+                (Some(cpo), Some(gross)) => format!(
+                    "<dt>{}</dt><dd>{} {} · {}</dd>",
+                    lang.pick("Partnerbetrag (brutto)", "Partner amount (gross)"),
+                    escape(gross),
+                    escape(&r.currency),
+                    escape(cpo)
+                ),
+                _ => String::new(),
             };
             let _ = write!(
                 body,
-                "<li><strong>{kind} · {} {}</strong><details><summary>{}</summary><dl class=\"kv\"><dt>{net}</dt><dd>{net_amount} {cur}</dd><dt>{vat}</dt><dd>{tax_amount} {cur}</dd><dt>{}</dt><dd>{}</dd><dt>{}</dt><dd><code>{}</code></dd><dt>{}</dt><dd><code>{}</code></dd></dl></details></li>",
+                "<li><strong>{kind} · {} {}</strong><details><summary>{}</summary><dl class=\"kv\"><dt>{net}</dt><dd>{net_amount} {cur}</dd><dt>{vat}</dt><dd>{tax_amount} {cur}</dd>{partner}<dt>{}</dt><dd>{}</dd><dt>{}</dt><dd><code>{}</code></dd><dt>{}</dt><dd><code>{}</code></dd></dl></details></li>",
                 escape(&line.gross),
                 escape(&r.currency),
                 lang.pick("Nachweise", "Evidence"),
@@ -287,6 +313,26 @@ fn evidence(body: &mut String, r: &InvoiceSummary, lang: Lang) {
             lang.pick("Zurückgestellte Positionen", "Withheld items")
         );
         for item in &r.withheld {
+            let _ = write!(
+                body,
+                "<li>{} · {}</li>",
+                escape(&item.source),
+                reason(&item.reason, lang)
+            );
+        }
+        body.push_str("</ul></section>");
+    }
+    if !r.set_aside.is_empty() {
+        let _ = write!(
+            body,
+            "<section><h2>{}</h2><p>{}</p><ul>",
+            lang.pick("Nicht abgerechnete Partnerdatensätze", "Partner records not billed"),
+            lang.pick(
+                "Sie halten den Monat nicht auf. Der Partner kann einen belegbaren Datensatz nachreichen.",
+                "They do not hold the month. The partner may send a record that can be verified."
+            )
+        );
+        for item in &r.set_aside {
             let _ = write!(
                 body,
                 "<li>{} · {}</li>",

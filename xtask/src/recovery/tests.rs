@@ -37,7 +37,14 @@ impl Exercise {
         for dir in [&self.paths.copy, &self.paths.evidence, &self.paths.keys] {
             for entry in fs::read_dir(dir).unwrap() {
                 let path = entry.unwrap().path();
-                out.insert(path.clone(), digest(&fs::read(path).unwrap()));
+                if path.is_dir() {
+                    for entry in fs::read_dir(&path).unwrap() {
+                        let path = entry.unwrap().path();
+                        out.insert(path.clone(), digest(&fs::read(path).unwrap()));
+                    }
+                } else {
+                    out.insert(path.clone(), digest(&fs::read(path).unwrap()));
+                }
             }
         }
         out
@@ -96,7 +103,7 @@ fn sr_221_sr_222_sr_223_sr_224_two_restores_repeat_one_receipt_without_touching_
 #[test]
 fn sr_220_sr_226_refuse_bad_signer_chain_and_partial_tail_before_folding() {
     let drill = Exercise::new();
-    let path = drill.paths.copy.join("csmsd.ndjson");
+    let path = drill.paths.copy.join("csmsd.jsonl");
     let original = fs::read(&path).unwrap();
     for replacement in [original[..original.len() - 1].to_vec(), b"{}\n".to_vec()] {
         fs::write(&path, replacement).unwrap();
@@ -118,14 +125,15 @@ fn sr_220_an_older_cut_ahead_of_witness_missing_history_and_sticky_alarm_differ(
     use emob_service::journal::Head;
     use emob_service::witness::Witness;
     let drill = Exercise::new();
-    let journal = drill.paths.copy.join("poid.ndjson");
-    let head = emob_service::head::beside(&journal);
+    let journal = drill.paths.copy.join("poid.jsonl");
+    let head = drill.paths.copy.join("poid.head");
     let raw = fs::read(&journal).unwrap();
     let held = Memory::from_cold_cut(&raw).unwrap().head().unwrap();
     let signer = SigningKey::from_seed(&[7; 32], "poid");
     let note = signer.sign(&held);
     fs::write(&head, &note).unwrap();
-    let witness = drill.paths.evidence.join("witness.ndjson");
+    let witness = drill.paths.evidence.join("witness.jsonl");
+    let rebuilt = drill.root.join("witness-rebuilt");
     let original = fs::read(&witness).unwrap();
     let obs = Witness::read_cold_cut(&original).unwrap();
     let pins = SERVICES
@@ -140,8 +148,8 @@ fn sr_220_an_older_cut_ahead_of_witness_missing_history_and_sticky_alarm_differ(
         })
         .collect();
     let fresh = |pos: u64, digest: &str, alarm: bool, omit: bool| {
-        fs::remove_file(&witness).unwrap();
-        let w = Witness::open(&witness, &pins).unwrap();
+        let _ = fs::remove_dir_all(&rebuilt);
+        let w = Witness::open(&rebuilt, &pins).unwrap();
         for s in SERVICES {
             if omit && s == "poid" {
                 continue;
@@ -153,7 +161,7 @@ fn sr_220_an_older_cut_ahead_of_witness_missing_history_and_sticky_alarm_differ(
                     hash: digest.into(),
                 })
             } else {
-                fs::read_to_string(drill.paths.copy.join(format!("{s}.ndjson.head"))).unwrap()
+                fs::read_to_string(drill.paths.copy.join(format!("{s}.head"))).unwrap()
             };
             let key = pins.get(s).unwrap();
             assert!(key.parse::<VerifierKey>().unwrap().open(&note).is_ok());
@@ -169,6 +177,8 @@ fn sr_220_an_older_cut_ahead_of_witness_missing_history_and_sticky_alarm_differ(
                 .unwrap();
             }
         }
+        drop(w);
+        fs::copy(rebuilt.join("journal.jsonl"), &witness).unwrap();
         let hash = super::digest(&fs::read(&witness).unwrap());
         drill.change_manifest(|m| {
             m.witness_sha256 = hash;
@@ -240,7 +250,7 @@ fn sr_223_sr_224_a_wrong_data_key_and_a_contradicted_oracle_prevent_a_pass() {
 #[test]
 fn sr_221_sr_225_missing_aliased_and_oversized_inputs_have_no_business_effect() {
     let drill = Exercise::new();
-    let src = drill.paths.copy.join("billd.ndjson");
+    let src = drill.paths.copy.join("billd.jsonl");
     let alternate = drill.root.join("original");
     fs::rename(&src, &alternate).unwrap();
     assert_eq!(drill.report().exit(), 2);
@@ -276,7 +286,7 @@ fn sr_220_sr_225_missing_evidence_stays_incomplete_and_a_known_contradiction_win
             .values()
             .all(|row| row.replay == "unchecked")
     );
-    fs::write(drill.paths.copy.join("poid.ndjson"), b"broken\n").unwrap();
+    fs::write(drill.paths.copy.join("poid.jsonl"), b"broken\n").unwrap();
     let failed = drill.report();
     assert_eq!(failed.exit(), 1);
     assert_eq!(failed.services["empd"].witness, "key_missing");

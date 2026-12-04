@@ -1,6 +1,6 @@
 [package]
 name = "accountingd"
-description = "Standalone retail receivables, statement import and payment allocation"
+description = "Retail receivables: statement import, payment allocation and reconciliation of issued invoices"
 publish = false
 version.workspace = true
 authors.workspace = true

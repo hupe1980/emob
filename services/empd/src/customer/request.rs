@@ -27,10 +27,12 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use emob_service::Actor;
+use emob_service::cloudevent::Cause;
 use emob_service::cloudevent::{self, Emitter};
 use emob_service::estate::Sending;
 use emob_service::events;
 use emob_service::journal::Journal;
+use emob_service::journal::Personal;
 use emob_service::vault::{DataKey, Sealed};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -65,9 +67,9 @@ const CONSUMER: &str = "emob";
 /// person does not end that duty `[DSGVO Art. 17(3)(b)]`.
 const RETENTION_YEARS: i32 = 8;
 
-/// A reference as `erasure@1` writes it.
+/// A reference as `erasure@1` writes it. Read openly: a minor version of the
+/// profile may add fields, and the schema decides what is closed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct Reference {
     pub(crate) kind: String,
     pub(crate) id: String,
@@ -106,8 +108,9 @@ pub struct Recorded {
     received_at: OffsetDateTime,
     #[serde(with = "iso_date")]
     expected_by: Date,
-    /// The sender's [`Erasure`], sealed under the provider's key.
-    request: Sealed,
+    /// The sender's [`Erasure`], sealed under the provider's key, in the
+    /// spool until the answer for good has been delivered.
+    request: Personal<Sealed>,
     /// Blinded sign-in subjects a privacy operator must review.
     tags: BTreeSet<String>,
     /// Whether agreements or accounts it names are vouchers emob keeps.
@@ -117,6 +120,17 @@ pub struct Recorded {
     /// The inbound event's `correlationid`, or its id when it had none.
     #[serde(default)]
     correlation: String,
+}
+
+/// What everything about one request is filed under in the journal's spool.
+fn about(sender: &str, erasure: &str) -> String {
+    format!("erasure/{sender}/{erasure}")
+}
+
+impl Recorded {
+    pub(crate) fn about(&self) -> String {
+        about(&self.sender, &self.erasure)
+    }
 }
 
 /// A request answered for good by an erasure.
@@ -162,6 +176,15 @@ impl Requests {
                 entry.last = Some(answer.clone());
             }
         }
+    }
+
+    /// Whether the request `about` names has its answer for good: given at
+    /// once, or after the review.
+    pub(crate) fn answered_for_good(&self, about: &str) -> bool {
+        self.entries.values().any(|entry| {
+            entry.recorded.about() == about
+                && (entry.last.is_some() || entry.recorded.outcome != Outcome::Pending)
+        })
     }
 
     fn open(&self) -> impl Iterator<Item = &Recorded> {
@@ -307,20 +330,8 @@ pub(crate) struct Settlement {
     pub(crate) answered: Vec<Answered>,
 }
 
-/// One event, encoded: its id and its body.
-/// Why an event was emitted and who caused it: the umbrella's CE-7
-/// (`correlationid`, `causationid`) and CE-10 (`authtype`, `authid`).
-struct Cause<'a> {
-    /// The inbound erasure's correlation, when one caused this event.
-    correlation: Option<&'a str>,
-    /// The inbound erasure's event id, when one caused this event.
-    causation: Option<&'a str>,
-    /// `system` for an answer `empd` gave by itself, `user` for a person's act.
-    authtype: &'static str,
-    /// Who: the daemon, or the confirming operator.
-    authid: String,
-}
-
+/// One event, encoded: its id and its body. `subject` is also the aggregate
+/// its partition key names (CE-5); `cause` the actor and the chain (CE-7, CE-10).
 fn encode(
     emitter: &Emitter,
     id: String,
@@ -330,19 +341,11 @@ fn encode(
     at: OffsetDateTime,
     cause: &Cause<'_>,
 ) -> Result<(String, String), StatusCode> {
-    let mut event = emitter
-        .event(id, entry, data)
+    let event = emitter
+        .event(id, entry, subject.clone(), cause, data)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .about(subject)
-        .at(at)
-        .with_extension("authtype", cause.authtype)
-        .with_extension("authid", cause.authid.clone());
-    if let Some(correlation) = cause.correlation {
-        event = event.with_extension("correlationid", correlation);
-    }
-    if let Some(causation) = cause.causation {
-        event = event.with_extension("causationid", causation);
-    }
+        .at(at);
     let body = serde_json::to_string(&event).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok((event.id, body))
 }
@@ -425,7 +428,7 @@ impl<J: Journal> Book<J> {
             .open()
             .filter(|r| r.tags.contains(tag))
             .filter_map(|r| {
-                let bytes = key.open(PURPOSE, &r.request).ok()?;
+                let bytes = key.open(PURPOSE, r.request.value()?).ok()?;
                 Some((r, serde_json::from_slice(&bytes).ok()?))
             })
             .collect();
@@ -443,15 +446,16 @@ impl<J: Journal> Book<J> {
                 document,
                 format!("{}/{}", first.kind, first.id),
                 at,
-                &Cause {
-                    correlation: cause.map(|r| r.correlation.as_str()),
-                    causation: cause.map(|r| r.erasure.as_str()),
-                    authtype: "user",
-                    authid: actor.to_string(),
+                &match cause {
+                    Some(r) => Cause::by(actor)
+                        .after(&r.erasure)
+                        .correlated(Some(&r.correlation)),
+                    None => Cause::by(actor),
                 },
             )?;
+            let about = format!("customer/{operation}");
             for to in announce {
-                owed.push(Owed::seal(key, id.clone(), to.clone(), &body));
+                owed.push(Owed::seal(key, &about, id.clone(), to.clone(), &body));
             }
         }
         let mut answered = Vec::new();
@@ -478,14 +482,17 @@ impl<J: Journal> Book<J> {
                 document,
                 format!("erasure/{}", recorded.erasure),
                 at,
-                &Cause {
-                    correlation: Some(&recorded.correlation),
-                    causation: Some(&recorded.erasure),
-                    authtype: "user",
-                    authid: actor.to_string(),
-                },
+                &Cause::by(actor)
+                    .after(&recorded.erasure)
+                    .correlated(Some(&recorded.correlation)),
             )?;
-            owed.push(Owed::seal(key, id, recorded.sender.clone(), &body));
+            owed.push(Owed::seal(
+                key,
+                &recorded.about(),
+                id,
+                recorded.sender.clone(),
+                &body,
+            ));
             answered.push(Answered {
                 sender: recorded.sender.clone(),
                 erasure: recorded.erasure.clone(),
@@ -563,12 +570,9 @@ impl<J: Journal> Book<J> {
             answer.clone(),
             format!("erasure/{erasure}"),
             now,
-            &Cause {
-                correlation: Some(correlation),
-                causation: Some(erasure),
-                authtype: "system",
-                authid: "service:empd".to_owned(),
-            },
+            &Cause::by(&Actor::Service("empd".to_owned()))
+                .after(erasure)
+                .correlated(Some(correlation)),
         )
         .map_err(|_| Refused::Unavailable)?;
         let sealed = serde_json::to_vec(request).map_err(|_| Refused::Unavailable)?;
@@ -577,13 +581,19 @@ impl<J: Journal> Book<J> {
             erasure: erasure.to_owned(),
             received_at: now,
             expected_by,
-            request: state.key.seal(PURPOSE, &sealed),
+            request: Personal::new(about(sender, erasure), state.key.seal(PURPOSE, &sealed)),
             tags: found.tags,
             vouchers: found.vouchers,
             outcome,
             correlation: correlation.to_owned(),
         };
-        let owed = Owed::seal(&state.key, id, sender.to_owned(), &body);
+        let owed = Owed::seal(
+            &state.key,
+            &about(sender, erasure),
+            id,
+            sender.to_owned(),
+            &body,
+        );
         let by = Actor::subscriber(sender).map_err(|_| Refused::Unavailable)?;
         self.record_fact(
             &by,
@@ -603,10 +613,10 @@ impl<J: Journal> Book<J> {
             .requests
             .open()
             .map(|r| {
-                let request: Option<Erasure> = state
-                    .key
-                    .open(PURPOSE, &r.request)
-                    .ok()
+                let request: Option<Erasure> = r
+                    .request
+                    .value()
+                    .and_then(|sealed| state.key.open(PURPOSE, sealed).ok())
                     .and_then(|bytes| serde_json::from_slice(&bytes).ok());
                 let subjects = state
                     .grants

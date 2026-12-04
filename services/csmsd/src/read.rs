@@ -487,7 +487,7 @@ pub fn router<J: Journal>(
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RegistryQuery {
+pub(crate) struct RegistryQuery {
     revision: Option<u64>,
     #[serde(default)]
     offset: usize,
@@ -497,6 +497,12 @@ async fn public_points<J: Journal>(
     Extract((csmsd, _)): Extract<Shared<J>>,
     Query(query): Query<RegistryQuery>,
 ) -> Response {
+    public_page(&csmsd, &query)
+}
+
+/// One page of the public points: what `poid` publishes to the national
+/// access point and `roamd` to its partners as Locations (spec 051).
+pub(crate) fn public_page<J: Journal>(csmsd: &Csmsd<J>, query: &RegistryQuery) -> Response {
     use emob_service::publication::{PublicPoint, RegistryPage};
     const LIMIT: usize = 100;
     let now = csmsd.now();

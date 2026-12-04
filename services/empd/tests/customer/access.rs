@@ -120,7 +120,7 @@ async fn a_revoked_grant_is_effective_in_the_same_session_and_after_owner_restar
     assert_eq!(api(addr, "me", Some(&other), json!({})).await.0, 401);
     assert_eq!(api(addr, "me", Some(WRITER), json!({})).await.0, 401);
     first.kill().await;
-    let raw = std::fs::read_to_string(&path).unwrap();
+    let raw = std::fs::read_to_string(path.join("journal.jsonl")).unwrap();
     for secret in [&token, SUBJECT, ACCOUNT, &"9a".repeat(32)] {
         assert!(!raw.contains(secret));
     }

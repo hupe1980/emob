@@ -18,7 +18,7 @@ use std::net::SocketAddr;
 use anyhow::{Context as _, Result};
 use emob_poi::datex::Publisher;
 use emob_poi::site::Facility;
-use emob_service::head::{self, Signing, SigningKey};
+use emob_service::head::{self, SigningKey};
 use emob_service::journal::Journal as _;
 use emob_service::{Identity, Readiness, Server, Shutdown, estate, identity};
 use poid::Ledger;
@@ -37,7 +37,7 @@ async fn main() -> Result<()> {
     let shutdown = Shutdown::new();
 
     // A real deployment loads the estate from the register and the prices from
-    // what `tarifd` published. Both are arguments here for the reason every
+    // what `tariffd` published. Both are arguments here for the reason every
     // instant in this workspace is one: a snapshot replayed two years later has
     // to produce the same bytes.
     // Which snapshot the access point actually holds is a fact about the past,
@@ -49,16 +49,13 @@ async fn main() -> Result<()> {
     // Its head is signed after every append, so a copy cut short — a restored
     // backup, an edited file — refuses to start rather than republishing as if
     // the access point held an older snapshot (SR-096).
-    let file = emob_service::journal::for_daemon("poid")
-        .context("opening poid's journal — see EMOB_JOURNAL_DIR")?;
-    let journal_path = file.path().to_owned();
+    let journal_path = emob_service::journal::dir().join("poid");
     tracing::info!(path = %journal_path.display(), "folding the journal");
-    let journal = Signing::open(
-        file,
-        SigningKey::for_daemon("poid", &estate::process_env())?,
-        head::beside(&journal_path),
-    )
-    .context("opening poid's journal against its signed head")?;
+    let journal = emob_service::journal::Store::options()
+        .named("poid")
+        .signed(SigningKey::for_daemon("poid", &estate::process_env())?)
+        .file(&journal_path)
+        .context("opening poid's journal against its signed head — see EMOB_JOURNAL_DIR")?;
     let latest = journal.latest();
     let ledger = Ledger::open(journal).context("folding poid's journal")?;
     let held = ledger

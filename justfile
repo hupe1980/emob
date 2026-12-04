@@ -105,7 +105,7 @@ wasm:
     # location into its symbol hashes, and a different checkout path reorders
     # the code. CI rebuilds it the same way and fails on any difference.
     set -euo pipefail
-    image="$(sed -n 's/^FROM \(rust:[^ ]*\) AS build$/\1/p' Dockerfile)"
+    image="$(sed -n 's/^FROM \(rust:[^ ]*\) AS build$/\1/p' deploy/Dockerfile)"
     docker run --rm --platform linux/amd64 -v "$PWD":/emob -w /emob \
         -e CARGO_TARGET_DIR=/emob/target/wasm-build "$image" sh -ec '
             rustup target add wasm32-unknown-unknown >/dev/null
@@ -151,7 +151,7 @@ pnc-fixtures:
 #
 # 📦 Build every daemon image
 images *ARGS:
-    docker buildx bake -f docker-bake.hcl {{ ARGS }}
+    docker buildx bake -f deploy/docker-bake.hcl {{ ARGS }}
 
 # The estate on one machine, with a volume per journal. A daemon whose journal
 # is not on a volume is one whose ledger dies with the container, which is the
@@ -161,8 +161,11 @@ images *ARGS:
 # a key everybody has seals nothing and vouches for nothing. The listener's certificate is minted on the
 # spot when there is none, because csmsd refuses a public bind without TLS.
 #
+# The released images of this version by default; `just up --build` builds
+# them from this checkout instead.
+#
 # 🚀 Bring the estate up locally
-up:
+up *ARGS:
     #!/usr/bin/env bash
     set -euo pipefail
     for key in CSMSD_DATA_KEY ROAMD_DATA_KEY EMPD_DATA_KEY BILLD_DATA_KEY CSMSD_SIGNING_KEY ROAMD_SIGNING_KEY EMPD_SIGNING_KEY BILLD_SIGNING_KEY POID_SIGNING_KEY ACCOUNTINGD_DATA_KEY ACCOUNTINGD_SIGNING_KEY POID_NAP_IDENTIFIER; do
@@ -172,8 +175,12 @@ up:
         fi
     done
     [ -f target/dev-tls/server.pem ] || just dev-ca
-    docker compose up --build -d
-    echo "🚀 up — probes on :8080…:8087, Heute on :8088, customer portal on :8089, receivables owner on :8090, OCPP on wss://localhost:9000"
+    if [ "{{ ARGS }}" = "--build" ]; then
+        docker compose -f deploy/compose.yaml up --build -d
+    else
+        VERSION="${VERSION:-{{ version }}}" docker compose -f deploy/compose.yaml up --pull missing -d
+    fi
+    echo "🚀 up — shells on :8080…:8087, probes and metrics on :8180…:8187, Heute on :8088, customer portal on :8089, receivables owner on :8090, OCPP on wss://localhost:9000"
 
 # A throwaway CA, a loopback server certificate (127.0.0.1, ::1, localhost)
 # and profile-3 client certificates for CP-1 and CP-2, with openssl, into
@@ -209,13 +216,13 @@ dev-keys estate="deploy/estate.example.toml":
     echo "export EMOB_ESTATE={{ estate }}"
 
 # The eleven daemons from source on loopback, against the example estate (or
-# the one named: `just run my.toml`), with the secrets in `.env` — written by
+# the one named: `just dev my.toml`), with the secrets in `.env` — written by
 # `just dev-keys` on the first run. Checks the estate first, waits until every
 # daemon is ready, prints where Heute is, and stops them all on Ctrl-C.
 # Journals go to `var/` (or EMOB_JOURNAL_DIR).
 #
 # ▶️  Run the estate from source
-run estate="":
+dev estate="":
     #!/usr/bin/env bash
     set -euo pipefail
     [ -f .env ] || { (umask 077; just dev-keys > .env); echo "🔑 wrote .env (gitignored) — the secrets for this machine"; }
@@ -224,19 +231,20 @@ run estate="":
     [ -f target/dev-tls/server.pem ] || just dev-ca
     cargo build -q --bins
     target/debug/xtask check --secrets "$EMOB_ESTATE"
-    export EMOB_JOURNAL_DIR="${EMOB_JOURNAL_DIR:-var}" EMOB_LOG_FORMAT="${EMOB_LOG_FORMAT:-text}" SITED_FAILSAFE_KW="${SITED_FAILSAFE_KW:-11}"
+    export EMOB_JOURNAL_DIR="${EMOB_JOURNAL_DIR:-var}" LOG_FORMAT="${LOG_FORMAT:-text}" SITED_FAILSAFE_KW="${SITED_FAILSAFE_KW:-11}"
     mkdir -p "$EMOB_JOURNAL_DIR"
     pids=()
     trap 'kill "${pids[@]}" 2>/dev/null; wait 2>/dev/null' EXIT INT TERM
-    for daemon in empd csmsd billd roamd tarifd poid sited agentd deskd portald accountingd; do
+    for daemon in empd csmsd billd roamd tariffd poid sited agentd deskd portald accountingd; do
         target/debug/$daemon > "$EMOB_JOURNAL_DIR/$daemon.log" 2>&1 & pids+=($!)
     done
-    for port in 9001 9580 9581 9582 9583 9584 9585 9586 9587 9589 9591; do
+    # Each daemon's probes are on its operations port: the public one plus 100.
+    for port in 9101 9680 9681 9682 9683 9684 9685 9686 9687 9689 9691; do
         for _ in $(seq 100); do
-            curl -fsS "http://127.0.0.1:$port/health/ready" >/dev/null 2>&1 && break
+            curl -fsS "http://127.0.0.1:$port/readyz" >/dev/null 2>&1 && break
             sleep 0.1
         done
-        curl -fsS "http://127.0.0.1:$port/health/ready" >/dev/null 2>&1 || { echo "❌ :$port is not ready — see $EMOB_JOURNAL_DIR/*.log" >&2; exit 1; }
+        curl -fsS "http://127.0.0.1:$port/readyz" >/dev/null 2>&1 || { echo "❌ :$port is not ready — see $EMOB_JOURNAL_DIR/*.log" >&2; exit 1; }
     done
     echo "🚀 the estate runs — Portal: http://127.0.0.1:9589 · Heute: http://127.0.0.1:9587 (user: demo operator, password: \$EMOB_OPERATOR_TOKEN in .env) · OCPP: wss://127.0.0.1:9000 · logs: $EMOB_JOURNAL_DIR/*.log · Ctrl-C stops"
     wait
@@ -298,6 +306,7 @@ doctor:
     if command -v node >/dev/null && [ "$(node -p 'process.versions.node.split(".")[0]')" -ge 22 ]; then ok node "$(node --version) — just screenshots (no npm packages)"
     else may node "optional, ≥ 22 for just screenshots — brew install node  /  https://nodejs.org"; fi
     command -v docker >/dev/null && ok docker "$(docker --version) — just up" || may docker "optional, for just up — https://docs.docker.com/get-docker/"
+    may db-up "not applicable — emob keeps its state in journals, not a database"
     command -v zola >/dev/null && ok zola "$(zola --version) — just site" || may zola "optional, for just site — brew install zola"
     if [ "$missing" -eq 0 ]; then echo "🩺 ready — next: just demo"; else echo "🩺 install the ✗ above, then: just demo" >&2; fi
     exit "$missing"
@@ -333,7 +342,7 @@ screenshots:
 # no axe): one h1, ordered headings, every control named, alt text, landmarks,
 # a visible focus on every Tab stop, text contrast, 24×24 targets and no
 # sideways scroll. Without Node or Chrome it says so and skips — except in CI,
-# where a skipped gate would be a passed one (SR-135).
+# where a skipped gate would be a passed one (011-the-last-mile/SR-135).
 #
 # ♿ Check the pages' accessibility
 a11y:
@@ -373,9 +382,14 @@ desk:
     set -uo pipefail
     EMOB_ESTATE=deploy/estate.example.toml cargo run -q -p deskd
 
-# 🛑 Take it down, keeping the journals
-down:
-    docker compose down
+# Stops what `just up` started and forgets it: the containers, their journal
+# volumes, and the `just dev` journals in var/.
+#
+# 🛑 Stop the estate and forget its state
+demo-down:
+    docker compose -f deploy/compose.yaml down --volumes --remove-orphans
+    rm -rf var target/demo-tmp
+    @echo "🛑 down — journals forgotten"
 
 # 🌐 Serve the documentation site locally
 site:
@@ -421,15 +435,15 @@ sbom:
 # 📌 Every pinned Action and base image
 pins:
     @grep -hoE 'uses: [^ ]+@[0-9a-f]{40} # .*' .github/workflows/*.yml | sed 's/uses: //' | sort -u
-    @grep -E '^FROM .+@sha256:' Dockerfile | sed 's/^FROM //; s/ AS .*//'
+    @grep -E '^FROM .+@sha256:' deploy/Dockerfile | sed 's/^FROM //; s/ AS .*//'
 
-# 🐍 emobtest, the Python toolkit: build the extension into emobtest/.venv,
+# 🐍 emobtest, the Python toolkit: build the extension into tools/emobtest/.venv,
 # run its suite, lint it. Outside the Cargo workspace, so `just ci` needs no
 # Python.
 emobtest:
     #!/usr/bin/env bash
     set -euo pipefail
-    cd emobtest
+    cd tools/emobtest
     [ -d .venv ] || uv venv -q --python 3.11 .venv || uv venv -q .venv
     . .venv/bin/activate
     uv pip install -q maturin pytest ruff
@@ -444,7 +458,7 @@ interfaces:
     set -euo pipefail
     if [ -z "${CI:-}" ]; then
         just emobtest
-        . emobtest/.venv/bin/activate
+        . tools/emobtest/.venv/bin/activate
         uv pip install -q openapi-spec-validator==0.7.2
     fi
     python3 xtask/interface_contracts.py
@@ -480,5 +494,5 @@ e2e:
     trap 'rm -f "$keys"' EXIT
     just dev-keys deploy/estate.example.toml > "$keys"
     source "$keys"
-    [ -n "${CI:-}" ] || . emobtest/.venv/bin/activate
-    python3 emobtest/run_estate.py
+    [ -n "${CI:-}" ] || . tools/emobtest/.venv/bin/activate
+    python3 tools/emobtest/run_estate.py

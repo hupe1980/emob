@@ -1,10 +1,11 @@
-//! `POST /v1/deliveries` — a `de.emob.cdr.issued` `CloudEvent` from `csmsd`.
+//! `POST /v1/deliveries` — a `de.emob.cdr.issued` `CloudEvent` from `csmsd`,
+//! or a `de.emob.cdr.received` one from `roamd` for a partner's record.
 //!
 //! The order is the point: the body is capped before it is read (SR-038), the
 //! signature and its freshness are checked before the body is parsed (SR-029,
 //! SR-030), the record is journalled, and only then is the sender answered —
-//! so a `200` is a promise the journal keeps, and `csmsd` records the delivery
-//! as made only after it.
+//! so a `200` is a promise the journal keeps, and the sender records the
+//! delivery as made only after it.
 //!
 //! A refusal before the journal is counted and never journalled: a forger
 //! must not be able to grow the books.
@@ -44,8 +45,7 @@ pub struct Token {
     pub contract_id: Option<String>,
 }
 
-/// The parts of a `de.emob.cdr.issued` event's data `billd` reads
-/// (`specs/archive/001-the-estate-runs/contracts/delivery.md`).
+/// The parts of a `de.emob.cdr.issued` event's data `billd` reads.
 #[derive(Debug, Deserialize)]
 pub struct Body {
     /// The record.
@@ -61,6 +61,76 @@ pub struct Body {
     pub receipt: Option<String>,
 }
 
+/// The parts of a `de.emob.cdr.received` event's data `billd` reads.
+#[derive(Debug, Deserialize)]
+struct Roamed {
+    cdr: emob_cdr::Cdr,
+    token: Token,
+    partner: PartyId,
+    #[serde(with = "rust_decimal::serde::str")]
+    stated_gross: rust_decimal::Decimal,
+    currency: emob_core::Currency,
+}
+
+/// A partner CPO's record of this provider's driver's charge, from `roamd`
+/// (spec 043): booked once, matched to the agreement at review by the card's
+/// contract.
+fn roamed<J: Journal>(shared: &Shared<J>, body: &[u8], id: &str) -> Response {
+    let event = match emob_service::cloudevent::open_as::<Roamed>(
+        body,
+        &emob_service::events::cdr::RECEIVED,
+    ) {
+        Ok(event) if event.source == shared.roamd && event.id == id => event,
+        Ok(_) => {
+            return refuse(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "unexpected source or event id",
+            );
+        }
+        Err(refusal) => return refuse(StatusCode::UNPROCESSABLE_ENTITY, refusal.to_string()),
+    };
+    let data = event.data;
+    if data.cdr.key.to_string() != id {
+        return refuse(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "the delivery id is not the record's key",
+        );
+    }
+    let Some(emaid) = data
+        .token
+        .contract_id
+        .filter(|_| shared.partners.contains(&data.token.issuer))
+    else {
+        return refuse(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "a partner record reaches billing only for this provider's own contract",
+        );
+    };
+    let binding = crate::retail::Binding {
+        agreement: String::new(),
+        reference: String::new(),
+        emaid,
+    };
+    let roamed = crate::Roamed {
+        cpo: data.partner,
+        stated_gross: data.stated_gross,
+        currency: data.currency,
+    };
+    match lock(&shared.books).receive_roamed(
+        &Actor::service("roamd"),
+        data.cdr,
+        data.token.issuer,
+        binding,
+        roamed,
+    ) {
+        Ok(fresh) => Json(Receipt { duplicate: !fresh }).into_response(),
+        Err(crate::BooksError::ConflictingDelivery) => {
+            refuse(StatusCode::CONFLICT, "conflicting delivery")
+        }
+        Err(error) => refuse(StatusCode::SERVICE_UNAVAILABLE, error.to_string()),
+    }
+}
+
 /// What the routes share.
 pub struct Shared<J: Journal> {
     /// The books.
@@ -71,6 +141,9 @@ pub struct Shared<J: Journal> {
     pub partners: Vec<PartyId>,
     /// The `source` of this deployment's `csmsd`, the only issuer of CDRs.
     pub csmsd: String,
+    /// The `source` of this deployment's `roamd`, which hands over partner
+    /// CPOs' records of this provider's drivers (spec 043).
+    pub roamd: String,
     /// Deliveries refused before the journal.
     pub refused: Arc<AtomicU64>,
 }
@@ -82,6 +155,7 @@ impl<J: Journal> Clone for Shared<J> {
             secret: self.secret.clone(),
             partners: self.partners.clone(),
             csmsd: self.csmsd.clone(),
+            roamd: self.roamd.clone(),
             refused: Arc::clone(&self.refused),
         }
     }
@@ -130,6 +204,12 @@ async fn deliveries<J: Journal>(
             return refuse(StatusCode::UNAUTHORIZED, refusal.to_string());
         }
     };
+    let schema = serde_json::from_slice::<serde_json::Value>(&body)
+        .ok()
+        .and_then(|event| event["dataschema"].as_str().map(str::to_owned));
+    if schema.as_deref() == Some(emob_service::events::cdr::RECEIVED.dataschema().as_ref()) {
+        return roamed(&shared, &body, &id);
+    }
     let body: Body = match emob_service::cloudevent::open_cdr(&body, &id, &shared.csmsd) {
         Ok(Some(data)) => data,
         Ok(None) => {

@@ -66,6 +66,12 @@ pub enum Event {
         agreement: Box<crate::Agreement>,
         /// Sealed UID and online-only standing of the issued card.
         held: Box<Token>,
+        /// The order item it fulfils, when another platform ordered it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        order: Option<crate::order::Link>,
+        /// Its `product-lifecycle@1`, card and order events.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        owed: Vec<crate::outbox::Owed>,
     },
     /// The sole live physical card changed, or the contract ended.
     AgreementChanged {
@@ -75,6 +81,9 @@ pub enum Event {
         previous: TokenRef,
         /// Sealed replacement, when another card is issued.
         replacement: Option<Box<(TokenRef, Token)>>,
+        /// Its `product-lifecycle@1` and card events.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        owed: Vec<crate::outbox::Owed>,
     },
     /// A private withdrawal request or its reviewed disposition.
     Withdrawal {
@@ -123,6 +132,24 @@ pub enum Event {
         /// Sealed subject, target and desired standing.
         change: emob_service::vault::Sealed,
     },
+    /// Another platform handed an order over; every immediate effect of it
+    /// and every event it owes are this one fact.
+    OrderReceived {
+        /// The order and each item's decision.
+        order: Box<crate::order::Order>,
+        /// Agreements it suspended.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        suspend: Vec<(String, crate::order::Suspension)>,
+        /// Agreements it resumed.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        resume: Vec<String>,
+        /// Agreements it ended, and the card each retired.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        ended: Vec<(crate::AgreementChange, TokenRef)>,
+        /// Its `order@1`, `product-lifecycle@1` and card events.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        owed: Vec<crate::outbox::Owed>,
+    },
     /// A session was counted against a contract.
     RanUp {
         /// Which contract.
@@ -132,6 +159,9 @@ pub enum Event {
         session: SessionId,
         /// What it came to.
         amount: Money,
+        /// The card's first use, owed on its first session.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        owed: Vec<crate::outbox::Owed>,
     },
     /// Sessions were invoiced and came off the running total.
     Invoiced {
@@ -152,6 +182,7 @@ impl Kinded for Event {
             Self::CustomerErased { .. } => "customer_erased",
             Self::ErasureRequested { .. } => "erasure_requested",
             Self::Settled { .. } => "settled",
+            Self::OrderReceived { .. } => "order_received",
             Self::Issued { .. } => "issued",
             Self::AgreementChanged { .. } => "agreement_changed",
             Self::Enrolled { .. } => "enrolled",
@@ -209,6 +240,8 @@ pub struct Book<J: Journal> {
     pub(crate) erasure_reviews:
         std::collections::BTreeMap<Actor, crate::customer::erasure::Pending>,
     pub(crate) enrol_reviews: crate::enrol::Reviews,
+    /// Where agreement, card and order events go, when anybody takes them.
+    pub(crate) announcer: Option<std::sync::Arc<crate::announce::Announcer>>,
 }
 
 impl<J: Journal> core::fmt::Debug for Book<J> {
@@ -250,7 +283,7 @@ impl<J: Journal> Book<J> {
                 source: serde::de::Error::custom("restore the original empd data key and journal"),
             });
         }
-        Ok(Self {
+        let mut book = Self {
             folded,
             halted: None,
             pending: crate::actions::Pending::new(),
@@ -258,7 +291,54 @@ impl<J: Journal> Book<J> {
             withdrawal_reviews: std::collections::BTreeMap::new(),
             erasure_reviews: std::collections::BTreeMap::new(),
             enrol_reviews: crate::enrol::Reviews::default(),
-        })
+            announcer: None,
+        };
+        // A restart between a settlement and its erasure erases now.
+        book.forget(&Actor::Timer)?;
+        Ok(book)
+    }
+
+    /// The card's first-use event, owed on its agreement's first session.
+    fn first_use(&self, contract: &ContractId) -> Vec<crate::outbox::Owed> {
+        let (Some(announcer), Some(agreement)) = (
+            self.announcer.as_deref(),
+            self.state().agreements.for_contract(contract),
+        ) else {
+            return Vec::new();
+        };
+        if self.state().orders.has_first_use(&agreement.agreement) {
+            return Vec::new();
+        }
+        announcer.first_use(
+            &self.state().key,
+            &agreement.agreement,
+            &agreement.card,
+            time::OffsetDateTime::now_utc(),
+        )
+    }
+
+    /// Announce agreement, card and order changes through `announcer`.
+    #[must_use]
+    pub(crate) fn announcing(
+        mut self,
+        announcer: Option<std::sync::Arc<crate::announce::Announcer>>,
+    ) -> Self {
+        self.announcer = announcer;
+        self
+    }
+
+    /// Erase from the spool what every delivery has settled: the bodies of an
+    /// erasure's events and the request that named the person.
+    ///
+    /// # Errors
+    ///
+    /// When the journal cannot erase or record it.
+    pub(crate) fn forget(&mut self, by: &Actor) -> Result<usize, JournalError> {
+        let mut erased = 0;
+        for about in std::mem::take(&mut self.folded.state_mut().forgettable) {
+            erased += self.folded.journal().erase(&about, by)?;
+        }
+        Ok(erased)
     }
 
     /// The folded provider, for every question that does not change it.
@@ -464,12 +544,14 @@ impl<J: Journal> Book<J> {
         // *restatement* is not that — a re-rated record moves the total, and a
         // fold that skipped it would rebuild a contract owing the old figure.
         if !matches!(counted, Counted::Already) {
+            let owed = self.first_use(contract);
             self.commit(
                 by,
                 &Event::RanUp {
                     contract: contract.clone(),
                     session: session.clone(),
                     amount,
+                    owed,
                 },
                 contract.as_str(),
             )?;
@@ -525,7 +607,11 @@ impl Empd {
                 change,
                 previous,
                 replacement,
-            } => self.apply_contract_change(*change, previous, replacement.map(|r| *r)),
+                owed,
+            } => {
+                self.apply_contract_change(*change, previous, replacement.map(|r| *r));
+                self.outbox.owe(owed);
+            }
             Event::Contracted { contract } => self.hold(*contract),
             Event::CustodyBound { id } => {
                 if !self.custody.matches(&id) {
@@ -546,7 +632,15 @@ impl Empd {
                 self.requests.record(*request);
                 self.outbox.owe(vec![owed]);
             }
-            Event::Settled { id, to, .. } => self.outbox.settle(&id, &to),
+            Event::Settled { id, to, .. } => {
+                // Once nothing about an erasure is owed and its answer is for
+                // good, the bodies and the request that named the person go.
+                if let Some(about) = self.outbox.settle(&id, &to)
+                    && (!about.starts_with("erasure/") || self.requests.answered_for_good(&about))
+                {
+                    self.forgettable.push(about);
+                }
+            }
             Event::CustomerGrant {
                 subject_tag,
                 change,
@@ -555,7 +649,20 @@ impl Empd {
                 agreement,
                 held,
                 profile,
-            } => self.apply_agreement(*agreement, *held, profile),
+                order,
+                owed,
+            } => {
+                if let Some(link) = order {
+                    self.orders.fulfil(
+                        &link.sender,
+                        &link.client_reference,
+                        &link.item,
+                        &agreement.agreement,
+                    );
+                }
+                self.outbox.owe(owed);
+                self.apply_agreement(*agreement, *held, profile);
+            }
             Event::CardChanged { change } => self.apply_change(change),
             Event::Issued { token, held, .. } => {
                 self.store_card(&token, *held);
@@ -564,11 +671,30 @@ impl Empd {
             Event::Blocked { token } => {
                 let _ = self.block(&token);
             }
+            Event::OrderReceived {
+                order,
+                suspend,
+                resume,
+                ended,
+                owed,
+            } => {
+                for (change, previous) in ended {
+                    self.apply_contract_change(change, previous, None);
+                }
+                self.orders.record(*order, &suspend, &resume);
+                self.outbox.owe(owed);
+            }
             Event::RanUp {
                 contract,
                 session,
                 amount,
+                owed,
             } => {
+                if let Some(agreement) = self.agreements.for_contract(&contract) {
+                    let agreement = agreement.agreement.clone();
+                    self.orders.mark_first_use(&agreement);
+                }
+                self.outbox.owe(owed);
                 let _ = self.ran_up(&contract, &session, amount);
             }
             Event::Invoiced { contract, sessions } => {

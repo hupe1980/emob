@@ -70,6 +70,7 @@ pub mod mcp;
 pub mod model;
 mod navigation;
 mod retail;
+mod roaming;
 pub mod station;
 pub mod stations;
 pub mod why;
@@ -80,9 +81,9 @@ pub const SCRIPT: &str = include_str!("heute.js");
 /// What `deskd` reads of the estate.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Estate {
-    /// Where `csmsd` is, and the token to read with.
+    /// The token to read with.
     pub desk: Desk,
-    /// Where `billd` and `roamd` are.
+    /// Where `csmsd`, `billd` and `roamd` are.
     pub services: Services,
     /// Who may open the page.
     #[serde(default)]
@@ -127,6 +128,8 @@ pub use emob_service::{Clock, system_clock};
 pub struct Options {
     /// The HTTP address.
     pub http: SocketAddr,
+    /// The operations listener: `/livez`, `/readyz`, `/metrics` (port `0` in a test).
+    pub ops: SocketAddr,
     /// The estate's sections `deskd` reads.
     pub estate: Estate,
     /// Where secrets are looked up.
@@ -137,7 +140,7 @@ pub struct Options {
     pub identity: Identity,
     /// What time it is.
     pub clock: Clock,
-    /// The witness's own file — `EMOB_JOURNAL_DIR/witness.ndjson` in a
+    /// The witness's own file — `EMOB_JOURNAL_DIR/witness` in a
     /// deployment, on a volume the daemons it watches do not share.
     pub witness: std::path::PathBuf,
 }
@@ -207,6 +210,8 @@ impl Watch {
 pub struct Running {
     /// Where the page is.
     pub http: SocketAddr,
+    /// Where the probes and metrics answer.
+    pub ops: SocketAddr,
     /// The witness.
     pub watch: Arc<Watch>,
     task: tokio::task::JoinHandle<()>,
@@ -311,6 +316,7 @@ fn router(desk: Arc<Page>, operators: emob_service::Operators) -> axum::Router {
         .merge(customer_access::routes())
         .merge(customer_erasure::routes())
         .merge(retail::routes())
+        .merge(roaming::routes())
         .merge(finance::routes())
         .layer(axum::middleware::from_fn_with_state(
             desk.accountingd.is_some(),
@@ -973,6 +979,7 @@ async fn station_page(
 pub async fn run(options: Options) -> Result<Running> {
     let Options {
         http,
+        ops,
         estate,
         env,
         shutdown,
@@ -990,7 +997,7 @@ pub async fn run(options: Options) -> Result<Running> {
         })?;
     let reader = Arc::new(fetch::Reader::new(token)?);
     let mut daemons = vec![
-        ("csmsd", estate.desk.csmsd.clone()),
+        ("csmsd", estate.services.csmsd.clone()),
         ("billd", estate.services.billd.clone()),
         ("roamd", estate.services.roamd.clone()),
         ("empd", estate.services.empd.clone()),
@@ -1008,7 +1015,7 @@ pub async fn run(options: Options) -> Result<Running> {
     let desk = Arc::new(Page {
         reader,
         watch: Arc::clone(&watch),
-        csmsd: estate.desk.csmsd.clone(),
+        csmsd: estate.services.csmsd.clone(),
         billd: estate.services.billd.clone(),
         accountingd: estate.services.accountingd.clone(),
         roamd: estate.services.roamd.clone(),
@@ -1040,8 +1047,12 @@ pub async fn run(options: Options) -> Result<Running> {
         .await
         .with_context(|| format!("binding {http}"))?;
     let addr = listener.local_addr()?;
+    let ops_listener = tokio::net::TcpListener::bind(ops)
+        .await
+        .with_context(|| format!("binding {ops}"))?;
+    let ops = ops_listener.local_addr()?;
     let task = tokio::spawn(async move {
-        if let Err(error) = server.serve_on(listener).await {
+        if let Err(error) = server.serve_with_ops(listener, ops_listener).await {
             tracing::error!(%error, "the page stopped");
         }
     });
@@ -1059,6 +1070,7 @@ pub async fn run(options: Options) -> Result<Running> {
     tracing::info!(%addr, "deskd listening — Heute is at /");
     Ok(Running {
         http: addr,
+        ops,
         watch,
         task,
         witnessing,

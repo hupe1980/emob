@@ -144,8 +144,9 @@ impl Registration {
             if *role != emob_core::Role::Emsp {
                 continue;
             }
-            peer = peer.party(
+            peer = peer.role(
                 PartyRef::new(party.country_code(), party.party_id()).map_err(PeerError::Party)?,
+                ocpi_kit::v2_3_0::types::Role::Emsp,
             );
         }
         Ok(peer.build())
@@ -159,10 +160,18 @@ impl Registration {
             // token, and a `Token A` that still opened the CDRs module would be
             // the whole handshake for nothing.
             role: TokenRole::C,
-            parties: self
+            roles: self
                 .roles
                 .iter()
-                .filter_map(|(party, _)| PartyRef::new(party.country_code(), party.party_id()).ok())
+                .filter_map(|(party, role)| {
+                    let role = match role {
+                        emob_core::Role::Cpo => ocpi_kit::v2_3_0::types::Role::Cpo,
+                        emob_core::Role::Emsp => ocpi_kit::v2_3_0::types::Role::Emsp,
+                        _ => return None,
+                    };
+                    let party = PartyRef::new(party.country_code(), party.party_id()).ok()?;
+                    Some(ocpi_kit::v2_3_0::credentials::PartyRole::new(party, role))
+                })
                 .collect(),
             version: self
                 .version
@@ -319,7 +328,7 @@ impl<J: emob_service::journal::Journal> TokenStore for Registry<J> {
             .map(|(_, peer_id)| AuthenticatedPeer {
                 peer_id: peer_id.clone(),
                 role: TokenRole::A,
-                parties: Vec::new(),
+                roles: Vec::new(),
                 version: VersionNumber::V2_3_0,
             })
     }
@@ -351,5 +360,13 @@ pub enum PeerError {
 /// is an endpoint nobody will ever call.
 #[must_use]
 pub const fn served() -> &'static [ModuleId] {
-    &[ModuleId::Credentials, ModuleId::Cdrs]
+    &[
+        ModuleId::Credentials,
+        ModuleId::Cdrs,
+        ModuleId::Tokens,
+        ModuleId::Sessions,
+        ModuleId::Locations,
+        ModuleId::Tariffs,
+        ModuleId::Commands,
+    ]
 }

@@ -84,7 +84,7 @@ $ cargo xtask check deploy/estate.example.toml
 
 Every section against the whole estate (one no daemon reads is refused), then
 each daemon's own checks — `csmsd`'s fleet and keys, `roamd`'s locations,
-`poid`'s sites, `tarifd`'s tariffs, subscribers and operators. A mistake is
+`poid`'s sites, `tariffd`'s tariffs, subscribers and operators. A mistake is
 reported like `rustc` reports one, with the line and `= help:`. `--secrets`
 also checks the resolved operator and service credentials for value reuse. The
 desk needs a named read-only credential. Every `*_env` variable must be set;
@@ -141,7 +141,7 @@ that head — but whoever can cut the journal can delete the head too, and a
 backup restore brings an old one back. The witness is a copy no daemon's
 volume holds: for each URL it reads `/about` for the name and the head with
 `EMOB_OPERATOR_TOKEN`, pins the verifier key at first sight, and records every
-observation in a chained file (`--file PATH`, default `./witness.ndjson`). Run
+observation in a chained file (`--file PATH`, default `./witness`). Run
 it from cron on another machine, or against `poid`, which deskd does not watch.
 
 A head that went backwards (records removed, or an older copy restored), forked

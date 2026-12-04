@@ -69,7 +69,9 @@ pub mod provisioning;
 pub mod read;
 pub mod receipt;
 pub mod registry;
+pub mod remote;
 pub mod reservation;
+mod roaming;
 pub mod station;
 
 pub use authorize::{Answer, Authorize, Status};
@@ -230,6 +232,8 @@ pub const HEARTBEAT_SECS: i32 = 300;
 /// The CSMS.
 pub struct Csmsd<J: Journal> {
     public_plans: provider_price::PlansByPoint,
+    /// Partner CPOs' points a plan is offered at, by EVSE id (spec 043).
+    external_points: std::collections::BTreeMap<String, emob_service::estate::ExternalPoint>,
     party: PartyId,
     registry: KeyRegistry,
     authority: Arc<dyn Authorize>,
@@ -261,6 +265,17 @@ pub struct Csmsd<J: Journal> {
     emitter: emob_service::cloudevent::Emitter,
     /// The estate's tariffs, which a registered station names (spec 021).
     tariffs: std::collections::BTreeMap<String, emob_tariff::TariffHistory>,
+    /// The provider `empd` runs: a card it did not issue is a roaming
+    /// partner's, and its sessions are announced (spec 051). `None` announces
+    /// none.
+    provider: Option<PartyId>,
+    /// `[[subscribers]]` by name, with the types they take, for the live
+    /// updates beside `roamd`.
+    announcing: Vec<(String, Vec<String>)>,
+    /// The status last announced per station.
+    statuses: Mutex<std::collections::BTreeMap<String, String>>,
+    /// When each partner session was last announced.
+    paced: Mutex<std::collections::BTreeMap<Key, time::OffsetDateTime>>,
 }
 
 impl<J: Journal> core::fmt::Debug for Csmsd<J> {
@@ -305,8 +320,23 @@ impl<J: Journal> Csmsd<J> {
             clock: emob_service::system_clock(),
             subscribers: Vec::new(),
             public_plans: std::collections::BTreeMap::new(),
+            external_points: std::collections::BTreeMap::new(),
             tariffs: std::collections::BTreeMap::new(),
+            provider: None,
+            announcing: Vec::new(),
+            statuses: Mutex::new(std::collections::BTreeMap::new()),
+            paced: Mutex::new(std::collections::BTreeMap::new()),
         })
+    }
+
+    /// Announce partner sessions and point status (spec 051): `provider` is
+    /// the party whose cards stay here, and `subscribers` names each
+    /// `[[subscribers]]` entry with the type patterns it takes.
+    #[must_use]
+    pub fn roaming(mut self, provider: PartyId, subscribers: Vec<(String, Vec<String>)>) -> Self {
+        self.provider = Some(provider);
+        self.announcing = subscribers;
+        self
     }
 
     /// Owe every record issued from now on to these subscribers as well.
@@ -476,7 +506,8 @@ impl<J: Journal> Csmsd<J> {
                 observation: at
                     .map(|at| emob_service::publication::ConnectorObservation { status, at }),
             },
-        )
+        )?;
+        self.point_changed(by, identity.as_str())
     }
 
     /// A station was heard from now — and, when the fold holds it offline or
@@ -493,7 +524,14 @@ impl<J: Journal> Csmsd<J> {
         if online {
             return Ok(());
         }
-        self.record(by, Event::Online { station, at: now })
+        self.record(
+            by,
+            Event::Online {
+                station: station.clone(),
+                at: now,
+            },
+        )?;
+        self.point_changed(by, &station)
     }
 
     /// Every station heard from and silent past the heartbeat interval becomes
@@ -531,6 +569,7 @@ impl<J: Journal> Csmsd<J> {
                     at: now,
                 },
             )?;
+            self.point_changed(&Actor::Timer, station)?;
         }
         Ok(silent.len())
     }
@@ -1283,7 +1322,7 @@ impl<J: Journal> Csmsd<J> {
                     at: self.now(),
                     station: identity.to_string(),
                     transaction,
-                    answer: answer.clone(),
+                    answer: crate::journal::answered(answer.clone()),
                 },
             )
             .map_err(|error| {
@@ -1400,6 +1439,8 @@ impl<J: Journal> Csmsd<J> {
                 missing,
             },
         )?;
+        // Before the settlement below takes the transaction out of the fold.
+        self.session_changed(by, &key, closing)?;
 
         if closing {
             let open = lock(&self.folded).state().inflight.get(&key).cloned();
@@ -1522,7 +1563,7 @@ impl<J: Journal> Csmsd<J> {
 
         // The record's identity is the station's and the transaction's, and it
         // has to stay **unique** (D249).
-        let Ok(id) = format!("{identity}-{transaction_id}").parse() else {
+        let Ok(id) = record_id(identity.as_str(), transaction_id).parse() else {
             facts.push(refuse(
                 vec![
                     "neither the station identity nor the transaction id names anything, so this \
@@ -1630,7 +1671,16 @@ impl<J: Journal> Csmsd<J> {
                 };
                 let event = self
                     .emitter
-                    .event(record_key.clone(), &emob_service::events::cdr::ISSUED, data)
+                    .event(
+                        record_key.clone(),
+                        &emob_service::events::cdr::ISSUED,
+                        format!("session/{record_key}"),
+                        &emob_service::cloudevent::Cause::by(
+                            &emob_service::Actor::station(identity.as_str())
+                                .unwrap_or(emob_service::Actor::Timer),
+                        ),
+                        data,
+                    )
                     .map(|event| event.about(format!("cdr/{record_key}")).at(self.now()));
                 match event.map_err(|error| error.to_string()).and_then(|event| {
                     encode_deliveries(event, retail.as_ref(), &self.subscribers)
@@ -1847,6 +1897,7 @@ fn encode_deliveries<'a>(
         .chain(subscribers.iter().cloned().map(Target::Subscriber))
         .map(|to| Delivery {
             id: event.id.clone(),
+            kind: emob_service::events::cdr::ISSUED.kind.to_owned(),
             body: if to == Target::Billd {
                 billing.as_ref().unwrap_or(&common)
             } else {
@@ -1856,6 +1907,28 @@ fn encode_deliveries<'a>(
             to,
         })
         .collect())
+}
+
+/// The most characters a normal (non-credit) OCPI CDR id carries
+/// `[OCPI 2.3.0 §mod_cdrs_cdr_object]`: the field takes 39, and the three
+/// beyond 36 are kept for a credit's suffix.
+const OCPI_CDR_ID: usize = 36;
+
+/// A record's id: `<station>-<transaction>`, unique because a station never
+/// reuses a transaction id (D249) — and, when that is longer than an OCPI CDR
+/// id may be, `R` and the first 35 hex digits of its SHA-256, still unique and
+/// still one id per session. An OCPP 2.x station's UUID transaction id is 36
+/// characters on its own, and a record a partner cannot be sent is one it
+/// never settles.
+#[must_use]
+pub fn record_id(identity: &str, transaction: &str) -> String {
+    use sha2::{Digest as _, Sha256};
+    let id = format!("{identity}-{transaction}");
+    if id.chars().count() <= OCPI_CDR_ID {
+        return id;
+    }
+    let digest = hex::encode(Sha256::digest(id.as_bytes()));
+    format!("R{}", &digest[..OCPI_CDR_ID - 1])
 }
 
 /// Everything an accepted record was identified by, for [`outcome_of`].
@@ -2407,6 +2480,21 @@ mod tests {
             identity: "CP-1",
             transaction: "42",
         }
+    }
+
+    #[test]
+    fn a_record_id_fits_an_ocpi_cdr_and_a_short_one_is_unchanged() {
+        assert_eq!(record_id("CP-1", "17"), "CP-1-17");
+        let uuid = "3fa85f64-5717-4562-b3fc-2c963f66afa6";
+        let long = record_id("ET-ROAM-4F8DBA", uuid);
+        assert_eq!(long.len(), 36);
+        assert!(long.starts_with('R'));
+        assert_eq!(long, record_id("ET-ROAM-4F8DBA", uuid), "deterministic");
+        assert_ne!(
+            long,
+            record_id("ET-ROAM-4F8DBB", uuid),
+            "one id per session"
+        );
     }
 
     #[test]

@@ -17,11 +17,11 @@ use emob_service::witness::{Verdict, Witness};
 
 const USAGE: &str = "usage: cargo xtask witness [--file PATH] <url>...\n\n\
     Reads each daemon's signed journal head with EMOB_OPERATOR_TOKEN and records\n\
-    it in PATH (default ./witness.ndjson). Exit 0 = all witnessed, 1 = a head went\n\
+    it in PATH (default ./witness). Exit 0 = all witnessed, 1 = a head went\n\
     backwards, forked or changed key (now or earlier), 2 = a daemon could not be read.\n";
 
 pub fn main(args: &[String]) -> ExitCode {
-    let mut file = PathBuf::from("witness.ndjson");
+    let mut file = PathBuf::from("witness");
     let mut urls = Vec::new();
     let mut args = args.iter();
     while let Some(arg) = args.next() {

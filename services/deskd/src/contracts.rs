@@ -42,6 +42,85 @@ struct IndexParams {
     lang: Option<String>,
     #[serde(default)]
     page: usize,
+    /// An order the enrolment fulfils: `sender|client_reference|item`.
+    order: Option<String>,
+}
+
+/// `GET /v1/empd/orders`: the `add` items waiting for a card.
+#[derive(Deserialize)]
+struct Waiting {
+    orders: Vec<WaitingOrder>,
+}
+
+#[derive(Deserialize)]
+struct WaitingOrder {
+    sender: String,
+    client_reference: String,
+    item: String,
+    #[serde(default)]
+    offer: Option<String>,
+}
+
+impl WaitingOrder {
+    fn key(&self) -> String {
+        format!("{}|{}|{}", self.sender, self.client_reference, self.item)
+    }
+}
+
+/// The order link `empd` takes on confirmation, from `sender|reference|item`.
+fn order_link(key: &str) -> Option<serde_json::Value> {
+    let (sender, rest) = key.split_once('|')?;
+    let (client_reference, item) = rest.rsplit_once('|')?;
+    (!sender.is_empty() && !client_reference.is_empty() && !item.is_empty() && key.len() <= 512)
+        .then(|| json!({ "sender": sender, "client_reference": client_reference, "item": item }))
+}
+
+fn order_field(order: Option<&str>) -> String {
+    order.map_or_else(String::new, |key| {
+        format!(
+            "<input type=\"hidden\" name=\"order\" value=\"{}\">",
+            escape(key)
+        )
+    })
+}
+
+/// Orders another platform placed, each waiting for a card.
+fn waiting_orders(waiting: &[WaitingOrder], chosen: Option<&str>, lang: Lang) -> String {
+    if waiting.is_empty() {
+        return String::new();
+    }
+    let mut rows = String::new();
+    for order in waiting.iter().take(50) {
+        let key = order.key();
+        let action = if chosen == Some(key.as_str()) {
+            format!("<strong>{}</strong>", lang.pick("Ausgewählt", "Selected"))
+        } else {
+            format!(
+                "<form method=\"get\" action=\"/contracts\"><input type=\"hidden\" name=\"lang\" value=\"{tag}\">{field}<button type=\"submit\" class=\"btn ghost\">{label}</button></form>",
+                tag = lang.tag(),
+                field = order_field(Some(&key)),
+                label = lang.pick("Für diese Bestellung anmelden", "Enrol for this order"),
+            )
+        };
+        let _ = write!(
+            rows,
+            "<tr><td>{}</td><td><code>{}</code></td><td>{}</td><td>{action}</td></tr>",
+            escape(&order.sender),
+            escape(&order.client_reference),
+            escape(order.offer.as_deref().unwrap_or("–")),
+        );
+    }
+    format!(
+        "<section class=\"card noprint\"><h2>{heading}</h2><p>{hint}</p><table><thead><tr><th>{sender}</th><th>{reference}</th><th>{offer}</th><th></th></tr></thead><tbody>{rows}</tbody></table></section>",
+        heading = lang.pick("Bestellungen warten auf eine Karte", "Orders waiting for a card"),
+        hint = lang.pick(
+            "Wählen Sie eine Bestellung und melden Sie die Karte an. Die Bestätigung erfüllt die Bestellung und meldet es dem Absender.",
+            "Choose an order, then enrol the card. Confirming fulfils the order and tells its sender."
+        ),
+        sender = lang.pick("Absender", "Sender"),
+        reference = lang.pick("Bestellreferenz", "Order reference"),
+        offer = lang.pick("Angebot", "Offer"),
+    )
 }
 
 #[derive(Deserialize)]
@@ -64,12 +143,16 @@ struct Intake {
     account: String,
     selection: String,
     stock: String,
+    #[serde(default)]
+    order: Option<String>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Confirmation {
     operation: String,
+    #[serde(default)]
+    order: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -174,6 +257,7 @@ fn enrol_form(
     offers: &[OptionView],
     accounts: &[crate::retail::AccountChoice],
     requested_page: usize,
+    order: Option<&str>,
     lang: Lang,
 ) -> String {
     const PAGE: usize = 24;
@@ -227,8 +311,9 @@ fn enrol_form(
         )
     } else {
         format!(
-            "<form method=\"post\" action=\"/contracts/preview?lang={tag}\" autocomplete=\"off\"><p><label>{offer}<br><select name=\"selection\" required><option value=\"\">{choose}</option>{options}</select></label></p>{payer}<p><label>{card}<br><input name=\"stock\" type=\"text\" required maxlength=\"32\" pattern=\"[A-Z0-9][A-Z0-9\\-]{{0,31}}\" spellcheck=\"false\" aria-describedby=\"stock-help\"></label><br><small id=\"stock-help\">{help}</small></p><button type=\"submit\" class=\"btn\">{review}</button></form><div class=\"card-controls\">{links}</div>",
+            "<form method=\"post\" action=\"/contracts/preview?lang={tag}\" autocomplete=\"off\">{ordered}<p><label>{offer}<br><select name=\"selection\" required><option value=\"\">{choose}</option>{options}</select></label></p>{payer}<p><label>{card}<br><input name=\"stock\" type=\"text\" required maxlength=\"32\" pattern=\"[A-Z0-9][A-Z0-9\\-]{{0,31}}\" spellcheck=\"false\" aria-describedby=\"stock-help\"></label><br><small id=\"stock-help\">{help}</small></p><button type=\"submit\" class=\"btn\">{review}</button></form><div class=\"card-controls\">{links}</div>",
             tag = lang.tag(),
+            ordered = order_field(order),
             payer = crate::retail::account_field(accounts, lang),
             offer = lang.pick("Tarif und Ladepunkt", "Plan and charging point"),
             choose = lang.pick("Angebot auswählen", "Choose an offer"),
@@ -253,6 +338,23 @@ async fn index(
     headers: HeaderMap,
 ) -> Response {
     let lang = language(params.lang.as_deref(), &headers);
+    let waiting = if access.can_write() {
+        desk.reader
+            .fetch::<Waiting>(&format!(
+                "{}/v1/empd/orders",
+                desk.empd.trim_end_matches('/')
+            ))
+            .await
+            .map(|w| w.orders)
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    // Only an order still waiting is carried into the form.
+    let order = params
+        .order
+        .as_deref()
+        .filter(|key| waiting.iter().any(|o| o.key() == *key));
     let (code, mut body) = if !access.can_write() {
         (StatusCode::OK, format!("<p>{}</p>", crate::read_only(lang)))
     } else if let Ok(options) = desk
@@ -262,7 +364,8 @@ async fn index(
     {
         (
             StatusCode::OK,
-            enrol_form(&options.offers, &options.accounts, params.page, lang),
+            waiting_orders(&waiting, order, lang)
+                + &enrol_form(&options.offers, &options.accounts, params.page, order, lang),
         )
     } else {
         let message = lang.pick(
@@ -281,6 +384,16 @@ async fn index(
     with_status(
         shell(lang, lang.pick("Ladeverträge", "Driver contracts"), &body),
         code,
+    )
+}
+
+/// The confirmation, carrying the order it fulfils when there is one.
+fn confirm_form(operation: &str, order: Option<&str>, label: &str, lang: Lang) -> String {
+    format!(
+        "<form method=\"post\" class=\"noprint\" action=\"/contracts/confirm?lang={}\"><input type=\"hidden\" name=\"operation\" value=\"{}\">{}<button type=\"submit\" class=\"btn\">{label}</button></form>",
+        lang.tag(),
+        escape(operation),
+        order_field(order)
     )
 }
 
@@ -356,13 +469,18 @@ fn terms(offer: &RetailOffer, lang: Lang, zone: &TimeZone) -> Option<String> {
     ))
 }
 
-fn review_view(review: &Review, lang: Lang, zone: &TimeZone) -> Option<Response> {
+fn review_view(
+    review: &Review,
+    order: Option<&str>,
+    lang: Lang,
+    zone: &TimeZone,
+) -> Option<Response> {
     let price = terms(&review.offer, lang, zone)?;
     let body = format!("<section class=\"card\"><h2>{heading}</h2><dl class=\"kv\"><dt>{payer}</dt><dd>{account}</dd><dt>{card}</dt><dd>{masked}</dd><dt>{by}</dt><dd>{expiry}</dd></dl><p>{effect}</p></section>{price}<div class=\"card-controls\">{confirm}{back}</div>",
         heading=lang.pick("Karte anmelden","Enrol card"),card=lang.pick("Kartennummer des Anbieters","Provider card number"),masked=escape(&review.card),by=lang.pick("Bestätigen bis","Confirm by"),expiry=moment(review.expires_at,zone,lang),
         payer=crate::retail::account_label(lang),account=escape(&review.account),
         effect=lang.pick("Mit der Bestätigung teilt der Anbieter die Karte für diesen Ladepunkt und genau diesen Preisstand zu.","Confirmation issues the card for online charging at this point under these exact terms."),
-        confirm=action_form("confirm","operation",&review.operation,lang.pick("Vertrag anlegen und Karte zuteilen","Confirm enrolment"),lang),back=back(lang));
+        confirm=confirm_form(&review.operation,order,lang.pick("Vertrag anlegen und Karte zuteilen","Confirm enrolment"),lang),back=back(lang));
     Some(shell(
         lang,
         lang.pick("Ladevertrag prüfen", "Review driver contract"),
@@ -405,7 +523,11 @@ async fn preview(
     let Some((point, plan)) = input.selection.split_once('|') else {
         return invalid(lang, StatusCode::BAD_REQUEST);
     };
-    if !crate::retail::valid_account(&input.account)
+    if input
+        .order
+        .as_deref()
+        .is_some_and(|key| order_link(key).is_none())
+        || !crate::retail::valid_account(&input.account)
         || !valid_stock(&input.stock)
         || plan.is_empty()
         || plan.len() > 40
@@ -427,7 +549,7 @@ async fn preview(
                 && r.offer.terms.point.to_string() == point
                 && r.offer.terms.code == plan =>
         {
-            review_view(&r, lang, &desk.zone)
+            review_view(&r, input.order.as_deref(), lang, &desk.zone)
                 .unwrap_or_else(|| error_page(Why::Unreadable, lang, "preview"))
         }
         Ok(_) => error_page(Why::Unreadable, lang, "preview"),
@@ -541,12 +663,12 @@ async fn lookup(
     }
 }
 
-fn unconfirmed(id: &str, lang: Lang) -> Response {
+fn unconfirmed(id: &str, order: Option<&str>, lang: Lang) -> Response {
     let body=format!("<p role=\"alert\">{message}</p><p>{reference} <code>{id}</code></p><div class=\"card-controls\">{check}{retry}</div>{back}",
         message=lang.pick("Die Bestätigung des Anbieters fehlt. Der Vertrag kann bereits bestehen. Prüfen Sie zuerst die Vertragsreferenz.","The provider’s response is unavailable. The agreement may already exist. Look up its reference first."),
         reference=lang.pick("Vertragsreferenz","Agreement reference"),id=escape(id),
         check=action_form("lookup","agreement",id,lang.pick("Vertrag suchen","Check agreement"),lang),
-        retry=action_form("confirm","operation",id,lang.pick("Dieselbe Bestätigung wiederholen","Retry this confirmation"),lang),back=back(lang));
+        retry=confirm_form(id,order,lang.pick("Dieselbe Bestätigung wiederholen","Retry this confirmation"),lang),back=back(lang));
     with_status(
         shell(
             lang,
@@ -572,20 +694,22 @@ async fn confirm(
         Ok(form) => form,
         Err(e) => return invalid(lang, e.status()),
     };
-    if !valid_reference(&input.operation) {
+    let link = input.order.as_deref().map(order_link);
+    if !valid_reference(&input.operation) || matches!(link, Some(None)) {
         return invalid(lang, StatusCode::BAD_REQUEST);
     }
+    let mut payload = json!({"operation":input.operation});
+    if let Some(Some(link)) = link {
+        payload["order"] = link;
+    }
+    let order = input.order.as_deref();
     match desk
         .reader
-        .operator_action::<Receipt>(
-            &endpoint(&desk, "confirm"),
-            &token,
-            &json!({"operation":input.operation}),
-        )
+        .operator_action::<Receipt>(&endpoint(&desk, "confirm"), &token, &payload)
         .await
     {
         Ok(r) => receipt_view(&r, &input.operation, true, lang, &desk.zone)
-            .unwrap_or_else(|| unconfirmed(&input.operation, lang)),
+            .unwrap_or_else(|| unconfirmed(&input.operation, order, lang)),
         Err(Why::Status(404 | 409)) => {
             let message = lang.pick(
                 "Diese Vorschau ist nicht mehr gültig. Prüfen Sie, ob ein Vertrag vorliegt, oder wählen Sie ein aktuelles Angebot.",
@@ -608,7 +732,7 @@ async fn confirm(
             )
         }
         Err(e @ (Why::Refused | Why::Status(400 | 422))) => error_page(e, lang, "confirm"),
-        Err(_) => unconfirmed(&input.operation, lang),
+        Err(_) => unconfirmed(&input.operation, order, lang),
     }
 }
 
@@ -636,7 +760,7 @@ mod tests {
         ] {
             let mut choices = 0;
             for page in 0..11 {
-                let form = enrol_form(&offers, &accounts, page, lang);
+                let form = enrol_form(&offers, &accounts, page, None, lang);
                 choices += form.matches("DE*ABC*E00001|plan-").count();
                 assert!(
                     form.contains("&lt;&amp;&gt;") && !form.contains("<&>") && form.len() < 150_000
@@ -645,8 +769,31 @@ mod tests {
                 assert_eq!(form.contains(previous), page > 0);
             }
             assert_eq!(choices, 256);
-            assert!(enrol_form(&offers, &accounts, usize::MAX, lang).contains("plan-256"));
-            assert!(!enrol_form(&[], &accounts, 0, lang).contains("/contracts/preview"));
+            assert!(enrol_form(&offers, &accounts, usize::MAX, None, lang).contains("plan-256"));
+            assert!(!enrol_form(&[], &accounts, 0, None, lang).contains("/contracts/preview"));
         }
+    }
+
+    // 049-seller-intake-lifecycle/SR-143
+    #[test]
+    fn sr_143_a_waiting_order_is_shown_escaped_and_carried_to_the_confirmation() {
+        let order = WaitingOrder {
+            sender: "esales".into(),
+            client_reference: "<script>|1".into(),
+            item: "i1".into(),
+            offer: Some("plan-<b>".into()),
+        };
+        for lang in [Lang::De, Lang::En] {
+            let page = waiting_orders(std::slice::from_ref(&order), None, lang);
+            assert!(!page.contains("<script>") && !page.contains("plan-<b>"));
+            assert!(page.contains("&lt;script&gt;|1"));
+        }
+        let link = order_link(&order.key()).expect("a well-formed key");
+        assert_eq!(link["client_reference"], "<script>|1");
+        assert_eq!(link["item"], "i1");
+        assert!(order_link("esales|").is_none() && order_link("nobar").is_none());
+        let form = confirm_form(&"a".repeat(64), Some(&order.key()), "Go", Lang::En);
+        assert!(form.contains("name=\"order\""));
+        assert!(waiting_orders(&[], None, Lang::En).is_empty());
     }
 }

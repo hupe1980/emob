@@ -75,7 +75,7 @@ of the RustCrypto libraries than this workspace uses. So an Ed448 leaf is
 refused before any signature is checked, with `PncError::UnsupportedAlgorithm`
 naming the pool, the generation and the curve: an unverifiable signature is
 never read as a forged one, or as a good one. A -20 contract on Ed448 cannot be
-authorised until that changes.
+authorised.
 
 ### Roots are configuration
 

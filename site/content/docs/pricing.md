@@ -16,9 +16,19 @@ and the invoice come from two systems they drift; here `describe()` and `rate()`
 read the same `PriceComponent`s and select the applicable price **through the
 same function**.
 
-In an estate `[[tariffs]]` entry, `energy = "0.49"` is the gross price per kWh. Add `occupancy_per_minute = "0.10"` to charge ten cents per minute while the vehicle is connected and no longer requesting energy. The separate `per_minute` field prices charging time. The station page shows the applicable gross rates together. The seller document carries the occupancy component in the hourly billing unit, so the same example has an exact rate of 6.00 per hour.
+In an estate `[[tariffs]]` entry, `energy = "0.49"` is the gross price per kWh,
+`per_minute` prices charging time, and `occupancy_per_minute = "0.10"` charges ten
+cents per minute while the vehicle is connected but not requesting energy. The
+station page shows the applicable gross rates together; the seller document
+carries occupancy per hour (6.00 in this example).
 
-On OCPP 2.x the text message carries the applicable prices before any optional URL. If the full disclosure exceeds the protocol text limit, it directs the driver to check the on-site price sign. A station acknowledgement records the message exchange. The operator checks the installed screen or sign before charging, including devices that display less than the protocol allows, and records the station, version and observation time. On OCPI the tariff has a `PARKING_TIME` component. The supported DATEX profile uses `other` with an explanation of the occupancy fee and records that mapping in the publication notes.
+On OCPP 2.x the text message lists the applicable prices before any optional URL;
+a disclosure longer than the protocol's text limit directs the driver to the
+on-site price sign. A station acknowledgement records the exchange, not what the
+screen showed: the operator checks the installed screen or sign and records the
+station, version and observation time. On OCPI occupancy is a `PARKING_TIME`
+component; the DATEX profile uses `other` with an explanation, recorded in the
+publication notes.
 
 ```rust
 use emob_tariff::{Dimension, PriceComponent, Tariff, TariffKind, describe, rate};
@@ -455,7 +465,7 @@ let cdr = CdrBuilder::from_session(&session, Direction::Import)?
 
 In the estate a version is a `[[tariffs]]` entry with the tariff's id and a
 `valid_from`; `emob_service::estate::histories` chains them, and `csmsd` and
-`tarifd` both read that one history. Each version's **Preisstand** —
+`tariffd` both read that one history. Each version's **Preisstand** —
 `fingerprint().code()`, four characters — is printed on the price page, the
 station's display and the receipt, so a driver can see that the three agree.
 
@@ -580,9 +590,9 @@ assert!(rated.reasons().any(|r| r.contains("cannot evaluate")));
 Supported restrictions: time of day, calendar date, cumulative energy,
 cumulative duration, average power and weekday.
 
-## Publishing a tariff version: tarifd
+## Publishing a tariff version: tariffd
 
-The tariff's window decides *which* version is in force; `tarifd` decides when to
+The tariff's window decides *which* version is in force; `tariffd` decides when to
 *tell* people. Its library looks **forward** by a lead time, because
 `[AFIR Art. 5(4)]` requires the price to be known before the session starts, and
 separately reports versions in force that some audience was never told about.
@@ -590,15 +600,29 @@ Publication is all three audiences or none: if OCPP 2.1 refuses a tariff, the
 access point and roaming partners must not quote a price the stations do not
 charge. A delivery is recorded only after the answer comes back.
 
-The tariff that rates a session in `csmsd` and the one `tarifd` publishes are
+The tariff that rates a session in `csmsd` and the one `tariffd` publishes are
 built from the estate's `[[tariffs]]` by one function, so they cannot drift
 apart. A seller — a web shop, a fleet portal, `esales` — imports a version
 instead of typing its price: `GET /v1/driver-tariffs/{id}` serves the version
 in force as `driver-tariff.v1` ([schema](https://hupe1980.github.io/emob/schemas/driver-tariff.v1.json)),
 and `/v1/driver-tariffs/{id}/{version}` serves that version for as long as a
-contract sold on it refers to it. ⏳ `tarifd`'s push clients to stations and
-partners are not wired; the access point gets its prices through `poid`. See
+contract sold on it refers to it. `tariffd` checks and schedules each version;
+the daemons that hold the sockets deliver it: `csmsd` to stations, `poid` to the
+access point, `roamd` to roaming partners. See
 [Run the estate](@/docs/run-the-estate.md).
+
+## Choosing a provider plan
+
+A public point's `/p/{evse}` page shows the ad-hoc price and the provider plans
+offered there. Choosing a plan shows its effective schedule, gross components, a
+worked session and any monthly charge; unsupported or unavailable offers are
+named. An offer link identifies the published schedule, so a later reader can
+compare the original terms.
+
+Plans are configured in `[[public_plans]]`; participating stations are marked
+`publicly_accessible = true` (the example estate has a working configuration). An
+HTTP response or acknowledgement shows delivery to a system; only an observation
+at the station establishes what the driver could see.
 
 ## Not in emob-tariff
 
@@ -610,9 +634,3 @@ session does not hold.
 **Related:** [Sessions and settlement](@/docs/settlement.md) ·
 [The OCPP seam](@/docs/ocpp.md) · [Roaming](@/docs/roaming.md) ·
 [Locations](@/docs/locations.md) · [Glossary](@/docs/glossary.md)
-
-## Choosing a provider plan
-
-Open a public point's `/p/{evse}` page to see the ad-hoc price and the provider plans offered at that point. Choose a plan to see its effective schedule, gross components and a worked session. A monthly charge is shown separately. The page names unsupported or unavailable offers explicitly. An offer link identifies the published schedule so that a later reader can compare the original terms.
-
-Operators configure published plans in `[[public_plans]]` and explicitly mark participating stations `publicly_accessible = true`. The example estate includes a working configuration. At a public fast charger, check the visible energy price and applicable occupancy fee on the equipment. An HTTP response or acknowledgement shows delivery to a system. Only an observation at the station establishes what the driver could see.

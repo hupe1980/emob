@@ -38,7 +38,7 @@ pub struct ChargePoint {
     /// occupancy fee be added.
     pub rated_power_kw: rust_decimal::Decimal,
     /// The tariff that rates its sessions, every version of it — the one
-    /// `tarifd` publishes, from the same estate entries, so the price shown is
+    /// `tariffd` publishes, from the same estate entries, so the price shown is
     /// the price billed. A session is rated with the version in force when it
     /// started `[AFIR Art. 5(4)]`, not when its station connected.
     pub tariff: emob_tariff::TariffHistory,

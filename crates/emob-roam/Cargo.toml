@@ -1,6 +1,6 @@
 [package]
 name        = "emob-roam"
-description = "The roaming edge: one canonical charge detail record carried onto OCPI 2.3.0/2.2.1 and OICP 2.3, each with an explicit account of what the crossing cost, routed to the partner the contract identifier itself names"
+description = "The roaming edge: one charge detail record onto OCPI 2.3.0/2.2.1 and OICP 2.3, with an account of what each crossing lost, routed by the contract identifier"
 keywords    = ["ev-charging", "ocpi", "oicp", "roaming", "cdr"]
 categories  = ["api-bindings", "data-structures"]
 readme      = "README.md"

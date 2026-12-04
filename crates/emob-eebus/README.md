@@ -7,7 +7,7 @@ The § 14a EnWG wire for EV charging sites: a grid operator's EEBUS power limit 
 In Germany a grid operator curtails controllable devices under `[EnWG §14a]`
 through an Energy Guard (control box) that speaks EEBUS — SHIP transport and
 SPINE data model — using the Limitation of Power Consumption (LPC) use case. The
-[`eebus`](https://crates.io/crates/eebus) crate (0.14) implements LPC on both
+[`eebus`](https://crates.io/crates/eebus) crate implements LPC on both
 sides, against all 203 of its published abstract test cases; this crate is the
 thin seam between it and `emob-smart`. It does two things the kit leaves to a
 caller: read the limit exactly, and track which state a silence has put the site
@@ -62,8 +62,8 @@ assert_eq!(watchdog.limit_at(datetime!(2026-06-01 18:00 +2)).lpc_state(), Some("
 The local profile chooses the optional transition to autonomous at the configured residence (2–24 hours). Only a heartbeat updates the contact timer. A returning heartbeat requires a following limit for recovery. A value-only update preserves an existing deadline. An explicit duration starts at receipt, and deleting the end time clears the deadline. [EEBUS Limitation of Power Consumption](https://www.eebus.org/wp-content/uploads/2023/04/EEBus_UC_TS_LimitationOfPowerConsumption_V1.0.0_public.pdf)
 
 `eebus` is used **without** its `runtime` feature, so this crate pulls in no
-tokio, TLS or mDNS; `cargo xtask check-graph` enforces it. The sockets belong to
-`sited`.
+tokio, TLS or mDNS; `cargo xtask check-graph` enforces it. The SHIP session
+and its sockets are the caller's.
 
 ## API at a glance
 
@@ -90,8 +90,8 @@ tokio, TLS or mDNS; `cargo xtask check-graph` enforces it. The sockets belong to
 ## Part of emob
 
 emob is an open-source Rust toolkit for EV charging back offices. This crate
-feeds `emob-smart`, which allocates power under the limit; `sited` is the site
-daemon that will hold the SHIP session. Background:
+feeds `emob-smart`, which allocates power under the limit, and `sited`, the
+site daemon. Background:
 [Smart charging](https://hupe1980.github.io/emob/docs/smart-charging/) on the
 site; see also the [workspace README](../../README.md).
 

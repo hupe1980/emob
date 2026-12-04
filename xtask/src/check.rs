@@ -162,9 +162,9 @@ pub fn check(text: &str, path: &str, env: &Env) -> Result<Estate, EstateError> {
         }
         poid::http::sites(&estate::from_str_at(text, path)?)?;
     }
-    // tarifd: every tariff builds and its history holds.
+    // tariffd: every tariff builds and its history holds.
     if !whole.tariffs.is_empty() {
-        tarifd::http::published(&estate::from_str_at(text, path)?)?;
+        tariffd::http::published(&estate::from_str_at(text, path)?)?;
     }
     for (contract, seed) in whole.contracts.iter().enumerate() {
         for (index, token) in seed.tokens.iter().enumerate() {

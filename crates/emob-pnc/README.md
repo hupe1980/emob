@@ -6,7 +6,7 @@ ISO 15118 Plug & Charge from the back office's side: which ecosystem a contract 
 
 With Plug & Charge the vehicle authenticates with a contract certificate instead
 of an RFID card. The protocol side — EXI codec, message sets, session engines,
-TLS — belongs to [`iso15118`](https://crates.io/crates/iso15118) (0.9) and runs
+TLS — belongs to [`iso15118`](https://crates.io/crates/iso15118) and runs
 on stations and vehicles. This crate covers what the protocol assumes somebody
 else did: keeping several PKI ecosystems (pools) apart, answering revocation
 honestly, judging each chain under the generation the caller names, reading the
@@ -65,7 +65,7 @@ println!("{}", contract.emaid.canonical());
   `VerifiedProvisioning` carry the `Generation` they passed under.
 - **Ed448 is refused by name.** -20 admits Ed448 alongside secp521r1, but the
   only Rust verifier for it sits on a cryptography generation this workspace
-  does not link yet; `PncError::UnsupportedAlgorithm` says so instead of a
+  does not link; `PncError::UnsupportedAlgorithm` says so instead of a
   misleading bad signature.
 - **Only `Good` authorises.** See the four standings below.
 - **Identifiers come off the certificate.** `[V2G2-108]` puts the eMAID (the
@@ -112,9 +112,9 @@ spoke, and a certificate cannot be trusted to say which rules it wants. Either
 way a chain is judged only under its own pool's anchors.
 
 Roots are configuration — a `TrustAnchor` with its provenance — and no
-production root ships in this crate. As of November 2026 none of the three
+production root ships in this crate. In November 2026 none of the three
 European V2G ecosystems (Hubject, GIREVE with Thales, CharIN with Irdeto)
-publishes its -20 root, and no European certificate trust list exists yet.
+publishes its -20 root, and there is no European certificate trust list.
 
 ### One vehicle, several contracts
 

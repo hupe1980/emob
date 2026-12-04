@@ -43,7 +43,11 @@ async fn main() -> Result<()> {
         // told otherwise.
         ocpp: emob_service::serve::bind_socket("CSMSD_BIND", "127.0.0.1:9000")?,
         http: emob_service::serve::bind_address("csmsd", "127.0.0.1:9001")?,
-        journal: journal::dir().join("csmsd.ndjson"),
+        ops: emob_service::serve::ops_address(
+            "csmsd",
+            emob_service::serve::bind_address("csmsd", "127.0.0.1:9001")?,
+        )?,
+        journal: journal::dir().join("csmsd"),
         estate,
         env: estate::process_env(),
         shutdown,
@@ -51,7 +55,13 @@ async fn main() -> Result<()> {
         clock: emob_service::system_clock(),
     })
     .await?;
+    let deposed = std::sync::Arc::clone(&running.deposed);
     running.wait().await;
+    if deposed.load(std::sync::atomic::Ordering::SeqCst) {
+        // Another instance writes now: exit non-zero, so an orchestrator
+        // restarts this one as a standby.
+        std::process::exit(75);
+    }
     Ok(())
 }
 

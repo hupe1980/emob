@@ -50,7 +50,12 @@ Consumption* `[LPC §2.3.2]`, which gives a controllable system five states:
 | `failsafe state` | 120 seconds since the last heartbeat in either controlled state `[LPC-911/912]` | check connectivity and heartbeat timestamps |
 | `unlimited/autonomous` | the silence has outlasted `[LPC-022]`'s release, two to 24 hours | tell the grid operator it cannot curtail this site |
 
-A timed limit expires at its own deadline during healthy communication. Updating only the watts preserves that deadline. A heartbeat alone cannot restore an old setpoint after loss. The site enters autonomous operation after its configured failsafe residence, measured from the 120-second threshold. The library exercises these transitions through allocation and the resulting OCPP profiles. [EEBUS LPC specification](https://www.eebus.org/wp-content/uploads/2023/04/EEBus_UC_TS_LimitationOfPowerConsumption_V1.0.0_public.pdf)
+A timed limit expires at its own deadline while communication is healthy;
+updating only the watts keeps that deadline. A heartbeat alone cannot restore an
+old setpoint after loss. The site turns autonomous after its configured failsafe
+residence, counted from the 120-second threshold. The library's tests drive these
+transitions through allocation to the resulting OCPP profiles.
+[EEBUS LPC specification](https://www.eebus.org/wp-content/uploads/2023/04/EEBus_UC_TS_LimitationOfPowerConsumption_V1.0.0_public.pdf)
 
 ## Reading the EEBUS setpoint as an exact decimal
 
@@ -61,8 +66,8 @@ show it honoured the claim.
 
 SPINE (the EEBUS data model) carries power as a `ScaledNumber`: an integer
 mantissa and a power of ten, which is a decimal. Converting it to `f64` loses
-that — 70 % of 9.9 kW is `6930.000000000001` in `f64`, which is why `eebus` holds
-its limits as `ScaledNumber` since 0.13. `emob_eebus::watts_of` reads one into a
+that — 70 % of 9.9 kW is `6930.000000000001` in `f64` — so `eebus` holds its
+limits as `ScaledNumber`, and `emob_eebus::watts_of` reads one into a
 `Decimal`, exactly:
 
 ```rust
@@ -142,8 +147,9 @@ Northbound it speaks SHIP over TLS 1.2 (EEBUS); southbound, OCPP. The rules live
 in the crates and the daemon holds none of them, so the whole exchange —
 including the commissioning `[LPC §3.3]` prescribes — runs as an ordinary test
 with two engines, real datagrams and time as a variable. The `sited` daemon
-starts with an empty site and shows its LPC state to operators (`GET /v1/sited`);
-⏳ the SHIP session and the OCPP leg are not wired.
+starts with an empty site and shows its LPC state to operators (`GET /v1/sited`).
+It opens no SHIP session and sends no OCPP profiles: both legs run in the library
+tests only.
 
 **Related:** [The OCPP seam](@/docs/ocpp.md) ·
 [Compliance](@/docs/compliance.md) ·

@@ -42,6 +42,14 @@
       },
       "default": []
     },
+    "external_points": {
+      "description": "Partner CPOs' points a provider plan may be offered at (spec 043).",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/ExternalPoint"
+      },
+      "default": []
+    },
     "partners": {
       "description": "The roaming partners.",
       "type": "array",
@@ -185,6 +193,17 @@
       "anyOf": [
         {
           "$ref": "#/$defs/Mobilithek"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "journal": {
+      "description": "A shared store for the journals, where an instance can take over.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/JournalStore"
         },
         {
           "type": "null"
@@ -649,6 +668,44 @@
         "monthly"
       ]
     },
+    "ExternalPoint": {
+      "description": "A partner CPO's charging point a provider plan may be offered at.\n\nemob does not operate it, but its driver may charge there under an emob\nagreement. The retail price passes through the partner's published ad-hoc\ntariff, named in `[[tariffs]]`, and adds the plan's fees — its `roaming`\nfee among them.",
+      "type": "object",
+      "properties": {
+        "evse": {
+          "description": "The EVSE id.",
+          "type": "string"
+        },
+        "operator": {
+          "description": "The partner CPO that operates it.",
+          "type": "string",
+          "pattern": "^[A-Z]{2}\\*?[A-Z0-9]{3}$"
+        },
+        "uid": {
+          "description": "The OCPI `evse_uid` the partner names it by, when it is not the EVSE id.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "tariff": {
+          "description": "The partner's published ad-hoc tariff at this point, by `[[tariffs]]` id.",
+          "type": "string"
+        },
+        "location": {
+          "description": "Where it stands.",
+          "$ref": "#/$defs/Location"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "evse",
+        "operator",
+        "tariff",
+        "location"
+      ]
+    },
     "Partner": {
       "description": "`[[partners]]` — a provider this operator settles with.",
       "type": "object",
@@ -704,6 +761,17 @@
           "anyOf": [
             {
               "$ref": "#/$defs/MandateSeed"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "register": {
+          "description": "Register with it from this side: its versions URL and the Token A it\nhanded over out of band. Without it, the partner registers with emob.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Registering"
             },
             {
               "type": "null"
@@ -805,6 +873,25 @@
       "required": [
         "reference",
         "iban"
+      ]
+    },
+    "Registering": {
+      "description": "`register` on a partner: where emob starts the OCPI registration.",
+      "type": "object",
+      "properties": {
+        "versions": {
+          "description": "The partner's versions endpoint.",
+          "type": "string"
+        },
+        "token_env": {
+          "description": "The variable holding the Token A the partner handed over.",
+          "$ref": "#/$defs/EnvRef"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "versions",
+        "token_env"
       ]
     },
     "BillingSection": {
@@ -1221,7 +1308,7 @@
       "additionalProperties": false
     },
     "Desk": {
-      "description": "`billd` and `roamd` are reached at their `[services]` addresses; `csmsd`'s\nshell is named here because no other daemon calls it.",
+      "description": "What the operator page reads with; the daemons themselves are reached at\ntheir `[services]` addresses.",
       "type": "object",
       "properties": {
         "poid": {
@@ -1230,10 +1317,6 @@
             "string",
             "null"
           ]
-        },
-        "csmsd": {
-          "description": "`csmsd`'s shell base URL (its read model, not its OCPP socket).",
-          "type": "string"
         },
         "token_env": {
           "description": "The variable holding the operator token `deskd` reads the read models\nwith — a read-only `[[operators]]` credential.",
@@ -1262,7 +1345,6 @@
       },
       "additionalProperties": false,
       "required": [
-        "csmsd",
         "token_env",
         "time_zone"
       ]
@@ -1318,6 +1400,10 @@
           "description": "`empd`'s base URL.",
           "type": "string"
         },
+        "csmsd": {
+          "description": "`csmsd`'s shell base URL: its read model and service calls, not its\nOCPP socket.",
+          "type": "string"
+        },
         "webhook_secret_env": {
           "description": "The variable holding the Standard Webhooks secret (`whsec_…`).",
           "$ref": "#/$defs/EnvRef"
@@ -1346,6 +1432,7 @@
         "billd",
         "roamd",
         "empd",
+        "csmsd",
         "webhook_secret_env",
         "service_token_env"
       ]
@@ -1486,6 +1573,27 @@
       "required": [
         "dynamic_url",
         "url"
+      ]
+    },
+    "JournalStore": {
+      "description": "Where the journals live when more than one instance can reach them.\n\n`csmsd` runs on it with a standby: one instance writes and renews a lease\nbeside its journal; another waits, and takes over by claiming the next\nsegment once the lease is older than `lease_seconds`.",
+      "type": "object",
+      "properties": {
+        "store": {
+          "description": "`s3://bucket/prefix` (credentials from the standard `AWS_*`\nvariables) or `file:///path`; each daemon's journal is under it.",
+          "type": "string"
+        },
+        "lease_seconds": {
+          "description": "How long the lease may go unrenewed before a standby takes over.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 15
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "store"
       ]
     }
   },

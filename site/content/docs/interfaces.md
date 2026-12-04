@@ -9,7 +9,7 @@ Download the [OpenAPI document](../../schemas/openapi.json) to inspect the endpo
 | I need to… | Contract | Reference implementation |
 |---|---|---|
 | Answer a charging authorization | `POST /v1/authorize` with the CSMS service bearer | `empd` |
-| Supply a public driver tariff | `GET /v1/driver-tariffs/{id}`, optionally followed by its version fingerprint | `tarifd` |
+| Supply a public driver tariff | `GET /v1/driver-tariffs/{id}`, optionally followed by its version fingerprint | `tariffd` |
 | Receive a settled charge detail record | Signed `de.emob.cdr.issued` at the configured callback URL | `csmsd` sends to subscribers, `billd` and `roamd` |
 | Receive an issued invoice | Signed `de.emob.invoice.issued`, with the XML document in `data` | `billd` sends to subscribers |
 | Erase a person you sent emob | Signed `erasure@1` to `POST /v1/empd/erasures`; the answer is `de.emob.erasure.answered` at your own subscription | `empd` |

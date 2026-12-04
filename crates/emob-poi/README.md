@@ -195,7 +195,9 @@ reference instances; LSV 2026; PAngV.
 ## Part of emob
 
 emob is an open-source e-mobility stack for charge point operators and
-e-mobility service providers. The `poid` service reads the public station registry and delivers separate static and dynamic offers to the configured Mobilithek endpoints. See
+e-mobility service providers. The `poid` service reads the public station
+register and delivers the static and dynamic offers to the configured
+Mobilithek endpoints. See
 [locations and the national access point](https://hupe1980.github.io/emob/docs/locations/)
 on the documentation site and the [root README](https://github.com/hupe1980/emob).
 

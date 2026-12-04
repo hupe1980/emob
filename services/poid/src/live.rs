@@ -75,20 +75,6 @@ pub struct Checkpoint {
     pub delivery: DeliveryState,
 }
 
-fn state(word: &str) -> Option<PointStatus> {
-    Some(match word {
-        "Available" => PointStatus::Available,
-        "Charging" => PointStatus::Charging,
-        "Occupied" | "Preparing" | "Finishing" | "SuspendedEV" | "SuspendedEVSE" => {
-            PointStatus::Occupied
-        }
-        "Reserved" => PointStatus::Reserved,
-        "Faulted" => PointStatus::Faulted,
-        "Unavailable" => PointStatus::Unavailable,
-        _ => return None,
-    })
-}
-
 async fn registry(
     client: &reqwest::Client,
     origin: &str,
@@ -183,7 +169,7 @@ impl SourceData {
             let observation = p
                 .observation
                 .as_ref()
-                .and_then(|obs| state(&obs.status).map(|status| (status, obs.at)));
+                .and_then(|obs| PointStatus::from_ocpp(&obs.status).map(|status| (status, obs.at)));
             incomplete += usize::from(
                 rate_id.is_none() || observation.is_none() || p.fully_renewable.is_none(),
             );
@@ -256,7 +242,7 @@ impl SourceData {
             let status = p
                 .observation
                 .as_ref()
-                .and_then(|obs| state(&obs.status))
+                .and_then(|obs| PointStatus::from_ocpp(&obs.status))
                 .unwrap_or(PointStatus::Unknown);
             let report = point.report(status)?;
             let price = self
@@ -387,7 +373,7 @@ impl<J: Journal> Worker<J> {
             self.checkpoint = reset;
             self.held = None;
         }
-        let mut points = registry(&self.source, &self.estate.desk.csmsd, &self.token)
+        let mut points = registry(&self.source, &self.estate.services.csmsd, &self.token)
             .await
             .context("read CSMS registry")?;
         let now = OffsetDateTime::now_utc();
@@ -400,7 +386,7 @@ impl<J: Journal> Worker<J> {
                 point.observation = None;
             }
         }
-        let sites = http::registry_sites(&self.estate.parties, &points)?;
+        let sites = emob_service::publication::sites(&self.estate.parties, &points)?;
         let empty = sites.is_empty();
         if empty && self.held.is_none() {
             let problem = "No public points to publish".to_owned();
