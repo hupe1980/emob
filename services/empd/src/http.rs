@@ -160,7 +160,7 @@ pub struct Shared<J: Journal> {
     pub(crate) catalog: Arc<crate::enrol::Catalog>,
     pub(crate) clock: emob_service::Clock,
     /// The systems that may send `erasure@1`, each with its own key.
-    pub(crate) senders: Arc<Vec<emob_service::estate::Sending>>,
+    pub(crate) senders: Arc<Vec<crate::roles::Sending>>,
     /// This deployment's `empd`, which every answer is emitted as.
     pub(crate) emitter: emob_service::cloudevent::Emitter,
     /// Where confirmed erasures are announced.

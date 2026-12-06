@@ -16,7 +16,7 @@ Use it to build a service that runs beside emob's daemons and looks the same to 
 
 ```toml
 [dependencies]
-emob-service = "0.12"
+emob-service = "0.13"
 ```
 
 The [service guide](https://hupe1980.github.io/emob/docs/service-sdk/) walks through the [heartbeat example](https://docs.rs/crate/emob-service/latest/source/examples/heartbeat.rs). It records a fact per start in its journal, serves its count and answers the probes. From an emob checkout:
@@ -166,13 +166,16 @@ let event = csmsd
 let read = open_as::<Data>(&body, &cdr::ISSUED)?;
 ```
 
-With the `contracts` feature, `contracts::validator(dataschema)` validates a
-document against any schema an event can name, the umbrella's `erasure@1`
-included.
+With the `dataschema` feature, `dataschema::validator(dataschema)` validates a
+document against emob's own event schemas, and `validator_among(extra, …)`
+against a contract the caller bundles: `empd` bundles the role contracts it
+sends and receives.
 
 `estate::subscriptions` checks `[[subscribers]]`: a name that is an actor, an
-`https` (or loopback `http`) URL, its own `whsec_` secret, and type patterns
-that each admit a type in the catalogue.
+`https` (or loopback `http`) URL, its own `whsec_` secret, and no type pattern
+that can be known to admit nothing. `estate::check_types(&subscriptions, every)`
+is the strict check, for whoever knows every type the estate sends, role
+events included.
 
 ### Webhook signatures
 
@@ -423,7 +426,7 @@ holds a process's lines so a test (and `cargo xtask demo --check`) can search th
 | `policy` | off | Cedar policies over the authority model's entity types |
 | `schema` | off | `estate::json_schema()`, the estate's JSON Schema derived from its types |
 | `webhook-client` | off | `webhook::transport::Client`, signed CloudEvents over HTTP |
-| `contracts` | off | `contracts::validator`, validators for every schema an event's `dataschema` names |
+| `dataschema` | off | `dataschema::validator`, for emob's own event schemas and for contracts a caller bundles |
 | `meter-keys` | off | the estate's meter keys as the registry signed values are verified against |
 
 ## Standards and sources

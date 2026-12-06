@@ -15,7 +15,7 @@ emob-billing = { workspace = true }
 emob-core    = { workspace = true }
 emob-roam    = { workspace = true }
 emob-events = { workspace = true, features = ["envelope"] }
-emob-service = { workspace = true, features = ["webhook-client", "contracts"] }
+emob-service = { workspace = true, features = ["webhook-client", "dataschema"] }
 jsonschema   = { workspace = true }
 emob-session = { workspace = true }
 emob-tariff  = { workspace = true }

@@ -1093,13 +1093,13 @@ async fn a_subscriber_outside_the_estate_receives_the_issued_record_as_a_cloudev
         assert!(delivered(&csmsd, Target::Subscriber("warehouse".into())));
         // Spec 012, 045: the published schemas describe what was sent.
         let sent: serde_json::Value = serde_json::from_slice(body).unwrap();
-        let errors = emob_service::contracts::errors(
+        let errors = emob_service::dataschema::errors(
             "https://hupe1980.github.io/emob/schemas/events/v1/envelope.json",
             &sent,
         );
         assert!(errors.is_empty(), "{errors:?}");
         let errors =
-            emob_service::contracts::errors(sent["dataschema"].as_str().unwrap(), &sent["data"]);
+            emob_service::dataschema::errors(sent["dataschema"].as_str().unwrap(), &sent["data"]);
         assert!(errors.is_empty(), "{errors:?}");
         assert!(
             event.data["receipt"].is_string(),

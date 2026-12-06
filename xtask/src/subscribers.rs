@@ -19,6 +19,7 @@ use emob_events as events;
 use emob_service::cloudevent::Emitter;
 use emob_service::estate::{self, Estate};
 use emob_service::webhook::transport;
+use empd::roles;
 
 /// How far the receiver's own answer is indented under its line.
 const INDENT: &str = "    ";
@@ -57,7 +58,9 @@ pub fn main(args: &[String], out: &mut impl Write, err: &mut impl Write) -> u8 {
         );
         return 2;
     };
-    let subscription = match estate::subscriptions(&[subscriber], &estate::process_env()) {
+    let checked = estate::subscriptions(&[subscriber], &estate::process_env())
+        .and_then(|list| estate::check_types(&list, &roles::every()).map(|()| list));
+    let subscription = match checked {
         Ok(mut list) => list.remove(0),
         Err(error) => {
             let _ = writeln!(err, "error: {error}");
@@ -75,9 +78,8 @@ pub fn main(args: &[String], out: &mut impl Write, err: &mut impl Write) -> u8 {
         }
     };
     let mut failed = false;
-    for entry in events::ALL
-        .iter()
-        .copied()
+    for entry in roles::every()
+        .into_iter()
         .filter(|entry| subscription.takes(entry.kind))
     {
         let kind = entry.kind;
@@ -140,7 +142,7 @@ fn sample(emitter: &Emitter, entry: &'static events::EventType, id: &str) -> Str
             ),
             true,
         )
-    } else if entry == &events::customer::ERASED {
+    } else if entry == &roles::customer::ERASED {
         (
             format!("account/{id}"),
             serde_json::json!({
@@ -151,7 +153,7 @@ fn sample(emitter: &Emitter, entry: &'static events::EventType, id: &str) -> Str
             }),
             false,
         )
-    } else if entry == &events::erasure::ANSWERED {
+    } else if entry == &roles::erasure::ANSWERED {
         (
             format!("account/{id}"),
             serde_json::json!({
@@ -164,7 +166,7 @@ fn sample(emitter: &Emitter, entry: &'static events::EventType, id: &str) -> Str
             }),
             false,
         )
-    } else if entry == &events::order::CHANGED {
+    } else if entry == &roles::order::CHANGED {
         (
             id.to_owned(),
             serde_json::json!({
@@ -178,7 +180,7 @@ fn sample(emitter: &Emitter, entry: &'static events::EventType, id: &str) -> Str
             }),
             false,
         )
-    } else if entry == &events::agreement::CHANGED {
+    } else if entry == &roles::agreement::CHANGED {
         let today = now.date().to_string();
         (
             format!("agreement/{id}"),
@@ -278,10 +280,10 @@ mod tests {
                 daemon,
             )
         };
-        let envelope = emob_service::contracts::validator(
+        let envelope = emob_service::dataschema::validator(
             "https://hupe1980.github.io/emob/schemas/events/v1/envelope.json",
         );
-        for entry in events::ALL {
+        for entry in roles::every() {
             let body: serde_json::Value =
                 serde_json::from_str(&sample(&emitter(entry.emitter), entry, "test-example"))
                     .unwrap();
@@ -294,10 +296,7 @@ mod tests {
             );
             let errors: Vec<String> = envelope.iter_errors(&body).map(|e| e.to_string()).collect();
             assert!(errors.is_empty(), "{} envelope: {errors:?}", entry.kind);
-            let errors = emob_service::contracts::errors(
-                body["dataschema"].as_str().unwrap(),
-                &body["data"],
-            );
+            let errors = roles::errors(body["dataschema"].as_str().unwrap(), &body["data"]);
             assert!(errors.is_empty(), "{} data: {errors:?}", entry.kind);
         }
     }

@@ -81,8 +81,17 @@ assert_eq!(separated, packed);                          // one charge point…
 assert_eq!(separated.to_string(), "DE*AB7*E840*6487");  // …each written back verbatim
 assert_eq!(packed.to_string(), "DEAB7E8406487");
 assert_eq!(separated.operator_id(), "AB7");
+assert_eq!(
+    "N*LTNM*E1".parse::<EvseId>().unwrap_err().to_string(),
+    "not an EvseId: the separator at position 1 stands where none may",
+);
 # Ok::<(), emob_core::IdError>(())
 ```
+
+A `*` may follow the country and the operator and may split the outlet, as
+ISO 15118-2 Annex H allows; anywhere else it is refused with its position,
+exactly as ocpi-kit and oicp-kit refuse it. Nothing but `*` after the `E` is
+`IdError::EmptyOutlet`. No refusal repeats the id, so it is safe to log.
 
 Call `canonical()` when you want the normalised form deliberately. `-` is a
 separator in a contract id but not in an EVSE id, because the eMI3 grammar does
@@ -103,7 +112,8 @@ let packed: Emaid = "NLTNM000122045".parse()?;   // written without the digit
 assert_eq!(iso, packed);                          // one contract
 assert_eq!(packed.check_digit(), 'U');            // computed, not invented
 assert!("NL-TNM-000122045-X".parse::<Emaid>().is_err());  // wrong check digit
-assert!("loyalty-9931".parse::<Emaid>().is_err());         // IdError::BadSeparators
+assert!("loyalty-9931".parse::<Emaid>().is_err());         // IdError::BadSeparator at 7
+assert!("DE-8AA*CA2B3C4D5".parse::<Emaid>().is_err());     // IdError::SeparatorLayout
 # Ok::<(), emob_core::IdError>(())
 ```
 

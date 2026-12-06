@@ -66,6 +66,7 @@ mod enrol;
 mod lifecycle;
 pub mod order;
 pub mod outbox;
+pub mod roles;
 mod withdrawal;
 pub use enrol::{Agreement, RetailBinding};
 pub use lifecycle::{AgreementChange, ChangeKind};

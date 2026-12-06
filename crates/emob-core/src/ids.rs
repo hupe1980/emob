@@ -166,11 +166,16 @@ pub struct EvseId {
 }
 
 impl EvseId {
-    /// Parse an EVSE id in either spelling.
+    /// Parse an EVSE id in either spelling [ISO 15118-2 Annex H].
     ///
     /// # Errors
     ///
-    /// [`IdError`] when the country, operator or outlet section is malformed.
+    /// [`IdError::BadSeparator`] with its position for a `*` inside the
+    /// country or operator, or a second one before the `E`;
+    /// [`IdError::BadCountry`], [`IdError::BadOperator`], [`IdError::NotAnEvse`]
+    /// or [`IdError::BadOutlet`] for a malformed section;
+    /// [`IdError::EmptyOutlet`] when nothing but `*` follows the `E`;
+    /// [`IdError::TooShort`] when the id ends before the `E`.
     pub fn parse(raw: &str) -> Result<Self, IdError> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -181,53 +186,65 @@ impl EvseId {
         } else {
             Spelling::Packed
         };
-        // Under eMI3/ISO 15118-1 the `*` separator is optional *throughout*,
-        // including inside the power-outlet section — `DE*AB7*E840*6487` and
-        // `DEAB7E8406487` are one charge point. Canonicalising therefore strips
-        // every `*`, not just the two structural ones. `oicp-kit` reaches the
-        // same conclusion from the same grammar, and the two must agree: they
-        // meet in the roaming translation layer, and an id that compares equal
-        // on one side and not the other routes a session to nobody.
+        // [ISO 15118-2 Annex H]: `[A-Za-z]{2}\*?[A-Za-z0-9]{3}\*?E[A-Za-z0-9*]{1,30}`,
+        // read on the spelling as it arrived. A `*` may follow the country and
+        // the operator, and may split the outlet, where it carries no meaning;
+        // anywhere else it is refused, not stripped. ocpi-kit and oicp-kit read
+        // the same grammar, and the three meet in the roaming layer: an id one
+        // accepts and another refuses routes a session to nobody.
         //
-        // `-` is *not* a separator here, unlike in a contract id. The EVSE
-        // grammar does not define one, and silently eating a hyphen would make
-        // `DE-AB7-E840` — which is not an EVSE id — parse as one and compare
-        // equal to a real charge point.
-        let canonical = canonicalise(trimmed, &['*']);
-
-        let bytes = canonical.as_bytes();
-        if bytes.len() < 4 {
-            return Err(IdError::TooShort {
-                kind: "EvseId",
-                min: 4,
-            });
+        // `-` is not a separator here, unlike in a contract id. Eating a hyphen
+        // would make `DE-AB7-E840`, which is not an EVSE id, compare equal to a
+        // real charge point.
+        let bytes = trimmed.as_bytes();
+        let misplaced = |at: usize| IdError::BadSeparator {
+            kind: "EvseId",
+            position: position(trimmed, at),
+        };
+        let short = IdError::TooShort {
+            kind: "EvseId",
+            min: 7,
+        };
+        let mut at = 0;
+        for (len, valid, wrong) in [
+            (
+                2,
+                u8::is_ascii_alphabetic as fn(&u8) -> bool,
+                IdError::BadCountry,
+            ),
+            (3, u8::is_ascii_alphanumeric, IdError::BadOperator),
+        ] {
+            let section = bytes.get(at..at + len).ok_or_else(|| short.clone())?;
+            if let Some(star) = section.iter().position(|c| *c == b'*') {
+                return Err(misplaced(at + star));
+            }
+            if !section.iter().all(valid) {
+                return Err(wrong);
+            }
+            at += len;
+            if bytes.get(at) == Some(&b'*') {
+                at += 1;
+            }
         }
-        if !bytes[..2].iter().all(u8::is_ascii_alphabetic) {
-            return Err(IdError::BadCountry);
+        match bytes.get(at) {
+            None => return Err(short),
+            Some(b'*') => return Err(misplaced(at)),
+            Some(b'E' | b'e') => at += 1,
+            Some(_) => return Err(IdError::NotAnEvse),
         }
-        if !bytes[2..5.min(bytes.len())]
-            .iter()
-            .all(u8::is_ascii_alphanumeric)
+        let outlet = &bytes[at..];
+        if outlet.len() > 30
+            || !outlet
+                .iter()
+                .all(|c| c.is_ascii_alphanumeric() || *c == b'*')
         {
-            return Err(IdError::BadOperator);
-        }
-        if bytes.len() < 6 {
-            return Err(IdError::TooShort {
-                kind: "EvseId",
-                min: 6,
-            });
-        }
-        if bytes[5] != b'E' {
-            return Err(IdError::NotAnEvse);
-        }
-        let outlet = &canonical[6..];
-        if outlet.is_empty() || outlet.len() > 30 {
             return Err(IdError::BadOutlet);
         }
-        // Every `*` is already gone, so what remains must be alphanumeric.
-        if !outlet.chars().all(|c| c.is_ascii_alphanumeric()) {
-            return Err(IdError::BadOutlet);
+        // Empty, or separators only: a `*` carries no meaning, so no outlet is named.
+        if outlet.iter().all(|c| *c == b'*') {
+            return Err(IdError::EmptyOutlet);
         }
+        let canonical = canonicalise(trimmed, &['*']);
 
         Ok(Self {
             raw: trimmed.to_owned(),
@@ -444,6 +461,21 @@ impl Emaid {
             Spelling::Packed
         };
         let canonical = canonicalise(trimmed, &['-', '*']);
+        let cuts = separators(trimmed)?;
+        // A cut that no grammar's boundary explains is reported where it
+        // stands, before the length is: `DE-8AA-CA2B-C4D5` has a stray `-`, and
+        // its length of 13 is only the consequence.
+        let misplaced = |boundaries: &[usize]| {
+            cuts.iter()
+                .find(|(cut, _)| !boundaries.contains(cut))
+                .map(|&(_, position)| IdError::BadSeparator {
+                    kind: "Emaid",
+                    position,
+                })
+        };
+        if let Some(error) = misplaced(&[2, 5, canonical.len().saturating_sub(1)]) {
+            return Err(error);
+        }
 
         // 11/12 is DIN's six-character instance, 14/15 is ISO's nine — the
         // lengths do not overlap, so nothing has to be guessed. The longer
@@ -481,19 +513,19 @@ impl Emaid {
         }
 
         // A separator is a section boundary, never decoration inside one
-        // [DIN SPEC 91286], [IDACS eMI3 ID format].
-        if spelling == Spelling::Separated {
-            let sections: Vec<usize> = trimmed.split(['-', '*']).map(str::len).collect();
-            let instance = grammar.instance_len();
-            let expected: &[usize] = if carried_check_digit {
-                &[2, 3, instance, 1]
+        // [DIN SPEC 91286], [IDACS eMI3 ID format], and one kind stands at every
+        // boundary or at none [ISO 15118-2 Annex H].
+        if !cuts.is_empty() {
+            let boundaries: &[usize] = if carried_check_digit {
+                &[2, 5, canonical.len() - 1]
             } else {
-                &[2, 3, instance]
+                &[2, 5]
             };
-            if sections != expected {
-                return Err(IdError::BadSeparators {
-                    raw: trimmed.to_owned(),
-                });
+            if let Some(error) = misplaced(boundaries) {
+                return Err(error);
+            }
+            if cuts.len() != boundaries.len() {
+                return Err(IdError::SeparatorLayout);
             }
         }
 
@@ -645,9 +677,7 @@ impl Emaid {
         }
         let instance = self.instance();
         if !instance.starts_with("C0") {
-            return Err(IdError::NotConvertibleToDin {
-                instance: instance.to_owned(),
-            });
+            return Err(IdError::NotConvertibleToDin);
         }
         Self::parse(&format!(
             "{}{}{}",
@@ -655,10 +685,45 @@ impl Emaid {
             self.provider_id(),
             &instance[2..],
         ))
-        .map_err(|_| IdError::NotConvertibleToDin {
-            instance: instance.to_owned(),
-        })
+        .map_err(|_| IdError::NotConvertibleToDin)
     }
+}
+
+/// Where a contract id's separators cut it: for each, the number of section
+/// characters before it and its own zero-based character position.
+///
+/// Refuses what no grammar explains, before the length is read: a leading,
+/// trailing or doubled separator is [`IdError::BadSeparator`] at its position,
+/// and a second kind is [`IdError::SeparatorLayout`].
+fn separators(raw: &str) -> Result<Vec<(usize, usize)>, IdError> {
+    let mut kind = None;
+    let mut cuts: Vec<(usize, usize)> = Vec::new();
+    let mut seen = 0;
+    let chars = raw.chars().count();
+    for (position, c) in raw.chars().enumerate() {
+        if c != '-' && c != '*' {
+            seen += 1;
+            continue;
+        }
+        if *kind.get_or_insert(c) != c {
+            return Err(IdError::SeparatorLayout);
+        }
+        let doubled = cuts.last().is_some_and(|&(at, _)| at == seen);
+        if seen == 0 || doubled || position + 1 == chars {
+            return Err(IdError::BadSeparator {
+                kind: "Emaid",
+                position,
+            });
+        }
+        cuts.push((seen, position));
+    }
+    Ok(cuts)
+}
+
+/// The zero-based character position of byte `at` in `raw`, as a person
+/// counts it.
+fn position(raw: &str, at: usize) -> usize {
+    raw.get(..at).map_or(at, |head| head.chars().count())
 }
 
 /// The check digit for a body, by the algorithm its grammar names.
@@ -996,7 +1061,10 @@ mod tests {
             "DE8AA-CA2B3C4D5-N",
         ] {
             assert!(
-                matches!(Emaid::parse(word), Err(IdError::BadSeparators { .. })),
+                matches!(
+                    Emaid::parse(word),
+                    Err(IdError::BadSeparator { .. } | IdError::SeparatorLayout)
+                ),
                 "{word}"
             );
         }
@@ -1051,8 +1119,8 @@ mod tests {
         let id: EvseId = "DE*AB7*E840*6487".parse().unwrap();
         assert_eq!(id.country_code(), "DE");
         assert_eq!(id.operator_id(), "AB7");
-        // Separators are optional throughout, so the outlet section is the
-        // packed remainder — the same string the packed spelling yields.
+        // The outlet is read without its separators, so it is the packed
+        // remainder: the same string the packed spelling yields.
         assert_eq!(id.power_outlet_id(), "8406487");
         let packed: EvseId = "DEAB7E8406487".parse().unwrap();
         assert_eq!(id.power_outlet_id(), packed.power_outlet_id());
@@ -1082,6 +1150,136 @@ mod tests {
         assert!(EvseId::parse("").is_err());
         assert!(EvseId::parse("D*AB7*E840").is_err());
         assert!(EvseId::parse("DE*AB7*E").is_err());
+    }
+
+    /// SR-410, SR-411: the cases ocpi-kit reported, at the positions ocpi-kit
+    /// 0.9 reports them.
+    #[test]
+    fn evse_id_refuses_a_separator_inside_a_section() {
+        for (raw, position) in [
+            ("N*LTNM*E1", 1),
+            ("NLT*NM*E1", 3),
+            ("***NLTNME1", 0),
+            ("NL**TNM*E1", 3),
+            ("NL*TNM**E1", 7),
+            ("NLTNM**E1", 6),
+        ] {
+            let error = EvseId::parse(raw).unwrap_err();
+            assert_eq!(
+                error,
+                IdError::BadSeparator {
+                    kind: "EvseId",
+                    position
+                },
+                "{raw}"
+            );
+            assert!(error.to_string().contains(&format!("position {position}")));
+        }
+        // Counted in characters, as a person reads them: the `*` is the fourth
+        // character, though `Ü` takes two bytes.
+        assert_eq!(
+            EvseId::parse("NLÜ*NM*E1"),
+            Err(IdError::BadSeparator {
+                kind: "EvseId",
+                position: 3
+            })
+        );
+        for raw in [
+            "NL*TNM*E",
+            "NL*TNM*E*",
+            "NL*TNM*E***",
+            "NLTNME",
+            "DEAB7E***",
+        ] {
+            assert_eq!(EvseId::parse(raw), Err(IdError::EmptyOutlet), "{raw}");
+        }
+        // 30 characters as written, separators included, and no more.
+        let thirty = format!("NLTNME{}", "1*".repeat(15));
+        assert!(EvseId::parse(&thirty).is_ok());
+        assert_eq!(
+            EvseId::parse(&format!("{thirty}1")),
+            Err(IdError::BadOutlet)
+        );
+        assert_eq!(EvseId::parse("NLTNME1/2"), Err(IdError::BadOutlet));
+        for raw in [
+            "DE*AB7*E840*6487",
+            "DEAB7E8406487",
+            "NL*TNM*E1*",
+            "nltnme1234",
+            "NLTNM*E1",
+        ] {
+            assert!(EvseId::parse(raw).is_ok(), "{raw}");
+        }
+    }
+
+    /// SR-412: one separator kind at every boundary or at none, and a stray
+    /// one reported where it stands, before the length.
+    #[test]
+    fn emaid_separators_are_one_layout() {
+        for raw in [
+            "DE-8AA*CA2B3C4D5",
+            "DE8AA-CA2B3C4D5",
+            "DE-8AA-CA2B3C4D5L",
+            "DE*8AA-CA2B3C4D5-L",
+            "NL-TNM-000122045U",
+        ] {
+            assert_eq!(Emaid::parse(raw), Err(IdError::SeparatorLayout), "{raw}");
+        }
+        for (raw, position) in [
+            ("DE-8AA-CA2B-C4D5", 11),
+            ("DE-8AA-CA2B3C4D5--", 17),
+            ("-DE8AACA2B3C4D5", 0),
+            ("DE--8AA-CA2B3C4D5", 3),
+            ("D-E8AA-CA2B3C4D5", 1),
+            ("loyalty-9931", 7),
+        ] {
+            assert_eq!(
+                Emaid::parse(raw),
+                Err(IdError::BadSeparator {
+                    kind: "Emaid",
+                    position
+                }),
+                "{raw}"
+            );
+        }
+        for raw in [
+            "DE-8AA-CA2B3C4D5-L",
+            "DE*8AA*CA2B3C4D5*L",
+            "DE-8AA-CA2B3C4D5",
+            "DE8AACA2B3C4D5L",
+            "NL*TNM*000122045*U",
+        ] {
+            assert!(Emaid::parse(raw).is_ok(), "{raw}");
+        }
+    }
+
+    /// SR-413: a refusal names the rule and where, never the identifier.
+    #[test]
+    fn no_id_error_repeats_the_id() {
+        for raw in [
+            "N*LTNM*E1",
+            "NLTNME***",
+            "NLTNME1/2",
+            "DE-8AA*CA2B3C4D5",
+            "DE-8AA-CA2B-C4D5",
+            "DE-8AA-CA2B3C4D5-X",
+            "DE8AA",
+            "DE-8AA-CA2B3C4D5Q",
+        ] {
+            let evse = EvseId::parse(raw).err();
+            let emaid = Emaid::parse(raw).err();
+            for error in evse.into_iter().chain(emaid) {
+                let message = error.to_string();
+                let packed: String = raw.chars().filter(|c| *c != '-' && *c != '*').collect();
+                assert!(
+                    !message.contains(raw) && !message.contains(&packed[2..]),
+                    "{raw}: {message}"
+                );
+            }
+        }
+        let iso = Emaid::parse("DE-8AA-0A2B3C4D5").unwrap_or_else(|e| panic!("{e}"));
+        let message = iso.to_din().unwrap_err().to_string();
+        assert!(!message.contains("0A2B3C4D5"), "{message}");
     }
 
     #[test]
@@ -1186,10 +1384,7 @@ mod tests {
     fn an_iso_contract_that_was_never_a_din_one_has_no_din_spelling() {
         // Minting one would invent a contract nobody issued.
         let iso: Emaid = "NL-TNM-000122045-U".parse().unwrap();
-        assert!(matches!(
-            iso.to_din(),
-            Err(IdError::NotConvertibleToDin { .. })
-        ));
+        assert!(matches!(iso.to_din(), Err(IdError::NotConvertibleToDin)));
 
         // Even a `C0` prefix is not enough: the embedded digit has to check
         // out as a DIN check digit, or the "conversion" is a guess.
@@ -1197,7 +1392,7 @@ mod tests {
         assert_eq!(looks_convertible.grammar(), ContractGrammar::Emi3);
         assert!(matches!(
             looks_convertible.to_din(),
-            Err(IdError::NotConvertibleToDin { .. })
+            Err(IdError::NotConvertibleToDin)
         ));
     }
 

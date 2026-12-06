@@ -1,7 +1,9 @@
 //! The errors the domain model can produce.
 //!
-//! Every variant names the value that was wrong and, where it is not obvious,
-//! what the right shape would have been. A message that says only "invalid" is
+//! Every variant names what was wrong and, where it is not obvious, what the
+//! right shape would have been. An identifier error names the section and the
+//! position, never the identifier: an eMAID names a person's contract, and the
+//! caller holds it already. A message that says only "invalid" is
 //! a support ticket; a message that says which section of which grammar failed
 //! is a fix.
 
@@ -38,27 +40,39 @@ pub enum IdError {
     #[error("the provider id must be three alphanumeric characters")]
     BadProvider,
 
-    /// A separated contract id does not put its separators at the section
-    /// boundaries: after the country, after the provider, and before a check
-    /// digit. `loyalty-9931` is a word with a hyphen, not an eMAID.
-    #[error(
-        "a separated contract id puts its separators between country, provider, instance and check digit, \
-         and {raw:?} does not"
-    )]
-    BadSeparators {
-        /// The id as given.
-        raw: String,
+    /// A separator stands where the grammar has none. A contract id separates
+    /// only at its section boundaries: after the country, after the provider,
+    /// and before a check digit; `loyalty-9931` is a word with a hyphen, not an
+    /// eMAID. An EVSE id allows one `*` after the country and one after the
+    /// operator, and any inside the outlet [ISO 15118-2 Annex H]; `N*LTNM*E1` is
+    /// not one. The id itself is not carried: an eMAID names a person's
+    /// contract, and the caller holds the id already.
+    #[error("not an {kind}: the separator at position {position} stands where none may")]
+    BadSeparator {
+        /// Which identifier kind was being parsed.
+        kind: &'static str,
+        /// The separator's zero-based position, in characters.
+        position: usize,
     },
+
+    /// A contract id uses two kinds of separator, or separates some section
+    /// boundaries but not all [ISO 15118-2 Annex H].
+    #[error("an eMAID has the same separator at every section boundary, or none")]
+    SeparatorLayout,
 
     /// The instance section of a contract id contains something else.
     #[error("the contract instance must be alphanumeric")]
     BadInstance,
 
-    /// The power-outlet section is empty, too long, or has illegal characters.
-    #[error(
-        "the power outlet id must be 1 to 30 alphanumeric characters once its optional '*' separators are removed"
-    )]
+    /// The power-outlet section is longer than 30 characters as written, or
+    /// holds something other than letters, digits and `*`.
+    #[error("the power outlet id is at most 30 characters as written: letters, digits and '*'")]
     BadOutlet,
+
+    /// The power-outlet section, after the `E`, has no letter or digit:
+    /// `NL*TNM*E` or `DEAB7E***` names no outlet.
+    #[error("the power outlet id after the 'E' has no letter or digit")]
+    EmptyOutlet,
 
     /// The `E` that marks an EVSE id is missing.
     #[error("not an EVSE id: the outlet section must start with 'E' (a contract id has no 'E')")]
@@ -101,12 +115,9 @@ pub enum IdError {
 
     /// An ISO/EMI3 contract id carries no DIN SPEC 91286 identifier inside it.
     #[error(
-        "the instance {instance:?} carries no DIN SPEC 91286 identifier: only an EMI3 instance beginning 'C0' does, and inventing one would mint a contract nobody issued"
+        "this contract id carries no DIN SPEC 91286 identifier: only an EMI3 instance beginning 'C0' does, and inventing one would mint a contract nobody issued"
     )]
-    NotConvertibleToDin {
-        /// The instance section that was offered.
-        instance: String,
-    },
+    NotConvertibleToDin,
 }
 
 /// A quantity that cannot mean what it claims.

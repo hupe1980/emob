@@ -11,6 +11,9 @@ license.workspace      = true
 repository.workspace   = true
 homepage.workspace     = true
 rust-version.workspace = true
+# The shell reads emob's own schemas; the umbrella's role contracts and the
+# daemons' API are not its to ship.
+exclude = ["schemas/contracts", "schemas/openapi", "schemas/openapi.json"]
 
 [dependencies]
 emob-core = { workspace = true }
@@ -69,8 +72,8 @@ webhook-client = ["dep:reqwest", "serde"]
 serde = ["dep:serde_json", "dep:emob-tariff", "emob-core/serde", "emob-tariff/serde", "time/serde-well-known"]
 ## Operator-authored Cedar policies over the authority model's own entity types.
 policy = ["dep:cedar-policy"]
-## Validators for every schema an event's `dataschema` names (tests).
-contracts = ["serde", "dep:jsonschema"]
+## Validators for emob's own event schemas, and for others a caller bundles (tests).
+dataschema = ["serde", "dep:jsonschema"]
 ## The estate's meter keys as the registry signed values are verified against.
 meter-keys = ["dep:emob-eichrecht", "dep:ocmf"]
 ## The estate's JSON Schema, derived from the section types.

@@ -4,10 +4,10 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use emob_events as events;
 use emob_service::cloudevent::Emitter;
 use emob_service::estate::{Deployment, EnvRef, Operator, Sender, Subscriber};
 use emob_service::webhook::{self, Secret};
+use empd::roles;
 use serde_json::{Value, json};
 
 use super::customer_access::{api, fixture, signin};
@@ -94,15 +94,15 @@ fn estate(base: &str) -> empd::daemon::Estate {
             url: format!("{base}/konto"),
             secret_env: EnvRef::new("KONTO_SUB"),
             types: vec![
-                events::erasure::ANSWERED.kind.into(),
-                events::customer::ERASED.kind.into(),
+                roles::erasure::ANSWERED.kind.into(),
+                roles::customer::ERASED.kind.into(),
             ],
         },
         Subscriber {
             name: "esales".into(),
             url: format!("{base}/esales"),
             secret_env: EnvRef::new("ESALES_SUB"),
-            types: vec![events::erasure::ANSWERED.kind.into()],
+            types: vec![roles::erasure::ANSWERED.kind.into()],
         },
     ];
     estate.senders = ["konto", "esales"]
@@ -114,7 +114,7 @@ fn estate(base: &str) -> empd::daemon::Estate {
             } else {
                 "ESALES_SEND"
             }),
-            dataschemas: vec![events::ERASURE.into()],
+            dataschemas: vec![roles::ERASURE.into()],
         })
         .collect();
     estate
@@ -128,7 +128,7 @@ fn erasure(id: &str, data: Value) -> Value {
         "id": id,
         "source": "https://konto.example/tenants/swm/konto",
         "type": "de.konto.party.erased",
-        "dataschema": events::ERASURE,
+        "dataschema": roles::ERASURE,
         "datacontenttype": "application/json",
         "dataclassification": "confidential",
         "dataregulation": "GDPR",
@@ -185,10 +185,7 @@ fn opened(received: &[Received], key: &str) -> Vec<Value> {
                 event["source"],
                 "http://127.0.0.1/tenants/musterstadt/emob/empd"
             );
-            let errors = emob_service::contracts::errors(
-                event["dataschema"].as_str().unwrap(),
-                &event["data"],
-            );
+            let errors = roles::errors(event["dataschema"].as_str().unwrap(), &event["data"]);
             assert!(errors.is_empty(), "{errors:?}");
             event
         })
@@ -229,7 +226,7 @@ async fn a_peers_erasure_is_answered_reviewed_answered_again_and_announced() {
     assert_eq!(status, 202, "{pending}");
     assert_eq!(pending["outcome"], "pending");
     assert!(pending["expected_by"].is_string());
-    assert!(emob_service::contracts::errors(events::ERASURE_CONFIRMATION, &pending).is_empty());
+    assert!(roles::errors(roles::ERASURE_CONFIRMATION, &pending).is_empty());
 
     // SR-111: a repeat is answered the same and journals nothing.
     let requested = || {
@@ -346,7 +343,7 @@ async fn a_peers_erasure_is_answered_reviewed_answered_again_and_announced() {
     let konto = opened(&inbox.wait_for("konto", 3).await, KONTO_SUB);
     let last = konto
         .iter()
-        .find(|e| e["type"] == events::erasure::ANSWERED.kind && e["data"]["outcome"] != "pending")
+        .find(|e| e["type"] == roles::erasure::ANSWERED.kind && e["data"]["outcome"] != "pending")
         .expect("a final answer");
     assert_eq!(
         last["data"]["outcome"], "erased",
@@ -367,9 +364,9 @@ async fn a_peers_erasure_is_answered_reviewed_answered_again_and_announced() {
     assert_eq!(first_answer["authid"], "service:empd");
     let announced = konto
         .iter()
-        .find(|e| e["type"] == events::customer::ERASED.kind)
+        .find(|e| e["type"] == roles::customer::ERASED.kind)
         .expect("the erasure is announced");
-    assert_eq!(announced["dataschema"], events::ERASURE);
+    assert_eq!(announced["dataschema"], roles::ERASURE);
     assert_eq!(
         announced["data"]["subject"],
         json!({"kind":"account","id":ACCOUNT,"scheme":"emob"})
@@ -391,7 +388,7 @@ async fn a_peers_erasure_is_answered_reviewed_answered_again_and_announced() {
     // The emitter writes its own events the same way any receiver reads them.
     let decoded: emob_events::envelope::CloudEvent<Value> = emob_events::envelope::open(
         inbox.to("konto")[0].1.as_bytes(),
-        events::ERASURE_CONFIRMATION,
+        roles::ERASURE_CONFIRMATION,
     )
     .unwrap();
     assert_eq!(

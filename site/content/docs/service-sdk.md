@@ -22,7 +22,7 @@ follows emob's daemons, so pin the minor version.
 
 ```toml
 [dependencies]
-emob-service = "0.12"
+emob-service = "0.13"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -105,7 +105,7 @@ service stops reporting ready first, then drains.
 | Emit a CloudEvent from a catalogue entry, with `partitionkey`, cause and instant | `cloudevent::Emitter`, with [`emob-events`](https://crates.io/crates/emob-events) |
 | Sign and verify Standard Webhooks; send with retries | `webhook`, feature `webhook-client` |
 | Read emob's estate file | `estate` |
-| Validate an Open Utility Stack role contract | `contracts`, feature `contracts` |
+| Validate a payload against emob's event schemas, or a contract you bundle | `dataschema`, feature `dataschema` |
 | A signed journal end for a witness; a standby on a shared store | `head`, `witness`, `journal` |
 | Server-rendered pages in the desk's style | `ui`, `page` |
 | JSON logs and OTLP traces | `telemetry` |

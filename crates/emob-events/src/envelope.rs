@@ -7,8 +7,8 @@
 //! body covers `type`, `dataschema`, the classification and `time` too, which
 //! binary mode's `ce-*` headers would leave unsigned.
 //!
-//! An envelope is built only by an [`Emitter`] from a catalogue entry
-//! ([`crate`]): the entry decides `type`, `dataschema` and the least
+//! An envelope is built only by an [`Emitter`] from an [`EventType`], a
+//! catalogue entry or a declared role event: it decides `type`, `dataschema` and the least
 //! classification, and the emitter's `source` names who sent it. The aggregate an event
 //! is about (`partitionkey`) and what caused it ([`Cause`]) are arguments, so
 //! neither can be left out.
@@ -117,7 +117,7 @@ pub enum Envelope {
     Partition,
 }
 
-/// The one way an event is made: a sender's `source`, a catalogue entry.
+/// The one way an event is made: a sender's `source`, an [`EventType`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Emitter {
     source: String,
@@ -139,7 +139,7 @@ impl Emitter {
         &self.source
     }
 
-    /// An event of a catalogue type, with JSON data and the type's
+    /// An event of `entry`'s type, with JSON data and the type's
     /// classification.
     ///
     /// `partition` is the aggregate it is about (`session/<id>`,
@@ -436,7 +436,7 @@ pub fn open<D: DeserializeOwned>(body: &[u8], dataschema: &str) -> Result<CloudE
     Ok(event)
 }
 
-/// Read a body as an event of one of emob's own catalogue types, at no less
+/// Read a body as an event of `entry`'s type, at no less
 /// than the type's classification.
 ///
 /// # Errors
@@ -547,7 +547,7 @@ mod tests {
     #[test]
     fn a_bare_body_is_not_an_event() {
         assert!(matches!(
-            open::<serde_json::Value>(br#"{"cdr":{}}"#, events::ERASURE),
+            open::<serde_json::Value>(br#"{"cdr":{}}"#, events::cdr::ISSUED.dataschema),
             Err(Refusal::Malformed(_))
         ));
     }

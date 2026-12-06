@@ -18,11 +18,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
+use crate::roles;
 use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use emob_events as events;
 use emob_service::Actor;
 use emob_service::journal::Journal;
 use serde::{Deserialize, Serialize};
@@ -246,7 +246,7 @@ fn refuse(status: StatusCode, reason: impl Into<String>) -> Response {
 
 fn validator() -> &'static jsonschema::Validator {
     static VALIDATOR: OnceLock<jsonschema::Validator> = OnceLock::new();
-    VALIDATOR.get_or_init(|| emob_service::contracts::validator(events::ORDER_REQUEST))
+    VALIDATOR.get_or_init(|| roles::validator(roles::ORDER_REQUEST))
 }
 
 /// `POST /v1/empd/orders`.
@@ -276,11 +276,7 @@ pub(crate) async fn intake<J: Journal>(
             "no configured sender's key verifies this body",
         );
     };
-    if !sender
-        .dataschemas
-        .iter()
-        .any(|s| s == events::ORDER_REQUEST)
-    {
+    if !sender.dataschemas.iter().any(|s| s == roles::ORDER_REQUEST) {
         return refuse(
             StatusCode::FORBIDDEN,
             format!("{} may not send order@1 requests", sender.name),

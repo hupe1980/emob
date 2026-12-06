@@ -246,7 +246,7 @@ pub async fn run_with_clock(options: Options, clock: emob_service::Clock) -> Res
 /// What the erasure seam needs from the estate (spec 045).
 struct Erasures {
     announcer: Option<Arc<crate::announce::Announcer>>,
-    senders: Vec<emob_service::estate::Sending>,
+    senders: Vec<crate::roles::Sending>,
     announce: Vec<String>,
     dispatcher: crate::outbox::Dispatcher,
 }
@@ -254,9 +254,11 @@ struct Erasures {
 /// The senders `empd` takes `erasure@1` from, the subscribers it announces an
 /// erasure to, and the dispatcher for both.
 fn erasures(estate: &Estate, env: &emob_service::estate::Env) -> Result<Erasures> {
-    use emob_events::{agreement, card, customer, erasure, order};
+    use crate::roles::{agreement, customer, erasure, order};
+    use emob_events::card;
     let subscriptions = emob_service::estate::subscriptions(&estate.subscribers, env)?;
-    let senders = emob_service::estate::senders(&estate.senders, &subscriptions, env)?;
+    emob_service::estate::check_types(&subscriptions, &crate::roles::every())?;
+    let senders = crate::roles::senders(&estate.senders, &subscriptions, env)?;
     let taking = |kind: &str| -> Vec<String> {
         subscriptions
             .iter()

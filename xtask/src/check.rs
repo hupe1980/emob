@@ -64,7 +64,9 @@ pub fn main(args: &[String], out: &mut impl Write, err: &mut impl Write) -> u8 {
     match check(&text, &path, &env) {
         Ok(whole) => {
             let subscriptions = estate::subscriptions(&whole.subscribers, &env).unwrap_or_default();
-            for name in estate::plain_personal(&subscriptions, &whole.deployment) {
+            for name in
+                estate::plain_personal(&subscriptions, &whole.deployment, &empd::roles::every())
+            {
                 let _ = writeln!(
                     err,
                     "warning: subscriber `{name}` takes personal data over plain http\n  = help: the estate's origin is public; give it an https url"
@@ -184,7 +186,8 @@ pub fn check(text: &str, path: &str, env: &Env) -> Result<Estate, EstateError> {
     // subscribe to something that is emitted, the secrets are named.
     let operators = estate::operator_tokens(&whole.operators, env)?;
     let subscribers = estate::subscriptions(&whole.subscribers, env)?;
-    estate::senders(&whole.senders, &subscribers, env)?;
+    estate::check_types(&subscribers, &empd::roles::every())?;
+    empd::roles::senders(&whole.senders, &subscribers, env)?;
     let internal = whole
         .services
         .as_ref()

@@ -55,6 +55,6 @@ sha2           = { workspace = true }
 [dev-dependencies]
 emob-eichrecht = { workspace = true }
 emob-poi       = { workspace = true }
-emob-service = { workspace = true, features = ["contracts"] }
+emob-service = { workspace = true, features = ["dataschema"] }
 http-cache-semantics = { version = "3", default-features = false }
 jsonschema     = { workspace = true }

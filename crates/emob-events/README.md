@@ -6,7 +6,7 @@ The CloudEvents emob sends: the `de.emob.*` catalogue, the payload types, and th
 
 ```toml
 [dependencies]
-emob-events = { version = "0.12", features = ["envelope"] }
+emob-events = { version = "0.13", features = ["envelope"] }
 ```
 
 ## Open what arrives
@@ -48,13 +48,31 @@ let csmsd = Emitter::new("https://emob.example/tenants/swm/emob/csmsd");
 let event = csmsd.event(id, &cdr::ISSUED, "session/S-1", &Cause::by(&Actor::Timer), at, data)?;
 ```
 
-The entry decides `type`, `dataschema` and the least classification. An emitter may raise the classification and never lower it. Outside this crate an `EventType` cannot be written, so a type that is not in the catalogue cannot be sent. The partition key, the cause (`correlationid`, `causationid`, `authtype`, `authid`, `traceparent`) and the instant are arguments, so none of them can be left out. Nothing reads a clock or mints an id.
+The entry decides `type`, `dataschema` and the least classification. An emitter may raise the classification and never lower it. The partition key, the cause (`correlationid`, `causationid`, `authtype`, `authid`, `traceparent`) and the instant are arguments, so none of them can be left out. Nothing reads a clock or mints an id.
+
+## Role events
+
+Every catalogue entry has a schema emob publishes. A fact that follows another
+system's contract is a role event, declared by the daemon that sends it:
+
+```rust
+use emob_events::{Classification, EventType};
+
+static ERASED: EventType = EventType::role(
+    "de.emob.customer.erased",
+    "urn:example:erasure:1",            // the contract's URN
+    Classification::PERSONAL,
+    "empd",
+);
+```
+
+`EventType::role` is the only way to write an `EventType` outside this crate. It refuses at compile time a type outside `de.emob.`, a `dataschema` that is not a URN, and personal data below `confidential`.
 
 ## Features
 
 | Feature | Adds |
 |---|---|
-| (none) | the catalogue: `EventType`, `ALL`, `find`, `matches`, classifications, the role-contract URNs; `no_std`, no dependencies |
+| (none) | the catalogue: `EventType`, `ALL`, `find`, `matches`, classifications, `EventType::role`; `no_std`, no dependencies |
 | `serde` | the payload types: `cdr::RetailAuthorization`, `session::Changed`, `point::Changed` |
 | `envelope` | `envelope::{Emitter, CloudEvent, Cause, open, open_as}` and `Actor` |
 

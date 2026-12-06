@@ -7,6 +7,22 @@ breaking one. Every publishable crate carries the one workspace version.
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-06
+
+### Changed
+
+- **Breaking:** the `emob-events` catalogue lists only types whose schema emob publishes. The four Open Utility Stack role events (`de.emob.customer.erased`, `de.emob.erasure.answered`, `de.emob.order.changed`, `de.emob.agreement.changed`) are declared by `empd` in `empd::roles`, through the new `EventType::role`, which rejects at compile time a type outside `de.emob.`, a non-URN `dataschema`, or personal data below `confidential`. Their modules, the role-contract URN constants and their `ALL` entries are removed. The wire is unchanged.
+- **Breaking:** `emob-service` names no role contract. Feature and module `contracts` are now `dataschema` (emob's own schemas, plus `validator_among` for bundled contracts). `estate::senders`, `Sending` and `RECEIVED` moved to `empd::roles`; `estate::plain_personal` takes every type the estate sends.
+- **Breaking:** an id refusal says what and where, and never repeats the id. `IdError::BadSeparators { raw }` is now `BadSeparator { kind, position }`; new `SeparatorLayout` and `EmptyOutlet`; `NotConvertibleToDin` carries no instance.
+- Every daemon refuses a `[[subscribers]]` pattern that can be known to admit nothing. `empd`, `cargo xtask check` and `cargo xtask subscribers test` also refuse a misspelt role event (`estate::check_types`).
+- Dependencies: ocpi-kit 0.9, oicp-kit 0.2.
+
+### Fixed
+
+- `EvseId::parse` follows the ISO 15118-2 pattern as written: `N*LTNM*E1`, `NLTNM**E1` and `DEAB7E***` no longer parse, and the outlet's 30 characters count the `*`.
+- `Emaid::parse` refuses a contract id that mixes `-` and `*`, and reports a stray separator where it stands rather than as a wrong length.
+- emob-core, ocpi-kit and oicp-kit give one verdict on every EVSE id, tested in `emob-roam` (`the_same_id.rs`).
+
 ## [0.12.1] - 2026-12-06
 
 ### Fixed
@@ -632,7 +648,8 @@ could not.
 First release: fifteen crates from the signed meter value to the ledger posting,
 and eight daemons.
 
-[Unreleased]: https://github.com/hupe1980/emob/compare/v0.12.1...HEAD
+[Unreleased]: https://github.com/hupe1980/emob/compare/v0.13.0...HEAD
+[0.13.0]: https://github.com/hupe1980/emob/compare/v0.12.1...v0.13.0
 [0.12.1]: https://github.com/hupe1980/emob/compare/v0.12.0...v0.12.1
 [0.12.0]: https://github.com/hupe1980/emob/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/hupe1980/emob/compare/v0.10.0...v0.11.0

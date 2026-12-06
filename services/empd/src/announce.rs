@@ -6,6 +6,7 @@
 //! addressed to the subscribers that take their type — an order's outcome to
 //! the sender's own subscription only, as an erasure's answer is.
 
+use crate::roles;
 use emob_events as events;
 use emob_events::envelope::Cause;
 use emob_service::Actor;
@@ -134,7 +135,7 @@ impl Announcer {
             key,
             Out {
                 about: &about,
-                entry: &events::agreement::CHANGED,
+                entry: &roles::agreement::CHANGED,
                 id: format!("agreement/{}/{}/{stamp}", change.agreement, change.state),
                 subject: format!("agreement/{}", change.agreement),
                 cause: &cause,
@@ -247,7 +248,7 @@ impl Announcer {
             key,
             Out {
                 about: &format!("order/{}/{}", order.sender, order.client_reference),
-                entry: &events::order::CHANGED,
+                entry: &roles::order::CHANGED,
                 id: format!("order/{}/{state}/{}", order.id, order.revision),
                 subject: order.client_reference.clone(),
                 cause: &Cause::by(&by).correlated(Some(&order.correlation)),

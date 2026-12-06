@@ -1544,7 +1544,7 @@
       ]
     },
     "Sender": {
-      "description": "`[[senders]]` — a system outside the estate that sends it events.\n\nEach sender signs with its own Standard Webhooks secret, and may send only\nthe `dataschemas` listed. Today that is `erasure@1`\n([`emob_events::ERASURE`]): `empd` answers each sender only through the\nsubscriber of the same name.",
+      "description": "`[[senders]]` — a system outside the estate that sends it events.\n\nEach sender signs with its own Standard Webhooks secret, and may send only\nthe `dataschemas` listed: role contracts `empd` receives, which `empd`\nchecks, because only it reads this section.",
       "type": "object",
       "properties": {
         "name": {

@@ -759,6 +759,17 @@ types = ["de.emob.cdr.issued", "de.emob.invoice.*"]
 | `de.emob.session.changed` | `csmsd` | `session/<station>-<transaction>` | [`…/v1/de.emob.session.changed.json`](https://hupe1980.github.io/emob/schemas/events/v1/de.emob.session.changed.json) | a roaming partner's card started, charged (at most every five minutes) or ended a session at an emob point; `roamd` sends it to the card's issuer |
 | `de.emob.point.changed` | `csmsd` | `point/<evse>` | [`…/v1/de.emob.point.changed.json`](https://hupe1980.github.io/emob/schemas/events/v1/de.emob.point.changed.json) | a point's status changed, or its station came or went (`unknown` while offline); `roamd` sends it to partners as the EVSE status |
 
+The four types whose `dataschema` is a `urn:` are role events: the type is
+emob's, the schema the Open Utility Stack's. `empd` declares them; the
+[`emob-events`](https://crates.io/crates/emob-events) catalogue lists only the
+types whose schema emob publishes.
+
+A pattern that cannot admit anything refuses the start and names its key.
+Every daemon refuses a pattern outside `de.emob.`, or one that names a
+catalogue entity such as `cdr` but none of its types. `empd` and
+`cargo xtask check` also refuse a misspelt role event, because they know every
+type the estate sends.
+
 Every event is a structured-mode CloudEvent 1.0 (`application/cloudevents+json`)
 whose `source` names the deployment: `<origin>/tenants/<tenant>/emob/<daemon>`,
 from the estate's `[deployment]`. Deduplicate on `source` and `id`. Every event

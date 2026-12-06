@@ -8,6 +8,7 @@ use emob_events as events;
 use emob_service::estate::{EnvRef, Sender, Subscriber};
 use emob_service::journal::Journal as _;
 use emob_service::webhook::{self, Secret};
+use empd::roles;
 use serde_json::{Value, json};
 
 use super::{authorize_card, demo, enrol_action, journal_path, retail_fixture, start_with_clock};
@@ -52,7 +53,7 @@ async fn events_of(seen: &Seen, kind: &str, count: usize) -> Vec<Value> {
         if found.len() >= count {
             for event in &found {
                 let schema = event["dataschema"].as_str().unwrap();
-                let errors = emob_service::contracts::errors(schema, &event["data"]);
+                let errors = roles::errors(schema, &event["data"]);
                 assert!(errors.is_empty(), "{kind}: {errors:?}");
                 assert_eq!(event["dataclassification"], "confidential");
                 assert!(event["partitionkey"].is_string());
@@ -128,8 +129,8 @@ async fn ordering(name: &str) -> Ordering {
             url: format!("{base}/esales"),
             secret_env: EnvRef::new("ESALES_SUB"),
             types: vec![
-                events::order::CHANGED.kind.into(),
-                events::agreement::CHANGED.kind.into(),
+                roles::order::CHANGED.kind.into(),
+                roles::agreement::CHANGED.kind.into(),
                 events::card::CHANGED.kind.into(),
             ],
         },
@@ -137,19 +138,19 @@ async fn ordering(name: &str) -> Ordering {
             name: "konto".into(),
             url: format!("{base}/konto"),
             secret_env: EnvRef::new("KONTO_SUB"),
-            types: vec![events::erasure::ANSWERED.kind.into()],
+            types: vec![roles::erasure::ANSWERED.kind.into()],
         },
     ];
     estate.senders = vec![
         Sender {
             name: "esales".into(),
             secret_env: EnvRef::new("ESALES_SEND"),
-            dataschemas: vec![events::ORDER_REQUEST.into()],
+            dataschemas: vec![roles::ORDER_REQUEST.into()],
         },
         Sender {
             name: "konto".into(),
             secret_env: EnvRef::new("KONTO_SEND"),
-            dataschemas: vec![events::ERASURE.into()],
+            dataschemas: vec![roles::ERASURE.into()],
         },
     ];
     let path = journal_path(name);
@@ -228,12 +229,12 @@ async fn an_order_is_fulfilled_suspended_resumed_and_ended() {
     .await;
     assert_eq!(status, 200, "{issued}");
     let agreement = issued["agreement"].as_str().unwrap().to_owned();
-    let outcomes = events_of(&seen, events::order::CHANGED.kind, 2).await;
+    let outcomes = events_of(&seen, roles::order::CHANGED.kind, 2).await;
     let completed = outcomes.last().unwrap();
     assert_eq!(completed["data"]["state"], "completed");
     assert_eq!(completed["subject"], "ORD-2026-000417");
     assert_eq!(completed["data"]["items"][0]["product"]["id"], agreement);
-    let active = events_of(&seen, events::agreement::CHANGED.kind, 1).await;
+    let active = events_of(&seen, roles::agreement::CHANGED.kind, 1).await;
     assert_eq!(active[0]["data"]["state"], "active");
     assert_eq!(active[0]["data"]["client_reference"], "ORD-2026-000417");
     assert_eq!(active[0]["correlationid"], completed["correlationid"]);
@@ -261,7 +262,7 @@ async fn an_order_is_fulfilled_suspended_resumed_and_ended() {
         authorize_card(addr, "04AB0000000004").await["status"],
         "Blocked"
     );
-    let lifecycle = events_of(&seen, events::agreement::CHANGED.kind, 2).await;
+    let lifecycle = events_of(&seen, roles::agreement::CHANGED.kind, 2).await;
     assert_eq!(lifecycle[1]["data"]["state"], "suspended");
 
     let resume = json!({
@@ -306,7 +307,7 @@ async fn an_order_is_fulfilled_suspended_resumed_and_ended() {
         authorize_card(addr, "04AB0000000004").await["status"],
         "Blocked"
     );
-    let lifecycle = events_of(&seen, events::agreement::CHANGED.kind, 4).await;
+    let lifecycle = events_of(&seen, roles::agreement::CHANGED.kind, 4).await;
     assert_eq!(lifecycle[3]["data"]["state"], "terminated");
     running.kill().await;
 }
@@ -475,8 +476,8 @@ async fn sr_145_an_order_is_journalled_as_its_digest_and_references_only() {
     )
     .await;
     let told = [
-        events_of(&o.seen, events::order::CHANGED.kind, 2).await,
-        events_of(&o.seen, events::agreement::CHANGED.kind, 1).await,
+        events_of(&o.seen, roles::order::CHANGED.kind, 2).await,
+        events_of(&o.seen, roles::agreement::CHANGED.kind, 1).await,
         events_of(&o.seen, events::card::CHANGED.kind, 1).await,
     ]
     .concat();

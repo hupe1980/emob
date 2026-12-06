@@ -2008,7 +2008,7 @@ mod an_invoice_reaches_its_recipient {
             ),
             (sent["dataschema"].as_str().unwrap(), &sent["data"]),
         ] {
-            let errors = emob_service::contracts::errors(schema, document);
+            let errors = emob_service::dataschema::errors(schema, document);
             assert!(errors.is_empty(), "{schema}: {errors:?}");
         }
         assert_eq!(

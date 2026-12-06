@@ -136,7 +136,7 @@ model behind the operator token. `cargo xtask demo` runs the daemons' own
 configured rather than forked — and `deskd` takes its clock as a parameter, so
 the demo can play a morning at 60×. See [Run the estate](@/docs/run-the-estate.md).
 
-**1590 tests** cover the workspace.
+**1603 tests** cover the workspace.
 
 An end-to-end test drives the full chain: OCMF records signed with a real key at
 test time, verified, matched against a session, split into quarter hours, built
@@ -378,8 +378,8 @@ emob does not implement charging protocols; it depends on these libraries:
 |---|---|---|
 | [`ocmf`](https://crates.io/crates/ocmf) | 0.2 | Parsing and verifying OCMF records without disturbing the signed bytes; the S.A.F.E. transparency container |
 | [`ocpp-kit`](https://crates.io/crates/ocpp-kit) | 0.9 | OCPP 1.6J / 2.0.1 / 2.1 messages, transport and the CSMS ledger |
-| [`ocpi-kit`](https://crates.io/crates/ocpi-kit) | 0.7 | OCPI 2.1.1 / 2.2.1 / 2.3.0 models, version translation and the client. **Not** its tariff engine: one pricing engine means one answer |
-| [`oicp-kit`](https://crates.io/crates/oicp-kit) | 0.1 | Hubject OICP, CPO and EMP sides |
+| [`ocpi-kit`](https://crates.io/crates/ocpi-kit) | 0.9 | OCPI 2.1.1 / 2.2.1 / 2.3.0 models, version translation and the client. **Not** its tariff engine: one pricing engine means one answer |
+| [`oicp-kit`](https://crates.io/crates/oicp-kit) | 0.2 | Hubject OICP, CPO and EMP sides |
 | [`datex2`](https://crates.io/crates/datex2) | 0.3 | DATEX II for the AFIR feed to the Mobilithek |
 | [`iso15118`](https://crates.io/crates/iso15118) | 0.9 | Certificate path validation for Plug & Charge |
 | [`eebus`](https://crates.io/crates/eebus) | 0.16 | SHIP and SPINE for § 14a; used without its runtime, so `emob-eebus` stays sans-I/O |
@@ -402,7 +402,8 @@ All workspace members require Rust 1.96. Run `just msrv` to check the locked dep
   walks — so tiers price what was actually settled.
 - **`emob-core` has its own identifiers.** `ocpi-kit` and `oicp-kit` each have an
   `EvseId` correct for their wire; handlers need one type that agrees with both.
-  `DE*ABC*E123` equals `deabce123`, and `-` is not a separator in an EVSE id, so
+  `DE*ABC*E123` equals `deabce123`; a `*` stands only between sections or in the
+  outlet, so `N*LTNME1` is refused, and `-` is not a separator in an EVSE id, so
   `DE-AB7-E840` cannot parse as a charge point. An eMAID's separators sit only
   between its sections, so `loyalty-9931` is not a contract id.
 - **`emob-roam` depends on `emob-poi`.** One location inventory and one price

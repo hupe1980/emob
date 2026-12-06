@@ -39,7 +39,7 @@ tokio        = { workspace = true, features = ["rt-multi-thread", "macros", "sig
 tracing      = { workspace = true }
 
 [dev-dependencies]
-emob-service = { workspace = true, features = ["contracts"] }
+emob-service = { workspace = true, features = ["dataschema"] }
 # The published event schemas, held to what is sent.
 jsonschema     = { workspace = true }
 # The invoice files, read back and validated.

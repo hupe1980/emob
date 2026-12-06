@@ -1,14 +1,14 @@
-//! Every schema an event's `dataschema` can name, and a validator for each.
+//! emob's own event schemas, and a validator for each.
 //!
-//! emob's own (`schemas/events/v1/`) and the Open Utility Stack role contracts
-//! it emits or receives (`schemas/contracts/`, copied unchanged from the
-//! umbrella's `contracts/` so the test measures against text emob did not
-//! write). Tests hold every payload a daemon sends to the schema its envelope
-//! names.
+//! Every schema a catalogue entry's `dataschema` names, and the envelope's
+//! (`schemas/events/v1/`). Tests hold every payload a daemon sends to the
+//! schema its envelope names. A role event's contract is not emob's: the
+//! daemon that sends it bundles the contract and validates through
+//! [`validator_among`].
 
 use serde_json::Value;
 
-/// Every schema, as `(id, text)`.
+/// Every own schema, as `(id, text)`.
 pub const SCHEMAS: &[(&str, &str)] = &[
     (
         "https://hupe1980.github.io/emob/schemas/events/v1/envelope.json",
@@ -38,30 +38,9 @@ pub const SCHEMAS: &[(&str, &str)] = &[
         "https://hupe1980.github.io/emob/schemas/events/v1/de.emob.point.changed.json",
         include_str!("../schemas/events/v1/de.emob.point.changed.json"),
     ),
-    (
-        "urn:open-utility-stack:erasure:1",
-        include_str!("../schemas/contracts/erasure@1.schema.json"),
-    ),
-    (
-        "urn:open-utility-stack:order:1",
-        include_str!("../schemas/contracts/order@1.schema.json"),
-    ),
-    (
-        "urn:open-utility-stack:product-lifecycle:1",
-        include_str!("../schemas/contracts/product-lifecycle@1.schema.json"),
-    ),
-    (
-        "urn:open-utility-stack:common:time:1",
-        include_str!("../schemas/contracts/common-time.schema.json"),
-    ),
-    (
-        "urn:open-utility-stack:common:reference:1",
-        include_str!("../schemas/contracts/common-reference.schema.json"),
-    ),
 ];
 
-/// A validator for the schema `dataschema` names, fragment included
-/// (`urn:open-utility-stack:erasure:1#/$defs/Confirmation`).
+/// A validator for the own schema `dataschema` names, fragment included.
 ///
 /// # Panics
 ///
@@ -69,8 +48,19 @@ pub const SCHEMAS: &[(&str, &str)] = &[
 /// both are defects of this crate, found by its own tests.
 #[must_use]
 pub fn validator(dataschema: &str) -> jsonschema::Validator {
+    validator_among(&[], dataschema)
+}
+
+/// A validator for `dataschema` among the own schemas and `extra`, such as
+/// the role contracts a daemon sends or receives, each as `(id, text)`.
+///
+/// # Panics
+///
+/// As [`validator`], for `extra` too.
+#[must_use]
+pub fn validator_among(extra: &[(&str, &str)], dataschema: &str) -> jsonschema::Validator {
     let mut registry = jsonschema::Registry::new();
-    for (id, text) in SCHEMAS {
+    for (id, text) in SCHEMAS.iter().chain(extra) {
         let schema: Value = serde_json::from_str(text).expect("a bundled schema parses");
         registry = registry
             .add(*id, schema)
@@ -98,29 +88,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_umbrellas_own_examples_pass_and_its_invalid_cases_fail() {
-        let example: Value = serde_json::json!({
-            "profile": "erasure@1",
-            "subject": {"kind": "party", "id": "p-1", "scheme": "esales"},
-            "basis": "request",
-            "erased_at": "2026-11-29T09:30:00Z"
-        });
-        assert_eq!(errors(emob_events::ERASURE, &example), Vec::<String>::new());
-        let answer: Value = serde_json::json!({
-            "profile": "erasure@1",
-            "subject": {"kind": "party", "id": "p-1"},
-            "consumer": "emob",
-            "done_at": "2026-11-29T09:31:12Z",
-            "outcome": "pending"
-        });
+    fn every_catalogue_schema_is_bundled_and_no_contract_is() {
         assert!(
-            !errors(emob_events::ERASURE_CONFIRMATION, &answer).is_empty(),
-            "pending without expected_by is refused"
+            SCHEMAS
+                .iter()
+                .all(|(id, _)| id.starts_with(emob_events::SCHEMA_BASE))
         );
-    }
-
-    #[test]
-    fn every_catalogue_schema_is_bundled() {
         for entry in emob_events::ALL {
             let schema = entry.dataschema;
             let id = schema.split('#').next().unwrap_or_default();

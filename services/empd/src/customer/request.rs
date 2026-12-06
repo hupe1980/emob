@@ -22,6 +22,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
+use crate::roles;
+use crate::roles::Sending;
 use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -30,7 +32,6 @@ use emob_events as events;
 use emob_events::envelope::Cause;
 use emob_service::Actor;
 use emob_service::cloudevent::Emitter;
-use emob_service::estate::Sending;
 use emob_service::journal::Journal;
 use emob_service::journal::Personal;
 use emob_service::vault::{DataKey, Sealed};
@@ -441,7 +442,7 @@ impl<J: Journal> Book<J> {
             let (id, body) = encode(
                 emitter,
                 operation.to_owned(),
-                &events::customer::ERASED,
+                &roles::customer::ERASED,
                 document,
                 format!("{}/{}", first.kind, first.id),
                 at,
@@ -477,7 +478,7 @@ impl<J: Journal> Book<J> {
             let (id, body) = encode(
                 emitter,
                 answer_id(key, &recorded.sender, &recorded.erasure, "final"),
-                &events::erasure::ANSWERED,
+                &roles::erasure::ANSWERED,
                 document,
                 format!("erasure/{}", recorded.erasure),
                 at,
@@ -565,7 +566,7 @@ impl<J: Journal> Book<J> {
         let (id, body) = encode(
             emitter,
             answer_id(&state.key, sender, erasure, "first"),
-            &events::erasure::ANSWERED,
+            &roles::erasure::ANSWERED,
             answer.clone(),
             format!("erasure/{erasure}"),
             now,
@@ -675,7 +676,7 @@ fn refuse(status: StatusCode, reason: impl Into<String>) -> Response {
 
 fn validator() -> &'static jsonschema::Validator {
     static VALIDATOR: OnceLock<jsonschema::Validator> = OnceLock::new();
-    VALIDATOR.get_or_init(|| emob_service::contracts::validator(events::ERASURE))
+    VALIDATOR.get_or_init(|| roles::validator(roles::ERASURE))
 }
 
 /// `POST /v1/empd/erasures`: a sender's signed `erasure@1`.
@@ -723,13 +724,13 @@ fn decide<J: Journal>(
     now: OffsetDateTime,
 ) -> Result<(StatusCode, serde_json::Value), Box<Response>> {
     let unprocessable = |reason: String| Box::new(refuse(StatusCode::UNPROCESSABLE_ENTITY, reason));
-    if !sender.dataschemas.iter().any(|s| s == events::ERASURE) {
+    if !sender.dataschemas.iter().any(|s| s == roles::ERASURE) {
         return Err(Box::new(refuse(
             StatusCode::FORBIDDEN,
             format!("{} may not send erasure@1", sender.name),
         )));
     }
-    let event = emob_events::envelope::open::<serde_json::Value>(body, events::ERASURE)
+    let event = emob_events::envelope::open::<serde_json::Value>(body, roles::ERASURE)
         .map_err(|refusal| unprocessable(refusal.to_string()))?;
     if event.id != id {
         return Err(unprocessable("webhook-id is not the event id".to_owned()));
@@ -839,7 +840,7 @@ mod tests {
             Outcome::Pending,
         ] {
             let document = confirmation(&subject, "e-1", outcome, at, date!(2026 - 12 - 30));
-            let errors = emob_service::contracts::errors(events::ERASURE_CONFIRMATION, &document);
+            let errors = roles::errors(roles::ERASURE_CONFIRMATION, &document);
             assert!(errors.is_empty(), "{outcome:?}: {errors:?}");
         }
         assert_eq!(retained(at)[0]["until"], "2034-12-31");

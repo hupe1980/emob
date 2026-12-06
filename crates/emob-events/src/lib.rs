@@ -18,10 +18,10 @@
 //! # The catalogue
 //!
 //! One [`EventType`] per type: its name, the schema its `data` follows and
-//! the classification it carries. An envelope is built only from an entry
-//! ([`envelope::Emitter::event`] takes `&'static EventType`, and outside this
-//! crate an `EventType` cannot be written), so a type that is not here cannot
-//! leave a daemon. The test
+//! the classification it carries. An envelope is built only from an
+//! `&'static EventType` ([`envelope::Emitter::event`]), and outside this crate
+//! the only way to write one is [`EventType::role`], so a type is either here
+//! or a role event its sender declares. The test
 //! `every_type_is_emitted_by_the_daemon_it_names` holds each entry to its
 //! emitter's source: a type is added with its emitter, in one change.
 //!
@@ -33,10 +33,12 @@
 //!
 //! - `de.emob.<entity>.<fact>`, entirely lowercase; a multi-word segment joins
 //!   its words with `-`, never `_`. [`segments_are_well_formed`] enforces it.
-//! - A namespace belongs to its owner. emob emits only `de.emob.*`. Where a
-//!   role contract of the Open Utility Stack covers the fact, the type is still
-//!   emob's and the contract's URN is the `dataschema`: consumers route by
-//!   `dataschema`, never by another system's `type`.
+//! - A namespace belongs to its owner. emob emits only `de.emob.*`, and every
+//!   entry here has a schema emob publishes. Where a role contract of the Open
+//!   Utility Stack covers the fact, the type is still emob's but the contract
+//!   is not: the daemon that sends it declares it with [`EventType::role`],
+//!   the contract's URN as its `dataschema`. Consumers route by `dataschema`,
+//!   never by another system's `type`.
 //! - The last segment is a **past participle**: an event is a fact, not a
 //!   command.
 //! - Every event about a person or their contract is `confidential`, under
@@ -48,10 +50,6 @@
 //! | `de.emob.cdr.received` | `roamd` | [v1](https://hupe1980.github.io/emob/schemas/events/v1/de.emob.cdr.received.json) | confidential · GDPR · standard | a partner CPO's record for this provider's driver was received and its signed values checked |
 //! | `de.emob.cdr.issued` | `csmsd` | [v1](https://hupe1980.github.io/emob/schemas/events/v1/de.emob.cdr.issued.json) | confidential · GDPR · standard | a session's evidence verified and its record was stored |
 //! | `de.emob.invoice.issued` | `billd` | [v1](https://hupe1980.github.io/emob/schemas/events/v1/de.emob.invoice.issued.json) | confidential · GDPR · standard | an invoice was issued; `data` is the UBL or CII file |
-//! | `de.emob.customer.erased` | `empd` | `urn:open-utility-stack:erasure:1` | confidential · GDPR · standard | a privacy operator confirmed a portal customer's erasure |
-//! | `de.emob.erasure.answered` | `empd` | `urn:open-utility-stack:erasure:1#/$defs/Confirmation` | confidential · GDPR · standard | emob answered another platform's erasure |
-//! | `de.emob.order.changed` | `empd` | `urn:open-utility-stack:order:1` | confidential · GDPR · standard | an order another platform handed over changed state |
-//! | `de.emob.agreement.changed` | `empd` | `urn:open-utility-stack:product-lifecycle:1` | confidential · GDPR · standard | a charging agreement started, was suspended, resumed or ended |
 //! | `de.emob.card.changed` | `empd` | [v1](https://hupe1980.github.io/emob/schemas/events/v1/de.emob.card.changed.json) | confidential · GDPR · standard | a charging card was activated, first used, blocked, unblocked or ended |
 //! | `de.emob.session.changed` | `csmsd` | [v1](https://hupe1980.github.io/emob/schemas/events/v1/de.emob.session.changed.json) | confidential · GDPR · standard | a roaming partner's card started, charged or ended a session here |
 //! | `de.emob.point.changed` | `csmsd` | [v1](https://hupe1980.github.io/emob/schemas/events/v1/de.emob.point.changed.json) | internal | a charging point's status or presence changed |
@@ -207,18 +205,20 @@ impl Classification {
     }
 }
 
-/// One type in the catalogue.
+/// One type emob sends: a catalogue entry, or a role event its sender declares.
 ///
-/// `#[non_exhaustive]`: outside this crate an `EventType` cannot be written, so
-/// the entries below are the only ones, and a sender cannot declare a type, a
-/// schema or a lower classification of its own and hand it to the emitter.
+/// `#[non_exhaustive]`: outside this crate an `EventType` is written only by
+/// [`EventType::role`], which refuses at compile time what a catalogue entry
+/// could not be either. So a sender cannot declare one of emob's own schemas,
+/// a type outside `de.emob.`, or personal data below `confidential`, and hand
+/// it to the emitter.
 #[derive(Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct EventType {
     /// The `type` attribute.
     pub kind: &'static str,
-    /// The `dataschema` attribute: emob's own versioned schema URL, or a role
-    /// contract's URN. Consumers route by it.
+    /// The `dataschema` attribute: emob's own versioned schema URL in the
+    /// catalogue, a role contract's URN for a role event. Consumers route by it.
     pub dataschema: &'static str,
     /// The default classification; an emitter may raise it.
     pub classification: Classification,
@@ -227,12 +227,103 @@ pub struct EventType {
 }
 
 impl EventType {
-    /// Whether `data` follows a role contract of the Open Utility Stack rather
-    /// than one of emob's own schemas.
+    /// A role event: an emob type whose `data` follows a contract emob does not
+    /// own, declared by the daemon that sends it rather than in the catalogue.
+    ///
+    /// ```
+    /// use emob_events::{Classification, EventType};
+    ///
+    /// static ERASED: EventType = EventType::role(
+    ///     "de.emob.customer.erased",
+    ///     "urn:example:erasure:1",
+    ///     Classification::PERSONAL,
+    ///     "empd",
+    /// );
+    /// assert!(ERASED.is_contract());
+    /// assert!(emob_events::find(ERASED.kind).is_none()); // not in the catalogue
+    /// ```
+    ///
+    /// A declaration that breaks a rule of the catalogue does not compile:
+    ///
+    /// ```compile_fail
+    /// use emob_events::{Category, Classification, EventType, Level};
+    ///
+    /// // A person, below confidential.
+    /// static LEAKY: EventType = EventType::role(
+    ///     "de.emob.customer.erased",
+    ///     "urn:example:erasure:1",
+    ///     Classification { level: Level::Internal, personal: Some(Category::Standard) },
+    ///     "empd",
+    /// );
+    /// ```
+    ///
+    /// ```compile_fail
+    /// use emob_events::{Classification, EventType};
+    ///
+    /// // One of emob's own schemas: that type belongs in the catalogue.
+    /// static OWN: EventType = EventType::role(
+    ///     "de.emob.cdr.copied",
+    ///     "https://hupe1980.github.io/emob/schemas/events/v1/de.emob.cdr.copied.json",
+    ///     Classification::PERSONAL,
+    ///     "csmsd",
+    /// );
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// At compile time, in a `static` or `const`: when `kind` is not under
+    /// `de.emob.`, `dataschema` is not a `urn:`, or the classification names a
+    /// person below [`Level::Confidential`].
     #[must_use]
-    pub fn is_contract(&self) -> bool {
-        self.dataschema.starts_with("urn:")
+    pub const fn role(
+        kind: &'static str,
+        dataschema: &'static str,
+        classification: Classification,
+        emitter: &'static str,
+    ) -> Self {
+        assert!(
+            starts_with(kind, PREFIX) && kind.len() > PREFIX.len(),
+            "a role event is an emob type: `de.emob.<entity>.<fact>`"
+        );
+        assert!(
+            starts_with(dataschema, "urn:"),
+            "a role event's dataschema is the contract's URN; an emob schema is a catalogue entry"
+        );
+        assert!(
+            classification.personal.is_none()
+                || classification.level as u8 >= Level::Confidential as u8,
+            "an event about a person is at least confidential"
+        );
+        assert!(!emitter.is_empty(), "a role event names its emitter");
+        Self {
+            kind,
+            dataschema,
+            classification,
+            emitter,
+        }
     }
+
+    /// Whether `data` follows a role contract of the Open Utility Stack rather
+    /// than one of emob's own schemas: true of a role event, never of an entry.
+    #[must_use]
+    pub const fn is_contract(&self) -> bool {
+        starts_with(self.dataschema, "urn:")
+    }
+}
+
+const fn starts_with(text: &str, prefix: &str) -> bool {
+    let (text, prefix) = (text.as_bytes(), prefix.as_bytes());
+    if text.len() < prefix.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < prefix.len() {
+        if text[i] != prefix[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 /// A string that names no type in the catalogue.
@@ -254,21 +345,6 @@ impl core::str::FromStr for &'static EventType {
         find(kind).ok_or(UnknownEventType)
     }
 }
-
-/// The URN of the `erasure@1` role contract.
-pub const ERASURE: &str = "urn:open-utility-stack:erasure:1";
-
-/// The URN of an `erasure@1` answer.
-pub const ERASURE_CONFIRMATION: &str = "urn:open-utility-stack:erasure:1#/$defs/Confirmation";
-
-/// The URN of the `order@1` role contract: an order's outcome.
-pub const ORDER: &str = "urn:open-utility-stack:order:1";
-
-/// The URN of an `order@1` request: the command another platform hands over.
-pub const ORDER_REQUEST: &str = "urn:open-utility-stack:order:1#/$defs/Request";
-
-/// The URN of the `product-lifecycle@1` role contract.
-pub const PRODUCT_LIFECYCLE: &str = "urn:open-utility-stack:product-lifecycle:1";
 
 /// Charge detail records.
 pub mod cdr {
@@ -323,58 +399,6 @@ pub mod invoice {
     /// `[UStG §14(1)]`. It names the buyer, so it is personal data.
     pub static ISSUED: EventType =
         own!("de.emob.invoice.issued", Classification::PERSONAL, "billd");
-}
-
-/// Portal customers.
-pub mod customer {
-    use super::{Classification, ERASURE, EventType};
-
-    /// A privacy operator confirmed a customer's erasure; `data` is `erasure@1`.
-    pub static ERASED: EventType = EventType {
-        kind: "de.emob.customer.erased",
-        dataschema: ERASURE,
-        classification: Classification::PERSONAL,
-        emitter: "empd",
-    };
-}
-
-/// Erasures other platforms asked for.
-pub mod erasure {
-    use super::{Classification, ERASURE_CONFIRMATION, EventType};
-
-    /// emob answered another platform's `erasure@1`; `data` is its confirmation.
-    pub static ANSWERED: EventType = EventType {
-        kind: "de.emob.erasure.answered",
-        dataschema: ERASURE_CONFIRMATION,
-        classification: Classification::PERSONAL,
-        emitter: "empd",
-    };
-}
-
-/// Orders other platforms hand over (`order@1`).
-pub mod order {
-    use super::{Classification, EventType, ORDER};
-
-    /// An order changed state; `data` is `order@1`.
-    pub static CHANGED: EventType = EventType {
-        kind: "de.emob.order.changed",
-        dataschema: ORDER,
-        classification: Classification::PERSONAL,
-        emitter: "empd",
-    };
-}
-
-/// Charging agreements (`product-lifecycle@1`).
-pub mod agreement {
-    use super::{Classification, EventType, PRODUCT_LIFECYCLE};
-
-    /// An agreement changed state; `data` is `product-lifecycle@1`.
-    pub static CHANGED: EventType = EventType {
-        kind: "de.emob.agreement.changed",
-        dataschema: PRODUCT_LIFECYCLE,
-        classification: Classification::PERSONAL,
-        emitter: "empd",
-    };
 }
 
 /// Charging cards.
@@ -507,15 +531,12 @@ pub mod point {
     }
 }
 
-/// Every type in the catalogue.
+/// Every type in the catalogue: each has a schema emob publishes. Role events
+/// are not here; their senders declare them ([`EventType::role`]).
 pub static ALL: &[&EventType] = &[
     &cdr::ISSUED,
     &cdr::RECEIVED,
     &invoice::ISSUED,
-    &customer::ERASED,
-    &erasure::ANSWERED,
-    &order::CHANGED,
-    &agreement::CHANGED,
     &card::CHANGED,
     &session::CHANGED,
     &point::CHANGED,
@@ -624,21 +645,34 @@ mod tests {
     }
 
     #[test]
-    fn an_own_schema_carries_its_major_and_a_contract_its_urn() {
+    fn the_catalogue_holds_only_emobs_own_schemas() {
         assert_eq!(
             cdr::ISSUED.dataschema,
             "https://hupe1980.github.io/emob/schemas/events/v1/de.emob.cdr.issued.json"
         );
-        assert_eq!(
-            customer::ERASED.dataschema,
-            "urn:open-utility-stack:erasure:1"
+        for entry in ALL {
+            assert!(!entry.is_contract(), "{} names a role contract", entry.kind);
+            assert!(entry.dataschema.starts_with(SCHEMA_BASE), "{}", entry.kind);
+        }
+    }
+
+    #[test]
+    fn a_role_event_is_declared_with_the_rules_of_an_entry() {
+        static ROLE: EventType = EventType::role(
+            "de.emob.customer.erased",
+            "urn:example:erasure:1",
+            Classification::PERSONAL,
+            "empd",
         );
+        assert!(ROLE.is_contract());
+        assert!(find(ROLE.kind).is_none());
+        assert!(segments_are_well_formed(ROLE.kind));
     }
 
     #[test]
     fn every_own_schema_is_published_and_closed() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/events/v1");
-        for entry in ALL.iter().filter(|e| !e.is_contract()) {
+        for entry in ALL {
             let path = root.join(format!("{}.json", entry.kind));
             let text = std::fs::read_to_string(&path)
                 .unwrap_or_else(|_| panic!("{} has no schema at {}", entry.kind, path.display()));
@@ -669,13 +703,9 @@ mod tests {
                 entry.kind
             );
             let schema = entry.dataschema;
-            if entry.is_contract() {
-                assert!(guide.contains(schema), "{schema} is not named");
-            } else {
-                assert!(guide.contains(schema), "{schema} is not linked");
-                let file = format!("schemas/events/v1/{}.json", entry.kind);
-                assert!(manifest.contains(&file), "platform.toml lacks {file}");
-            }
+            assert!(guide.contains(schema), "{schema} is not linked");
+            let file = format!("schemas/events/v1/{}.json", entry.kind);
+            assert!(manifest.contains(&file), "platform.toml lacks {file}");
         }
     }
 
@@ -731,10 +761,6 @@ mod tests {
             ("cdr::ISSUED", &cdr::ISSUED),
             ("cdr::RECEIVED", &cdr::RECEIVED),
             ("invoice::ISSUED", &invoice::ISSUED),
-            ("customer::ERASED", &customer::ERASED),
-            ("erasure::ANSWERED", &erasure::ANSWERED),
-            ("order::CHANGED", &order::CHANGED),
-            ("agreement::CHANGED", &agreement::CHANGED),
             ("card::CHANGED", &card::CHANGED),
             ("session::CHANGED", &session::CHANGED),
             ("point::CHANGED", &point::CHANGED),
@@ -760,7 +786,7 @@ mod tests {
         }
         assert_eq!(
             ALL.len(),
-            10,
+            6,
             "a type added to ALL is added to this test with its emitter"
         );
     }

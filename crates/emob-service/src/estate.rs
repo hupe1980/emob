@@ -1138,9 +1138,8 @@ impl InvoiceDelivery {
 /// `[[senders]]` — a system outside the estate that sends it events.
 ///
 /// Each sender signs with its own Standard Webhooks secret, and may send only
-/// the `dataschemas` listed. Today that is `erasure@1`
-/// ([`emob_events::ERASURE`]): `empd` answers each sender only through the
-/// subscriber of the same name.
+/// the `dataschemas` listed: role contracts `empd` receives, which `empd`
+/// checks, because only it reads this section.
 #[derive(Debug, Clone, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
@@ -1153,122 +1152,18 @@ pub struct Sender {
     pub dataschemas: Vec<String>,
 }
 
-/// A sender, checked and with its own secret.
-#[derive(Debug, Clone)]
-pub struct Sending {
-    /// Its name.
-    pub name: String,
-    /// What it signs with.
-    pub secret: crate::webhook::Secret,
-    /// What it may send.
-    pub dataschemas: Vec<String>,
-}
-
-/// The `dataschema` URIs a sender may send.
-pub const RECEIVED: &[&str] = &[emob_events::ERASURE, emob_events::ORDER_REQUEST];
-
-/// Check every sender against the subscribers and resolve its secret.
-///
-/// # Errors
-///
-/// [`EstateError::Invalid`] for a name outside the actor alphabet or used
-/// twice, a `dataschema` emob does not receive, a secret shared with a
-/// subscriber or another sender, and a sender of `erasure@1` without a
-/// subscriber of its name taking `de.emob.erasure.answered` — its answers
-/// would have nowhere to go; [`EstateError::Unset`] for a missing secret.
-pub fn senders(
-    senders: &[Sender],
-    subscriptions: &[Subscription],
-    env: &Env,
-) -> Result<Vec<Sending>, EstateError> {
-    let mut out: Vec<Sending> = Vec::with_capacity(senders.len());
-    for (index, sender) in senders.iter().enumerate() {
-        let invalid = |field: &str, reason: String| EstateError::Invalid {
-            key: format!("senders[{index}].{field}"),
-            reason,
-        };
-        crate::Actor::subscriber(&sender.name)
-            .map_err(|error| invalid("name", error.to_string()))?;
-        if out.iter().any(|seen| seen.name == sender.name) {
-            return Err(invalid("name", format!("{} is named twice", sender.name)));
-        }
-        if sender.dataschemas.is_empty() {
-            return Err(invalid("dataschemas", "names no schema".to_owned()));
-        }
-        for schema in &sender.dataschemas {
-            if !RECEIVED.contains(&schema.as_str()) {
-                return Err(invalid(
-                    "dataschemas",
-                    format!(
-                        "{schema} is not one emob receives ({})",
-                        RECEIVED.join(", ")
-                    ),
-                ));
-            }
-        }
-        let outcome = emob_events::order::CHANGED.kind;
-        if sender
-            .dataschemas
-            .iter()
-            .any(|s| s == emob_events::ORDER_REQUEST)
-            && !subscriptions
-                .iter()
-                .any(|s| s.name == sender.name && s.takes(outcome))
-        {
-            return Err(invalid(
-                "name",
-                format!(
-                    "{} sends order@1 requests, so a [[subscribers]] entry named {} must take {outcome} for their outcomes",
-                    sender.name, sender.name
-                ),
-            ));
-        }
-        let answered = emob_events::erasure::ANSWERED.kind;
-        if sender.dataschemas.iter().any(|s| s == emob_events::ERASURE)
-            && !subscriptions
-                .iter()
-                .any(|s| s.name == sender.name && s.takes(answered))
-        {
-            return Err(invalid(
-                "name",
-                format!(
-                    "{} sends erasure@1, so a [[subscribers]] entry named {} must take {answered} for its answers",
-                    sender.name, sender.name
-                ),
-            ));
-        }
-        let key = format!("senders[{index}].secret_env");
-        let secret = sender.secret_env.resolve_in(&key, env)?;
-        let secret = crate::webhook::Secret::standard(secret.expose()).map_err(|error| {
-            EstateError::Invalid {
-                key: key.clone(),
-                reason: format!("{} holds {error}", sender.secret_env.variable()),
-            }
-        })?;
-        if out.iter().any(|prior| prior.secret == secret)
-            || subscriptions.iter().any(|s| s.secret == secret)
-        {
-            return Err(invalid(
-                "secret_env",
-                "each sender needs its own key, shared with no subscriber".to_owned(),
-            ));
-        }
-        out.push(Sending {
-            name: sender.name.clone(),
-            secret,
-            dataschemas: sender.dataschemas.clone(),
-        });
-    }
-    Ok(out)
-}
-
-/// Subscriptions that take personal data over plain `http`.
+/// Subscriptions that take personal data over plain `http`, among `every`
+/// type the estate sends.
 ///
 /// Loopback `http` is allowed for a local estate; for one with a public
-/// origin it carries GDPR data unencrypted between processes, which `emob
-/// check` reports.
+/// origin it carries GDPR data unencrypted between processes, which
+/// `cargo xtask check` reports.
 #[must_use]
-pub fn plain_personal(subscriptions: &[Subscription], deployment: &Deployment) -> Vec<String> {
+pub fn plain_personal(
+    subscriptions: &[Subscription],
+    deployment: &Deployment,
+    every: &[&emob_events::EventType],
+) -> Vec<String> {
     if deployment.is_local() {
         return Vec::new();
     }
@@ -1276,7 +1171,7 @@ pub fn plain_personal(subscriptions: &[Subscription], deployment: &Deployment) -
         .iter()
         .filter(|s| s.url.starts_with("http://"))
         .filter(|s| {
-            emob_events::ALL
+            every
                 .iter()
                 .any(|e| e.classification.personal.is_some() && s.takes(e.kind))
         })
@@ -1334,9 +1229,11 @@ impl Subscription {
 ///
 /// [`EstateError::Invalid`] for a name outside the actor alphabet, a name
 /// used twice, a target that is not `https` (or `http` on loopback), no
-/// types, or a pattern that admits no type in the catalogue — a typo would
-/// otherwise subscribe to nothing and say nothing; [`EstateError::Unset`] for
-/// a missing secret.
+/// types, or a pattern that can be known to admit nothing: one outside
+/// `de.emob.`, or one naming an entity of the catalogue but none of its types.
+/// A typo would otherwise subscribe to nothing and say nothing. A pattern for
+/// an entity only a role event has is left to its sender, which knows it:
+/// [`check_types`]. [`EstateError::Unset`] for a missing secret.
 pub fn subscriptions(
     subscribers: &[Subscriber],
     env: &Env,
@@ -1368,14 +1265,10 @@ pub fn subscriptions(
             return Err(invalid("types", "names no type".to_owned()));
         }
         for pattern in &subscriber.types {
-            if !emob_events::ALL
-                .iter()
-                .any(|entry| emob_events::matches(pattern, entry.kind))
-            {
-                let known: Vec<&str> = emob_events::ALL.iter().map(|e| e.kind).collect();
+            if admits_nothing(pattern, emob_events::ALL.iter().copied()) && !role_entity(pattern) {
                 return Err(invalid(
                     "types",
-                    format!("{pattern} admits no type emob emits ({})", known.join(", ")),
+                    unknown(pattern, emob_events::ALL.iter().copied()),
                 ));
             }
         }
@@ -1401,6 +1294,71 @@ pub fn subscriptions(
         });
     }
     Ok(out)
+}
+
+/// Refuse a pattern that admits none of `every`, naming its key.
+///
+/// The strict half of the check [`subscriptions`] makes: run it where every
+/// type the estate sends is known, the catalogue and the role events its
+/// daemons declare. `empd` does, with its own roles.
+///
+/// # Errors
+///
+/// [`EstateError::Invalid`] for the first such pattern, at
+/// `subscribers[<index>].types`, listing every type.
+pub fn check_types(
+    subscriptions: &[Subscription],
+    every: &[&emob_events::EventType],
+) -> Result<(), EstateError> {
+    for (index, subscription) in subscriptions.iter().enumerate() {
+        if let Some(pattern) = subscription
+            .types
+            .iter()
+            .find(|pattern| admits_nothing(pattern, every.iter().copied()))
+        {
+            return Err(EstateError::Invalid {
+                key: format!("subscribers[{index}].types"),
+                reason: unknown(pattern, every.iter().copied()),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn admits_nothing<'a>(
+    pattern: &str,
+    types: impl IntoIterator<Item = &'a emob_events::EventType>,
+) -> bool {
+    !types
+        .into_iter()
+        .any(|entry| emob_events::matches(pattern, entry.kind))
+}
+
+/// Whether `pattern` is a well-formed `de.emob.<entity>…` whose entity no
+/// catalogue type has: a role event's, which its sender checks.
+fn role_entity(pattern: &str) -> bool {
+    let concrete = pattern.strip_suffix(".*").unwrap_or(pattern);
+    let Some(entity) = concrete
+        .strip_prefix(emob_events::PREFIX)
+        .and_then(|rest| rest.split('.').next())
+    else {
+        return false;
+    };
+    emob_events::segments_are_well_formed(concrete)
+        && !emob_events::ALL.iter().any(|entry| {
+            entry.kind[emob_events::PREFIX.len()..]
+                .split('.')
+                .next()
+                .is_some_and(|known| known == entity)
+        })
+}
+
+fn unknown<'a>(
+    pattern: &str,
+    types: impl IntoIterator<Item = &'a emob_events::EventType>,
+) -> String {
+    let known: Vec<&str> = types.into_iter().map(|e| e.kind).collect();
+    format!("{pattern} admits no type emob emits ({})", known.join(", "))
 }
 
 /// Require a separate key for internal deliveries and every external principal.
@@ -2208,6 +2166,26 @@ service_token_env = "EMOB_SERVICE_TOKEN"
             ))
             .contains("admits no type")
         );
+        // SR-408: what the shell can know is wrong, it refuses; a role event's
+        // entity it leaves to the daemon that declares it.
+        for wrong in [
+            "cdr.issued",
+            "de.emob.cdr.isued",
+            "de.emob.cdr.issued.*",
+            "de.ems.site.erased",
+        ] {
+            assert!(
+                refused(subscriber("dwh", "https://dwh.example", &[wrong]))
+                    .contains("subscribers[0].types"),
+                "{wrong}"
+            );
+        }
+        for role in ["de.emob.customer.erased", "de.emob.order.*"] {
+            assert!(
+                subscriptions(&[subscriber("esales", "https://e.example", &[role])], &env).is_ok(),
+                "{role}"
+            );
+        }
         assert!(refused(subscriber("dwh", "http://dwh.example", &["de.emob.*"])).contains("https"));
         assert!(refused(subscriber("dwh", "https://dwh.example", &[])).contains("no type"));
         assert!(refused(subscriber("d\nwh", "https://dwh.example", &["*"])).contains("name"));

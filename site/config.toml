@@ -17,7 +17,7 @@ tagline    = "open-source charging operations for the European market"
 msrv       = "1.96"
 # check-concepts verifies the calendar, workspace test and crate counts.
 stat_obligations = "51"
-stat_tests = "1590"
+stat_tests = "1603"
 stat_crates      = "18"
 stat_floats      = "0"
 stat_curves      = "5"
@@ -36,6 +36,9 @@ a = "Investigate refused sessions, manage stations and reservations, issue or re
 [[extra.faq]]
 q = "Which interfaces are available?"
 a = "The CSMS accepts OCPP 1.6J, 2.0.1 and 2.1. The estate exchanges OCPI records, publishes DATEX II charging data and produces EN 16931 invoices. Rust libraries also provide OICP conversion, SEPA files and ISO 15118 certificate validation."
+[[extra.faq]]
+q = "Does emob read EVSE IDs and contract IDs like OCPI and OICP do?"
+a = "Yes. EVSE IDs and eMAIDs follow the ISO 15118-2 patterns as written, and a test holds emob, ocpi-kit and oicp-kit to one verdict on each id. A refusal names the rule and the character position, never the id, so it is safe to log."
 [[extra.faq]]
 q = "Does emob support Plug & Charge?"
 a = "Yes. The CSMS verifies the contract certificate chain a station forwards in OCPP Authorize against configured PKI pools, under ISO 15118-20 and ISO 15118-2 rules, and checks that the eMAID on the certificate is the token sent. It relays a station's OCSP status request only to responders the pools name."
