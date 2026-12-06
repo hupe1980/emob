@@ -7,6 +7,12 @@ breaking one. Every publishable crate carries the one workspace version.
 
 ## [Unreleased]
 
+## [0.12.1] - 2026-12-06
+
+### Fixed
+
+- The desk's links to the month report, to a point in the month's table and to refused sessions meet the 24 px target size (WCAG 2.2 2.5.8), and the public month pages have a banner landmark. The accessibility gate now covers the month report and the published-months index.
+
 ## [0.12.0] - 2026-12-06
 
 ### Added
@@ -626,7 +632,8 @@ could not.
 First release: fifteen crates from the signed meter value to the ledger posting,
 and eight daemons.
 
-[Unreleased]: https://github.com/hupe1980/emob/compare/v0.12.0...HEAD
+[Unreleased]: https://github.com/hupe1980/emob/compare/v0.12.1...HEAD
+[0.12.1]: https://github.com/hupe1980/emob/compare/v0.12.0...v0.12.1
 [0.12.0]: https://github.com/hupe1980/emob/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/hupe1980/emob/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/hupe1980/emob/compare/v0.9.1...v0.10.0

@@ -748,6 +748,10 @@ if (A11Y) {
         ? [] : ["missing direct private lookup or lost language"];
     }],
     ["station", station, basic],
+    ["monthly success", new URL("/reliability?month=2026-06&lang=en", heute).href, basic,
+      `(() => document.querySelector("h1")?.textContent === "Monthly charging success" &&
+        document.querySelector('input[type="month"]') ? [] : ["monthly success: missing heading or month picker"])()`],
+    ["published months", `${new URL(links.receipt).origin}/reliability?lang=en`, {}],
     ["switch workspace from station", new URL("/station/CP-3?lang=en", heute).href, basic, workspaceJourney],
     ["stations via Today and station detail", new URL("/?lang=en", heute).href, basic, fleetJourney],
     ["station note handoff", new URL("/?lang=en", heute).href, basic, () => fleetJourney(true)],

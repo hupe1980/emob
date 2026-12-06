@@ -584,7 +584,7 @@ fn rate(snapshot: &Snapshot, lang: Lang) -> String {
     }
     let _ = write!(
         out,
-        "<p class=\"month-link\"><a href=\"/reliability?lang={}\">{}</a></p>",
+        "<p class=\"more\"><a href=\"/reliability?lang={}\">{}</a></p>",
         lang.tag(),
         lang.pick(
             "Monatsbericht und Veröffentlichung",

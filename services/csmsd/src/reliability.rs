@@ -298,7 +298,8 @@ pub fn page(public: &Public, lang: Lang) -> String {
     let mut body = String::new();
     let _ = write!(
         body,
-        "<main class=\"reading\"><header><p class=\"eyebrow\">{}</p><h1>{title}</h1></header>\
+        "<header class=\"bar\"><span class=\"brand\">emob</span><span class=\"where\">{}</span></header>\
+         <main class=\"reading\"><h1>{title}</h1>\
          <section class=\"card\" aria-labelledby=\"figure-h\"><h2 id=\"figure-h\" class=\"eyebrow\">{}</h2>",
         lang.pick("Monatsbericht", "Monthly report"),
         lang.pick("Abgerechnete Ladevorgänge", "Sessions that settled"),
@@ -583,7 +584,7 @@ async fn public_index<J: Journal>(
         format!(
             "<!doctype html><html lang=\"{}\"><head><meta charset=\"utf-8\">\
              <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>{title}</title>\
-             <style>{}</style></head><body><main class=\"reading\"><h1>{title}</h1><ul>{list}</ul></main></body></html>",
+             <style>{}</style></head><body><header class=\"bar\"><span class=\"brand\">emob</span></header><main class=\"reading\"><h1>{title}</h1><ul>{list}</ul></main></body></html>",
             lang.tag(),
             ui::STYLESHEET
         ),

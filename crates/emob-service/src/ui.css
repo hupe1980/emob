@@ -119,9 +119,9 @@ input[type=text], input[type=password], input[type=search], input[type=date], in
   border: 1px solid var(--line); border-radius: 8px; background: var(--surface); color: var(--text); width: 100%; max-width: 32rem; }
 input[aria-invalid=true] { border-color: var(--bad); }
 /* A link that is a table row's name is a target too (WCAG 2.2 2.5.8). */
-td > a:first-child { display: inline-block; padding: .3rem 0; margin: -.3rem 0; }
+td > a:first-child, th > a:first-child { display: inline-block; padding: .3rem 0; margin: -.3rem 0; }
 .btn.danger { background: var(--bad); border-color: var(--bad); }
-.back a { display: inline-block; padding: .45rem .1rem; }
+.back a, .more a { display: inline-block; padding: .45rem .1rem; }
 .eyebrow { font-size: .78rem; font-weight: 700; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 0 0 .35rem; }
 .rate { display: grid; gap: .8rem 2rem; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }
 .rate > h2 { grid-column: 1 / -1; margin: 0; }

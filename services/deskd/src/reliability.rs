@@ -372,7 +372,7 @@ fn causes(review: &Review, view: &View<'_>) -> String {
         }
         let _ = write!(
             out,
-            "</tbody></table><p><a href=\"/?lang={tag}#refused\">{}</a></p></section>",
+            "</tbody></table><p class=\"more\"><a href=\"/?lang={tag}#refused\">{}</a></p></section>",
             lang.pick(
                 "Abgelehnte Ladevorgänge untersuchen",
                 "Investigate refused sessions"
