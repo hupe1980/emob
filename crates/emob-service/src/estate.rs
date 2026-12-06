@@ -795,6 +795,10 @@ pub struct PlugAndChargePool {
     /// The pool's V2G or Mobility Operator roots, PEM files, for ISO 15118-2
     /// and ISO 15118-20 alike.
     pub roots: Vec<PathBuf>,
+    /// The pool's OCSP responders, `http` or `https` URLs. A station's
+    /// `GetCertificateStatus` is relayed only to a responder some pool names.
+    #[serde(default)]
+    pub ocsp: Vec<String>,
 }
 
 impl Csms {

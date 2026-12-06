@@ -220,10 +220,11 @@ See [Run the estate](@/docs/run-the-estate.md) and
 
 ## Limits
 
-- `Get15118EVCertificate` (contract installation) and `GetCertificateStatus`
-  (OCSP) answer `Failed` with a reason, so the station falls back to what it
-  holds. Installing a contract needs a contract pool operator's API; an OCSP
-  relay needs an OCSP request builder, which `iso15118` lacks.
+- `Get15118EVCertificate` (contract installation) answers `Failed` with a
+  reason, so the station falls back to what it holds. Installing a contract
+  needs a contract pool operator's API. `GetCertificateStatus` is relayed only
+  to the OCSP responders the estate names
+  ([Plug & Charge](@/docs/plug-and-charge.md#how-does-csmsd-authorise-a-plug-charge-contract)).
 - OCPP 2.1 DER control is not supported. § 14a allocations become charging
   profiles (`emob_ocpp::to_charging_profiles`, see
   [§ 14a and the grid](@/docs/smart-charging.md)).

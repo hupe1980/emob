@@ -582,6 +582,15 @@ fn rate(snapshot: &Snapshot, lang: Lang) -> String {
         }
         out.push_str("</ol></details>");
     }
+    let _ = write!(
+        out,
+        "<p class=\"month-link\"><a href=\"/reliability?lang={}\">{}</a></p>",
+        lang.tag(),
+        lang.pick(
+            "Monatsbericht und Veröffentlichung",
+            "Monthly report and publication"
+        )
+    );
     out.push_str("</section>");
     out
 }
@@ -684,7 +693,7 @@ fn of(lang: Lang, rate: &Rate) -> String {
     }
 }
 
-const fn cause_name(lang: Lang, cause: Cause) -> &'static str {
+pub(crate) const fn cause_name(lang: Lang, cause: Cause) -> &'static str {
     match cause {
         Cause::Authorisation => lang.pick("Autorisierung", "Authorisation"),
         Cause::Evidence => lang.pick("Nachweis", "Evidence"),

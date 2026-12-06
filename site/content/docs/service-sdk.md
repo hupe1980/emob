@@ -22,7 +22,7 @@ follows emob's daemons, so pin the minor version.
 
 ```toml
 [dependencies]
-emob-service = "0.11"
+emob-service = "0.12"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 

@@ -69,6 +69,7 @@ pub mod map;
 pub mod mcp;
 pub mod model;
 mod navigation;
+mod reliability;
 mod retail;
 mod roaming;
 pub mod station;
@@ -317,6 +318,7 @@ fn router(desk: Arc<Page>, operators: emob_service::Operators) -> axum::Router {
         .merge(customer_erasure::routes())
         .merge(retail::routes())
         .merge(roaming::routes())
+        .merge(reliability::routes())
         .merge(finance::routes())
         .layer(axum::middleware::from_fn_with_state(
             desk.accountingd.is_some(),

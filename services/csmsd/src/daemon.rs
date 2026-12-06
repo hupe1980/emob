@@ -298,7 +298,8 @@ pub async fn run(options: Options) -> Result<Running> {
                 .collect(),
         )
         .issuing_receipts(receipts)
-        .trusting(crate::estate::plug_and_charge(&estate.csms)?),
+        .trusting(crate::estate::plug_and_charge(&estate.csms)?)
+        .relaying_ocsp(crate::estate::ocsp_responders(&estate.csms)?),
     );
     // Spec 021: the estate seeds the registry; afterwards the registry rules.
     if csmsd.with_state(|state| state.offer_archive.has_terms()) {
@@ -499,6 +500,7 @@ pub async fn run(options: Options) -> Result<Running> {
             emob_service::Token::new(service_token.expose()),
         ))
         .with(crate::receipt::router(Arc::clone(&csmsd), sites))
+        .with(crate::reliability::router(Arc::clone(&csmsd)))
         .with(crate::price::router(Arc::clone(&csmsd), estate.operator()))
         .with(crate::provider_price::router(Arc::clone(&csmsd)))
         // Long enough for an in-progress `StopTransaction` to land.

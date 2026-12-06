@@ -141,6 +141,14 @@ pub enum Event {
         #[serde(with = "time::serde::rfc3339")]
         at: time::OffsetDateTime,
     },
+    /// An operator published a month's success rate (spec 018). Once per
+    /// month: the first publication stands.
+    ReliabilityPublished {
+        /// Which month.
+        month: emob_session::reliability::Month,
+        /// What was published, by whom, from which cut.
+        publication: crate::reliability::Publication,
+    },
     /// A receipt was issued for a transaction about to settle or be refused
     /// (spec 003).
     ///
@@ -350,6 +358,7 @@ impl Kinded for Event {
             Self::Announced { .. } => "announced",
             Self::Receipted { .. } => "receipted",
             Self::Paid { .. } => "paid",
+            Self::ReliabilityPublished { .. } => "reliability_published",
             Self::Noted { .. } => "noted",
             Self::Delivered { .. } => "delivered",
             Self::Refused { .. } => "refused",
@@ -590,6 +599,8 @@ pub struct State {
     /// Card payments the stations reported, by station and PSP reference
     /// (spec 053).
     pub payments: BTreeMap<Key, Payment>,
+    /// The months published, each once (spec 018).
+    pub published: BTreeMap<emob_session::reliability::Month, crate::reliability::Publication>,
 }
 
 /// A card payment the station's terminal settled, or failed to (spec 053).
@@ -864,6 +875,7 @@ impl State {
             receipts: BTreeMap::new(),
             receipt_of: BTreeMap::new(),
             payments: BTreeMap::new(),
+            published: BTreeMap::new(),
             receipt_for: BTreeMap::new(),
             stations: BTreeMap::new(),
             registry: BTreeMap::new(),
@@ -1215,6 +1227,9 @@ pub fn apply(state: &mut State, event: Event) {
                 .payments
                 .entry((station, payment.psp_ref.clone()))
                 .or_insert(payment);
+        }
+        Event::ReliabilityPublished { month, publication } => {
+            state.published.entry(month).or_insert(publication);
         }
         Event::Retried {
             station,

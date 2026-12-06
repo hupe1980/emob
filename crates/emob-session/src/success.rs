@@ -245,6 +245,15 @@ impl Daily {
         }
     }
 
+    /// The first day the counts still speak for: anything before it was, or
+    /// would have been, dropped. `None` before the first attempt.
+    #[must_use]
+    pub fn retained_from(&self) -> Option<time::Date> {
+        self.days
+            .last_key_value()
+            .map(|(newest, _)| newest.saturating_sub(time::Duration::days(Self::RETENTION_DAYS)))
+    }
+
     /// The retained tally for one local date, including its estate total.
     #[must_use]
     pub fn on(&self, day: time::Date) -> Option<&Tally> {

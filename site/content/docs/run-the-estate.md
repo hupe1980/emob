@@ -278,7 +278,7 @@ complete keys, show what each means and flag a typo as you type.
 | `[[subscribers]]`, `[[senders]]` | emitting daemons; `empd` | event recipients; platforms that send `erasure@1` or `order@1` |
 | `[mobilithek]` | `poid` | the national access point's offer URLs and client certificate |
 | `[[operators]]` | all | named accounts that may read the desk; `write = true` grants card and station actions, `finance = true` receivables and UBL downloads, `privacy = true` customer erasure. Every operator fact records the account name |
-| `[csms]`, `[[csms.plug_and_charge]]` | `csmsd` | TLS certificate, key and client CA; `max_connections`, `messages_per_minute`, `idle_timeout_secs`; Plug & Charge pools and their root PEM files ([Plug & Charge](@/docs/plug-and-charge.md#how-does-csmsd-authorise-a-plug-charge-contract)) |
+| `[csms]`, `[[csms.plug_and_charge]]` | `csmsd` | TLS certificate, key and client CA; `max_connections`, `messages_per_minute`, `idle_timeout_secs`; Plug & Charge pools, their root PEM files and OCSP responders ([Plug & Charge](@/docs/plug-and-charge.md#how-does-csmsd-authorise-a-plug-charge-contract)) |
 | `[receipts]` | `csmsd` | `public_url`, where a driver's phone reaches the receipts |
 | `[desk]` | `deskd` | the CSMS address, the dedicated read-only token variable and the page’s time zone |
 | `[witness]` | `deskd` | optional `keys = { <daemon> = "<verifier key>" }`; a daemon not named is pinned at first sight |
@@ -490,7 +490,8 @@ decides nothing, and the only thing it keeps is the witness file.
   attempted, counted from the ledger that bills, for **today** and the **last
   7 days** in the estate's time zone, for the estate and per charge point, with
   failures by cause: authorisation, evidence, station fault, cancelled. Uptime
-  says a station answered; success says a driver charged.
+  says a station answered; success says a driver charged. *Monatsbericht*
+  opens the month view below.
 - **Refused sessions, with "Warum?"** — the evidence chain's typed findings,
   worded, each with the paragraph that refused the session and what would have
   made it billable.
@@ -503,6 +504,32 @@ decides nothing, and the only thing it keeps is the witness file.
   *beim ersten Mal gemerkt*, pinned at first sight). A regression, fork or rekey
   is a red row naming both positions; it stays until the witness file is moved
   aside, and while it stands the page does not say that nothing needs you.
+
+### Publish a month's success rate
+
+`/reliability` on the desk shows one local calendar month: the figure beside
+its fraction, the causes, every charge point weakest first, the month's bounds
+in UTC (October 2026 in `Europe/Berlin` has 745 hours), the days with sessions
+and the journal position the counts were folded to. A second reader recomputes
+it from the integers alone.
+
+The measure is the **observed settlement share**: settled records over every
+recorded outcome. It is not a driver success rate. An attempt that never
+reached the backend is not in it, and the page says so. ChargeX and VDA QMC
+methods are listed as not computed, with the stages they would need.
+
+A closed month can be published by an operator with write access. The page
+previews exactly what becomes public: the estate total only, with no points,
+times or journal position. A group of fewer than five sessions is withheld,
+along with any figure it could be subtracted from. The first confirmation
+stands. Sessions that arrive later change the desk's figure, never the
+published one. If the month changed between preview and confirmation, the desk
+asks for a fresh look.
+
+Anyone can read the result at `<receipts public_url>/reliability`, and each
+month at `/reliability/2026-10` (German or English, no script, its own
+stylesheet) and `/reliability/2026-10.json`.
+
 
 ### Onboarding stations
 

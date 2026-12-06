@@ -223,6 +223,8 @@ tally.worst(1);           // [("CP-2", …)]
 | `success::Ending` | `Billed`, or `Failed(Cause)` |
 | `success::Rate` | `attempted`, `billed`, failures by cause; `percent()` is `None` before the first attempt — a point nobody tried is not 100 % reliable |
 | `success::Tally` | the estate's rate and each point's; `record` is called once per fact in journal order, so a replay is the same tally; `worst(n)` names the weakest points |
+| `reliability::Report` | one local month from `success::Daily`: UTC bounds that survive a clock change, counts added before dividing, the percent as a string, days with outcomes, the journal cut, and why a month has no figure |
+| `reliability::Public` | what may be published: the estate total, with every cell below five and every value that reveals one withheld (`min-cell-5/1`) |
 
 ## The MiSpeL month: levy relief for bidirectional charging
 

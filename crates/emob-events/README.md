@@ -6,7 +6,7 @@ The CloudEvents emob sends: the `de.emob.*` catalogue, the payload types, and th
 
 ```toml
 [dependencies]
-emob-events = { version = "0.11", features = ["envelope"] }
+emob-events = { version = "0.12", features = ["envelope"] }
 ```
 
 ## Open what arrives

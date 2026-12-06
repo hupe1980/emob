@@ -184,6 +184,7 @@ names:
 [[csms.plug_and_charge]]
 pool  = "hubject"
 roots = ["pki/hubject-v2g-root.pem", "pki/hubject-v2g-root-20.pem"]
+ocsp  = ["http://ocsp.example-pool.com/"]   # optional
 ```
 
 - The chain is tried in every pool, under ISO 15118-20 rules and then -2 rules,
@@ -206,12 +207,23 @@ roots = ["pki/hubject-v2g-root.pem", "pki/hubject-v2g-root-20.pem"]
 A station that validated the chain itself sends only the eMAID, and is asked
 about like a card.
 
+**OCSP for the station.** A station that staples OCSP responses to its
+ISO 15118 handshake asks for them with `GetCertificateStatus`. `csmsd` builds
+the RFC 6960 request and relays it, but only to a responder that a pool lists
+under `ocsp`. The station chooses the URL, and a relay to any URL would let it
+reach hosts inside the operator's network. `csmsd` follows no redirect, waits
+at most five seconds, and returns the response only when it is `successful` and
+fits `ocspResult`. The vehicle checks the signature. Without `ocsp`, the answer
+is `Failed` with `NoOCSPResponder`.
+
 **Relay attacks.** Löw et al. (*Charge It to My Neighbor*, USENIX VehicleSec
 2026) relay a vehicle's signed authorisation to another station: the signed
 challenge names no EVSE, so -2 and -20 are both affected. A backend cannot tell
-a relayed signature from a real one. The fix is binding the EVSE into the
-signature, which is a protocol change. What the platform adds is the record of
-where each contract was used.
+a relayed signature from a real one. The paper's fix (§7.3) binds the
+challenge to the operator in the station's TLS certificate, which a relaying
+station cannot forge. It needs the vehicle and the station to agree on it, so a
+CSMS cannot add it. What the platform adds is the record of where each contract
+was used.
 
 ## No I/O, no clock
 

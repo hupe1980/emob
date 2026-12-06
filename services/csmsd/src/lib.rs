@@ -63,6 +63,7 @@ pub mod edge;
 pub mod estate;
 mod investigation;
 pub mod journal;
+pub mod ocsp;
 pub mod outbox;
 pub mod pnc;
 pub mod price;
@@ -71,6 +72,7 @@ pub mod provisioning;
 pub mod read;
 pub mod receipt;
 pub mod registry;
+pub mod reliability;
 pub mod remote;
 pub mod reservation;
 mod roaming;
@@ -243,7 +245,7 @@ pub struct Csmsd<J: Journal> {
     /// which is right for the question it answers and never leaves this field.
     operational: Mutex<Ledger>,
     /// Everything else, folded from the journal.
-    folded: Mutex<Folded<State, Event, J>>,
+    pub(crate) folded: Mutex<Folded<State, Event, J>>,
     /// When each station was last heard from — about the link. Only the
     /// *transitions* are journalled (`Online`, `Offline`, spec 012); a
     /// heartbeat a minute is not a fact.
@@ -258,6 +260,7 @@ pub struct Csmsd<J: Journal> {
     receipts: Option<receipt::Receipts>,
     /// The Plug & Charge pools whose contracts this CSMS accepts (spec 053).
     pools: emob_pnc::PoolRegistry,
+    responders: ocsp::Responders,
     /// The stations that show their receipt link, and the CSMS that reaches
     /// them (spec 011). Set once the CSMS is built, after this value is.
     display: std::sync::OnceLock<(display::Display, ocpp_kit::transport::CsmsHandle)>,
@@ -321,6 +324,7 @@ impl<J: Journal> Csmsd<J> {
             publication_since: started,
             receipts: None,
             pools: emob_pnc::PoolRegistry::new(),
+            responders: ocsp::Responders::default(),
             display: std::sync::OnceLock::new(),
             clock: emob_service::system_clock(),
             subscribers: Vec::new(),
@@ -381,6 +385,43 @@ impl<J: Journal> Csmsd<J> {
     pub fn trusting(mut self, pools: emob_pnc::PoolRegistry) -> Self {
         self.pools = pools;
         self
+    }
+
+    /// Relay a station's `GetCertificateStatus` to `responders`, and to no
+    /// other (spec 054). Without it, the request is answered `Failed`.
+    #[must_use]
+    pub fn relaying_ocsp(mut self, responders: ocsp::Responders) -> Self {
+        self.responders = responders;
+        self
+    }
+
+    /// The OCSP response a station asked for, base64, at most `max_len`
+    /// characters (spec 054).
+    async fn certificate_status(
+        &self,
+        identity: &Identity,
+        request: ocsp::Request<'_>,
+        max_len: usize,
+    ) -> Result<String, ocsp::Failure> {
+        let responder = request.responder;
+        let serial = request.serial;
+        let outcome = async {
+            let responder = self.responders.allowed(responder)?;
+            let id = request.cert_id()?;
+            self.responders.ask(responder, &id, max_len).await
+        }
+        .await;
+        match &outcome {
+            Ok(_) => tracing::info!(station = %identity, responder, serial, "ocsp relayed"),
+            Err(failure) => tracing::warn!(
+                station = %identity,
+                responder,
+                code = failure.code,
+                reason = %failure.reason,
+                "ocsp not relayed"
+            ),
+        }
+        outcome
     }
 
     /// Show each receipt link on the stations `display` names, through
@@ -2139,7 +2180,7 @@ fn outcome_of(acceptance: &Acceptance, record: Accepted<'_>) -> Outcome {
 ///
 /// The poison flag says a thread died holding the lock and nothing about
 /// whether the state still makes sense; the journal is what decides that.
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -2391,6 +2432,35 @@ impl<J: Journal> Csmsd<J> {
                 }
                 ctx.reply(&response)
             }
+            v2_0_1::CsRequest::GetCertificateStatus(request) => {
+                let data = &request.ocsp_request_data;
+                let response = match self
+                    .certificate_status(
+                        ctx.identity(),
+                        ocsp::Request {
+                            responder: &data.responder_url,
+                            hash: data.hash_algorithm.as_str(),
+                            issuer_name_hash: &data.issuer_name_hash,
+                            issuer_key_hash: &data.issuer_key_hash,
+                            serial: &data.serial_number,
+                        },
+                        5500,
+                    )
+                    .await
+                {
+                    Ok(result) => v2_0_1::GetCertificateStatusResponse::new(
+                        v2_0_1::GetCertificateStatusEnum::Accepted,
+                    )
+                    .with_ocsp_result(result),
+                    Err(failure) => v2_0_1::GetCertificateStatusResponse::new(
+                        v2_0_1::GetCertificateStatusEnum::Failed,
+                    )
+                    .with_status_info(
+                        v2_0_1::StatusInfo::new(failure.code).with_additional_info(failure.reason),
+                    ),
+                };
+                ctx.reply(&response)
+            }
             other => answer_v2_0_1(ctx, other, self.now()),
         }
     }
@@ -2517,6 +2587,35 @@ impl<J: Journal> Csmsd<J> {
                 }
                 ctx.reply(&response)
             }
+            v2_1::CsRequest::GetCertificateStatus(request) => {
+                let data = &request.ocsp_request_data;
+                let response = match self
+                    .certificate_status(
+                        ctx.identity(),
+                        ocsp::Request {
+                            responder: &data.responder_url,
+                            hash: data.hash_algorithm.as_str(),
+                            issuer_name_hash: &data.issuer_name_hash,
+                            issuer_key_hash: &data.issuer_key_hash,
+                            serial: &data.serial_number,
+                        },
+                        18000,
+                    )
+                    .await
+                {
+                    Ok(result) => v2_1::GetCertificateStatusResponse::new(
+                        v2_1::GetCertificateStatusEnum::Accepted,
+                    )
+                    .with_ocsp_result(result),
+                    Err(failure) => v2_1::GetCertificateStatusResponse::new(
+                        v2_1::GetCertificateStatusEnum::Failed,
+                    )
+                    .with_status_info(
+                        v2_1::StatusInfo::new(failure.code).with_additional_info(failure.reason),
+                    ),
+                };
+                ctx.reply(&response)
+            }
             other => answer_v2_1(ctx, other, self.now()),
         }
     }
@@ -2634,13 +2733,6 @@ fn answer_v2_0_1(
                     .with_additional_info("this CSMS installs no contract certificates"),
             ),
         ),
-        v2_0_1::CsRequest::GetCertificateStatus(_) => ctx.reply(
-            &v2_0_1::GetCertificateStatusResponse::new(v2_0_1::GetCertificateStatusEnum::Failed)
-                .with_status_info(
-                    v2_0_1::StatusInfo::new("NoOCSPResponder")
-                        .with_additional_info("no OCSP responder is reachable from this CSMS"),
-                ),
-        ),
         other => Err(CallError::not_supported(other.action().as_str())),
     }
 }
@@ -2674,13 +2766,6 @@ fn answer_v2_1(
                 v2_1::StatusInfo::new("NoContractService")
                     .with_additional_info("this CSMS installs no contract certificates"),
             ),
-        ),
-        v2_1::CsRequest::GetCertificateStatus(_) => ctx.reply(
-            &v2_1::GetCertificateStatusResponse::new(v2_1::GetCertificateStatusEnum::Failed)
-                .with_status_info(
-                    v2_1::StatusInfo::new("NoOCSPResponder")
-                        .with_additional_info("no OCSP responder is reachable from this CSMS"),
-                ),
         ),
         other => Err(CallError::not_supported(other.action().as_str())),
     }

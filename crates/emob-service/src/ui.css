@@ -129,7 +129,7 @@ td > a:first-child { display: inline-block; padding: .3rem 0; margin: -.3rem 0; 
 .rate .window > p { margin: .25rem 0; }
 .rate .window > .value { margin: .5rem 0 .1rem; }
 @media (max-width: 40rem) { .rate { grid-template-columns: 1fr; } }
-.rate .value { font-size: 2.6rem; font-weight: 750; letter-spacing: -.03em; line-height: 1; font-variant-numeric: tabular-nums; }
+.rate .value, .figure { font-size: 2.6rem; font-weight: 750; letter-spacing: -.03em; line-height: 1; font-variant-numeric: tabular-nums; }
 .rate meter { width: 100%; height: .6rem; margin: .5rem 0 .2rem; }
 .chips { display: flex; flex-wrap: wrap; gap: .4rem; list-style: none; padding: 0; margin: .2rem 0 .6rem; }
 .chips li { max-width: none; }

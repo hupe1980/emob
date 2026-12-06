@@ -15,6 +15,8 @@
 //! - [`mispel`] — the first arithmetic larger than one session: a bidirectional
 //!   site's month (and Pauschal year) under the Bundesnetzagentur's `MiSpeL` Festlegung,
 //!   netting the points' quarter hours against the grid meter's.
+//! - [`success`] and [`reliability`] — the charging success rate per day, and
+//!   the month report a second reader can recompute and the public can read.
 //! - [`session`] — the session itself, as a state machine that refuses what the
 //!   protocol forbids and keeps **when** each state was entered, because
 //!   "suspended" is an interval a tariff prices rather than a status light.
@@ -62,6 +64,7 @@
 pub mod auth;
 pub mod meter;
 pub mod mispel;
+pub mod reliability;
 pub mod session;
 pub mod split;
 pub mod success;

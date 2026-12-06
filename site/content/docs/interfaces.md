@@ -75,7 +75,7 @@ emob serves two MCP servers. Every tool declares its level in `_meta["x-mcp"]`, 
   "headers": { "Authorization": "Bearer ${EMOB_OPERATOR_TOKEN}" } } } }
 ```
 
-**The CLI**, offline: set the server command to `emob` and its arguments to `["mcp"]`. Its one tool, `verify_meter_record` (`read`), checks a signed OCMF record against an independently trusted meter public key. It reads its arguments over stdio and needs no estate credentials. [CLI configuration](https://github.com/hupe1980/emob/tree/main/crates/emob#emob-mcp)
+**The CLI**, offline: set the server command to `emob` and its arguments to `["mcp"]`. Its one tool, `verify_meter_record` (`read`), checks a signed OCMF record against an independently trusted meter public key. It reads its arguments over stdio and needs no estate credentials. [CLI configuration](https://github.com/hupe1980/emob/tree/main/crates/emob)
 
 ## Verify the source checkout
 

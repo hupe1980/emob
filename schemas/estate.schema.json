@@ -1328,6 +1328,14 @@
           "items": {
             "type": "string"
           }
+        },
+        "ocsp": {
+          "description": "The pool's OCSP responders, `http` or `https` URLs. A station's\n`GetCertificateStatus` is relayed only to a responder some pool names.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
         }
       },
       "additionalProperties": false,

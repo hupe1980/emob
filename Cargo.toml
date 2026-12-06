@@ -36,7 +36,7 @@ members = [
 exclude = ["tools/emobtest"]
 
 [workspace.package]
-version      = "0.11.0"
+version      = "0.12.0"
 authors      = ["hupe1980"]
 edition      = "2024"
 license      = "MIT OR Apache-2.0"
@@ -70,13 +70,13 @@ rust_decimal = { version = "1", features = ["macros", "serde-with-str"] }
 ocpp-kit = { version = "0.9", default-features = false }
 
 # Enable explicit version conversion and exact JSON prices. The daemon adds transport.
-ocpi-kit = { version = "0.7", default-features = false, features = ["v2_3_0", "v2_2_1", "convert", "exact-json"] }
+ocpi-kit = { version = "0.8", default-features = false, features = ["v2_3_0", "v2_2_1", "convert", "exact-json"] }
 
 # Hubject CPO and EMP wire models with Eichrecht CDR checks.
 oicp-kit = { version = "0.1", default-features = false, features = ["cpo", "emp", "eichrecht"] }
 
 # The certificate validator enables pnc. Message codecs and station runtimes stay optional.
-iso15118 = { version = "0.9", default-features = false }
+iso15118 = { version = "0.10", default-features = false }
 
 # SHIP and SPINE types for site controls. Domain crates use the protocol without its network runtime.
 eebus = { version = "0.16", default-features = false, features = ["std"] }
@@ -105,23 +105,23 @@ hex       = "0.4"
 base64    = "0.23"
 
 # ── Internal (path + version so the domain crates can be published) ─────────
-emob-core      = { path = "crates/emob-core",      version = "0.11" }
-emob-eichrecht = { path = "crates/emob-eichrecht", version = "0.11" }
-emob-session   = { path = "crates/emob-session",   version = "0.11" }
-emob-cdr       = { path = "crates/emob-cdr",       version = "0.11" }
-emob-tariff    = { path = "crates/emob-tariff",    version = "0.11" }
-emob-ocpp      = { path = "crates/emob-ocpp",      version = "0.11" }
-emob-eebus     = { path = "crates/emob-eebus",     version = "0.11" }
-emob-pnc       = { path = "crates/emob-pnc",       version = "0.11" }
-emob-poi       = { path = "crates/emob-poi",       version = "0.11" }
-emob-sim       = { path = "crates/emob-sim",       version = "0.11" }
-emob-smart     = { path = "crates/emob-smart",     version = "0.11" }
-emob-roam      = { path = "crates/emob-roam",      version = "0.11" }
-emob-billing   = { path = "crates/emob-billing",   version = "0.11" }
-emob-thg       = { path = "crates/emob-thg",       version = "0.11" }
-emob-verify    = { path = "crates/emob-verify",    version = "0.11" }
-emob-events    = { path = "crates/emob-events",    version = "0.11" }
-emob-service   = { path = "crates/emob-service",   version = "0.11" }
+emob-core      = { path = "crates/emob-core",      version = "0.12" }
+emob-eichrecht = { path = "crates/emob-eichrecht", version = "0.12" }
+emob-session   = { path = "crates/emob-session",   version = "0.12" }
+emob-cdr       = { path = "crates/emob-cdr",       version = "0.12" }
+emob-tariff    = { path = "crates/emob-tariff",    version = "0.12" }
+emob-ocpp      = { path = "crates/emob-ocpp",      version = "0.12" }
+emob-eebus     = { path = "crates/emob-eebus",     version = "0.12" }
+emob-pnc       = { path = "crates/emob-pnc",       version = "0.12" }
+emob-poi       = { path = "crates/emob-poi",       version = "0.12" }
+emob-sim       = { path = "crates/emob-sim",       version = "0.12" }
+emob-smart     = { path = "crates/emob-smart",     version = "0.12" }
+emob-roam      = { path = "crates/emob-roam",      version = "0.12" }
+emob-billing   = { path = "crates/emob-billing",   version = "0.12" }
+emob-thg       = { path = "crates/emob-thg",       version = "0.12" }
+emob-verify    = { path = "crates/emob-verify",    version = "0.12" }
+emob-events    = { path = "crates/emob-events",    version = "0.12" }
+emob-service   = { path = "crates/emob-service",   version = "0.12" }
 
 # ── The daemon shell ────────────────────────────────────────────────────────
 # Only `emob-service` and the daemons see these; domain crates stay sans-I/O.

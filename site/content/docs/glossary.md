@@ -205,8 +205,10 @@ headed by the charging success rate.
 Records settled ÷ sessions attempted, counted from the ledger that bills, per
 calendar day in the estate's time zone (each attempt dated when the platform
 decided it, not by the station's clock), with failures by cause: authorisation,
-evidence, station fault, cancelled. Unlike uptime, it counts what the driver
-experienced.
+evidence, station fault, cancelled. Unlike uptime, it counts sessions rather
+than stations answering. An attempt that never reached the backend is not in
+it. Published per month as the *observed settlement share*
+([Run the estate](@/docs/run-the-estate.md#publish-a-month-s-success-rate)).
 
 ### Warum?
 "Why?" — on Heute, a refused session's evidence findings, worded, each citing

@@ -437,6 +437,10 @@ pub fn router<J: Journal>(
         .route("/v1/csmsd/stations", get(search_stations::<J>))
         .route("/v1/csmsd/map", get(map::<J>))
         .route("/v1/csmsd/stations/{identity}", get(station::<J>))
+        .route(
+            "/v1/csmsd/reliability/{month}",
+            get(crate::reliability::staff::<J>),
+        )
         .with_state((Arc::clone(&csmsd), certificates));
     let writes = axum::Router::new()
         .route(
@@ -446,6 +450,10 @@ pub fn router<J: Journal>(
         .route(
             "/v1/csmsd/stations/{identity}",
             axum::routing::put(update_station::<J>),
+        )
+        .route(
+            "/v1/csmsd/reliability/{month}/publish",
+            axum::routing::post(crate::reliability::publish::<J>),
         )
         .route(
             "/v1/csmsd/stations/{identity}/retire",

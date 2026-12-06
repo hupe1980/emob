@@ -239,6 +239,32 @@ pub fn plug_and_charge(csms: &Csms) -> Result<emob_pnc::PoolRegistry, EstateErro
     Ok(registry)
 }
 
+/// The OCSP responders the `[[csms.plug_and_charge]]` pools name under
+/// `ocsp` (spec 054). A URL that is not `http` or `https` is refused with its
+/// key.
+///
+/// # Errors
+///
+/// [`EstateError::Invalid`] naming `csms.plug_and_charge[i].ocsp[j]`.
+pub fn ocsp_responders(csms: &Csms) -> Result<crate::ocsp::Responders, EstateError> {
+    let mut allowed = Vec::new();
+    for (index, section) in csms.plug_and_charge.iter().enumerate() {
+        for (j, url) in section.ocsp.iter().enumerate() {
+            let invalid = |reason: String| EstateError::Invalid {
+                key: format!("csms.plug_and_charge[{index}].ocsp[{j}]"),
+                reason,
+            };
+            let parsed =
+                reqwest::Url::parse(url).map_err(|error| invalid(format!("{url:?}: {error}")))?;
+            if !matches!(parsed.scheme(), "http" | "https") {
+                return Err(invalid(format!("{url:?} is not an http or https URL")));
+            }
+            allowed.push(parsed);
+        }
+    }
+    Ok(crate::ocsp::Responders::new(allowed))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -306,6 +332,7 @@ mod tests {
         let pool = |name: &str, roots: &[&str]| emob_service::estate::PlugAndChargePool {
             pool: name.to_owned(),
             roots: roots.iter().map(std::path::PathBuf::from).collect(),
+            ocsp: Vec::new(),
         };
         let csms = |pools| Csms {
             plug_and_charge: pools,
@@ -328,6 +355,24 @@ mod tests {
         ] {
             let refused = plug_and_charge(&csms(pools)).unwrap_err().to_string();
             assert!(refused.contains(key), "{refused}");
+        }
+
+        let with_ocsp = |urls: &[&str]| {
+            let mut section = pool("v2g", &["root.pem"]);
+            section.ocsp = urls.iter().map(|url| (*url).to_owned()).collect();
+            csms(vec![section])
+        };
+        assert!(
+            !ocsp_responders(&with_ocsp(&["http://ocsp.pool.example/"]))
+                .unwrap()
+                .is_empty()
+        );
+        for url in ["file:///etc/passwd", "not a url"] {
+            let refused = ocsp_responders(&with_ocsp(&[url])).unwrap_err().to_string();
+            assert!(
+                refused.contains("csms.plug_and_charge[0].ocsp[0]"),
+                "{refused}"
+            );
         }
     }
 }

@@ -7,6 +7,18 @@ breaking one. Every publishable crate carries the one workspace version.
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-06
+
+### Added
+
+- A monthly charging success report. `emob_session::reliability` computes one local month from the daily tally, with UTC bounds that survive a clock change and a disclosure-safe public projection (cells below five withheld with whatever reveals them). The desk shows it at `/reliability`; an operator with write access publishes a closed month once, and `csmsd` serves the recorded JSON and HTML at `/reliability`.
+- `csmsd` answers OCPP 2.x `GetCertificateStatus` with the OCSP response, relayed only to the responders a `[[csms.plug_and_charge]]` pool names under `ocsp`. It follows no redirect, and returns only a `successful` response that fits `ocspResult`; anything else is `Failed` with a reason code.
+
+### Changed
+
+- `[[csms.plug_and_charge]]` takes an optional `ocsp` list of responder URLs.
+- Dependencies: iso15118 0.10, ocpi-kit 0.8.
+
 ## [0.11.0] - 2026-12-06
 
 ### Added
@@ -614,7 +626,8 @@ could not.
 First release: fifteen crates from the signed meter value to the ledger posting,
 and eight daemons.
 
-[Unreleased]: https://github.com/hupe1980/emob/compare/v0.11.0...HEAD
+[Unreleased]: https://github.com/hupe1980/emob/compare/v0.12.0...HEAD
+[0.12.0]: https://github.com/hupe1980/emob/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/hupe1980/emob/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/hupe1980/emob/compare/v0.9.1...v0.10.0
 [0.9.1]: https://github.com/hupe1980/emob/compare/v0.9.0...v0.9.1
