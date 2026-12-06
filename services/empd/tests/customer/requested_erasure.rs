@@ -4,9 +4,9 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use emob_service::cloudevent::{self, Emitter};
+use emob_events as events;
+use emob_service::cloudevent::Emitter;
 use emob_service::estate::{Deployment, EnvRef, Operator, Sender, Subscriber};
-use emob_service::events;
 use emob_service::webhook::{self, Secret};
 use serde_json::{Value, json};
 
@@ -151,7 +151,7 @@ async fn post(addr: SocketAddr, key: &str, event: &Value) -> (u16, Value) {
         .header(webhook::ID_HEADER, id)
         .header(webhook::TIMESTAMP_HEADER, now.unix_timestamp().to_string())
         .header(webhook::SIGNATURE_HEADER, signature)
-        .header("content-type", cloudevent::CONTENT_TYPE)
+        .header("content-type", emob_events::envelope::CONTENT_TYPE)
         .body(body)
         .send()
         .await
@@ -389,7 +389,7 @@ async fn a_peers_erasure_is_answered_reviewed_answered_again_and_announced() {
     }
 
     // The emitter writes its own events the same way any receiver reads them.
-    let decoded: emob_service::cloudevent::CloudEvent<Value> = cloudevent::open(
+    let decoded: emob_events::envelope::CloudEvent<Value> = emob_events::envelope::open(
         inbox.to("konto")[0].1.as_bytes(),
         events::ERASURE_CONFIRMATION,
     )

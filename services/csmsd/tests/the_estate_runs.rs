@@ -973,7 +973,7 @@ async fn sr_029_a_delivery_signed_with_another_secret_is_refused_and_counted() {
                 &csmsd::Delivery {
                     id: "DE*ABC/CP-1-1".to_owned(),
                     to,
-                    kind: emob_service::events::cdr::ISSUED.kind.to_owned(),
+                    kind: emob_events::cdr::ISSUED.kind.to_owned(),
                     body: "{}".to_owned(),
                 },
                 time::OffsetDateTime::now_utc(),
@@ -1026,7 +1026,7 @@ async fn outside_subscriber() -> (SocketAddr, Seen) {
                     .expect("signed with the subscriber's secret");
                     assert_eq!(
                         headers.get("content-type").unwrap(),
-                        emob_service::cloudevent::CONTENT_TYPE
+                        emob_events::envelope::CONTENT_TYPE
                     );
                     held.lock().unwrap().push((id, body.to_vec()));
                     axum::http::StatusCode::NO_CONTENT
@@ -1063,8 +1063,8 @@ async fn a_subscriber_outside_the_estate_receives_the_issued_record_as_a_cloudev
         let seen = seen.lock().unwrap().clone();
         assert_eq!(seen.len(), 1, "once");
         let (id, body) = &seen[0];
-        let event: emob_service::cloudevent::CloudEvent<serde_json::Value> =
-            emob_service::cloudevent::open_as(body, &emob_service::events::cdr::ISSUED).unwrap();
+        let event: emob_events::envelope::CloudEvent<serde_json::Value> =
+            emob_events::envelope::open_as(body, &emob_events::cdr::ISSUED).unwrap();
         assert_eq!(&event.id, id, "the event id is the webhook id");
         assert_eq!(
             event.source,
@@ -2339,4 +2339,87 @@ async fn sr_120_a_deposed_csmsd_refuses_ocpp_and_http_and_exits_non_zero() {
     );
     drop(other);
     empd.kill().await;
+}
+
+/// Spec 053 `[AFIR Art. 5(1)]`: a 2.1 station's own terminal takes the card.
+/// The session starts without a provider, settles ad hoc, and the settlement
+/// is journalled once. Its answer carries the receipt link, and the receipt
+/// shows what the card paid. The two certificate calls get a defined
+/// `Failed` instead of a protocol error.
+// 053-afir-2027-at-the-station/SR-404
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_card_paid_at_the_station_settles_and_its_receipt_shows_the_payment() {
+    use serde_json::json;
+
+    let mut estate = Estate::new("card-payment");
+    estate.text = estate
+        .text
+        .replace(
+            "http://127.0.0.1:9001",
+            &format!("http://{}", estate.csmsd_http),
+        )
+        .replace("ocpp = \"1.6\"", "ocpp = \"2.1\"");
+    let csmsd = estate.csmsd().await;
+    let station = station_2x(csmsd.ocpp, ocpp_kit::Version::V2_1).await;
+
+    let mut frames = signed_events_2x("card", "PSP-4711");
+    frames[0]["idToken"] = json!({"idToken": "PSP-4711", "type": "DirectPayment"});
+    let started = tx_2x(&station, &frames[0]).await;
+    assert_eq!(started["idTokenInfo"]["status"], "Accepted", "{started}");
+    for frame in &frames[1..] {
+        tx_2x(&station, frame).await;
+    }
+    assert_eq!(csmsd.csmsd.settled(), 1, "{:?}", csmsd.csmsd.outcomes());
+
+    let settlement = json!({
+        "pspRef": "PSP-4711", "status": "Settled", "settlementAmount": 1.23,
+        "settlementTime": at(plan().ended_at), "transactionId": "card",
+    });
+    let mut answers = Vec::new();
+    for _ in 0..2 {
+        answers.push(call_2x(&station, "NotifySettlement", &settlement).await);
+    }
+    assert_eq!(answers[0], answers[1], "a repeat gets the same answer");
+    let url = answers[0]["receiptUrl"].as_str().expect("a receipt link");
+    let paid = csmsd.csmsd.with_state(|state| state.payments.len());
+    assert_eq!(paid, 1, "journalled once");
+    let page = reqwest::get(format!("{url}?lang=en"))
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(page.contains("Paid by card"), "{page}");
+
+    for (action, reason) in [
+        ("Get15118EVCertificate", "NoContractService"),
+        ("GetCertificateStatus", "NoOCSPResponder"),
+    ] {
+        let payload = if action == "GetCertificateStatus" {
+            json!({"ocspRequestData": {"hashAlgorithm": "SHA256", "issuerNameHash": "00",
+                   "issuerKeyHash": "00", "serialNumber": "01", "responderURL": "http://ocsp.example"}})
+        } else {
+            json!({"iso15118SchemaVersion": "urn:iso:std:iso:15118:-20:CommonMessages",
+                   "action": "Install", "exiRequest": "AA=="})
+        };
+        let answer = call_2x(&station, action, &payload).await;
+        assert_eq!(answer["status"], "Failed", "{action}: {answer}");
+        assert_eq!(answer["statusInfo"]["reasonCode"], reason);
+    }
+    station.shutdown(Duration::from_secs(1)).await;
+    csmsd.kill().await;
+}
+
+async fn call_2x(
+    station: &MockStation,
+    action: &str,
+    payload: &serde_json::Value,
+) -> serde_json::Value {
+    let raw = serde_json::value::RawValue::from_string(payload.to_string()).unwrap();
+    let answer = station
+        .handle()
+        .call_raw(action, raw, ocpp_kit::engine::CallOptions::default())
+        .await
+        .unwrap();
+    serde_json::from_str(answer.payload().expect("a response").get()).unwrap()
 }

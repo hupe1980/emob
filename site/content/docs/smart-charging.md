@@ -1,5 +1,5 @@
 +++
-title = "§ 14a and the grid"
+title = "§ 14a EnWG smart charging"
 weight = 10
 description = "§ 14a EnWG smart charging: which charge points a grid operator may curtail, EEBUS LPC setpoints as exact decimals, and allocation under an OCPP 2.1 ceiling."
 

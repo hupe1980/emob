@@ -4,8 +4,8 @@
 use std::sync::{Arc, Mutex};
 
 use axum::{Router, http::StatusCode, routing::get};
+use emob_events as events;
 use emob_service::estate::{EnvRef, Sender, Subscriber};
-use emob_service::events;
 use emob_service::journal::Journal as _;
 use emob_service::webhook::{self, Secret};
 use serde_json::{Value, json};

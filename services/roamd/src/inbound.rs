@@ -513,14 +513,14 @@ impl Handoff {
             .emitter
             .event(
                 key.clone(),
-                &emob_service::events::cdr::RECEIVED,
+                &emob_events::cdr::RECEIVED,
                 format!("cdr/{key}"),
-                &emob_service::cloudevent::Cause::by(by),
+                &emob_events::envelope::Cause::by(by),
+                at,
                 data,
             )
             .ok()?
-            .about(format!("cdr/{key}"))
-            .at(at);
+            .about(format!("cdr/{key}"));
         serde_json::to_string(&event).ok()
     }
 }

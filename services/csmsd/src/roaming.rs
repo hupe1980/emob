@@ -8,14 +8,14 @@
 //! every [`PACE`] while energy rises, so a long charge is a handful of facts.
 
 use emob_core::Direction;
+use emob_events::envelope::Cause;
+use emob_events::{self as events, EventType, point, session};
 use emob_poi::status::PointStatus;
 use emob_service::Actor;
-use emob_service::cloudevent::Cause;
-use emob_service::events::{self, EventType, point, session};
 
 /// The two types this module emits, named in full for the catalogue's check.
-const SESSION: &EventType = &emob_service::events::session::CHANGED;
-const POINT: &EventType = &emob_service::events::point::CHANGED;
+const SESSION: &EventType = &emob_events::session::CHANGED;
+const POINT: &EventType = &emob_events::point::CHANGED;
 use emob_service::journal::Journal;
 use ocpp_kit::rpc::CallError;
 
@@ -38,11 +38,16 @@ impl<J: Journal> Csmsd<J> {
     ) -> Result<(), CallError> {
         let encoded = self
             .emitter
-            .event(id.clone(), kind, partition, &Cause::by(by), data)
+            .event(
+                id.clone(),
+                kind,
+                partition,
+                &Cause::by(by),
+                self.now(),
+                data,
+            )
             .map_err(|error| error.to_string())
-            .and_then(|event| {
-                serde_json::to_string(&event.at(self.now())).map_err(|error| error.to_string())
-            });
+            .and_then(|event| serde_json::to_string(&event).map_err(|error| error.to_string()));
         let body = match encoded {
             Ok(body) => body,
             Err(error) => {

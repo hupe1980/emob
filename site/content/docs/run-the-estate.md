@@ -278,7 +278,7 @@ complete keys, show what each means and flag a typo as you type.
 | `[[subscribers]]`, `[[senders]]` | emitting daemons; `empd` | event recipients; platforms that send `erasure@1` or `order@1` |
 | `[mobilithek]` | `poid` | the national access point's offer URLs and client certificate |
 | `[[operators]]` | all | named accounts that may read the desk; `write = true` grants card and station actions, `finance = true` receivables and UBL downloads, `privacy = true` customer erasure. Every operator fact records the account name |
-| `[csms]` | `csmsd` | TLS certificate, key and client CA; `max_connections`, `messages_per_minute`, `idle_timeout_secs` |
+| `[csms]`, `[[csms.plug_and_charge]]` | `csmsd` | TLS certificate, key and client CA; `max_connections`, `messages_per_minute`, `idle_timeout_secs`; Plug & Charge pools and their root PEM files ([Plug & Charge](@/docs/plug-and-charge.md#how-does-csmsd-authorise-a-plug-charge-contract)) |
 | `[receipts]` | `csmsd` | `public_url`, where a driver's phone reaches the receipts |
 | `[desk]` | `deskd` | the CSMS address, the dedicated read-only token variable and the page’s time zone |
 | `[witness]` | `deskd` | optional `keys = { <daemon> = "<verifier key>" }`; a daemon not named is pinned at first sight |
@@ -632,7 +632,9 @@ customer can check it `[MessEG §33]`. With receipts enabled, the driver opens a
 1. **The verdict first** — *Gemessen, signiert, geprüft* (measured, signed,
    verified) or *Nicht abgerechnet* (not billed) with the paragraph that refused
    it.
-2. **The energy and the price lines** from the CDR, and the location.
+2. **The energy and the price lines** from the CDR, and the location. A
+   session paid at the station's card terminal also shows *Paid by card* beside
+   the total, flagged when the two differ.
 3. **The meter key** in groups of four, to compare with the label on the charge
    point.
 4. **The transparency file** — the S.A.F.E. format the independent

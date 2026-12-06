@@ -566,7 +566,7 @@ fn the_record_is_routed_by_what_the_contract_itself_says() {
 
     // A provider this node does not peer with goes through the hub, and the
     // CPO still knows who the contract named.
-    let elsewhere = "FR-XYZ-C00000001-4".parse().unwrap();
+    let elsewhere = "FR-XYZ-C00000001".parse().unwrap();
     assert!(matches!(
         registry.route(&elsewhere),
         Some(Reach::Hub { .. })

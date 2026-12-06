@@ -13,23 +13,20 @@ rust-version.workspace = true
 emob-billing = { workspace = true }
 emob-cdr     = { workspace = true }
 emob-core    = { workspace = true }
+emob-events = { workspace = true, features = ["envelope"] }
 emob-service = { workspace = true, features = ["webhook-client"] }
 
-# The journal. **The only manifest in this workspace that may declare it**: it
-# takes `uuid`/`v7`, and therefore a clock, so no crate promising replay may
-# carry it in its graph — which `cargo xtask check-graph` enforces (D181).
+# The only manifest that may declare it: it takes a clock (`cargo xtask check-graph`).
 doubleentry  = { workspace = true }
 
 emob-tariff  = { workspace = true }
-# The invoice page's token (spec 010): HMAC-SHA256 under a key from the OS
-# CSPRNG, the receipt's construction (SR-116).
+# The invoice page's token: HMAC-SHA256 under a key from the OS CSPRNG.
 base64       = { workspace = true }
 getrandom    = "0.4"
 hex          = { workspace = true }
 hmac         = { workspace = true }
 sha2         = { workspace = true }
-# The client half of the invoice delivery (SR-119). Already in the graph
-# through csmsd and roamd; `json` only.
+# Invoice delivery; already in the graph through csmsd and roamd.
 reqwest      = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 anyhow       = { workspace = true }
 axum         = { workspace = true }
@@ -43,9 +40,9 @@ tracing      = { workspace = true }
 
 [dev-dependencies]
 emob-service = { workspace = true, features = ["contracts"] }
-# The published event schemas, held to what is sent (spec 012).
+# The published event schemas, held to what is sent.
 jsonschema     = { workspace = true }
-# The consumer side of the invoice files (spec 010): read back and validated.
+# The invoice files, read back and validated.
 en16931        = { workspace = true }
 en16931-formats = { workspace = true }
 emob-eichrecht = { workspace = true }

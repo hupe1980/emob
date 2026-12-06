@@ -16,7 +16,7 @@ emob-service = { workspace = true }
 emob-tariff  = { workspace = true }
 
 anyhow       = { workspace = true }
-# The push to the Mobilithek: one mutually authenticated POST (spec 016).
+# The push to the Mobilithek: one mutually authenticated POST.
 reqwest      = { version = "0.13", default-features = false, features = ["rustls", "query"] }
 axum         = { workspace = true }
 serde        = { workspace = true }

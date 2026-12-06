@@ -352,6 +352,8 @@ struct Found {
     issued: Issued,
     verdict: Verdict,
     cdr: Option<Cdr>,
+    /// What the station's terminal charged the card (spec 053).
+    paid: Option<crate::journal::Payment>,
 }
 
 fn find<J: Journal>(shared: &Shared<J>, token: &str) -> Option<Found> {
@@ -366,11 +368,13 @@ fn find<J: Journal>(shared: &Shared<J>, token: &str) -> Option<Found> {
             Verdict::Billed(key) => Some(state.cdrs.get(key)?.clone()),
             Verdict::Refused { .. } => None,
         };
+        let paid = state.paid_for(&issued.key).cloned();
         Some(Found {
             token: token.to_owned(),
             issued,
             verdict,
             cdr,
+            paid,
         })
     })
 }
@@ -867,6 +871,25 @@ fn render(
             lang.pick("Gesamt", "Total"),
             escape(&money(cost.gross().amount(), currency, lang)),
         );
+        // Spec 053: what the card was charged, beside what was rated. A
+        // terminal that pre-authorised and settled a different figure shows
+        // both, so the driver sees the difference rather than one number.
+        if let Some(paid) = &found.paid {
+            let differs =
+                money(paid.amount, currency, lang) != money(cost.gross().amount(), currency, lang);
+            let _ = write!(
+                b,
+                "<p class=\"paid{}\"><span class=\"muted\">{}</span> <strong>{}</strong>{}</p>",
+                if differs { " tone-warn" } else { "" },
+                lang.pick("Mit Karte bezahlt", "Paid by card"),
+                escape(&money(paid.amount, currency, lang)),
+                if differs {
+                    lang.pick(" · weicht vom Gesamtbetrag ab", " · differs from the total")
+                } else {
+                    ""
+                },
+            );
+        }
         // The version that rated this session, by the code the price page and
         // the station's display showed before it started (spec 015).
         let _ = write!(
@@ -1075,6 +1098,7 @@ mod tests {
                 findings: Vec::new(),
             },
             cdr: None,
+            paid: None,
         }
     }
 

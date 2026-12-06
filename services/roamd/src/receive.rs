@@ -106,10 +106,10 @@ fn live_update<J: Journal>(
     id: &str,
     dataschema: &str,
 ) -> Option<Response> {
-    use emob_service::cloudevent::open_as;
-    use emob_service::events::{point, session};
+    use emob_events::envelope::open_as;
+    use emob_events::{point, session};
     let from_csmsd = |source: &str, event_id: &str| source == shared.csmsd && event_id == id;
-    if dataschema == session::CHANGED.dataschema() {
+    if dataschema == session::CHANGED.dataschema {
         let event = match open_as::<session::Changed>(body, &session::CHANGED) {
             Ok(event) if from_csmsd(&event.source, &event.id) => event,
             Ok(_) => {
@@ -136,7 +136,7 @@ fn live_update<J: Journal>(
             }
         });
     }
-    if dataschema == point::CHANGED.dataschema() {
+    if dataschema == point::CHANGED.dataschema {
         let event = match open_as::<point::Changed>(body, &point::CHANGED) {
             Ok(event) if from_csmsd(&event.source, &event.id) => event,
             Ok(_) => {

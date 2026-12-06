@@ -569,6 +569,8 @@ mod tests {
                     retail: None,
                     reference: Some("a".repeat(64)),
                     authorization_reference: None,
+                    contract: None,
+                    paid_at_station: false,
                 }
             })
         }

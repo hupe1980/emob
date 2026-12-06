@@ -50,21 +50,27 @@ pub const PAGE_EXTENSION: &str = "invoiceurl";
 
 /// The `de.emob.invoice.issued` event for one document, encoded.
 ///
+/// Its `time` is the document's issue date at 00:00 UTC: an invoice's
+/// occurrence is the date it states `[UStG §14(4) Nr. 3]`, and the event has
+/// to be byte-identical on every retry and every recovery, so no clock is read.
+///
 /// # Errors
 ///
 /// The envelope could not be encoded.
 pub fn event(
     emitter: &Emitter,
     number: &str,
+    issued_on: time::Date,
     file: &str,
     page: Option<&str>,
 ) -> Result<String, String> {
     let mut event = emitter
         .event(
             number,
-            &emob_service::events::invoice::ISSUED,
+            &emob_events::invoice::ISSUED,
             format!("invoice/{number}"),
-            &emob_service::cloudevent::Cause::by(&emob_service::Actor::Timer),
+            &emob_events::envelope::Cause::by(&emob_service::Actor::Timer),
+            issued_on.midnight().assume_utc(),
             file.to_owned(),
         )
         .map_err(|error| error.to_string())?
@@ -164,11 +170,12 @@ impl Dispatcher {
     pub async fn attempt(
         &self,
         number: &str,
+        issued_on: time::Date,
         body: &str,
         page: Option<&str>,
         at: time::OffsetDateTime,
     ) -> Attempt {
-        let body = match event(&self.emitter, number, body, page) {
+        let body = match event(&self.emitter, number, issued_on, body, page) {
             Ok(body) => body,
             Err(error) => return Attempt::Again(error),
         };
@@ -204,7 +211,7 @@ impl Dispatcher {
         books: &Arc<Mutex<Books<J>>>,
         invoices: &Invoices,
     ) -> usize {
-        let pending: Vec<(String, Result<String, String>)> = {
+        let pending: Vec<(String, time::Date, Result<String, String>)> = {
             let books = books.lock().unwrap_or_else(PoisonError::into_inner);
             books
                 .state()
@@ -213,13 +220,14 @@ impl Dispatcher {
                 .map(|d| {
                     (
                         d.invoice.number.clone(),
+                        d.invoice.issued_on,
                         file(d, d.delivery_syntax).map_err(|e| e.to_string()),
                     )
                 })
                 .collect()
         };
         let mut recorded = 0;
-        for (number, body) in pending {
+        for (number, issued_on, body) in pending {
             let body = match body {
                 Ok(body) => body,
                 Err(error) => {
@@ -229,7 +237,9 @@ impl Dispatcher {
             };
             let now = time::OffsetDateTime::now_utc();
             let page = invoices.url(&number);
-            let attempt = self.attempt(&number, &body, page.as_deref(), now).await;
+            let attempt = self
+                .attempt(&number, issued_on, &body, page.as_deref(), now)
+                .await;
             let by = Actor::service(ANSWERED_BY);
             let mut books = books.lock().unwrap_or_else(PoisonError::into_inner);
             let outcome = match attempt {
@@ -284,7 +294,7 @@ impl Subscribers {
             client: transport::Client::new(timeout)?,
             list: subscriptions
                 .into_iter()
-                .filter(|s| s.takes(emob_service::events::invoice::ISSUED.kind))
+                .filter(|s| s.takes(emob_events::invoice::ISSUED.kind))
                 .collect(),
             emitter,
         })
@@ -299,7 +309,7 @@ impl Subscribers {
         let emitter = self.emitter.clone();
         emob_service::recovery::router(
             self.list.clone(),
-            emob_service::events::invoice::ISSUED.kind,
+            emob_events::invoice::ISSUED.kind,
             move |subscriber, number| {
                 let issued = {
                     let books = books.lock().unwrap_or_else(PoisonError::into_inner);
@@ -313,8 +323,14 @@ impl Subscribers {
                     .map(|d| {
                         let file = file(&d, d.delivery_syntax)
                             .map_err(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR)?;
-                        event(&emitter, number, &file, invoices.url(number).as_deref())
-                            .map_err(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR)
+                        event(
+                            &emitter,
+                            number,
+                            d.invoice.issued_on,
+                            &file,
+                            invoices.url(number).as_deref(),
+                        )
+                        .map_err(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR)
                     })
                     .transpose()
             },
@@ -334,7 +350,7 @@ impl Subscribers {
         books: &Arc<Mutex<Books<J>>>,
         invoices: &Invoices,
     ) -> usize {
-        let owed: Vec<(String, String, Result<String, String>)> = {
+        let owed: Vec<(String, time::Date, String, Result<String, String>)> = {
             let books = books.lock().unwrap_or_else(PoisonError::into_inner);
             books
                 .state()
@@ -342,14 +358,21 @@ impl Subscribers {
                 .flat_map(|d| {
                     let file = file(d, d.delivery_syntax).map_err(|e| e.to_string());
                     d.unannounced()
-                        .map(move |to| (d.invoice.number.clone(), to.to_owned(), file.clone()))
+                        .map(move |to| {
+                            (
+                                d.invoice.number.clone(),
+                                d.invoice.issued_on,
+                                to.to_owned(),
+                                file.clone(),
+                            )
+                        })
                         .collect::<Vec<_>>()
                 })
                 .collect()
         };
         emob_service::metrics::owed("billd", owed.len());
         let mut recorded = 0;
-        for (number, to, file) in owed {
+        for (number, issued_on, to, file) in owed {
             let Some(subscriber) = self.list.iter().find(|s| s.name == to) else {
                 continue; // no longer in the estate: stays owed
             };
@@ -357,6 +380,7 @@ impl Subscribers {
                 event(
                     &self.emitter,
                     &number,
+                    issued_on,
                     &file,
                     invoices.url(&number).as_deref(),
                 )

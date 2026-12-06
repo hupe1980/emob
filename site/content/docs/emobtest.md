@@ -1,13 +1,13 @@
 +++
 title = "Testing with emobtest"
-description = "A Python toolkit on emob's crates: stations and cars that drive a CSMS, a meter, the invoice's rating, an event inbox, and conformance suites."
+description = "emobtest, a Python toolkit on emob's crates: OCPP stations and cars for any CSMS, OCMF signing, tariff rating, a CloudEvents inbox, conformance suites."
 weight = 12
 +++
 
 `emobtest` is the toolkit for testing a charging platform from Python —
 emob, or any other. It is built on emob's Rust crates, so a test asserts with
-the code that bills, and it drives only public contracts: OCMF, HTTP,
-CloudEvents with Standard Webhooks, DATEX II.
+the code that bills, and it drives only public contracts: OCPP, OCPI, OCMF,
+HTTP, CloudEvents with Standard Webhooks, DATEX II.
 
 ```console
 pip install emobtest

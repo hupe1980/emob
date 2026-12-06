@@ -12,51 +12,51 @@ use serde_json::Value;
 pub const SCHEMAS: &[(&str, &str)] = &[
     (
         "https://hupe1980.github.io/emob/schemas/events/v1/envelope.json",
-        include_str!("../../../schemas/events/v1/envelope.json"),
+        include_str!("../schemas/events/v1/envelope.json"),
     ),
     (
         "https://hupe1980.github.io/emob/schemas/events/v1/de.emob.cdr.issued.json",
-        include_str!("../../../schemas/events/v1/de.emob.cdr.issued.json"),
+        include_str!("../schemas/events/v1/de.emob.cdr.issued.json"),
     ),
     (
         "https://hupe1980.github.io/emob/schemas/events/v1/de.emob.cdr.received.json",
-        include_str!("../../../schemas/events/v1/de.emob.cdr.received.json"),
+        include_str!("../schemas/events/v1/de.emob.cdr.received.json"),
     ),
     (
         "https://hupe1980.github.io/emob/schemas/events/v1/de.emob.invoice.issued.json",
-        include_str!("../../../schemas/events/v1/de.emob.invoice.issued.json"),
+        include_str!("../schemas/events/v1/de.emob.invoice.issued.json"),
     ),
     (
         "https://hupe1980.github.io/emob/schemas/events/v1/de.emob.card.changed.json",
-        include_str!("../../../schemas/events/v1/de.emob.card.changed.json"),
+        include_str!("../schemas/events/v1/de.emob.card.changed.json"),
     ),
     (
         "https://hupe1980.github.io/emob/schemas/events/v1/de.emob.session.changed.json",
-        include_str!("../../../schemas/events/v1/de.emob.session.changed.json"),
+        include_str!("../schemas/events/v1/de.emob.session.changed.json"),
     ),
     (
         "https://hupe1980.github.io/emob/schemas/events/v1/de.emob.point.changed.json",
-        include_str!("../../../schemas/events/v1/de.emob.point.changed.json"),
+        include_str!("../schemas/events/v1/de.emob.point.changed.json"),
     ),
     (
         "urn:open-utility-stack:erasure:1",
-        include_str!("../../../schemas/contracts/erasure@1.schema.json"),
+        include_str!("../schemas/contracts/erasure@1.schema.json"),
     ),
     (
         "urn:open-utility-stack:order:1",
-        include_str!("../../../schemas/contracts/order@1.schema.json"),
+        include_str!("../schemas/contracts/order@1.schema.json"),
     ),
     (
         "urn:open-utility-stack:product-lifecycle:1",
-        include_str!("../../../schemas/contracts/product-lifecycle@1.schema.json"),
+        include_str!("../schemas/contracts/product-lifecycle@1.schema.json"),
     ),
     (
         "urn:open-utility-stack:common:time:1",
-        include_str!("../../../schemas/contracts/common-time.schema.json"),
+        include_str!("../schemas/contracts/common-time.schema.json"),
     ),
     (
         "urn:open-utility-stack:common:reference:1",
-        include_str!("../../../schemas/contracts/common-reference.schema.json"),
+        include_str!("../schemas/contracts/common-reference.schema.json"),
     ),
 ];
 
@@ -105,10 +105,7 @@ mod tests {
             "basis": "request",
             "erased_at": "2026-11-29T09:30:00Z"
         });
-        assert_eq!(
-            errors(crate::events::ERASURE, &example),
-            Vec::<String>::new()
-        );
+        assert_eq!(errors(emob_events::ERASURE, &example), Vec::<String>::new());
         let answer: Value = serde_json::json!({
             "profile": "erasure@1",
             "subject": {"kind": "party", "id": "p-1"},
@@ -117,15 +114,15 @@ mod tests {
             "outcome": "pending"
         });
         assert!(
-            !errors(crate::events::ERASURE_CONFIRMATION, &answer).is_empty(),
+            !errors(emob_events::ERASURE_CONFIRMATION, &answer).is_empty(),
             "pending without expected_by is refused"
         );
     }
 
     #[test]
     fn every_catalogue_schema_is_bundled() {
-        for entry in crate::events::ALL {
-            let schema = entry.dataschema();
+        for entry in emob_events::ALL {
+            let schema = entry.dataschema;
             let id = schema.split('#').next().unwrap_or_default();
             assert!(
                 SCHEMAS.iter().any(|(bundled, _)| *bundled == id),

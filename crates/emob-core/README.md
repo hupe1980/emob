@@ -1,8 +1,9 @@
 # emob-core
 
-The shared domain model of the [emob](https://github.com/hupe1980/emob)
-e-mobility stack: identifiers, exact quantities, time zones, and the regulatory
-obligation calendar for charge points, providers and operators.
+The shared e-mobility domain model of [emob](https://github.com/hupe1980/emob),
+for CPO and eMSP back offices: verbatim EVSE ID, eMAID and OCPI party
+identifiers, exact decimal energy and money, time zones, and the AFIR,
+Eichrecht and NIS2 obligation calendar as dated, cited rules.
 
 [![crates.io](https://img.shields.io/crates/v/emob-core.svg)](https://crates.io/crates/emob-core) [![docs.rs](https://img.shields.io/docsrs/emob-core)](https://docs.rs/emob-core) [![MSRV 1.96](https://img.shields.io/badge/MSRV-1.96-blue)](#) [![License](https://img.shields.io/crates/l/emob-core.svg)](#license)
 
@@ -101,7 +102,8 @@ let packed: Emaid = "NLTNM000122045".parse()?;   // written without the digit
 
 assert_eq!(iso, packed);                          // one contract
 assert_eq!(packed.check_digit(), 'U');            // computed, not invented
-assert!("NL-TNM-000122045-X".parse::<Emaid>().is_err());
+assert!("NL-TNM-000122045-X".parse::<Emaid>().is_err());  // wrong check digit
+assert!("loyalty-9931".parse::<Emaid>().is_err());         // IdError::BadSeparators
 # Ok::<(), emob_core::IdError>(())
 ```
 

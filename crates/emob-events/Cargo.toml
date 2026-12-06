@@ -1,0 +1,36 @@
+[package]
+name        = "emob-events"
+description = "The de.emob.* CloudEvents catalogue: event types, schema URIs, data classification, payload types and the envelope; no_std by default"
+keywords    = ["cloudevents", "ev-charging", "emobility", "events", "no-std"]
+categories  = ["no-std", "encoding"]
+readme      = "README.md"
+version.workspace      = true
+authors.workspace      = true
+edition.workspace      = true
+license.workspace      = true
+repository.workspace   = true
+homepage.workspace     = true
+rust-version.workspace = true
+
+# Default features: no dependencies and no `std`.
+[features]
+default  = []
+## The payload types (`cdr::RetailAuthorization`, `session::Changed`, `point::Changed`).
+serde    = ["dep:serde", "dep:time", "dep:emob-core", "dep:rust_decimal", "emob-core/serde", "rust_decimal/serde"]
+## The envelope: `envelope::Emitter`, `CloudEvent`, `open`, `open_as`, and `Actor`.
+envelope = ["serde", "dep:serde_json", "dep:thiserror"]
+
+[dependencies]
+emob-core    = { workspace = true, optional = true }
+rust_decimal = { workspace = true, optional = true }
+serde        = { workspace = true, optional = true }
+serde_json   = { workspace = true, optional = true }
+thiserror    = { workspace = true, optional = true }
+time         = { workspace = true, optional = true, features = ["serde-well-known", "macros"] }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+time       = { workspace = true, features = ["macros"] }
+
+[package.metadata.docs.rs]
+all-features = true

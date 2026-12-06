@@ -1,8 +1,10 @@
 +++
-title = "Replace an integration"
-description = "The HTTP, event and MCP contracts, who serves each one, and how to verify a replacement."
+title = "Interfaces: replace an integration"
+description = "emob's HTTP, CloudEvents and MCP contracts — authorization, tariffs, CDR and invoice events, erasure — who serves each, and how to test a replacement."
 weight = 13
 +++
+
+Each contract below is published as OpenAPI, a CloudEvents schema or an MCP tool list, and emob's own service is one implementation of it: another that passes the same checks can take its place.
 
 Download the [OpenAPI document](../../schemas/openapi.json) to inspect the endpoints, request bodies, authentication and responses. Keep its sibling schema files beside it when resolving references offline. Each tagged release bundles the complete directory in `emob-interfaces.tar.gz`. Read `interface-checks.txt` for results from the running estate and `image-checks.txt` for results from the packaged CLI and tariff service.
 
@@ -20,7 +22,7 @@ Download the [OpenAPI document](../../schemas/openapi.json) to inspect the endpo
 
 The authorization, tariff and delivery contracts allow another implementation to serve the same clients. Browser pages use their own staff or customer credentials. Stations and roaming partners use their respective OCPP and OCPI protocol interfaces.
 
-## Check a replacement
+## How do I check a replacement?
 
 Install `emobtest` and point the appropriate probe at your service. Use dedicated fixture credentials and known test cards. Each check reports the observed behavior and exits nonzero if the contract fails.
 
@@ -34,7 +36,7 @@ emobtest conformance mcp emob mcp
 
 Check the signature and timestamp over the exact request bytes before processing an event. Use the CloudEvent source and ID for deduplication, and route by `dataschema`. Refuse an event without `dataclassification`; every emob event is `confidential` under GDPR. Book a genuine delivery once. A signed sample carries the `emobtest` extension and should be acknowledged without booking. [Envelope](../../schemas/events/v1/envelope.json) · [Charge detail record](../../schemas/events/v1/de.emob.cdr.issued.json) · [Issued invoice](../../schemas/events/v1/de.emob.invoice.issued.json) · [`erasure@1`](../../schemas/contracts/erasure@1.schema.json), copied unchanged from the Open Utility Stack
 
-## Recover an event by ID
+## How do I recover a missed event?
 
 Point the recovery client at the issuer and name the environment variable holding your subscriber’s signing secret. On success, stdout contains the verified CloudEvent. A failure exits nonzero and sends the reason to stderr.
 

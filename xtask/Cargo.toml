@@ -3,8 +3,7 @@ name    = "xtask"
 version = "0.0.0"
 publish = false
 edition.workspace      = true
-# Not published, but `cargo deny` reads the licence of every crate in the graph
-# and an unlicensed workspace member fails the whole check.
+# Unpublished, but `cargo deny` fails on an unlicensed workspace member.
 license.workspace      = true
 rust-version.workspace = true
 
@@ -12,18 +11,12 @@ rust-version.workspace = true
 anyhow = { workspace = true }
 syn = "2"
 
-# The estate tools (`cargo xtask demo`, `check`, `witness`, …) run the
-# daemons in-process, so they live here and not in the published `emob`.
-# `qr`: the price page's code for print. Only the encoder; the SVG is drawn
-# here, so no image library comes with it.
+# `qr`: the price page's code; the SVG is drawn here, so no image library.
 qrcode         = { version = "0.14", default-features = false }
-# `check-feed`: any DATEX II AFIR file read, and held to the Mobilithek
-# profile by the writer `poid` publishes with (spec 016).
+# `check-feed`: a DATEX II AFIR file held to the Mobilithek profile.
 datex2         = { workspace = true }
 
-# `demo`: the estate's own daemons, started through the `daemon::run` each
-# `main` is a configuration shim over, with the kits' station and partner as
-# the counterparties. Every crate below is already in the workspace's graph.
+# `demo`: the estate's daemons, started in-process.
 billd          = { path = "../services/billd" }
 csmsd          = { path = "../services/csmsd" }
 accountingd    = { path = "../services/accountingd" }
@@ -36,11 +29,12 @@ tariffd         = { path = "../services/tariffd" }
 emob-core      = { workspace = true }
 emob-roam      = { workspace = true }
 emob-ocpp      = { workspace = true }
+emob-events = { workspace = true, features = ["envelope"] }
 emob-service   = { workspace = true, features = ["schema", "webhook-client"] }
 emob-sim       = { workspace = true }
 ocpp-kit       = { workspace = true, features = ["std", "tokio", "station", "rustls", "v1_6", "v2_0_1", "v2_1"] }
 ocpi-kit       = { workspace = true, features = ["client", "server", "testkit"] }
-# `demo --check` reads the invoice files back and validates them (spec 010).
+# `demo --check` reads the invoice files back and validates them.
 en16931        = { workspace = true }
 en16931-formats = { workspace = true }
 reqwest        = { version = "0.13", default-features = false, features = ["rustls"] }

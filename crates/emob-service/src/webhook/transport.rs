@@ -4,7 +4,7 @@ use axum::http::StatusCode;
 use std::time::Duration;
 
 use super::{Delivery, ID_HEADER, SIGNATURE_HEADER, Secret, TIMESTAMP_HEADER, sign};
-use crate::cloudevent::CONTENT_TYPE;
+use emob_events::envelope::CONTENT_TYPE;
 
 const MAX_RECEIPT_BYTES: usize = 8192;
 

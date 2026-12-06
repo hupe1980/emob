@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, atomic::AtomicU64};
 use csmsd::journal::{Delivery, Target};
 use emob_service::journal::{Folded, Store};
 use emob_service::vault::DataKey;
-use emob_service::{Actor, cloudevent, webhook};
+use emob_service::{Actor, webhook};
 use serde::{Deserialize, Serialize};
 use tower::ServiceExt as _;
 
@@ -280,9 +280,9 @@ pub(super) fn run(
         .received()
         .find(|r| r.cdr.key.to_string() == e.settled)
         .ok_or_else(|| failed("receiver_precommit_missing"))?;
-    let envelope = ok(cloudevent::open_as::<billd::receive::Body>(
+    let envelope = ok(emob_events::envelope::open_as::<billd::receive::Body>(
         delivery.body.as_bytes(),
-        &emob_service::events::cdr::ISSUED,
+        &emob_events::cdr::ISSUED,
     ))?;
     if envelope.id != e.settled
         || envelope.source != bill.deployment.source("csmsd")

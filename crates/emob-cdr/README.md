@@ -1,7 +1,7 @@
 # emob-cdr
 
 Charge detail records (CDRs) for charge point operators and e-mobility
-providers: built so they cannot fail their own arithmetic, priced from their own
+providers, in the shape OCPI roams them: built so they cannot fail their own arithmetic, priced from their own
 periods, accepted exactly once, and validated without being silently repaired.
 
 [![crates.io](https://img.shields.io/crates/v/emob-cdr.svg)](https://crates.io/crates/emob-cdr) [![docs.rs](https://img.shields.io/docsrs/emob-cdr)](https://docs.rs/emob-cdr) [![MSRV 1.96](https://img.shields.io/badge/MSRV-1.96-blue)](#) [![License](https://img.shields.io/crates/l/emob-cdr.svg)](#license)

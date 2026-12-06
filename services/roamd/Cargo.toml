@@ -16,34 +16,25 @@ emob-cdr     = { workspace = true }
 emob-core    = { workspace = true }
 emob-poi     = { workspace = true }
 emob-roam    = { workspace = true }
-# `policy` because this is the daemon the feature exists for: a partner is
-# onboarded while the node runs, and what an operator wants to say about one is
-# not a set of dotted capability patterns. No other daemon turns it on, and the
-# hundred and eight crates behind it stay out of their graphs.
+emob-events = { workspace = true, features = ["envelope"] }
 emob-service = { workspace = true, features = ["policy", "meter-keys", "webhook-client"] }
 emob-tariff  = { workspace = true }
-# A partner's signed values verified against the meter keys emob provisioned,
-# before its record can bill one of emob's drivers (spec 043).
+# A partner's signed values are verified against the meter keys emob provisioned.
 emob-eichrecht = { workspace = true }
 ocmf         = { workspace = true }
 
-# The sockets, both ways: `client` pushes a record to a peer, `server` is the
-# credentials module `[OCPI 2.3.0]` makes mandatory and the CDRs receiver. No
-# document is built here — every one of them is `emob-roam`'s.
+# `client` pushes records to peers; `server` hosts credentials and the CDRs receiver.
 ocpi-kit     = { workspace = true, features = ["client", "server"] }
 oicp-kit     = { workspace = true }
 
 anyhow       = { workspace = true }
-# A credentials token nobody can guess. Already in the graph (through the
-# kit's TLS stack); the one call is `getrandom::fill`.
+# Credentials tokens; already in the graph through the TLS stack.
 getrandom    = "0.4"
 hex          = { workspace = true }
 axum         = { workspace = true }
 serde        = { workspace = true }
 serde_json   = { workspace = true }
-# The HTTP method and header types, which `ocpi-kit` takes in its own signatures.
-# Version-pinned here rather than in the workspace because this is the only
-# crate that names them.
+# The HTTP types `ocpi-kit` takes in its signatures; only this crate names them.
 http         = "1"
 thiserror    = { workspace = true }
 time         = { workspace = true }

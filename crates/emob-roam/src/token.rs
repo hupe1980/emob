@@ -220,19 +220,30 @@ mod tests {
 
     #[test]
     fn a_scheme_that_borrows_a_grammars_shape_is_checked_as_that_grammar() {
-        // `acct-9931-2026` strips to twelve alphanumerics beginning with two
-        // letters, which is exactly a DIN EVCOID carrying its check digit.
-        // Passing it through unchecked would mean a DIN card with one
-        // character transcribed also passes — and telling those two apart is
-        // the entire job of the digit.
+        // `ACCT99312026` is twelve alphanumerics beginning with two letters,
+        // which is exactly a DIN EVCOID carrying its check digit. Passing it
+        // through unchecked would mean a DIN card with one character
+        // transcribed also passes — and telling those two apart is the entire
+        // job of the digit.
         let err = RoamingToken::new(
+            party("DE", "XYZ"),
+            "u-9931",
+            TokenType::AppUser,
+            contract("ACCT99312026"),
+        )
+        .unwrap_err();
+        assert!(matches!(err, RoamError::ContractCheckDigit { .. }), "{err}");
+
+        // Written `acct-9931-2026`, its hyphens sit inside sections, so it is
+        // the partner's own scheme and nothing claims to check it.
+        let own = RoamingToken::new(
             party("DE", "XYZ"),
             "u-9931",
             TokenType::AppUser,
             contract("acct-9931-2026"),
         )
-        .unwrap_err();
-        assert!(matches!(err, RoamError::ContractCheckDigit { .. }), "{err}");
+        .expect("separators inside a section are not an eMAID's");
+        assert_eq!(own.canonical_contract(), None);
     }
 
     #[test]

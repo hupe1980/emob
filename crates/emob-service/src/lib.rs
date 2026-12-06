@@ -8,7 +8,7 @@
 //! let actor: Actor = "station:CP-1".parse()?;
 //! assert_eq!(actor.to_string(), "station:CP-1");
 //! assert!("station:".parse::<Actor>().is_err(), "an empty identity is refused");
-//! # Ok::<(), emob_service::actor::ActorError>(())
+//! # Ok::<(), emob_service::ActorError>(())
 //! ```
 //!
 //! # What a daemon gets, and what it brings
@@ -23,13 +23,12 @@
 //! So [`config`], [`telemetry`], [`health`], [`serve`] and [`shutdown`] are
 //! here, and they know nothing about electricity.
 //!
-//! # …and four modules that do
+//! # …and three modules that do
 //!
 //! | Module | Why it is emob's rather than a copy |
 //! |---|---|
 //! | [`authority`] | a principal is an **OCPI party**, and the worst thing a roaming node can do is serve one party's records to another |
-//! | [`events`] | the `CloudEvents` catalogue: every type a daemon emits, and nothing it does not |
-//! | [`cloudevent`] | the one envelope every event is sent in, inside the estate and out of it |
+//! | [`cloudevent`] | the deployment's emitter: the `de.emob.*` catalogue and envelope of [`emob_events`], with this estate's `source` and the running trace |
 //! | [`webhook`] | one signer, so a receiver implements one verifier |
 //!
 //! # Why this is not `mako-service`
@@ -67,7 +66,6 @@
     reason = "`ServerError` in `serve` is the name the type has at every call site"
 )]
 
-pub mod actor;
 pub mod authority;
 #[cfg(feature = "serde")]
 pub mod cloudevent;
@@ -76,7 +74,6 @@ pub mod config;
 pub mod contracts;
 #[cfg(feature = "serde")]
 pub mod estate;
-pub mod events;
 #[cfg(feature = "serde")]
 pub mod head;
 pub mod health;
@@ -103,10 +100,10 @@ pub mod witness;
 
 // `Role` is `emob-core`'s — see its documentation for why one concept has one
 // type here.
-pub use actor::Actor;
 pub use authority::{Capabilities, Operators, PartyScope, Principal, Token, caps};
 pub use config::{ConfigError, Secret, load, load_from};
 pub use emob_core::Role;
+pub use emob_events::{Actor, ActorError};
 pub use health::{Identity, Probe, Readiness};
 #[cfg(feature = "serde")]
 pub use journal::{Folded, Journal, JournalError, Kinded, Record};

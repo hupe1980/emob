@@ -1,5 +1,7 @@
 # portald
 
+The customer portal for an eMSP's drivers, private payers and fleet billing delegates, in German and English.
+
 Customers sign in to see their charging agreements, meter receipts and issued UBL invoices. Each agreement links to its archived price and shows the status of a recorded withdrawal. Private payers and fleet billing delegates can download documents shared with their account, including credits and replacements. A driver grant opens only that driver’s agreements and receipts. When the provider erases an identity’s grants, its current sessions and sign-in credential immediately lose access.
 
 Set `[portal].public_url` to the customer-facing origin. Use HTTPS on a dedicated hostname for deployment. For a local estate use `http://127.0.0.1:9589`. The listener uses `PORTALD_HTTP_BIND` and defaults to `127.0.0.1:9589`. The portal contacts `[services].empd` for identity, `[services].billd` for invoices and the configured `[services].accountingd` for balances. Charging receipts and archived prices use the configured `[receipts].public_url`.

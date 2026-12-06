@@ -35,15 +35,16 @@
 //! to live somewhere with state, which is here.
 
 #![forbid(unsafe_code)]
-use emob_service::cloudevent::CloudEvent;
+use core::future::Future;
+use emob_events::envelope::CloudEvent;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use emob_cdr::{Acceptance, Cdr, CdrBuilder, CdrLedger, EvidenceRef};
 use emob_core::{Direction, PartyId};
 use emob_eichrecht::{Evidence, KeyRegistry};
+use emob_events::cdr::RetailAuthorization;
 use emob_ocpp::{Transaction, TransactionEvent};
 use emob_service::Actor;
-use emob_service::events::cdr::RetailAuthorization;
 use emob_service::journal::{Folded, Journal, JournalError};
 use ocpp_kit::csms::events::{Observed, WarningKind, observe_v16, observe_v21, observe_v201};
 use ocpp_kit::csms::ledger::{Ingested, Ledger};
@@ -63,6 +64,7 @@ pub mod estate;
 mod investigation;
 pub mod journal;
 pub mod outbox;
+pub mod pnc;
 pub mod price;
 pub mod provider_price;
 pub mod provisioning;
@@ -254,6 +256,8 @@ pub struct Csmsd<J: Journal> {
     /// issues none — a test that does not look at them; the daemon always
     /// sets one.
     receipts: Option<receipt::Receipts>,
+    /// The Plug & Charge pools whose contracts this CSMS accepts (spec 053).
+    pools: emob_pnc::PoolRegistry,
     /// The stations that show their receipt link, and the CSMS that reaches
     /// them (spec 011). Set once the CSMS is built, after this value is.
     display: std::sync::OnceLock<(display::Display, ocpp_kit::transport::CsmsHandle)>,
@@ -316,6 +320,7 @@ impl<J: Journal> Csmsd<J> {
             started,
             publication_since: started,
             receipts: None,
+            pools: emob_pnc::PoolRegistry::new(),
             display: std::sync::OnceLock::new(),
             clock: emob_service::system_clock(),
             subscribers: Vec::new(),
@@ -366,6 +371,15 @@ impl<J: Journal> Csmsd<J> {
     #[must_use]
     pub fn issuing_receipts(mut self, receipts: receipt::Receipts) -> Self {
         self.receipts = Some(receipts);
+        self
+    }
+
+    /// Accept Plug & Charge contracts that reach a root one of `pools`
+    /// publishes `[V2G2-925]` (spec 053). Without it, a forwarded contract
+    /// certificate is refused, and the reason says that no pool is configured.
+    #[must_use]
+    pub fn trusting(mut self, pools: emob_pnc::PoolRegistry) -> Self {
+        self.pools = pools;
         self
     }
 
@@ -1251,7 +1265,11 @@ impl<J: Journal> Csmsd<J> {
     /// registry again after the provider returns, before allowing a start or a hold.
     async fn ask_at(&self, identity: &str, uid: &str) -> Answer {
         let point = self.registered(identity).map(|station| station.evse);
-        let answer = self.authority.ask(uid, point.as_ref()).await;
+        let answer = self
+            .authority
+            .ask(uid, point.as_ref())
+            .await
+            .from_provider();
         if answer.status != Status::Accepted {
             return answer;
         }
@@ -1289,6 +1307,143 @@ impl<J: Journal> Csmsd<J> {
         transaction: Option<String>,
         uid: &str,
     ) -> Result<Answer, CallError> {
+        self.decide(
+            by,
+            identity,
+            transaction,
+            uid,
+            self.ask_at(identity.as_str(), uid),
+        )
+        .await
+    }
+
+    /// Authorise an OCPP 2.x token by its type and what came with it
+    /// (spec 053), and say what the station hears about a certificate.
+    ///
+    /// - `DirectPayment` and `NoAuthorization`: the station took the payment,
+    ///   or needs none. No provider is asked `[AFIR Art. 5(1)]`.
+    /// - A forwarded contract chain: checked in the trusted pools under both
+    ///   generations `[DA-656 Anh. 2.1.2]`, then the provider is asked about
+    ///   the contract the leaf names.
+    /// - Anything else: the provider is asked, as before.
+    async fn authorize_token(
+        &self,
+        by: &Actor,
+        identity: &Identity,
+        transaction: Option<String>,
+        token: Token<'_>,
+    ) -> Result<(Answer, Option<pnc::CertificateStatus>), CallError> {
+        if authorize::paid_at_station(token.kind) {
+            let answer = self
+                .decide(by, identity, transaction, token.uid, async {
+                    Answer::paid_at_station()
+                })
+                .await?;
+            return Ok((answer, None));
+        }
+        let Some(pem) = token.certificate else {
+            let answer = self.authorize(by, identity, transaction, token.uid).await?;
+            return Ok((answer, None));
+        };
+        match pnc::verify(&self.pools, pem, token.uid, self.now()) {
+            Err(refusal) => {
+                tracing::info!(station = %identity, reason = %refusal.reason, "a contract certificate was refused");
+                let answer = self
+                    .decide(by, identity, transaction, token.uid, async {
+                        Answer::invalid(refusal.reason)
+                    })
+                    .await?;
+                Ok((answer, Some(refusal.status)))
+            }
+            Ok(verified) => {
+                let contract = pnc::Contract::from(&verified);
+                let answer = self
+                    .decide(by, identity, transaction, token.uid, async {
+                        let mut answer = self.ask_at(identity.as_str(), token.uid).await;
+                        if answer.is_accepted() {
+                            answer.contract = Some(contract);
+                        }
+                        answer
+                    })
+                    .await?;
+                let status = if answer.contract.is_some() && answer.is_accepted() {
+                    Some(pnc::CertificateStatus::Accepted)
+                } else if matches!(answer.status, Status::Blocked | Status::Expired) {
+                    Some(pnc::CertificateStatus::ContractCancelled)
+                } else {
+                    None
+                };
+                Ok((answer, status))
+            }
+        }
+    }
+
+    /// Journal a card payment once per PSP reference, and return the receipt
+    /// link the station shows when the payment settled for a transaction
+    /// this CSMS knows (spec 053).
+    fn payment(
+        &self,
+        by: &Actor,
+        identity: &Identity,
+        note: &v2_1::NotifySettlementRequest,
+    ) -> Result<Option<String>, CallError> {
+        let amount: rust_decimal::Decimal =
+            note.settlement_amount
+                .to_string()
+                .parse()
+                .map_err(|error| {
+                    CallError::new(
+                        ocpp_kit::rpc::ErrorCode::FormatViolation,
+                        format!(
+                            "settlementAmount {} is not a decimal: {error}",
+                            note.settlement_amount
+                        ),
+                    )
+                })?;
+        let payment = journal::Payment {
+            psp_ref: note.psp_ref.clone(),
+            status: note.status.as_str().to_owned(),
+            amount,
+            settled_at: emob_ocpp::kit::instant(note.settlement_time),
+            transaction: note.transaction_id.clone(),
+        };
+        let station = identity.to_string();
+        let seen = lock(&self.folded)
+            .state()
+            .payments
+            .contains_key(&(station.clone(), payment.psp_ref.clone()));
+        if !seen {
+            self.record(
+                by,
+                Event::Paid {
+                    station: station.clone(),
+                    payment: payment.clone(),
+                    at: self.now(),
+                },
+            )?;
+        }
+        let (Some(receipts), Some(transaction)) = (&self.receipts, &payment.transaction) else {
+            return Ok(None);
+        };
+        let key = (station, transaction.clone());
+        let known = self.with_state(|state| {
+            state.authorized.contains_key(&key)
+                || state.inflight.contains_key(&key)
+                || state.receipt_of.contains_key(&key)
+        });
+        Ok((payment.is_settled() && known).then(|| receipts.url(&key)))
+    }
+
+    /// Hold an answer to the station's reservation, and journal it once per
+    /// transaction.
+    async fn decide(
+        &self,
+        by: &Actor,
+        identity: &Identity,
+        transaction: Option<String>,
+        uid: &str,
+        asking: impl Future<Output = Answer>,
+    ) -> Result<Answer, CallError> {
         let key = transaction
             .as_ref()
             .map(|tx| (identity.to_string(), tx.clone()));
@@ -1298,12 +1453,7 @@ impl<J: Journal> Csmsd<J> {
         {
             return Ok(first);
         }
-        let answer = self.held(
-            by,
-            identity,
-            transaction.is_some(),
-            self.ask_at(identity.as_str(), uid).await,
-        )?;
+        let answer = self.held(by, identity, transaction.is_some(), asking.await)?;
         if answer.status != Status::Accepted {
             tracing::info!(station = %identity, status = ?answer.status, reason = %answer.reason, "a token was turned away");
         }
@@ -1673,15 +1823,16 @@ impl<J: Journal> Csmsd<J> {
                     .emitter
                     .event(
                         record_key.clone(),
-                        &emob_service::events::cdr::ISSUED,
+                        &emob_events::cdr::ISSUED,
                         format!("session/{record_key}"),
-                        &emob_service::cloudevent::Cause::by(
+                        &emob_events::envelope::Cause::by(
                             &emob_service::Actor::station(identity.as_str())
                                 .unwrap_or(emob_service::Actor::Timer),
                         ),
+                        self.now(),
                         data,
                     )
-                    .map(|event| event.about(format!("cdr/{record_key}")).at(self.now()));
+                    .map(|event| event.about(format!("cdr/{record_key}")));
                 match event.map_err(|error| error.to_string()).and_then(|event| {
                     encode_deliveries(event, retail.as_ref(), &self.subscribers)
                         .map_err(|error| error.to_string())
@@ -1897,7 +2048,7 @@ fn encode_deliveries<'a>(
         .chain(subscribers.iter().cloned().map(Target::Subscriber))
         .map(|to| Delivery {
             id: event.id.clone(),
-            kind: emob_service::events::cdr::ISSUED.kind.to_owned(),
+            kind: emob_events::cdr::ISSUED.kind.to_owned(),
             body: if to == Target::Billd {
                 billing.as_ref().unwrap_or(&common)
             } else {
@@ -2187,12 +2338,21 @@ impl<J: Journal> Csmsd<J> {
                 ctx.reply(&v2_0_1::ReservationStatusUpdateResponse::new())
             }
             v2_0_1::CsRequest::Authorize(authorize) => {
-                let answer = self
-                    .authorize(by, ctx.identity(), None, &authorize.id_token.id_token)
+                let token = Token {
+                    uid: &authorize.id_token.id_token,
+                    kind: authorize.id_token.r#type.as_str(),
+                    certificate: authorize.certificate.as_deref(),
+                };
+                let (answer, certificate) = self
+                    .authorize_token(by, ctx.identity(), None, token)
                     .await?;
-                ctx.reply(&v2_0_1::AuthorizeResponse::new(v2_0_1::IdTokenInfo::new(
+                let mut response = v2_0_1::AuthorizeResponse::new(v2_0_1::IdTokenInfo::new(
                     authorize::v2_0_1(answer.status),
-                )))
+                ));
+                if let Some(status) = certificate {
+                    response = response.with_certificate_status(status.v2_0_1());
+                }
+                ctx.reply(&response)
             }
             v2_0_1::CsRequest::TransactionEvent(event) => {
                 let transaction = event.transaction_info.transaction_id.clone();
@@ -2202,14 +2362,20 @@ impl<J: Journal> Csmsd<J> {
                             || (event.event_type == v2_0_1::TransactionEventEnum::Updated
                                 && event.trigger_reason == v2_0_1::TriggerReason::Authorized) =>
                     {
+                        let token = Token {
+                            uid: &token.id_token,
+                            kind: token.r#type.as_str(),
+                            certificate: None,
+                        };
                         Some(
-                            self.authorize(
+                            self.authorize_token(
                                 by,
                                 ctx.identity(),
                                 Some(transaction.clone()),
-                                &token.id_token,
+                                token,
                             )
-                            .await?,
+                            .await?
+                            .0,
                         )
                     }
                     _ => None,
@@ -2291,12 +2457,29 @@ impl<J: Journal> Csmsd<J> {
                 ctx.reply(&v2_1::ReservationStatusUpdateResponse::new())
             }
             v2_1::CsRequest::Authorize(authorize) => {
-                let answer = self
-                    .authorize(by, ctx.identity(), None, &authorize.id_token.id_token)
+                let token = Token {
+                    uid: &authorize.id_token.id_token,
+                    kind: authorize.id_token.r#type.as_str(),
+                    certificate: authorize.certificate.as_deref(),
+                };
+                let (answer, certificate) = self
+                    .authorize_token(by, ctx.identity(), None, token)
                     .await?;
-                ctx.reply(&v2_1::AuthorizeResponse::new(v2_1::IdTokenInfo::new(
+                let mut response = v2_1::AuthorizeResponse::new(v2_1::IdTokenInfo::new(
                     authorize::v2_1(answer.status),
-                )))
+                ));
+                if let Some(status) = certificate {
+                    response = response.with_certificate_status(status.v2_1());
+                }
+                ctx.reply(&response)
+            }
+            v2_1::CsRequest::NotifySettlement(note) => {
+                let receipt = self.payment(by, ctx.identity(), note)?;
+                let mut response = v2_1::NotifySettlementResponse::new();
+                if let Some(url) = receipt {
+                    response = response.with_receipt_url(url);
+                }
+                ctx.reply(&response)
             }
             v2_1::CsRequest::TransactionEvent(event) => {
                 let transaction = event.transaction_info.transaction_id.clone();
@@ -2306,14 +2489,20 @@ impl<J: Journal> Csmsd<J> {
                             || (event.event_type == v2_1::TransactionEventEnum::Updated
                                 && event.trigger_reason == v2_1::TriggerReason::Authorized) =>
                     {
+                        let token = Token {
+                            uid: &token.id_token,
+                            kind: token.r#type.as_str(),
+                            certificate: None,
+                        };
                         Some(
-                            self.authorize(
+                            self.authorize_token(
                                 by,
                                 ctx.identity(),
                                 Some(transaction.clone()),
-                                &token.id_token,
+                                token,
                             )
-                            .await?,
+                            .await?
+                            .0,
                         )
                     }
                     _ => None,
@@ -2333,9 +2522,20 @@ impl<J: Journal> Csmsd<J> {
     }
 }
 
+/// An OCPP 2.x token as the station presented it.
+#[derive(Clone, Copy)]
+struct Token<'a> {
+    uid: &'a str,
+    kind: &'a str,
+    certificate: Option<&'a str>,
+}
+
 /// A protocol retry uses the first decision this station recorded for the transaction.
 fn prior_authorization(state: &State, key: &Key, uid: &str) -> Option<Answer> {
     if let Some(first) = state.authorized.get(key) {
+        if first.paid_at_station {
+            return Some(first.clone());
+        }
         let same = first.token.as_ref().is_some_and(|token| {
             token.uid == uid || (first.retail.is_some() && token.uid.eq_ignore_ascii_case(uid))
         });
@@ -2422,6 +2622,25 @@ fn answer_v2_0_1(
         v2_0_1::CsRequest::StatusNotification(_) => {
             ctx.reply(&v2_0_1::StatusNotificationResponse::new())
         }
+        // Spec 053: a defined `Failed`, not a protocol error, so the station
+        // falls back to what it holds.
+        v2_0_1::CsRequest::Get15118EVCertificate(_) => ctx.reply(
+            &v2_0_1::Get15118EVCertificateResponse::new(
+                v2_0_1::Iso15118EVCertificateStatus::Failed,
+                "",
+            )
+            .with_status_info(
+                v2_0_1::StatusInfo::new("NoContractService")
+                    .with_additional_info("this CSMS installs no contract certificates"),
+            ),
+        ),
+        v2_0_1::CsRequest::GetCertificateStatus(_) => ctx.reply(
+            &v2_0_1::GetCertificateStatusResponse::new(v2_0_1::GetCertificateStatusEnum::Failed)
+                .with_status_info(
+                    v2_0_1::StatusInfo::new("NoOCSPResponder")
+                        .with_additional_info("no OCSP responder is reachable from this CSMS"),
+                ),
+        ),
         other => Err(CallError::not_supported(other.action().as_str())),
     }
 }
@@ -2444,6 +2663,25 @@ fn answer_v2_1(
         v2_1::CsRequest::StatusNotification(_) => {
             ctx.reply(&v2_1::StatusNotificationResponse::new())
         }
+        // Spec 053: a defined `Failed`, not a protocol error, so the station
+        // falls back to what it holds.
+        v2_1::CsRequest::Get15118EVCertificate(_) => ctx.reply(
+            &v2_1::Get15118EVCertificateResponse::new(
+                v2_1::Iso15118EVCertificateStatus::Failed,
+                "",
+            )
+            .with_status_info(
+                v2_1::StatusInfo::new("NoContractService")
+                    .with_additional_info("this CSMS installs no contract certificates"),
+            ),
+        ),
+        v2_1::CsRequest::GetCertificateStatus(_) => ctx.reply(
+            &v2_1::GetCertificateStatusResponse::new(v2_1::GetCertificateStatusEnum::Failed)
+                .with_status_info(
+                    v2_1::StatusInfo::new("NoOCSPResponder")
+                        .with_additional_info("no OCSP responder is reachable from this CSMS"),
+                ),
+        ),
         other => Err(CallError::not_supported(other.action().as_str())),
     }
 }
@@ -2565,5 +2803,246 @@ mod tests {
         };
         assert!(reasons[0].contains("needs a human"), "{reasons:?}");
         assert!(reasons[0].contains("0.636 kWh vs 1.200 kWh"), "{reasons:?}");
+    }
+}
+
+/// Spec 053: what a station's token type and forwarded certificate decide.
+#[cfg(test)]
+mod afir_2027 {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use emob_pnc::fixtures::{self, iso20};
+    use emob_pnc::{Pool, PoolRegistry, TrustAnchor};
+    use emob_service::journal::Memory;
+
+    use super::*;
+    use crate::pnc::CertificateStatus;
+
+    const AT: time::OffsetDateTime = time::macros::datetime!(2027-01-04 08:00 UTC);
+
+    /// A provider that accepts every contract, blocks `blocked`, and counts
+    /// how often it was asked.
+    struct Provider(AtomicUsize);
+
+    impl Authorize for Provider {
+        fn ask<'a>(
+            &'a self,
+            uid: &'a str,
+            _evse: Option<&'a emob_core::EvseId>,
+        ) -> std::pin::Pin<Box<dyn Future<Output = Answer> + Send + 'a>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                if uid == "DE8AACA2B3C4D5L-blocked" {
+                    return Answer {
+                        status: Status::Blocked,
+                        ..Answer::invalid("blocked")
+                    };
+                }
+                Answer {
+                    status: Status::Accepted,
+                    reason: "a contract in force".to_owned(),
+                    token: Some(Presented {
+                        issuer: PartyId::new("DE", "8AA").unwrap(),
+                        uid: uid.to_owned(),
+                        token_type: emob_roam::TokenType::AppUser,
+                        contract_id: "DE-8AA-CA2B3C4D5-L".parse().unwrap(),
+                    }),
+                    reference: None,
+                    retail: None,
+                    authorization_reference: None,
+                    // A provider cannot claim either; `from_provider` drops them.
+                    contract: None,
+                    paid_at_station: true,
+                }
+            })
+        }
+    }
+
+    fn open(pools: PoolRegistry) -> (Arc<Csmsd<Memory>>, Arc<Provider>) {
+        let provider = Arc::new(Provider(AtomicUsize::new(0)));
+        let csmsd = Csmsd::open(
+            PartyId::new("DE", "ABC").unwrap(),
+            KeyRegistry::new(),
+            Arc::clone(&provider) as Arc<dyn Authorize>,
+            Memory::new(),
+            emob_core::TimeZone::utc(),
+            emob_service::cloudevent::Emitter::new(
+                &emob_service::estate::Deployment::new("http://localhost", "test").unwrap(),
+                "csmsd",
+            ),
+        )
+        .unwrap()
+        .with_clock(Arc::new(|| AT))
+        .trusting(pools);
+        (Arc::new(csmsd), provider)
+    }
+
+    fn pools() -> PoolRegistry {
+        PoolRegistry::new()
+            .with(
+                "v2g",
+                Pool::new().with(TrustAnchor::unbounded(
+                    fixtures::der(fixtures::ROOT),
+                    "test",
+                )),
+            )
+            .with(
+                "hubject-20",
+                Pool::new().with(TrustAnchor::unbounded(
+                    fixtures::der(iso20::HUBJECT_ROOT),
+                    "test",
+                )),
+            )
+    }
+
+    fn pem(bodies: &[&str]) -> String {
+        bodies
+            .iter()
+            .map(|b| format!("-----BEGIN CERTIFICATE-----\n{b}\n-----END CERTIFICATE-----\n"))
+            .collect()
+    }
+
+    async fn ask(
+        csmsd: &Csmsd<Memory>,
+        transaction: Option<&str>,
+        uid: &str,
+        kind: &str,
+        certificate: Option<&str>,
+    ) -> (Answer, Option<CertificateStatus>) {
+        let by = Actor::station("CP-1").unwrap();
+        let identity = Identity::new("CP-1").unwrap();
+        csmsd
+            .authorize_token(
+                &by,
+                &identity,
+                transaction.map(str::to_owned),
+                Token {
+                    uid,
+                    kind,
+                    certificate,
+                },
+            )
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_card_paid_at_the_station_starts_ad_hoc_without_asking_a_provider() {
+        let (csmsd, provider) = open(PoolRegistry::new());
+        for kind in ["DirectPayment", "NoAuthorization"] {
+            let transaction = format!("tx-{kind}");
+            let (answer, certificate) =
+                ask(&csmsd, Some(&transaction), "PSP-4711", kind, None).await;
+            assert!(answer.is_accepted(), "{}", answer.reason);
+            assert!(answer.authorization().is_ad_hoc());
+            assert_eq!(certificate, None);
+            // The station repeats the start: the first decision stands.
+            let (again, _) = ask(&csmsd, Some(&transaction), "PSP-4711", kind, None).await;
+            assert_eq!(again, answer);
+        }
+        assert_eq!(
+            provider.0.load(Ordering::SeqCst),
+            0,
+            "no provider was asked"
+        );
+    }
+
+    // 053-afir-2027-at-the-station/SR-403
+    #[tokio::test]
+    async fn a_contract_of_either_generation_authorises_plug_and_charge() {
+        let (csmsd, provider) = open(pools());
+        for chain in [
+            pem(&[
+                fixtures::CONTRACT,
+                fixtures::MO_SUB_CA_2,
+                fixtures::MO_SUB_CA_1,
+            ]),
+            pem(&[iso20::HUBJECT_CONTRACT, iso20::HUBJECT_MO_SUB_CA]),
+        ] {
+            let (answer, certificate) =
+                ask(&csmsd, None, "DE8AACA2B3C4D5L", "eMAID", Some(&chain)).await;
+            assert_eq!(
+                certificate,
+                Some(CertificateStatus::Accepted),
+                "{}",
+                answer.reason
+            );
+            assert!(
+                !answer.paid_at_station,
+                "a provider cannot claim a card payment"
+            );
+            let authorization = answer.authorization();
+            assert_eq!(authorization.path, emob_session::AuthPath::PlugAndCharge);
+        }
+        let generations: Vec<_> = csmsd.with_state(|state| {
+            state
+                .answers
+                .iter()
+                .filter_map(|(_, answer)| answer.contract.as_ref().map(|c| c.generation))
+                .collect()
+        });
+        assert_eq!(
+            generations,
+            [emob_pnc::Generation::Iso2, emob_pnc::Generation::Iso20],
+            "the journal says which rules each contract was judged under"
+        );
+        assert_eq!(provider.0.load(Ordering::SeqCst), 2);
+    }
+
+    // 053-afir-2027-at-the-station/SR-401
+    // 053-afir-2027-at-the-station/SR-402
+    #[tokio::test]
+    async fn a_refused_certificate_never_reaches_the_provider() {
+        let (csmsd, provider) = open(pools());
+        let chain = pem(&[
+            fixtures::CONTRACT,
+            fixtures::MO_SUB_CA_2,
+            fixtures::MO_SUB_CA_1,
+        ]);
+        let (answer, certificate) =
+            ask(&csmsd, None, "DE8AAOTHERC0NTRACT", "eMAID", Some(&chain)).await;
+        assert_eq!(answer.status, Status::Invalid);
+        assert_eq!(certificate, Some(CertificateStatus::CertChainError));
+        assert!(
+            answer.reason.contains("DE8AACA2B3C4D5L"),
+            "{}",
+            answer.reason
+        );
+
+        let (none, _) = open(PoolRegistry::new());
+        let (answer, certificate) =
+            ask(&none, None, "DE8AACA2B3C4D5L", "eMAID", Some(&chain)).await;
+        assert_eq!(certificate, Some(CertificateStatus::CertChainError));
+        assert!(answer.reason.contains("trusts no Plug & Charge pool"));
+        assert_eq!(provider.0.load(Ordering::SeqCst), 0);
+    }
+
+    // 053-afir-2027-at-the-station/SR-404
+    #[test]
+    fn a_settled_payment_is_found_by_its_transaction_once() {
+        let mut state = State::new(emob_core::TimeZone::utc());
+        let payment = journal::Payment {
+            psp_ref: "PSP-1".into(),
+            status: "Settled".into(),
+            amount: rust_decimal::Decimal::new(1234, 2),
+            settled_at: AT,
+            transaction: Some("tx".into()),
+        };
+        for _ in 0..2 {
+            journal::apply(
+                &mut state,
+                Event::Paid {
+                    station: "CP-1".into(),
+                    payment: payment.clone(),
+                    at: AT,
+                },
+            );
+        }
+        assert_eq!(state.payments.len(), 1);
+        assert_eq!(
+            state.paid_for(&("CP-1".into(), "tx".into())),
+            Some(&payment)
+        );
+        assert_eq!(state.paid_for(&("CP-2".into(), "tx".into())), None);
     }
 }

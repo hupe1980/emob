@@ -257,7 +257,7 @@ impl Agreement {
             point: self.offer.terms.point.clone(),
             provider: self.offer.terms.provider.clone(),
             plan: self.offer.terms.code.clone(),
-            authorization: emob_service::events::cdr::RetailAuthorization {
+            authorization: emob_events::cdr::RetailAuthorization {
                 agreement: self.agreement.clone(),
                 reference: self.offer.reference.clone(),
             },
@@ -277,7 +277,7 @@ pub struct RetailBinding {
     pub plan: String,
     /// Agreement and price checked at this point.
     #[serde(flatten)]
-    pub authorization: emob_service::events::cdr::RetailAuthorization,
+    pub authorization: emob_events::cdr::RetailAuthorization,
 }
 
 #[derive(Clone, Default, Debug)]

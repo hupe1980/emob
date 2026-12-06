@@ -1,39 +1,32 @@
 [package]
 name        = "emob-service"
-description = "The shell every emob daemon shares: estate configuration, health probes, OCPI-party authority, CloudEvents, webhook signatures, policies and the sealed, hash-chained journal"
+description = "Shared shell of the emob daemons: estate config, health probes, OCPI-party authority, CloudEvents, signed webhooks and a sealed journal"
 keywords    = ["ev-charging", "ocpi", "cloudevents", "webhooks", "daemon"]
-categories  = ["web-programming", "api-bindings"]
+categories  = ["web-programming::http-server", "asynchronous", "config"]
 readme      = "README.md"
-# The daemon shell is for emob's own daemons only; it is not published (umbrella D-018).
-publish     = false
 version.workspace      = true
 authors.workspace      = true
 edition.workspace      = true
 license.workspace      = true
 repository.workspace   = true
+homepage.workspace     = true
 rust-version.workspace = true
 
 [dependencies]
 emob-core = { workspace = true }
-# The public points become the sites both the national access point feed and
-# the OCPI Locations are built from — grouped in one place, so the two cannot
-# name different addresses (spec 051).
+emob-events = { workspace = true, features = ["envelope"] }
+# One place builds the sites for both the national access point feed and OCPI Locations.
 emob-poi = { workspace = true }
-# The meter keys a daemon verifies signed values against (`meter-keys`): csmsd
-# for its stations, roamd for a partner's records (spec 043).
+# The meter keys signed values are verified against (`meter-keys`).
 emob-eichrecht = { workspace = true, optional = true }
 ocmf = { workspace = true, optional = true }
-# The estate's tariffs become the one tariff object `csmsd` rates with and
-# `tariffd` publishes — built in one place, so the two cannot drift.
+# One tariff object for `csmsd` to rate with and `tariffd` to publish.
 emob-tariff = { workspace = true, optional = true }
 
-# The policy engine, **off by default**. See the workspace manifest: it is a
-# hundred and eight crates, and a daemon that decides authorisation from a typed
-# value should not carry them.
+# Off by default: the policy engine adds about a hundred crates.
 cedar-policy = { workspace = true, optional = true }
 
-# The estate's JSON Schema (spec 012), off by default: only `cargo xtask check` and
-# the schema test need it.
+# Off by default: only `cargo xtask check` and the schema test need these.
 schemars = { workspace = true, optional = true }
 jsonschema = { workspace = true, optional = true }
 

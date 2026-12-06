@@ -515,7 +515,7 @@ async fn sr_391_sr_392_the_whitelist_decides_who_is_asked_and_a_slow_issuer_does
     assert_eq!(asked_issuer(&prompt), 1);
 }
 
-fn changed(uid: &str, issuer: &str, state: &str) -> emob_service::events::session::Changed {
+fn changed(uid: &str, issuer: &str, state: &str) -> emob_events::session::Changed {
     serde_json::from_value(json!({
         "session": "77",
         "station": "CP-1",

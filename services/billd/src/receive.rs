@@ -52,7 +52,7 @@ pub struct Body {
     pub cdr: emob_cdr::Cdr,
     /// Native agreement evidence supplied on the private delivery.
     #[serde(default)]
-    pub retail: Option<emob_service::events::cdr::RetailAuthorization>,
+    pub retail: Option<emob_events::cdr::RetailAuthorization>,
     /// Who pays.
     pub token: Token,
     /// The driver's receipt link, added by `csmsd` at dispatch (spec 003);
@@ -76,10 +76,7 @@ struct Roamed {
 /// (spec 043): booked once, matched to the agreement at review by the card's
 /// contract.
 fn roamed<J: Journal>(shared: &Shared<J>, body: &[u8], id: &str) -> Response {
-    let event = match emob_service::cloudevent::open_as::<Roamed>(
-        body,
-        &emob_service::events::cdr::RECEIVED,
-    ) {
+    let event = match emob_events::envelope::open_as::<Roamed>(body, &emob_events::cdr::RECEIVED) {
         Ok(event) if event.source == shared.roamd && event.id == id => event,
         Ok(_) => {
             return refuse(
@@ -207,7 +204,7 @@ async fn deliveries<J: Journal>(
     let schema = serde_json::from_slice::<serde_json::Value>(&body)
         .ok()
         .and_then(|event| event["dataschema"].as_str().map(str::to_owned));
-    if schema.as_deref() == Some(emob_service::events::cdr::RECEIVED.dataschema().as_ref()) {
+    if schema.as_deref() == Some(emob_events::cdr::RECEIVED.dataschema) {
         return roamed(&shared, &body, &id);
     }
     let body: Body = match emob_service::cloudevent::open_cdr(&body, &id, &shared.csmsd) {

@@ -1,14 +1,15 @@
 [package]
 name        = "emob-core"
-description = "E-mobility domain model: verbatim EVSE and contract identifiers, exact decimal energy and money, and the AFIR/Eichrecht obligation calendar as dated, cited rules"
-keywords    = ["ev", "charging", "afir", "emobility", "ocpi"]
-categories  = ["science", "data-structures"]
+description = "E-mobility domain model: EVSE IDs and eMAIDs, exact decimal energy and money, and AFIR and Eichrecht obligations as dated, cited rules"
+keywords    = ["ev-charging", "emobility", "afir", "emaid", "evse"]
+categories  = ["data-structures"]
 readme      = "README.md"
 version.workspace      = true
 authors.workspace      = true
 edition.workspace      = true
 license.workspace      = true
 repository.workspace   = true
+homepage.workspace     = true
 rust-version.workspace = true
 
 [dependencies]
@@ -24,8 +25,6 @@ default = ["serde"]
 serde = ["dep:serde", "rust_decimal/serde", "time/serde-well-known"]
 
 [dev-dependencies]
-# Only here. Nothing a downstream links carries a protocol implementation; the
-# agreement about how a vehicle-communication generation is spelled is still
-# checked on every `cargo test`. See `tests/the_kits_agree.rs`.
+# Dev-only: checks the ISO 15118 generation spelling without a downstream link (`tests/the_kits_agree.rs`).
 iso15118   = { workspace = true }
 serde_json = { workspace = true }

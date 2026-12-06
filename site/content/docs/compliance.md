@@ -1,5 +1,5 @@
 +++
-title = "The obligation calendar"
+title = "Compliance calendar: AFIR, NIS2, CRA and German law"
 weight = 12
 description = "EV charging compliance as code: AFIR, ISO 15118-20, LSV, PAngV, MessEG, THG-Quote, MiSpeL, § 14a, NIS2, CRA — dated, cited duties per charge point and company."
 
@@ -319,15 +319,16 @@ for private **Mode 3/4** points (a domestic socket with an in-cable box is
 Mode 2), and 2.1.2's second sentence for **automatic authentication** — which
 includes AutoCharge, not only Plug & Charge.
 
-### ISO 15118-20 on 01.01.2027: where it stands (18.11.2026)
+### Does ISO 15118-20 still bind from 01.01.2027?
 
-- **The date stands.** No act amending Delegated Regulation (EU) 2025/656 is
-  published, so the three entries keep 01.01.2027.
+- **Yes, until an amending act is published.** No act amending Delegated
+  Regulation (EU) 2025/656 was published by 18.11.2026, so the three entries
+  keep 01.01.2027.
 - **CharIN asks for 2028.** Its position paper of 03.08.2026 recommends moving
   the -20 software requirement to 01.01.2028 — an industry position, not law.
-- **The Sustainable Transport Forum's Q&A** on ISO 15118 under the delegated
-  act is due for endorsement at its plenary on **25.11.2026**. The calendar
-  changes only from the published text.
+- **Guidance is not law.** The Sustainable Transport Forum's Q&A on ISO 15118
+  under the delegated act is guidance; the calendar changes only from published
+  legal text.
 
 On the platform side, `emob-pnc` validates ISO 15118-20 contract chains under
 their own roots — see [Plug & Charge](@/docs/plug-and-charge.md).

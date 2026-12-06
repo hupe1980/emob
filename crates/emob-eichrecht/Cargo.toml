@@ -1,7 +1,7 @@
 [package]
 name        = "emob-eichrecht"
-description = "German calibration law for EV charging: OCMF signed meter values parsed byte-preserving, ECDSA-verified, chain-validated and billable only when every check holds"
-keywords    = ["ocmf", "eichrecht", "ev-charging", "metering", "ecdsa"]
+description = "Eichrecht for EV charging: OCMF signed meter values parsed byte-preserving, ECDSA-verified and chain-validated before they may bill"
+keywords    = ["eichrecht", "ocmf", "ev-charging", "metering", "ecdsa"]
 categories  = ["cryptography", "parser-implementations"]
 readme      = "README.md"
 version.workspace      = true
@@ -9,11 +9,11 @@ authors.workspace      = true
 edition.workspace      = true
 license.workspace      = true
 repository.workspace   = true
+homepage.workspace     = true
 rust-version.workspace = true
 
 [dependencies]
 emob-core    = { workspace = true }
-# The format; what is left here is which quantity a failure takes away (D184).
 ocmf         = { workspace = true }
 hex          = { workspace = true }
 rust_decimal = { workspace = true }
@@ -27,8 +27,7 @@ default = ["serde"]
 serde = ["dep:serde", "emob-core/serde", "ocmf/serde", "rust_decimal/serde", "time/serde-well-known"]
 
 [dev-dependencies]
-# The tests sign real records rather than asserting over constants, so the
-# fixtures a chain is judged on are ones a private key actually produced.
+# The tests sign real records rather than asserting over constants.
 p256       = { workspace = true }
 serde_json = { workspace = true }
 sha2       = { workspace = true }

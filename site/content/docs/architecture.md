@@ -7,7 +7,7 @@ description = "emob architecture: sans-I/O Rust crates for Eichrecht, OCPP, OCPI
 nav = "Architecture"
 +++
 
-Eleven services share one estate configuration. Six keep signed journals that an independent witness can check: `csmsd` (stations), `empd` (authorisation, agreements, cards), `billd` (invoices), `roamd` (roaming records), `poid` (public-feed delivery) and `accountingd` (receivables). A native agreement binds a bill-to account to the accepted price at one point; the active card can be replaced under it. `empd` journals the agreement and `csmsd` checks the current offer before online charging or a reservation. The operator desk reads those services over their APIs and forwards each card change to `empd` under the signed-in operator’s grant. emob does not implement the charging protocols itself: it builds on separate protocol libraries (OCPP, OCPI, OICP, ISO 15118, EEBUS, OCMF) and adds the business rules on top.
+emob is eleven services on one estate file, built on sans-I/O Rust crates that hold the rules; the services talk over HTTP APIs and signed CloudEvents. Six keep signed journals that an independent witness can check: `csmsd` (stations), `empd` (authorisation, agreements, cards), `billd` (invoices), `roamd` (roaming records), `poid` (public-feed delivery) and `accountingd` (receivables). emob does not implement the charging protocols itself: it builds on separate protocol libraries (OCPP, OCPI, OICP, ISO 15118, EEBUS, OCMF) and adds the business rules on top.
 
 The stateless customer portal forwards the customer session to each owner. `empd` authenticates local identities and encrypts each customer’s grant records under a separate key. Its current key store lives outside the operational backup. `billd` rechecks those grants for each page and document. [Customer access](@/docs/run-the-estate.md#customer-portal)
 
@@ -71,6 +71,7 @@ adding partners changes the transport, never the arithmetic.
 | `emob-billing` | EN 16931 invoices with per-line rounding, VAT treatment derived from the parties, SEPA direct debits, and postings by role |
 | `emob-thg` | The greenhouse-gas quota (THG-Quote): eligibility conditions and notifications built only from signed energy |
 | `emob-sim` | A deterministic simulated fleet whose stations sign genuine OCMF, with seeded faults |
+| `emob-events` | The `de.emob.*` CloudEvents catalogue, its payload types, and the envelope a sender builds and a receiver opens; no dependencies by default |
 
 ### Daemons
 
@@ -87,6 +88,8 @@ adding partners changes the transport, never the arithmetic.
 | `poid` | Publishes the public point register and static and dynamic DATEX II offers, and records receiver acknowledgements. |
 | `sited` | Applies § 14a site setpoints and the configured failsafe when the grid operator goes silent. |
 | `agentd` | Runs read-only evidence, tariff and compliance specialists. |
+
+A native agreement binds a bill-to account to the accepted price at one point, and the active card can be replaced under it: `empd` journals the agreement, `csmsd` checks the current offer before online charging or a reservation, and `deskd` forwards each card change to `empd` under the signed-in operator’s grant.
 
 The edges between them:
 
@@ -119,9 +122,11 @@ CloudEvent. emob emits ten event types, all in its own namespace:
 `de.emob.customer.erased`, `de.emob.erasure.answered`,
 `de.emob.order.changed`, `de.emob.agreement.changed`,
 `de.emob.card.changed`, `de.emob.session.changed` and
-`de.emob.point.changed`. One catalogue in
-`emob-service` gives each its `dataschema` and classification, and an envelope
-can only be built from it, with its partition key and its cause.
+`de.emob.point.changed`. One catalogue in the
+published [`emob-events`](https://crates.io/crates/emob-events) crate gives each
+its `dataschema` and classification, and an envelope can only be built from it,
+with its partition key, its cause and its instant. A receiver opens it with the
+same crate.
 emob reads no other system's types: it routes what it receives by
 `dataschema`, so a peer's `erasure@1` arrives under the peer's own `type`.
 
@@ -131,7 +136,7 @@ model behind the operator token. `cargo xtask demo` runs the daemons' own
 configured rather than forked — and `deskd` takes its clock as a parameter, so
 the demo can play a morning at 60×. See [Run the estate](@/docs/run-the-estate.md).
 
-**1558 tests** cover the workspace.
+**1576 tests** cover the workspace.
 
 An end-to-end test drives the full chain: OCMF records signed with a real key at
 test time, verified, matched against a session, split into quarter hours, built
@@ -181,7 +186,8 @@ charge*. Details are on the [roaming](@/docs/roaming.md) page.
 
 `emob-service` is the shared shell every daemon builds on: settings, telemetry,
 health probes, graceful shutdown, a journal, CloudEvents, webhook signatures, and
-an authority model for OCPI parties.
+an authority model for OCPI parties. It is published, and the
+[service guide](@/docs/service-sdk.md) builds a small service on it.
 
 ### Authority: a valid token is not access to someone else's records
 
@@ -397,7 +403,8 @@ All workspace members require Rust 1.96. Run `just msrv` to check the locked dep
 - **`emob-core` has its own identifiers.** `ocpi-kit` and `oicp-kit` each have an
   `EvseId` correct for their wire; handlers need one type that agrees with both.
   `DE*ABC*E123` equals `deabce123`, and `-` is not a separator in an EVSE id, so
-  `DE-AB7-E840` cannot parse as a charge point.
+  `DE-AB7-E840` cannot parse as a charge point. An eMAID's separators sit only
+  between its sections, so `loyalty-9931` is not a contract id.
 - **`emob-roam` depends on `emob-poi`.** One location inventory and one price
   feed the roaming partner, the national access point and the station's screen,
   so the three never drift apart. See [Locations](@/docs/locations.md).

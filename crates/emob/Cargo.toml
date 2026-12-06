@@ -1,6 +1,6 @@
 [package]
 name        = "emob"
-description = "Check a charging session's signed meter values offline from its S.A.F.E. transparency file, on the command line or as an MCP tool"
+description = "CLI and MCP tool that checks a charging session's OCMF signed meter values offline from its S.A.F.E. transparency file"
 keywords    = ["ocmf", "eichrecht", "cli", "verification", "mcp"]
 categories  = ["command-line-utilities", "cryptography"]
 readme      = "README.md"
@@ -9,6 +9,7 @@ authors.workspace      = true
 edition.workspace      = true
 license.workspace      = true
 repository.workspace   = true
+homepage.workspace     = true
 rust-version.workspace = true
 
 [[bin]]

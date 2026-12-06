@@ -1,14 +1,15 @@
 [package]
 name        = "emob-session"
-description = "EV charging sessions: authorisation paths, cumulative meter series, and a quarter-hour split that conserves energy exactly and marks each slot measured or interpolated"
+description = "EV charging sessions: authorisation paths, cumulative meter readings, and a quarter-hour split that conserves energy exactly"
 keywords    = ["ev-charging", "ocpp", "metering", "session", "settlement"]
-categories  = ["science", "data-structures"]
+categories  = ["data-structures"]
 readme      = "README.md"
 version.workspace      = true
 authors.workspace      = true
 edition.workspace      = true
 license.workspace      = true
 repository.workspace   = true
+homepage.workspace     = true
 rust-version.workspace = true
 
 [dependencies]

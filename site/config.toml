@@ -17,8 +17,8 @@ tagline    = "open-source charging operations for the European market"
 msrv       = "1.96"
 # check-concepts verifies the calendar, workspace test and crate counts.
 stat_obligations = "51"
-stat_tests = "1558"
-stat_crates      = "17"
+stat_tests = "1576"
+stat_crates      = "18"
 stat_floats      = "0"
 stat_curves      = "5"
 
@@ -36,6 +36,12 @@ a = "Investigate refused sessions, manage stations and reservations, issue or re
 [[extra.faq]]
 q = "Which interfaces are available?"
 a = "The CSMS accepts OCPP 1.6J, 2.0.1 and 2.1. The estate exchanges OCPI records, publishes DATEX II charging data and produces EN 16931 invoices. Rust libraries also provide OICP conversion, SEPA files and ISO 15118 certificate validation."
+[[extra.faq]]
+q = "Does emob support Plug & Charge?"
+a = "Yes. The CSMS verifies the contract certificate chain a station forwards in OCPP Authorize against configured PKI pools, under ISO 15118-20 and ISO 15118-2 rules, and checks that the eMAID on the certificate is the token sent."
+[[extra.faq]]
+q = "Can a driver pay by card at the station?"
+a = "Yes, on OCPP 2.x stations with their own payment terminal. The session is billed at the ad-hoc price, the terminal's OCPP 2.1 settlement is recorded once, and the receipt shows what the card paid."
 [[extra.faq]]
 q = "What deployment has been tested?"
 a = "Acceptance runs use a single-host estate, simulated stations and local recipients. External connections and physical charging equipment require installation-specific checks."

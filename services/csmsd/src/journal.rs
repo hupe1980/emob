@@ -129,6 +129,18 @@ pub enum Event {
         #[serde(with = "time::serde::rfc3339")]
         at: time::OffsetDateTime,
     },
+    /// The station's payment terminal reported a card payment `[AFIR Art. 5(1)]`
+    /// (spec 053, OCPP 2.1 `NotifySettlement`). Recorded once per PSP
+    /// reference.
+    Paid {
+        /// Which station.
+        station: String,
+        /// What the payment says.
+        payment: Payment,
+        /// When `csmsd` heard it.
+        #[serde(with = "time::serde::rfc3339")]
+        at: time::OffsetDateTime,
+    },
     /// A receipt was issued for a transaction about to settle or be refused
     /// (spec 003).
     ///
@@ -337,6 +349,7 @@ impl Kinded for Event {
             Self::Settled { .. } => "settled",
             Self::Announced { .. } => "announced",
             Self::Receipted { .. } => "receipted",
+            Self::Paid { .. } => "paid",
             Self::Noted { .. } => "noted",
             Self::Delivered { .. } => "delivered",
             Self::Refused { .. } => "refused",
@@ -460,19 +473,19 @@ pub struct Delivery {
 }
 
 fn record_kind() -> String {
-    emob_service::events::cdr::ISSUED.kind.to_owned()
+    emob_events::cdr::ISSUED.kind.to_owned()
 }
 
 /// A record's delivery is written as it always was: the type is implied.
 fn is_record(kind: &str) -> bool {
-    kind == emob_service::events::cdr::ISSUED.kind
+    kind == emob_events::cdr::ISSUED.kind
 }
 
 impl Delivery {
     /// Whether it is a live update rather than a record.
     #[must_use]
     pub fn is_transient(&self) -> bool {
-        self.kind != emob_service::events::cdr::ISSUED.kind
+        self.kind != emob_events::cdr::ISSUED.kind
     }
 }
 
@@ -574,6 +587,46 @@ pub struct State {
     pub evse_registry: BTreeMap<String, String>,
     /// Public offer versions retained for drivers.
     pub offer_archive: crate::provider_price::Archive,
+    /// Card payments the stations reported, by station and PSP reference
+    /// (spec 053).
+    pub payments: BTreeMap<Key, Payment>,
+}
+
+/// A card payment the station's terminal settled, or failed to (spec 053).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Payment {
+    /// The payment service provider's reference.
+    pub psp_ref: String,
+    /// `Settled`, `Canceled`, `Rejected` or `Failed`, as the station said.
+    pub status: String,
+    /// What the card was charged, in the station's currency.
+    pub amount: rust_decimal::Decimal,
+    /// When the terminal settled it.
+    #[serde(with = "time::serde::rfc3339")]
+    pub settled_at: time::OffsetDateTime,
+    /// The transaction it paid for, when the station named one.
+    pub transaction: Option<String>,
+}
+
+impl Payment {
+    /// Whether the money moved.
+    #[must_use]
+    pub fn is_settled(&self) -> bool {
+        self.status == "Settled"
+    }
+}
+
+impl State {
+    /// The settled card payment for a transaction, if the station reported one.
+    #[must_use]
+    pub fn paid_for(&self, key: &Key) -> Option<&Payment> {
+        self.payments.iter().find_map(|((station, _), payment)| {
+            (station == &key.0
+                && payment.is_settled()
+                && payment.transaction.as_deref() == Some(key.1.as_str()))
+            .then_some(payment)
+        })
+    }
 }
 
 /// One attempt to install the effective tariff on a station.
@@ -810,6 +863,7 @@ impl State {
             refusals: Vec::new(),
             receipts: BTreeMap::new(),
             receipt_of: BTreeMap::new(),
+            payments: BTreeMap::new(),
             receipt_for: BTreeMap::new(),
             stations: BTreeMap::new(),
             registry: BTreeMap::new(),
@@ -1153,6 +1207,14 @@ pub fn apply(state: &mut State, event: Event) {
             });
             open.missing_messages.extend(missing);
             open.transaction.events.push(event);
+        }
+        Event::Paid {
+            station, payment, ..
+        } => {
+            state
+                .payments
+                .entry((station, payment.psp_ref.clone()))
+                .or_insert(payment);
         }
         Event::Retried {
             station,

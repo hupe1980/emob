@@ -101,7 +101,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::value::RawValue;
 
-pub use crate::actor::{Actor, ActorError};
+pub use emob_events::actor::{Actor, ActorError};
 pub use object::{Lease, Location};
 pub use personal::{Personal, kept};
 

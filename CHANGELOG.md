@@ -7,6 +7,37 @@ breaking one. Every publishable crate carries the one workspace version.
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-06
+
+### Added
+
+- `csmsd` takes card payment at the station `[AFIR Art. 5(1)]`: an OCPP 2.x start with a `DirectPayment` or `NoAuthorization` token is ad hoc and asks no provider. OCPP 2.1 `NotifySettlement` is journalled once per PSP reference and answered with the receipt link, and the receipt shows what the card paid beside the total.
+- `csmsd` verifies ISO 15118-20 and -2 Plug & Charge contracts in `Authorize` against `[[csms.plug_and_charge]]` pools `[DA-656 Anh. 2.1.2]`; the eMAID must be the token, and a refusal names its `certificateStatus` without asking a provider. An accepted contract makes the session Plug & Charge and journals its pool, generation, root and expiry.
+- New crate `emob-events`: the `de.emob.*` catalogue, payload types and envelope, for receivers as well as the daemons. No dependencies and no `std` by default; `serde` adds the payloads, `envelope` the emitter and `open_as`.
+- `emob-service` is published again on the workspace version, with a [service guide](https://hupe1980.github.io/emob/docs/service-sdk/) and a `heartbeat` example of a service with the daemons' probes, journal and shutdown. Its 0.3.0–0.8.0 releases were an earlier, smaller cut.
+
+### Changed
+
+- **Breaking:** the catalogue (`emob_service::events`), the envelope (`CloudEvent`, `Cause`, `Refusal`, `open`, `open_as`) and `Actor` moved to `emob-events` (`emob_events::…`, `emob_events::envelope::…`). `emob_service::cloudevent` keeps the deployment's `Emitter`, `trace::current` and `open_cdr`, and `emob_service::Actor` remains.
+- **Breaking:** `Emitter::event` takes the event's instant, written as `time` in UTC, and `CloudEvent::at` is gone. Every event now carries `time`, including `de.emob.invoice.issued` (the invoice's issue date).
+- **Breaking:** `EventType` is `#[non_exhaustive]`, so only the catalogue defines one, and `dataschema` is a `&'static str` field instead of a method.
+- **Breaking:** `open_as` refuses an event of another `type` under the same schema, and one without `time` or `partitionkey`.
+- **Breaking:** `Emaid::parse` refuses a separated contract id whose separators are not at the section boundaries (`IdError::BadSeparators`); a provider's own scheme such as `loyalty-9931` is not an eMAID.
+- `emob-roam` routes a contract by `emob_core::Emaid` alone, so an id with a wrong check digit or misplaced separators is not routed by its prefix.
+- `config::load` ignores an environment variable that names no field even when the settings deny unknown fields, so `<DAEMON>_HTTP_BIND` no longer stops a strict daemon from starting. A typo in the file is still refused.
+- Dependencies: doubleentry 0.11, en16931 and en16931-formats 0.13, agentplane 0.62, factlog 0.4.1.
+
+### Fixed
+
+- `csmsd` no longer refuses a start whose token is a payment reference (`DirectPayment`, `NoAuthorization`) by asking the provider about it.
+- `csmsd` no longer answers `NotifySettlement`, `Get15118EVCertificate` and `GetCertificateStatus` with a `CALLERROR`: the first is handled, the other two answer `Failed` with a reason.
+
+### Upgrading
+
+- Event receivers: depend on `emob-events` (feature `envelope`) and import `emob_events::…` and `emob_events::envelope::…` where `emob_service::events` and `emob_service::cloudevent` were. Pass the instant to `Emitter::event`.
+- Plug & Charge: name each ecosystem's roots in `[[csms.plug_and_charge]]`; without a pool, a forwarded contract certificate is refused.
+- An eMSP whose own contract ids contain a hyphen inside a section (`loyalty-9931`) routes by `Partner::issuing`, not by prefix.
+
 ## [0.10.0] - 2026-12-04
 
 ### Added
@@ -583,7 +614,8 @@ could not.
 First release: fifteen crates from the signed meter value to the ledger posting,
 and eight daemons.
 
-[Unreleased]: https://github.com/hupe1980/emob/compare/v0.10.0...HEAD
+[Unreleased]: https://github.com/hupe1980/emob/compare/v0.11.0...HEAD
+[0.11.0]: https://github.com/hupe1980/emob/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/hupe1980/emob/compare/v0.9.1...v0.10.0
 [0.9.1]: https://github.com/hupe1980/emob/compare/v0.9.0...v0.9.1
 [0.9.0]: https://github.com/hupe1980/emob/compare/v0.8.0...v0.9.0

@@ -1,5 +1,5 @@
 +++
-title = "The Eichrecht chain"
+title = "Eichrecht: verifying OCMF meter values"
 weight = 3
 description = "How emob verifies OCMF signed meter values under German Eichrecht (MessEG §33): key registry, chain checks, energy vs duration, and the transparency file."
 

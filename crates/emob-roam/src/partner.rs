@@ -362,17 +362,20 @@ impl PartnerRegistry {
     }
 }
 
-/// The provider a contract identifier names, when it names one in the eMI3
-/// shape.
+/// The provider a contract identifier names, when it is an eMAID.
 ///
 /// `None` for an id in a scheme this build does not recognise — which a caller
 /// must treat as *"not routable by prefix"* rather than as *"no partner"*. An
 /// eMSP is free to use its own scheme, and the registry's explicit
 /// [`Partner::issues`] list is how such a contract is routed.
+///
+/// Parsed by [`emob_core::Emaid`], the one eMAID parser in the workspace,
+/// with its grammar and check digit, so an id whose check digit is wrong
+/// names nobody.
 #[must_use]
 pub fn issuer_of(contract: &ContractId) -> Option<PartyId> {
-    let parts = ocpi_kit::types::ContractIdParts::parse(contract.as_str())?;
-    PartyId::new(&parts.country_code, &parts.provider_id).ok()
+    let emaid = emob_core::Emaid::parse(contract.as_str()).ok()?;
+    PartyId::new(emaid.country_code(), emaid.provider_id()).ok()
 }
 
 #[cfg(test)]
@@ -405,6 +408,8 @@ mod tests {
         // Not "route it to nobody" — the registry's explicit issuer list is
         // what such a contract is for.
         assert_eq!(issuer_of(&contract("some-providers-own-scheme")), None);
+        // An eMAID whose check digit is wrong names nobody.
+        assert_eq!(issuer_of(&contract("DE-ABC-C00122045-7")), None);
     }
 
     #[test]
@@ -448,11 +453,11 @@ mod tests {
             .with(Partner::emsp(party("DE", "NEW")).issuing(party("DE", "OLD")));
 
         assert_eq!(
-            registry.route(&contract("DE-OLD-C00122045-6")),
+            registry.route(&contract("DE-OLD-C00122045")),
             Some(Reach::Direct(party("DE", "NEW")))
         );
         assert_eq!(
-            registry.route(&contract("DE-NEW-C00122045-6")),
+            registry.route(&contract("DE-NEW-C00122045")),
             None,
             "an explicit issuer list replaces the default rather than adding to it: \
              a partner that has told us which namespaces it holds has told us all of them"

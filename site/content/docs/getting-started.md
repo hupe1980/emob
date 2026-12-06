@@ -98,12 +98,13 @@ Each crate answers one question, and its dependencies come with it:
 | Share a site's power under a § 14a grid setpoint | `emob-smart`, `emob-eebus` |
 | Check a Plug & Charge contract certificate | `emob-pnc` |
 | Test against a simulated fleet that signs real records | `emob-sim` |
+| Build or open a `de.emob.*` CloudEvent | `emob-events` |
 
 The domain crates do no I/O and never read the clock: every instant and every
 key is an argument. That makes any past check reproducible — you can replay a
 two-year-old disputed session exactly as it ran. `emob-service` is the one
-shared crate that does I/O; it is what emob's own daemons build on and is not
-published.
+shared crate that does I/O. emob's own daemons build on it, and so can yours:
+see [Build a service on emob-service](@/docs/service-sdk.md).
 
 ```mermaid
 flowchart LR

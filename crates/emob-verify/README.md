@@ -1,10 +1,25 @@
 # emob-verify
 
-The check a driver runs on a signed meter value: one OCMF record, one key, one
-verdict. It is `ocmf::verify` — the function `emob-eichrecht` runs before a
-session may bill — plus the words a person reads.
+Verify one OCMF signed meter value (Eichrecht, S.A.F.E. transparency) against
+one public key, natively or as a WebAssembly module on a receipt page — for
+drivers, auditors and charging apps. It is `ocmf::verify`, the function
+`emob-eichrecht` runs before a session may bill, plus the words a person reads.
 
 [![crates.io](https://img.shields.io/crates/v/emob-verify.svg)](https://crates.io/crates/emob-verify) [![docs.rs](https://img.shields.io/docsrs/emob-verify)](https://docs.rs/emob-verify) [![MSRV 1.96](https://img.shields.io/badge/MSRV-1.96-blue)](#) [![License](https://img.shields.io/crates/l/emob-verify.svg)](#license)
+
+```console
+cargo add emob-verify
+```
+
+```rust
+use emob_verify::{Verdict, check};
+
+let checked = check(record, key);       // key: SEC1 or SPKI, hex or Base64
+assert_eq!(checked.verdict, Verdict::Verified);
+for reading in &checked.readings {
+    println!("{} {} {}", reading.marker, reading.value, reading.unit);
+}
+```
 
 - **Natively**, `emob_verify::check(record, key)` is what `emob verify <file>`
   runs over a S.A.F.E. transparency file.

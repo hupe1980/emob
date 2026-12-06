@@ -435,7 +435,7 @@ fn continue_trace(span: &tracing::Span, headers: &axum::http::HeaderMap) {
     let Some(traceparent) = headers
         .get("traceparent")
         .and_then(|v| v.to_str().ok())
-        .filter(|v| crate::cloudevent::trace::is_traceparent(v))
+        .filter(|v| emob_events::envelope::trace::is_traceparent(v))
     else {
         return;
     };

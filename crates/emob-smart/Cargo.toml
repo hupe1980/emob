@@ -1,14 +1,15 @@
 [package]
 name        = "emob-smart"
-description = "§ 14a EnWG as executable law: which charge points are controllable, the minimum power the operator keeps, and a site allocation that cannot exceed the setpoint"
+description = "§ 14a EnWG as executable law: which charge points are controllable, the minimum power they keep, and a site allocation within the setpoint"
 keywords    = ["ev-charging", "load-management", "enwg", "smart-charging", "germany"]
-categories  = ["science", "data-structures"]
+categories  = ["algorithms", "data-structures"]
 readme      = "README.md"
 version.workspace      = true
 authors.workspace      = true
 edition.workspace      = true
 license.workspace      = true
 repository.workspace   = true
+homepage.workspace     = true
 rust-version.workspace = true
 
 [dependencies]

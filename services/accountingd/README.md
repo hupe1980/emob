@@ -1,6 +1,8 @@
 # accountingd
 
-The local eMSP’s receivables ledger tracks issued retail documents, booked bank credits and named allocations. Open **Receivables** in Heute with a finance grant. Choose a payer, import a local statement, then review and confirm an amount against an invoice. Balances and allocations survive a restart.
+The receivables daemon: the eMSP's ledger of issued retail invoices, booked bank payments, credits and payment allocations.
+
+The ledger tracks issued retail documents, booked bank credits and named allocations. Open **Receivables** in Heute with a finance grant. Choose a payer, import a local statement, then review and confirm an amount against an invoice. Balances and allocations survive a restart.
 
 ## Statement format
 

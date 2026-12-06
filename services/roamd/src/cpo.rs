@@ -737,7 +737,7 @@ impl<J: emob_service::journal::Journal> Cpo<J> {
     }
 
     /// A point changed: its EVSE's status, to every partner (spec 051).
-    pub fn point_changed(&self, changed: &emob_service::events::point::Changed) {
+    pub fn point_changed(&self, changed: &emob_events::point::Changed) {
         let status = emob_roam::ocpi::location::evse_status(
             PointStatus::from_profile_str(&changed.status).unwrap_or(PointStatus::Unknown),
         );
@@ -777,10 +777,7 @@ impl<J: emob_service::journal::Journal> Cpo<J> {
     ///
     /// The session names no issuer this node peers with, or the journal
     /// refused it.
-    pub fn session_changed(
-        &self,
-        changed: &emob_service::events::session::Changed,
-    ) -> anyhow::Result<()> {
+    pub fn session_changed(&self, changed: &emob_events::session::Changed) -> anyhow::Result<()> {
         let issuer = changed.card.issuer.clone();
         let location = changed.location.clone();
         let (peer_id, auth_method) = {
@@ -830,9 +827,9 @@ impl<J: emob_service::journal::Journal> Cpo<J> {
             "connector_id": "1",
             "currency": changed.currency,
             "status": match changed.state {
-                emob_service::events::session::State::Active => "ACTIVE",
-                emob_service::events::session::State::Completed => "COMPLETED",
-                emob_service::events::session::State::Invalid => "INVALID",
+                emob_events::session::State::Active => "ACTIVE",
+                emob_events::session::State::Completed => "COMPLETED",
+                emob_events::session::State::Invalid => "INVALID",
             },
             "last_updated": rfc3339(changed.at),
         }))?;

@@ -756,6 +756,10 @@ pub struct Csms {
     /// How long a session may stay silent before it is closed.
     #[serde(default = "default_idle_timeout_secs")]
     pub idle_timeout_secs: u64,
+    /// The Plug & Charge ecosystems whose contracts `csmsd` accepts at
+    /// `Authorize`. Empty: a forwarded contract certificate is refused.
+    #[serde(default)]
+    pub plug_and_charge: Vec<PlugAndChargePool>,
     /// The directory the estate file is in, which relative paths are read
     /// against. Set by the daemon that loads the file; empty (the working
     /// directory) for an estate parsed from text.
@@ -773,9 +777,24 @@ impl Default for Csms {
             max_connections: default_max_connections(),
             messages_per_minute: default_messages_per_minute(),
             idle_timeout_secs: default_idle_timeout_secs(),
+            plug_and_charge: Vec::new(),
             dir: PathBuf::new(),
         }
     }
+}
+
+/// `[[csms.plug_and_charge]]`: one Plug & Charge ecosystem (Hubject,
+/// GIREVE, `CharIN`, …) and the roots it publishes. A contract must reach one
+/// of *this* pool's roots `[V2G2-925]`.
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct PlugAndChargePool {
+    /// The pool's name, as the journal and the desk show it.
+    pub pool: String,
+    /// The pool's V2G or Mobility Operator roots, PEM files, for ISO 15118-2
+    /// and ISO 15118-20 alike.
+    pub roots: Vec<PathBuf>,
 }
 
 impl Csms {
@@ -1116,7 +1135,7 @@ impl InvoiceDelivery {
 ///
 /// Each sender signs with its own Standard Webhooks secret, and may send only
 /// the `dataschemas` listed. Today that is `erasure@1`
-/// ([`crate::events::ERASURE`]): `empd` answers each sender only through the
+/// ([`emob_events::ERASURE`]): `empd` answers each sender only through the
 /// subscriber of the same name.
 #[derive(Debug, Clone, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -1142,7 +1161,7 @@ pub struct Sending {
 }
 
 /// The `dataschema` URIs a sender may send.
-pub const RECEIVED: &[&str] = &[crate::events::ERASURE, crate::events::ORDER_REQUEST];
+pub const RECEIVED: &[&str] = &[emob_events::ERASURE, emob_events::ORDER_REQUEST];
 
 /// Check every sender against the subscribers and resolve its secret.
 ///
@@ -1183,11 +1202,11 @@ pub fn senders(
                 ));
             }
         }
-        let outcome = crate::events::order::CHANGED.kind;
+        let outcome = emob_events::order::CHANGED.kind;
         if sender
             .dataschemas
             .iter()
-            .any(|s| s == crate::events::ORDER_REQUEST)
+            .any(|s| s == emob_events::ORDER_REQUEST)
             && !subscriptions
                 .iter()
                 .any(|s| s.name == sender.name && s.takes(outcome))
@@ -1200,11 +1219,8 @@ pub fn senders(
                 ),
             ));
         }
-        let answered = crate::events::erasure::ANSWERED.kind;
-        if sender
-            .dataschemas
-            .iter()
-            .any(|s| s == crate::events::ERASURE)
+        let answered = emob_events::erasure::ANSWERED.kind;
+        if sender.dataschemas.iter().any(|s| s == emob_events::ERASURE)
             && !subscriptions
                 .iter()
                 .any(|s| s.name == sender.name && s.takes(answered))
@@ -1256,7 +1272,7 @@ pub fn plain_personal(subscriptions: &[Subscription], deployment: &Deployment) -
         .iter()
         .filter(|s| s.url.starts_with("http://"))
         .filter(|s| {
-            crate::events::ALL
+            emob_events::ALL
                 .iter()
                 .any(|e| e.classification.personal.is_some() && s.takes(e.kind))
         })
@@ -1267,8 +1283,8 @@ pub fn plain_personal(subscriptions: &[Subscription], deployment: &Deployment) -
 /// `[[subscribers]]` — a system outside the estate that receives events.
 ///
 /// Each event a daemon emits whose type one of `types` admits
-/// ([`crate::events::matches`]) is posted to `url` as a structured-mode
-/// [`crate::cloudevent::CloudEvent`], signed with this subscriber's own secret,
+/// ([`emob_events::matches`]) is posted to `url` as a structured-mode
+/// [`emob_events::envelope::CloudEvent`], signed with this subscriber's own secret,
 /// and retried until it answers `2xx`. A subscriber added later receives what
 /// is emitted from then on.
 #[derive(Debug, Clone, Deserialize)]
@@ -1304,7 +1320,7 @@ impl Subscription {
     pub fn takes(&self, event_type: &str) -> bool {
         self.types
             .iter()
-            .any(|pattern| crate::events::matches(pattern, event_type))
+            .any(|pattern| emob_events::matches(pattern, event_type))
     }
 }
 
@@ -1348,11 +1364,11 @@ pub fn subscriptions(
             return Err(invalid("types", "names no type".to_owned()));
         }
         for pattern in &subscriber.types {
-            if !crate::events::ALL
+            if !emob_events::ALL
                 .iter()
-                .any(|entry| crate::events::matches(pattern, entry.kind))
+                .any(|entry| emob_events::matches(pattern, entry.kind))
             {
-                let known: Vec<&str> = crate::events::ALL.iter().map(|e| e.kind).collect();
+                let known: Vec<&str> = emob_events::ALL.iter().map(|e| e.kind).collect();
                 return Err(invalid(
                     "types",
                     format!("{pattern} admits no type emob emits ({})", known.join(", ")),
@@ -2153,8 +2169,8 @@ service_token_env = "EMOB_SERVICE_TOKEN"
             &env,
         )
         .unwrap();
-        assert!(fine[0].takes(crate::events::cdr::ISSUED.kind));
-        assert!(fine[0].takes(crate::events::invoice::ISSUED.kind));
+        assert!(fine[0].takes(emob_events::cdr::ISSUED.kind));
+        assert!(fine[0].takes(emob_events::invoice::ISSUED.kind));
 
         // platform-interfaces/SR-030: distinct names cannot share authority.
         assert!(separate_subscriber_keys(&fine, &fine[0].secret).is_err());

@@ -1,14 +1,15 @@
 [package]
 name        = "emob-ocpp"
-description = "The OCPP seam: signed meter values from transaction events into a verifiable billing chain, never a telemetry float; tariffs and § 14a limits out over OCPP 2.1"
-keywords    = ["ocpp", "ev-charging", "eichrecht", "ocmf", "metering"]
-categories  = ["science", "encoding"]
+description = "OCPP 1.6/2.x seam: signed meter values from transaction events into the Eichrecht billing chain; tariffs and § 14a limits via OCPP 2.1"
+keywords    = ["ocpp", "ev-charging", "eichrecht", "ocmf", "csms"]
+categories  = ["encoding", "data-structures"]
 readme      = "README.md"
 version.workspace      = true
 authors.workspace      = true
 edition.workspace      = true
 license.workspace      = true
 repository.workspace   = true
+homepage.workspace     = true
 rust-version.workspace = true
 
 [dependencies]
@@ -16,10 +17,7 @@ emob-core      = { workspace = true }
 emob-eichrecht = { workspace = true }
 ocmf           = { workspace = true }
 emob-session   = { workspace = true }
-# The § 14a allocation, carried to the stations that have to obey it. The edge
-# points this way for the reason the tariff edge does: `emob-smart` decides the
-# rule and links no protocol implementation, and the seam is the only place both
-# vocabularies are in scope.
+# The § 14a allocation, carried to the stations; `emob-smart` links no protocol.
 emob-smart     = { workspace = true }
 emob-tariff    = { workspace = true }
 ocpp-kit       = { workspace = true, features = ["std", "csms", "v1_6", "v2_0_1", "v2_1"] }

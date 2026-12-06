@@ -1,6 +1,6 @@
 # roamd
 
-The roaming node: decides who a charge detail record (CDR) goes to, whether it may be sent, when it is late, who may push records here, and what to do with one that arrives — over OCPI 2.3.0/2.2.1 and OICP 2.3.
+The EV roaming node, OCPI 2.3.0/2.2.1 both ways — as CPO (locations, tariffs, sessions, commands, CDRs to partner eMSPs) and as eMSP (tokens, real-time authorisation, sessions and CDRs from partner CPOs). It decides who a charge detail record (CDR) goes to, whether it may be sent, when it is late, who may push records here, and what to do with one that arrives.
 
 A replacement CDR receiver can use the event schema, signed headers and acknowledgement rules in the [integration OpenAPI document](../../schemas/openapi.json).
 
@@ -213,7 +213,7 @@ Or `just up` for the whole estate (`roamd`'s shell on `localhost:8081`).
 
 ## Built on
 
-`emob-roam` (documents and routing), `emob-cdr`, `emob-service` (shell,
+`emob-roam` (documents and routing), `emob-cdr`, `emob-events`, `emob-service` (shell,
 journal, Cedar policies), [`ocpi-kit`](https://crates.io/crates/ocpi-kit) 0.7
 (client and server). See [Roaming](https://hupe1980.github.io/emob/docs/roaming/)
 and the [workspace README](../../README.md).

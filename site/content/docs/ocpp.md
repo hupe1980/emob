@@ -1,7 +1,7 @@
 +++
-title = "The OCPP seam"
+title = "OCPP: from station to billed session"
 weight = 4
-description = "How emob turns OCPP 1.6, 2.0.1 and 2.1 transaction events into Eichrecht-signed CDRs, and pushes the same tariff to the charge point display via OCPP 2.1."
+description = "OCPP 1.6, 2.0.1 and 2.1 in emob: signed meter values into Eichrecht CDRs, the tariff on the station display, card payment and Plug & Charge in the CSMS."
 
 [extra]
 state = "built"
@@ -199,6 +199,16 @@ described above.
   ([Roaming](@/docs/roaming.md#onboarding-an-emsp-partner)). A timeout or an
   unreachable `empd` answers `Invalid`: it fails closed, and a refused start
   opens no transaction.
+- **Paid at the station.** A 2.x station whose own terminal took the card
+  starts with a `DirectPayment` (or `NoAuthorization`) token. `csmsd` asks no
+  provider and bills the session at the point's ad-hoc tariff
+  `[AFIR Art. 5(1)]`. The terminal's OCPP 2.1 `NotifySettlement` is journalled
+  once per PSP reference. Its answer carries the session's receipt link, and the
+  receipt shows what the card paid beside the total, so the driver sees any
+  difference. The terminal sits in the station, so `csmsd` does not speak ZVT.
+- **Plug & Charge.** A contract chain in `Authorize` is checked against the
+  estate's pools before any provider is asked; see
+  [Plug & Charge](@/docs/plug-and-charge.md#how-does-csmsd-authorise-a-plug-charge-contract).
 - **Nothing is lost on restart.** The CDR ledger, outcomes, in-flight events and
   the OCPP 1.6 transaction counter are folded from `csmsd`'s journal; each
   settled session is delivered to `billd` and `roamd` from a journalled outbox.
@@ -210,6 +220,10 @@ See [Run the estate](@/docs/run-the-estate.md) and
 
 ## Limits
 
+- `Get15118EVCertificate` (contract installation) and `GetCertificateStatus`
+  (OCSP) answer `Failed` with a reason, so the station falls back to what it
+  holds. Installing a contract needs a contract pool operator's API; an OCSP
+  relay needs an OCSP request builder, which `iso15118` lacks.
 - OCPP 2.1 DER control is not supported. § 14a allocations become charging
   profiles (`emob_ocpp::to_charging_profiles`, see
   [§ 14a and the grid](@/docs/smart-charging.md)).

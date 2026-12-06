@@ -48,7 +48,7 @@ pub struct RetailScope {
     pub plan: String,
     /// Provider agreement and accepted price retained with this transaction.
     #[serde(flatten)]
-    pub authorization: emob_service::events::cdr::RetailAuthorization,
+    pub authorization: emob_events::cdr::RetailAuthorization,
 }
 
 /// The answer, its reason, and — when it is `Accepted` — whom the session
@@ -70,6 +70,22 @@ pub struct Answer {
     /// session and record carry back `[OCPI 2.3.0 §mod_tokens_authorizationinfo_object]`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authorization_reference: Option<String>,
+    /// The contract certificate the session rests on, when the station
+    /// forwarded one and it held (spec 053). Set by `csmsd`, never taken from
+    /// a provider's answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contract: Option<crate::pnc::Contract>,
+    /// The station's own terminal took the payment: no provider was asked
+    /// `[AFIR Art. 5(1)]`. Set by `csmsd`, never taken from a provider's answer.
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    pub paid_at_station: bool,
+}
+
+/// Whether an `idToken` type says the station took payment itself, or needs
+/// no authorisation, so no provider is asked (spec 053).
+#[must_use]
+pub fn paid_at_station(kind: &str) -> bool {
+    matches!(kind, "DirectPayment" | "NoAuthorization")
 }
 
 impl Answer {
@@ -83,13 +99,37 @@ impl Answer {
             reference: None,
             retail: None,
             authorization_reference: None,
+            contract: None,
+            paid_at_station: false,
         }
+    }
+
+    /// The station's terminal took the payment, or the point needs none: the
+    /// session is ad hoc and no provider is asked `[AFIR Art. 5(1)]`.
+    #[must_use]
+    pub fn paid_at_station() -> Self {
+        Self {
+            status: Status::Accepted,
+            reason: "paid at the station".to_owned(),
+            paid_at_station: true,
+            ..Self::invalid("")
+        }
+    }
+
+    /// What `csmsd` may keep of a provider's answer: the fields only `csmsd`
+    /// sets are dropped, so a provider cannot claim a contract certificate or
+    /// a card payment it did not see.
+    #[must_use]
+    pub fn from_provider(mut self) -> Self {
+        self.contract = None;
+        self.paid_at_station = false;
+        self
     }
 
     /// Whether the session may start.
     #[must_use]
     pub fn is_accepted(&self) -> bool {
-        self.status == Status::Accepted && self.token.is_some()
+        self.status == Status::Accepted && (self.token.is_some() || self.paid_at_station)
     }
 
     /// The authorisation a session started under this answer carries.
@@ -101,6 +141,15 @@ impl Answer {
         let Some(token) = &self.token else {
             return emob_session::Authorization::ad_hoc();
         };
+        // A contract certificate that held, and a provider that accepted the
+        // contract it names `[OCMF Tab. 14]` `ISO15118_PNC`.
+        if let Some(emaid) = self
+            .contract
+            .as_ref()
+            .and_then(|contract| emob_core::Emaid::parse(&contract.emaid).ok())
+        {
+            return emob_session::Authorization::plug_and_charge(token.contract_id.clone(), emaid);
+        }
         emob_session::Authorization {
             path: emob_session::AuthPath::Roaming,
             subject: emob_session::Subject::Contract {
@@ -439,6 +488,8 @@ mod tests {
             reference: None,
             retail: None,
             authorization_reference: None,
+            contract: None,
+            paid_at_station: false,
         };
         assert!(!answer.is_accepted());
     }

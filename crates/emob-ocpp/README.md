@@ -1,7 +1,7 @@
 # emob-ocpp
 
-The OCPP seam for CSMS developers: turns a charging station's transaction events
-into a billable session, and carries tariffs and § 14a grid limits back to the
+The OCPP 1.6 / 2.0.1 / 2.1 seam for CSMS developers: turns a charging station's
+transaction events and signed OCMF meter values into a billable session, and carries tariffs and § 14a grid limits back to the
 station.
 
 [![crates.io](https://img.shields.io/crates/v/emob-ocpp.svg)](https://crates.io/crates/emob-ocpp) [![docs.rs](https://img.shields.io/docsrs/emob-ocpp)](https://docs.rs/emob-ocpp) [![MSRV 1.96](https://img.shields.io/badge/MSRV-1.96-blue)](#) [![License](https://img.shields.io/crates/l/emob-ocpp.svg)](#license)

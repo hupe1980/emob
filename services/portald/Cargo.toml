@@ -1,12 +1,12 @@
 [package]
-name = "portald"
+name        = "portald"
 description = "Customer access to charging agreements, receipts and issued invoices"
-publish = false
-version.workspace = true
-authors.workspace = true
-edition.workspace = true
-license.workspace = true
-repository.workspace = true
+publish     = false
+version.workspace      = true
+authors.workspace      = true
+edition.workspace      = true
+license.workspace      = true
+repository.workspace   = true
 rust-version.workspace = true
 
 [dependencies]

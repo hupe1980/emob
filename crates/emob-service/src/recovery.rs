@@ -13,7 +13,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse as _, Response};
 use axum::routing::post;
 
-use crate::{cloudevent, estate::Subscription, webhook};
+use crate::{estate::Subscription, webhook};
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -54,7 +54,7 @@ pub fn router(
                 } = serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
                 if id.is_empty()
                     || subscriber.is_empty()
-                    || crate::events::find(requested.as_str()).is_none()
+                    || emob_events::find(requested.as_str()).is_none()
                 {
                     return Err(StatusCode::BAD_REQUEST);
                 }
@@ -84,7 +84,10 @@ pub fn router(
                 Ok::<Response, StatusCode>(
                     (
                         [
-                            (header::CONTENT_TYPE.as_str(), cloudevent::CONTENT_TYPE),
+                            (
+                                header::CONTENT_TYPE.as_str(),
+                                emob_events::envelope::CONTENT_TYPE,
+                            ),
                             (header::CACHE_CONTROL.as_str(), "private, no-store"),
                             (webhook::ID_HEADER, &id),
                             (webhook::TIMESTAMP_HEADER, &at.unix_timestamp().to_string()),
@@ -107,7 +110,7 @@ mod tests {
     use axum::http::Request;
     use tower_service::Service as _;
 
-    const KIND: &str = crate::events::cdr::ISSUED.kind;
+    const KIND: &str = emob_events::cdr::ISSUED.kind;
 
     fn key(name: &str) -> webhook::Secret {
         webhook::Secret::raw(name.as_bytes()).unwrap()

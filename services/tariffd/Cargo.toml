@@ -14,14 +14,12 @@ emob-core    = { workspace = true }
 emob-service = { workspace = true }
 emob-tariff  = { workspace = true }
 
-# The three crossings, and nothing else: the payload for each audience is the
-# domain crate's, so this service cannot state a price of its own.
+# Each audience's payload is the domain crate's, so this service states no price of its own.
 emob-ocpp    = { workspace = true }
 emob-poi     = { workspace = true }
 emob-roam    = { workspace = true }
 
-# Only to name the payload types the daemon puts on a socket. Nothing here
-# builds one.
+# Only to name the payload types put on a socket.
 ocpi-kit     = { workspace = true }
 ocpp-kit     = { workspace = true }
 

@@ -1,15 +1,33 @@
-//! The catalogue of every `CloudEvents` `type` emob emits — and only those.
+//! The `CloudEvents` emob sends: the catalogue, the payloads, the envelope.
+//!
+//! For a receiver of `de.emob.*` events (an ERP, a data warehouse, another
+//! platform) as much as for emob's own daemons. With default features it has no
+//! dependencies and no `std`; `serde` adds the payload types, `envelope` the
+//! envelope a sender builds and a receiver opens.
+//!
+//! ```
+//! use emob_events::{EventType, Level, cdr, matches};
+//!
+//! let kind: &EventType = "de.emob.cdr.issued".parse().expect("an emob type");
+//! assert_eq!(kind, &cdr::ISSUED);
+//! assert_eq!(kind.classification.level, Level::Confidential);
+//! assert!(matches("de.emob.cdr.*", kind.kind));
+//! assert!("de.emob.cdr.invented".parse::<&EventType>().is_err());
+//! ```
+//!
+//! # The catalogue
 //!
 //! One [`EventType`] per type: its name, the schema its `data` follows and
 //! the classification it carries. An envelope is built only from an entry
-//! ([`crate::cloudevent::Emitter::event`] takes `&'static EventType`), so a type
-//! that is not here cannot leave a daemon. The test
+//! ([`envelope::Emitter::event`] takes `&'static EventType`, and outside this
+//! crate an `EventType` cannot be written), so a type that is not here cannot
+//! leave a daemon. The test
 //! `every_type_is_emitted_by_the_daemon_it_names` holds each entry to its
 //! emitter's source: a type is added with its emitter, in one change.
 //!
 //! Every event leaves through a daemon's journalled outbox, signed per Standard
 //! Webhooks, to the receivers inside the estate and to every `[[subscribers]]`
-//! entry whose `types` admit it ([`crate::estate::Subscriber`]).
+//! entry whose `types` admit it.
 //!
 //! # Conventions
 //!
@@ -43,13 +61,42 @@
 //! A pattern is a concrete type or a `*`-terminated prefix; [`fn@matches`] is
 //! the one matcher every subscription uses.
 
-use std::borrow::Cow;
+#![cfg_attr(not(feature = "serde"), no_std)]
+#![forbid(unsafe_code)]
+#![warn(missing_docs, clippy::pedantic, clippy::nursery)]
+
+#[cfg(feature = "envelope")]
+pub mod actor;
+#[cfg(feature = "envelope")]
+pub mod envelope;
+
+#[cfg(feature = "envelope")]
+pub use actor::{Actor, ActorError};
+
+/// The base of emob's own schemas, as a literal for `concat!`.
+macro_rules! schema_base {
+    () => {
+        "https://hupe1980.github.io/emob/schemas/events/v1/"
+    };
+}
+
+/// An entry whose `data` follows emob's own schema, published as `<type>.json`.
+macro_rules! own {
+    ($kind:literal, $classification:expr, $emitter:literal) => {
+        EventType {
+            kind: $kind,
+            dataschema: concat!(schema_base!(), $kind, ".json"),
+            classification: $classification,
+            emitter: $emitter,
+        }
+    };
+}
 
 /// The prefix every type in this workspace shares.
 pub const PREFIX: &str = "de.emob.";
 
 /// Where emob's own event schemas are published, major version in the path.
-pub const SCHEMA_BASE: &str = "https://hupe1980.github.io/emob/schemas/events/v1/";
+pub const SCHEMA_BASE: &str = schema_base!();
 
 /// How sensitive an event is (`dataclassification`), lowest first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -160,22 +207,19 @@ impl Classification {
     }
 }
 
-/// Which schema an event's `data` follows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Schema {
-    /// emob's own, published under [`SCHEMA_BASE`] as `<type>.json`.
-    Own,
-    /// A role contract of the Open Utility Stack, by URN.
-    Contract(&'static str),
-}
-
 /// One type in the catalogue.
+///
+/// `#[non_exhaustive]`: outside this crate an `EventType` cannot be written, so
+/// the entries below are the only ones, and a sender cannot declare a type, a
+/// schema or a lower classification of its own and hand it to the emitter.
 #[derive(Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct EventType {
     /// The `type` attribute.
     pub kind: &'static str,
-    /// The schema of `data`.
-    pub schema: Schema,
+    /// The `dataschema` attribute: emob's own versioned schema URL, or a role
+    /// contract's URN. Consumers route by it.
+    pub dataschema: &'static str,
     /// The default classification; an emitter may raise it.
     pub classification: Classification,
     /// The daemon that emits it.
@@ -183,13 +227,31 @@ pub struct EventType {
 }
 
 impl EventType {
-    /// The `dataschema` attribute.
+    /// Whether `data` follows a role contract of the Open Utility Stack rather
+    /// than one of emob's own schemas.
     #[must_use]
-    pub fn dataschema(&self) -> Cow<'static, str> {
-        match self.schema {
-            Schema::Own => Cow::Owned(format!("{SCHEMA_BASE}{}.json", self.kind)),
-            Schema::Contract(urn) => Cow::Borrowed(urn),
-        }
+    pub fn is_contract(&self) -> bool {
+        self.dataschema.starts_with("urn:")
+    }
+}
+
+/// A string that names no type in the catalogue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnknownEventType;
+
+impl core::fmt::Display for UnknownEventType {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("not an event type emob sends")
+    }
+}
+
+impl core::error::Error for UnknownEventType {}
+
+impl core::str::FromStr for &'static EventType {
+    type Err = UnknownEventType;
+
+    fn from_str(kind: &str) -> Result<Self, Self::Err> {
+        find(kind).ok_or(UnknownEventType)
     }
 }
 
@@ -210,28 +272,20 @@ pub const PRODUCT_LIFECYCLE: &str = "urn:open-utility-stack:product-lifecycle:1"
 
 /// Charge detail records.
 pub mod cdr {
-    use super::{Classification, EventType, Schema};
+    use super::{Classification, EventType};
 
     /// A record was issued: the session's signed values verified, the record
     /// was stored, and it is owed to the invoice and the partner.
-    pub static ISSUED: EventType = EventType {
-        kind: "de.emob.cdr.issued",
-        schema: Schema::Own,
-        classification: Classification::PERSONAL,
-        emitter: "csmsd",
-    };
+    pub static ISSUED: EventType = own!("de.emob.cdr.issued", Classification::PERSONAL, "csmsd");
 
     /// A partner CPO's record for a charge by one of this provider's drivers
     /// was received, its signed values checked against emob's own meter keys:
     /// the input to the driver's retail line (spec 043).
-    pub static RECEIVED: EventType = EventType {
-        kind: "de.emob.cdr.received",
-        schema: Schema::Own,
-        classification: Classification::PERSONAL,
-        emitter: "roamd",
-    };
+    pub static RECEIVED: EventType =
+        own!("de.emob.cdr.received", Classification::PERSONAL, "roamd");
 
     /// Private link from a settled CDR to the provider's accepted terms.
+    #[cfg(feature = "serde")]
     #[derive(Debug, Clone, PartialEq, Eq)]
     #[cfg_attr(
         feature = "serde",
@@ -246,6 +300,7 @@ pub mod cdr {
         pub reference: String,
     }
 
+    #[cfg(feature = "serde")]
     impl RetailAuthorization {
         /// Both handles use the provider's canonical lowercase, 32-byte hex encoding.
         #[must_use]
@@ -262,26 +317,22 @@ pub mod cdr {
 
 /// Invoices.
 pub mod invoice {
-    use super::{Classification, EventType, Schema};
+    use super::{Classification, EventType};
 
     /// An invoice was issued; the data is the structured file
     /// `[UStG §14(1)]`. It names the buyer, so it is personal data.
-    pub static ISSUED: EventType = EventType {
-        kind: "de.emob.invoice.issued",
-        schema: Schema::Own,
-        classification: Classification::PERSONAL,
-        emitter: "billd",
-    };
+    pub static ISSUED: EventType =
+        own!("de.emob.invoice.issued", Classification::PERSONAL, "billd");
 }
 
 /// Portal customers.
 pub mod customer {
-    use super::{Classification, ERASURE, EventType, Schema};
+    use super::{Classification, ERASURE, EventType};
 
     /// A privacy operator confirmed a customer's erasure; `data` is `erasure@1`.
     pub static ERASED: EventType = EventType {
         kind: "de.emob.customer.erased",
-        schema: Schema::Contract(ERASURE),
+        dataschema: ERASURE,
         classification: Classification::PERSONAL,
         emitter: "empd",
     };
@@ -289,12 +340,12 @@ pub mod customer {
 
 /// Erasures other platforms asked for.
 pub mod erasure {
-    use super::{Classification, ERASURE_CONFIRMATION, EventType, Schema};
+    use super::{Classification, ERASURE_CONFIRMATION, EventType};
 
     /// emob answered another platform's `erasure@1`; `data` is its confirmation.
     pub static ANSWERED: EventType = EventType {
         kind: "de.emob.erasure.answered",
-        schema: Schema::Contract(ERASURE_CONFIRMATION),
+        dataschema: ERASURE_CONFIRMATION,
         classification: Classification::PERSONAL,
         emitter: "empd",
     };
@@ -302,12 +353,12 @@ pub mod erasure {
 
 /// Orders other platforms hand over (`order@1`).
 pub mod order {
-    use super::{Classification, EventType, ORDER, Schema};
+    use super::{Classification, EventType, ORDER};
 
     /// An order changed state; `data` is `order@1`.
     pub static CHANGED: EventType = EventType {
         kind: "de.emob.order.changed",
-        schema: Schema::Contract(ORDER),
+        dataschema: ORDER,
         classification: Classification::PERSONAL,
         emitter: "empd",
     };
@@ -315,12 +366,12 @@ pub mod order {
 
 /// Charging agreements (`product-lifecycle@1`).
 pub mod agreement {
-    use super::{Classification, EventType, PRODUCT_LIFECYCLE, Schema};
+    use super::{Classification, EventType, PRODUCT_LIFECYCLE};
 
     /// An agreement changed state; `data` is `product-lifecycle@1`.
     pub static CHANGED: EventType = EventType {
         kind: "de.emob.agreement.changed",
-        schema: Schema::Contract(PRODUCT_LIFECYCLE),
+        dataschema: PRODUCT_LIFECYCLE,
         classification: Classification::PERSONAL,
         emitter: "empd",
     };
@@ -328,31 +379,23 @@ pub mod agreement {
 
 /// Charging cards.
 pub mod card {
-    use super::{Classification, EventType, Schema};
+    use super::{Classification, EventType};
 
     /// A card was activated, first used, blocked, unblocked or ended.
-    pub static CHANGED: EventType = EventType {
-        kind: "de.emob.card.changed",
-        schema: Schema::Own,
-        classification: Classification::PERSONAL,
-        emitter: "empd",
-    };
+    pub static CHANGED: EventType = own!("de.emob.card.changed", Classification::PERSONAL, "empd");
 }
 
 /// Sessions at this estate's points that a roaming partner's card runs (spec 051).
 pub mod session {
-    use super::{Classification, EventType, Schema};
+    use super::{Classification, EventType};
 
     /// A partner's card started a session, the session charged, or it ended.
     /// It names the card, so it is personal data.
-    pub static CHANGED: EventType = EventType {
-        kind: "de.emob.session.changed",
-        schema: Schema::Own,
-        classification: Classification::PERSONAL,
-        emitter: "csmsd",
-    };
+    pub static CHANGED: EventType =
+        own!("de.emob.session.changed", Classification::PERSONAL, "csmsd");
 
     /// Where a session stands.
+    #[cfg(feature = "serde")]
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     #[cfg_attr(
         feature = "serde",
@@ -370,6 +413,7 @@ pub mod session {
     }
 
     /// The card, as `de.emob.cdr.issued` names it.
+    #[cfg(feature = "serde")]
     #[derive(Debug, Clone, PartialEq, Eq)]
     #[cfg_attr(
         feature = "serde",
@@ -388,6 +432,7 @@ pub mod session {
     }
 
     /// `data` of `de.emob.session.changed`.
+    #[cfg(feature = "serde")]
     #[derive(Debug, Clone, PartialEq, Eq)]
     #[cfg_attr(
         feature = "serde",
@@ -433,17 +478,14 @@ pub mod session {
 
 /// Charging points (spec 051).
 pub mod point {
-    use super::{Classification, EventType, Schema};
+    use super::{Classification, EventType};
 
     /// A point's status or presence changed. It names no person.
-    pub static CHANGED: EventType = EventType {
-        kind: "de.emob.point.changed",
-        schema: Schema::Own,
-        classification: Classification::INTERNAL,
-        emitter: "csmsd",
-    };
+    pub static CHANGED: EventType =
+        own!("de.emob.point.changed", Classification::INTERNAL, "csmsd");
 
     /// `data` of `de.emob.point.changed`.
+    #[cfg(feature = "serde")]
     #[derive(Debug, Clone, PartialEq, Eq)]
     #[cfg_attr(
         feature = "serde",
@@ -489,7 +531,7 @@ pub fn find(kind: &str) -> Option<&'static EventType> {
 ///
 /// The one matcher every subscription mechanism uses. Two forms and no more —
 /// a concrete type, or a `*`-terminated prefix — for the reason
-/// [`crate::authority::Capabilities`] gives: a richer grammar makes containment
+/// `emob_service::authority::Capabilities` gives: a richer grammar makes containment
 /// undecidable, and a subscription table nobody can reason about is one nobody
 /// can audit.
 ///
@@ -497,7 +539,7 @@ pub fn find(kind: &str) -> Option<&'static EventType> {
 /// admit `de.emob.cdrs.issued`.
 ///
 /// ```
-/// use emob_service::events::{self, matches};
+/// use emob_events::{self as events, matches};
 ///
 /// assert!(matches("de.emob.cdr.*", events::cdr::ISSUED.kind));
 /// assert!(matches("*", events::cdr::ISSUED.kind));
@@ -584,11 +626,11 @@ mod tests {
     #[test]
     fn an_own_schema_carries_its_major_and_a_contract_its_urn() {
         assert_eq!(
-            cdr::ISSUED.dataschema(),
+            cdr::ISSUED.dataschema,
             "https://hupe1980.github.io/emob/schemas/events/v1/de.emob.cdr.issued.json"
         );
         assert_eq!(
-            customer::ERASED.dataschema(),
+            customer::ERASED.dataschema,
             "urn:open-utility-stack:erasure:1"
         );
     }
@@ -596,12 +638,12 @@ mod tests {
     #[test]
     fn every_own_schema_is_published_and_closed() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/events/v1");
-        for entry in ALL.iter().filter(|e| e.schema == Schema::Own) {
+        for entry in ALL.iter().filter(|e| !e.is_contract()) {
             let path = root.join(format!("{}.json", entry.kind));
             let text = std::fs::read_to_string(&path)
                 .unwrap_or_else(|_| panic!("{} has no schema at {}", entry.kind, path.display()));
             let schema: serde_json::Value = serde_json::from_str(&text).expect("a JSON schema");
-            assert_eq!(schema["$id"], entry.dataschema().as_ref(), "{}", entry.kind);
+            assert_eq!(schema["$id"], entry.dataschema, "{}", entry.kind);
             if schema["type"] == "object" {
                 assert_eq!(
                     schema["additionalProperties"], false,
@@ -626,14 +668,13 @@ mod tests {
                 "run-the-estate.md does not list {}",
                 entry.kind
             );
-            let schema = entry.dataschema();
-            match entry.schema {
-                Schema::Own => {
-                    assert!(guide.contains(schema.as_ref()), "{schema} is not linked");
-                    let file = format!("schemas/events/v1/{}.json", entry.kind);
-                    assert!(manifest.contains(&file), "platform.toml lacks {file}");
-                }
-                Schema::Contract(urn) => assert!(guide.contains(urn), "{urn} is not named"),
+            let schema = entry.dataschema;
+            if entry.is_contract() {
+                assert!(guide.contains(schema), "{schema} is not named");
+            } else {
+                assert!(guide.contains(schema), "{schema} is not linked");
+                let file = format!("schemas/events/v1/{}.json", entry.kind);
+                assert!(manifest.contains(&file), "platform.toml lacks {file}");
             }
         }
     }

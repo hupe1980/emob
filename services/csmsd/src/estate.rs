@@ -183,6 +183,62 @@ pub fn registry(keys: &[MeterKey]) -> Result<KeyRegistry, EstateError> {
     emob_service::estate::key_registry(keys)
 }
 
+/// The Plug & Charge pools `[[csms.plug_and_charge]]` names, read from their
+/// PEM files (spec 053). A pool with no root, a root that is not PEM, and
+/// two pools with one name are refused, each with its key.
+///
+/// # Errors
+///
+/// [`EstateError::Invalid`] naming `csms.plug_and_charge[i]`.
+pub fn plug_and_charge(csms: &Csms) -> Result<emob_pnc::PoolRegistry, EstateError> {
+    let mut registry = emob_pnc::PoolRegistry::new();
+    for (index, section) in csms.plug_and_charge.iter().enumerate() {
+        let key = format!("csms.plug_and_charge[{index}]");
+        let invalid = |field: &str, reason: String| EstateError::Invalid {
+            key: format!("{key}.{field}"),
+            reason,
+        };
+        if registry
+            .pool(&emob_pnc::PoolId::new(&section.pool))
+            .is_some()
+        {
+            return Err(invalid(
+                "pool",
+                format!("{:?} is named twice", section.pool),
+            ));
+        }
+        if section.roots.is_empty() {
+            return Err(invalid(
+                "roots",
+                "a pool with no root accepts no contract; name its root certificates".into(),
+            ));
+        }
+        let mut pool = emob_pnc::Pool::new();
+        for (r, root) in section.roots.iter().enumerate() {
+            let path = csms.path(root);
+            let pem = std::fs::read_to_string(&path).map_err(|error| {
+                invalid(
+                    &format!("roots[{r}]"),
+                    format!("{}: {error}", path.display()),
+                )
+            })?;
+            for der in crate::pnc::pem_chain(&pem).map_err(|error| {
+                invalid(
+                    &format!("roots[{r}]"),
+                    format!("{}: {error}", path.display()),
+                )
+            })? {
+                pool = pool.with(emob_pnc::TrustAnchor::unbounded(
+                    der,
+                    path.display().to_string(),
+                ));
+            }
+        }
+        registry = registry.with(section.pool.as_str(), pool);
+    }
+    Ok(registry)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -229,5 +285,49 @@ mod tests {
         estate.meter_keys[0].curve = "curve25519".to_owned();
         let error = registry(&estate.meter_keys).expect_err("not an OCMF curve");
         assert!(error.to_string().contains("meter_keys[0].curve"), "{error}");
+    }
+
+    /// Spec 053: a pool without a root, a root that is not PEM, and a name
+    /// used twice are refused at start, each naming its key.
+    // 053-afir-2027-at-the-station/SR-401
+    #[test]
+    fn a_plug_and_charge_pool_is_refused_without_a_readable_root() {
+        let dir = std::env::temp_dir().join(format!("csmsd-pnc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("root.pem"),
+            format!(
+                "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+                emob_pnc::fixtures::ROOT
+            ),
+        )
+        .unwrap();
+        std::fs::write(dir.join("junk.pem"), "not a certificate").unwrap();
+        let pool = |name: &str, roots: &[&str]| emob_service::estate::PlugAndChargePool {
+            pool: name.to_owned(),
+            roots: roots.iter().map(std::path::PathBuf::from).collect(),
+        };
+        let csms = |pools| Csms {
+            plug_and_charge: pools,
+            dir: dir.clone(),
+            ..Csms::default()
+        };
+
+        let registry = plug_and_charge(&csms(vec![pool("v2g", &["root.pem"])])).unwrap();
+        assert_eq!(registry.pools().count(), 1);
+        for (pools, key) in [
+            (vec![pool("v2g", &[])], "csms.plug_and_charge[0].roots"),
+            (
+                vec![pool("v2g", &["junk.pem"])],
+                "csms.plug_and_charge[0].roots[0]",
+            ),
+            (
+                vec![pool("v2g", &["root.pem"]), pool("v2g", &["root.pem"])],
+                "csms.plug_and_charge[1].pool",
+            ),
+        ] {
+            let refused = plug_and_charge(&csms(pools)).unwrap_err().to_string();
+            assert!(refused.contains(key), "{refused}");
+        }
     }
 }

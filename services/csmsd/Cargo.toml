@@ -1,13 +1,13 @@
 [package]
-name       = "csmsd"
-publish    = false
+name        = "csmsd"
+description = "The CSMS daemon: OCPP 1.6J/2.0.1/2.1 stations, signed readings through the Eichrecht chain, settled sessions and driver receipts"
+publish     = false
 version.workspace      = true
 authors.workspace      = true
 edition.workspace      = true
 license.workspace      = true
 repository.workspace   = true
 rust-version.workspace = true
-description = "The CSMS daemon: OCPP 1.6J/2.0.1/2.1 stations, signed readings through the Eichrecht chain, settled sessions and driver receipts"
 
 [dependencies]
 emob-cdr       = { workspace = true }
@@ -15,29 +15,30 @@ emob-core      = { workspace = true }
 emob-eichrecht = { workspace = true }
 ocmf           = { workspace = true }
 emob-ocpp      = { workspace = true }
+emob-pnc       = { workspace = true }
 emob-poi       = { workspace = true }
 emob-roam      = { workspace = true }
 emob-session   = { workspace = true }
+emob-events = { workspace = true, features = ["envelope"] }
 emob-service   = { workspace = true, features = ["webhook-client", "meter-keys"] }
 emob-tariff    = { workspace = true }
-# The check a driver runs, compiled in twice: natively to label the signed
-# values, and as the WebAssembly module the receipt serves (spec 003).
+# Compiled in twice: natively, and as the WebAssembly module the receipt page serves.
 emob-verify    = { path = "../../crates/emob-verify" }
 ocpp-kit       = { workspace = true, features = ["std", "tokio", "csms", "rustls", "v1_6", "v2_0_1", "v2_1"] }
-# Station passwords are Argon2id hashes in the estate (spec 005).
+# Station passwords are Argon2id hashes in the estate.
 argon2         = { workspace = true }
 # The salt for `csmsd hash-password`, from the RNG `rustls` already links.
 aws-lc-rs      = { workspace = true }
 anyhow         = { workspace = true }
-# The receipt token: HMAC-SHA256 under a key from the OS CSPRNG (SR-060).
+# The receipt token: HMAC-SHA256 under a key from the OS CSPRNG.
 base64         = { workspace = true }
+iso15118       = { workspace = true, features = ["pnc"] }
 getrandom      = "0.4"
 hex            = { workspace = true }
 hmac           = { workspace = true }
 sha2           = { workspace = true }
 axum           = { workspace = true }
-# The client half of the deliveries and the authorise call. Already in the
-# graph through `ocpi-kit`'s `client` (roamd); `json` only, so it adds no crate.
+# Deliveries and the authorise call; already in the graph through `ocpi-kit`.
 reqwest        = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 rust_decimal   = { workspace = true }
 serde          = { workspace = true }
@@ -49,7 +50,7 @@ tracing        = { workspace = true }
 
 [dev-dependencies]
 emob-service = { workspace = true, features = ["contracts"] }
-# The published event schemas, held to what is sent (spec 012).
+# The published event schemas, held to what is sent.
 jsonschema     = { workspace = true }
 tower-service      = "0.3"
 tracing-subscriber = { workspace = true }

@@ -237,9 +237,10 @@ async fn signed_envelope(
         csmsd
             .event(
                 key,
-                &emob_service::events::cdr::ISSUED,
+                &emob_events::cdr::ISSUED,
                 "session/S-1",
-                &emob_service::cloudevent::Cause::by(&emob_service::Actor::Timer),
+                &emob_events::envelope::Cause::by(&emob_service::Actor::Timer),
+                time::macros::datetime!(2026-11-19 12:00 UTC),
                 data,
             )
             .unwrap(),
@@ -290,9 +291,10 @@ fn cdr_event(key: &str, data: Value) -> Value {
         csmsd
             .event(
                 key,
-                &emob_service::events::cdr::ISSUED,
+                &emob_events::cdr::ISSUED,
                 "session/S-1",
-                &emob_service::cloudevent::Cause::by(&emob_service::Actor::Timer),
+                &emob_events::envelope::Cause::by(&emob_service::Actor::Timer),
+                time::macros::datetime!(2026-11-19 12:00 UTC),
                 data,
             )
             .unwrap(),
@@ -792,9 +794,10 @@ async fn hand_over(
         roamd
             .event(
                 record.key.to_string(),
-                &emob_service::events::cdr::RECEIVED,
+                &emob_events::cdr::RECEIVED,
                 format!("cdr/{id}"),
-                &emob_service::cloudevent::Cause::by(&emob_service::Actor::Timer),
+                &emob_events::envelope::Cause::by(&emob_service::Actor::Timer),
+                time::macros::datetime!(2026-11-19 12:00 UTC),
                 json!({
                     "cdr": record,
                     "token": {"issuer": offer.terms.provider, "contract_id": "driver-r"},

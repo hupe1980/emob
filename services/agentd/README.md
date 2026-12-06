@@ -1,6 +1,6 @@
 # agentd
 
-The advisory daemon: deterministic specialists, run on [`agentplane`](https://github.com/hupe1980/agentplane) 0.61, that correlate many exact answers into findings an operator can act on — and that cannot move money, by construction.
+The advisory daemon: deterministic specialists, run on [`agentplane`](https://github.com/hupe1980/agentplane) 0.62, that correlate many exact answers into findings an operator can act on — and that cannot move money, by construction.
 
 ## Status
 
@@ -152,7 +152,7 @@ Or `just up` for the whole estate (`agentd`'s shell on `localhost:8086`).
 
 ## Built on
 
-[`agentplane`](https://github.com/hupe1980/agentplane) 0.61 (runtime and run
+[`agentplane`](https://github.com/hupe1980/agentplane) 0.62 (runtime and run
 journal), `emob-core` (the obligation calendar), `emob-service` (shell,
 principals, event catalogue). See
 [Compliance](https://hupe1980.github.io/emob/docs/compliance/) and the

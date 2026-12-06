@@ -1,6 +1,6 @@
 [package]
 name        = "emob-pnc"
-description = "ISO 15118 Plug & Charge from the platform side: contract certificates validated against their pool's roots, revocation, and the eMAID read off the certificate"
+description = "ISO 15118 Plug & Charge for the platform: contract certificates validated against their pool's roots, revocation, and the eMAID they carry"
 keywords    = ["iso15118", "plug-and-charge", "ev-charging", "pki", "emaid"]
 categories  = ["cryptography", "authentication"]
 readme      = "README.md"
@@ -9,15 +9,13 @@ authors.workspace      = true
 edition.workspace      = true
 license.workspace      = true
 repository.workspace   = true
+homepage.workspace     = true
 rust-version.workspace = true
 
 [dependencies]
 base64    = { workspace = true }
 emob-core = { workspace = true }
-# The artefacts, and nothing else. `pnc` is the signature profile and the Annex F
-# path validation; it pulls **no** cryptography — the curve is a trait the caller
-# implements, which is what lets this crate stay on the workspace's own
-# RustCrypto generation (D304) instead of importing a second one.
+# `pnc` brings no cryptography: the curve is a caller trait, so this crate stays on the workspace's RustCrypto.
 iso15118  = { workspace = true, features = ["pnc"] }
 p256      = { workspace = true }
 p521      = { workspace = true }
@@ -31,10 +29,7 @@ default = ["serde"]
 serde = ["dep:serde", "emob-core/serde", "iso15118/serde", "time/serde-well-known"]
 
 [dev-dependencies]
-# The end-to-end demonstration M6c is measured by: a contract verified here, a
-# station that signs for real, and the chain from the plug to a settled record.
-# Dev-only, so nothing a downstream links carries a simulator (`emob-core` makes
-# the same arrangement with `iso15118` for the same reason).
+# The end-to-end test from contract to settled record; dev-only so no downstream links a simulator.
 emob-cdr       = { workspace = true }
 emob-eichrecht = { workspace = true }
 emob-ocpp      = { workspace = true }

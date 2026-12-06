@@ -1,5 +1,7 @@
 # billd
 
+The billing daemon: EN 16931 / XRechnung invoices (UBL and CII) for CPO roaming partners and eMSP retail customers, built from charge detail records, numbered once and kept in a sealed journal.
+
 The CPO closes each partner’s month from its charge detail records. The mobility provider issues separate invoices for native drivers and fleet accounts. The billing journal retains the numbered documents and their corrections.
 
 The customer portal reads `POST /v1/billd/customer/history` and downloads XML from `POST /v1/billd/customer/document`. Both require a customer session. Receivables checks the same live payer grant through `POST /v1/billd/customer/balance-basis` before showing the balance on a current invoice. Billing reads current grants from the provider before returning agreement receipts or the payer’s archived invoice, credit or replacement.
@@ -8,7 +10,7 @@ The customer portal reads `POST /v1/billd/customer/history` and downloads XML fr
 
 | | |
 |---|---|
-| ✅ library | `billd::Billd` and `billd::Books` implement numbering, closing once, cancellation and re-billing, submission state, and double-entry posting into [`doubleentry`](https://crates.io/crates/doubleentry) 0.10 — tested in `tests/a_month_is_closed_once.rs` |
+| ✅ library | `billd::Billd` and `billd::Books` implement numbering, closing once, cancellation and re-billing, submission state, and double-entry posting into [`doubleentry`](https://crates.io/crates/doubleentry) 0.11 — tested in `tests/a_month_is_closed_once.rs` |
 | ✅ journal | on start the daemon folds its hash-chained journal (`billd` under `EMOB_JOURNAL_DIR`) and resumes the number series from it before reporting ready. Record bodies — received CDRs carry a card UID, invoices an IBAN — are sealed under `BILLD_DATA_KEY`; every record names its actor; the head is signed under `BILLD_SIGNING_KEY` after every append, and a journal shorter than its signed head refuses the start |
 | ✅ deliveries | `POST /v1/deliveries` takes the `de.emob.cdr.issued` CloudEvents `csmsd` emits and the `de.emob.cdr.received` records `roamd` hands over for this provider's own contracts (any other type or source is refused): 1 MiB cap, Standard-Webhooks signature and 300 s freshness, id = CDR key, issuer must be the configured native provider or an estate partner; journalled as `received`, then answered. A duplicate is answered `200 duplicate`; a signed sample marked `emobtest` is `202` and never booked, so a replacement and this one pass the same `emobtest conformance receiver` |
 | ✅ month close | an hourly calendar closes each partner's previous month once: one EN 16931 invoice per partner and calendar month from the records received, seller from `[billing]`, buyer from the partner, in the partner's `specification` (EN 16931 or XRechnung). A document that specification rejects is refused at the close, while it is only a spent number. Each line carries the driver's receipt link |
@@ -240,7 +242,7 @@ shell on `localhost:8082`, journal on a named volume).
 ## Built on
 
 `emob-billing` (documents, VAT, postings by role, the EN 16931 files),
-`emob-service` (shell, journal, signed head, pages), [`doubleentry`](https://crates.io/crates/doubleentry) 0.10 (the
+`emob-service` (shell, journal, signed head, pages), [`doubleentry`](https://crates.io/crates/doubleentry) 0.11 (the
 ledger). See [Settlement and billing](https://hupe1980.github.io/emob/docs/settlement/)
 and the [workspace README](../../README.md).
 

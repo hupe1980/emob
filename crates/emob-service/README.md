@@ -1,8 +1,8 @@
 # emob-service
 
-The shared shell for emob's daemons — probes and metrics on an operations listener, graceful shutdown, the one estate file, JSON logs and OTLP traces, a factlog journal whose records name their actor, whose personal data can be erased and whose end is signed for a witness, the server-rendered pages — plus an OCPI-party authority model, the CloudEvents catalogue and Standard Webhooks signing.
+The shell every emob daemon is built on, published for services that run beside them: health probes and metrics, graceful shutdown, the one estate file, JSON logs and OTLP traces, a hash-chained journal with actors, erasable personal data and a signed head, server-rendered pages, an OCPI-party authority model, CloudEvents emission and Standard Webhooks signing.
 
-[![MSRV 1.96](https://img.shields.io/badge/MSRV-1.96-blue)](#) [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](#license)
+[![crates.io](https://img.shields.io/crates/v/emob-service.svg)](https://crates.io/crates/emob-service) [![docs.rs](https://img.shields.io/docsrs/emob-service)](https://docs.rs/emob-service) [![MSRV 1.96](https://img.shields.io/badge/MSRV-1.96-blue)](#) [![License](https://img.shields.io/crates/l/emob-service.svg)](#license)
 
 Every emob domain crate is sans-I/O: it takes instants and keys as arguments and
 opens no socket, so a two-year-old dispute can be replayed exactly. This crate
@@ -12,7 +12,20 @@ records, a readiness probe that reports what is missing, a shutdown that drains
 in-flight work, and a journal from which a daemon's state is rebuilt after a
 restart.
 
-It is not published: it serves emob's own daemons, and its API follows them.
+Use it to build a service that runs beside emob's daemons and looks the same to an operator: the same probes, shutdown, journal, signed events, pages and estate file. It carries emob's own estate sections and emits from the `de.emob.*` catalogue in [`emob-events`](https://crates.io/crates/emob-events). Its API follows emob's daemons, so a minor version may break it. Pin the minor version:
+
+```toml
+[dependencies]
+emob-service = "0.11"
+```
+
+The [service guide](https://hupe1980.github.io/emob/docs/service-sdk/) walks through the [heartbeat example](https://docs.rs/crate/emob-service/latest/source/examples/heartbeat.rs). It records a fact per start in its journal, serves its count and answers the probes. From an emob checkout:
+
+```sh
+cargo run -p emob-service --example heartbeat -- --check-config
+cargo run -p emob-service --example heartbeat
+curl -s localhost:9599/v1/heartbeat      # {"starts":1,"greeting":"still here"}
+```
 
 ## Example
 
@@ -136,27 +149,21 @@ gate.verdict(&peer, caps::CDR_READ, &record, at);   // the instant is an argumen
 
 ### CloudEvents: the catalogue and the envelope
 
-One `EventType` per type emob emits, and only those: its `type`, the schema
-its `data` follows (`dataschema`: emob's own v1 schema, or an Open Utility
-Stack role contract by URN) and its classification. A test holds every entry
-to its emitter's source; another holds every own schema to being published
-and closed. Every type ends in a past participle.
-
-An envelope is built only by an `Emitter` from a catalogue entry, so an
-undeclared type does not compile. The emitter stamps `source`
-(`<origin>/tenants/<tenant>/emob/<daemon>`, from `[deployment]`), `dataschema`
-and the classification; `raise` moves the level up and never down. `open`
-routes by `dataschema` and refuses an event without a known classification,
-naming the attribute.
+The catalogue, the payloads and the envelope are
+[`emob-events`](https://crates.io/crates/emob-events). A receiver uses that crate
+without this one. Here, `cloudevent::Emitter` binds the envelope to the
+estate's `[deployment]` (`source` is `<origin>/tenants/<tenant>/emob/<daemon>`).
+It also puts the running span's `traceparent` on every event whose cause
+carries none.
 
 ```rust
+use emob_events::{cdr, envelope::{Cause, open_as}};
+
 let csmsd = cloudevent::Emitter::new(&estate.deployment, "csmsd");
 let event = csmsd
-    .event(key, &events::cdr::ISSUED, data)?   // confidential · GDPR · standard
-    .about(format!("cdr/{key}"))
-    .at(now);                                  // structured mode, signed as a whole
-let read = cloudevent::open_as::<Data>(&body, &events::cdr::ISSUED)?;
-let peer = cloudevent::open::<Value>(&body, events::ERASURE)?; // a peer's own type
+    .event(key, &cdr::ISSUED, format!("session/{id}"), &Cause::by(&actor), now, data)?
+    .about(format!("cdr/{key}"));              // confidential · GDPR · standard
+let read = open_as::<Data>(&body, &cdr::ISSUED)?;
 ```
 
 With the `contracts` feature, `contracts::validator(dataschema)` validates a
@@ -397,7 +404,7 @@ holds a process's lines so a test (and `cargo xtask demo --check`) can search th
 | `serve::acting`, `serve::REQUEST_ID` | the request span's actor and id |
 | `config::load`, `config::load_from`, `Secret` | file + environment configuration |
 | `Principal`, `Capabilities`, `PartyScope`, `Token`, `caps` | the authority model |
-| `events`, `cloudevent::Emitter`, `cloudevent::Cause` | the type catalogue; every envelope with its partition key, cause and trace |
+| `cloudevent::Emitter`, `cloudevent::open_cdr` | the deployment's emitter, traced; a CDR delivery read (the catalogue and envelope are `emob-events`) |
 | `webhook::sign`, `webhook::sign_with`, `webhook::verify`, `Delivery` | Standard Webhooks |
 | `journal::Store`, `journal::Opening`, `journal::Folded`, `journal::Personal`, `journal::Lease`, `journal::Location` | the factlog journal, its spool and its lease |
 | `estate::load`, `estate::from_str`, `estate::path`, `EnvRef`, `Env`, `TariffSpec::to_tariff`, `estate::webhook_secret`, `estate::operator_tokens` | the one estate file and the variables it names |

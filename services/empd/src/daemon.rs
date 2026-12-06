@@ -254,7 +254,7 @@ struct Erasures {
 /// The senders `empd` takes `erasure@1` from, the subscribers it announces an
 /// erasure to, and the dispatcher for both.
 fn erasures(estate: &Estate, env: &emob_service::estate::Env) -> Result<Erasures> {
-    use emob_service::events::{agreement, card, customer, erasure, order};
+    use emob_events::{agreement, card, customer, erasure, order};
     let subscriptions = emob_service::estate::subscriptions(&estate.subscribers, env)?;
     let senders = emob_service::estate::senders(&estate.senders, &subscriptions, env)?;
     let taking = |kind: &str| -> Vec<String> {

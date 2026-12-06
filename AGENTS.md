@@ -30,7 +30,7 @@ differs.
 - **A daemon's state is its journal.** A decision is a fact appended through
   `emob_service::journal`; a field that names a person is `Personal<T>`.
 - **Every event is built by `cloudevent::Emitter::event`** from a catalogue entry
-  in `emob_service::events`, with its partition key and cause.
+  in `emob-events`, with its partition key, cause and instant.
 - **Refuse rather than guess.** Unknown input is refused with a reason that names it.
 - **Hard cuts.** Nothing is deprecated first; a breaking change says so in
   `CHANGELOG.md`.

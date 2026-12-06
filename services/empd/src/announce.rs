@@ -6,9 +6,10 @@
 //! addressed to the subscribers that take their type — an order's outcome to
 //! the sender's own subscription only, as an erasure's answer is.
 
+use emob_events as events;
+use emob_events::envelope::Cause;
 use emob_service::Actor;
-use emob_service::cloudevent::{Cause, Emitter};
-use emob_service::events;
+use emob_service::cloudevent::Emitter;
 use emob_service::vault::DataKey;
 use serde_json::{Value, json};
 use time::OffsetDateTime;
@@ -71,13 +72,17 @@ struct Out<'a> {
 
 impl Announcer {
     fn owe(&self, key: &DataKey, out: Out<'_>) -> Vec<Owed> {
-        let Ok(event) =
-            self.emitter
-                .event(out.id, out.entry, out.subject.clone(), out.cause, out.data)
-        else {
+        let Ok(event) = self.emitter.event(
+            out.id,
+            out.entry,
+            out.subject.clone(),
+            out.cause,
+            out.at,
+            out.data,
+        ) else {
             return Vec::new();
         };
-        let Ok(body) = serde_json::to_string(&event.about(out.subject).at(out.at)) else {
+        let Ok(body) = serde_json::to_string(&event.about(out.subject)) else {
             return Vec::new();
         };
         let id = event_id(&body);

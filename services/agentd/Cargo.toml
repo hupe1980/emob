@@ -14,9 +14,7 @@ emob-core    = { workspace = true }
 emob-service = { workspace = true }
 emob-tariff  = { workspace = true }
 
-# The runtime whose journal is the plan of record. `redb` is the embedded store
-# a single instance uses; `manifest` is what makes a specialist that needs a
-# model a reviewable file rather than a builder call.
+# `redb` is the single-instance store; `manifest` makes a specialist a reviewable file.
 agentplane   = { workspace = true }
 
 anyhow       = { workspace = true }
@@ -25,9 +23,6 @@ rust_decimal = { workspace = true }
 serde        = { workspace = true }
 serde_json   = { workspace = true }
 
-# A compliance sweep asks the calendar about a **date**, and the date is an
-# argument rather than a clock so a run in March replays to the same answer in
-# September.
 time         = { workspace = true }
 tokio        = { workspace = true, features = ["rt-multi-thread", "macros", "signal", "time"] }
 tracing      = { workspace = true }

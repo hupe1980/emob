@@ -1,6 +1,6 @@
 # emob
 
-**A self-hosted EV charging platform for charge point operators and mobility providers. Manage stations and driver cards, publish prices, verify meter readings and settle partner invoices.**
+**A self-hosted EV charging platform in Rust for charge point operators (CPO) and mobility providers (eMSP): an OCPP 1.6/2.0.1/2.1 CSMS, OCPI and OICP roaming, Eichrecht-verified OCMF meter values, ISO 15118 Plug & Charge, AFIR price display and DATEX II feeds, CDRs and EN 16931 invoices.**
 
 [![CI](https://github.com/hupe1980/emob/actions/workflows/ci.yml/badge.svg)](https://github.com/hupe1980/emob/actions/workflows/ci.yml)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
@@ -92,7 +92,7 @@ flowchart LR
 
 ## Running the estate
 
-Eleven daemons share one estate file. The workspace has **1558 tests**. Start
+Eleven daemons share one estate file. The workspace has **1576 tests**. Start
 from the [example estate](deploy/estate.example.toml), validate it with
 `cargo xtask check`, and keep keys and journals out of version control.
 [Run the estate](https://hupe1980.github.io/emob/docs/run-the-estate/) covers
@@ -140,20 +140,20 @@ true. Each row links to the page that explains it.
 
 ## Crates
 
-Fourteen published domain crates (MSRV 1.96). None of them reads a
-clock or opens a socket, so a two-year-old dispute replays exactly; `just purity`
+Eighteen published crates (MSRV 1.96). The fourteen domain crates read no
+clock and open no socket, so a two-year-old dispute replays exactly; `just purity`
 enforces it.
 
 | Crate | What it holds |
 |---|---|
-| [`emob-core`](crates/emob-core) | Identifiers that round-trip verbatim, exact energy and money, time zones, the settlement grid, and the obligation calendar (51 duties and entitlements) for charge points, providers and companies |
+| [`emob-core`](crates/emob-core) | Identifiers that round-trip verbatim (EVSE ID, eMAID), exact energy and money, time zones, the settlement grid, and the obligation calendar (51 duties and entitlements) for charge points, providers and companies |
 | [`emob-eichrecht`](crates/emob-eichrecht) | Calibration law over OCMF: which quantity each failure takes away, the key registry, the evidence record, the customer's transparency file |
 | [`emob-session`](crates/emob-session) | Authorisation paths, meter series, the timestamped state machine, the quarter-hour split that conserves energy exactly, the charging success rate, and the MiSpeL month for bidirectional charging |
 | [`emob-cdr`](crates/emob-cdr) | Charge detail records: priced from their own periods, accepted exactly once, validated without repair |
 | [`emob-tariff`](crates/emob-tariff) | Period-based rating with tiers and VAT, the driver display derived from it, AFIR and PAngV checks, versions and fingerprints |
 | [`emob-ocpp`](crates/emob-ocpp) | The OCPP seam: signed meter values in (never telemetry floats), tariffs and § 14a limits out over OCPP 2.1 |
 | [`emob-poi`](crates/emob-poi) | The charge point register and the DATEX II AFIR feed for the national access point |
-| [`emob-roam`](crates/emob-roam) | OCPI 2.3.0 / 2.2.1 in both directions and OICP 2.3 via Hubject, each crossing with an account of what it lost; routing from the contract id. |
+| [`emob-roam`](crates/emob-roam) | OCPI 2.3.0 / 2.2.1 in both directions and OICP 2.3 via Hubject, each crossing with an account of what it lost; routing from the eMAID |
 | [`emob-sim`](crates/emob-sim) | A deterministic fleet of virtual stations signing genuine OCMF, with seeded faults and an exact reconciliation |
 | [`emob-smart`](crates/emob-smart) | `[EnWG §14a]` as executable law: which points a grid operator may curtail, what the operator keeps, an allocation that cannot exceed the setpoint |
 | [`emob-eebus`](crates/emob-eebus) | The § 14a wire: EEBUS SPINE setpoints as exact decimals, and the five LPC states |
@@ -161,19 +161,20 @@ enforces it.
 | [`emob-thg`](crates/emob-thg) | The THG-Quote: `[38k §6(3)]` eligibility per point and a notification built only from signed energy |
 | [`emob-billing`](crates/emob-billing) | Rated CDRs → EN 16931 e-invoice and its validation, SEPA collection, double-entry postings |
 
-Two published crates check a meter value, for drivers, auditors and assistants:
+Two check a meter value, for drivers, auditors and assistants:
 
 | Crate | What it holds |
 |---|---|
 | [`emob-verify`](crates/emob-verify) | One OCMF record, one key, one verdict — natively and as the receipt page's WebAssembly module (C ABI, no `wasm-bindgen`, no npm) |
 | [`emob`](crates/emob) | `cargo install emob`: `emob verify <transparency-file>` (exit 0/1/2/64/66) and `emob mcp`, the same check for an MCP host |
 
-The daemons share one unpublished crate, and the estate tools live in [`xtask`](xtask):
+Two for services that run beside the daemons or receive their events; the estate tools live in [`xtask`](xtask):
 
 | Crate | What it holds |
 |---|---|
-| [`emob-service`](crates/emob-service) | The daemon shell: the estate file, health probes, OCPI-party authority, CloudEvents, webhook signatures, Cedar policies, data keys, the sealed hash-chained journal with actors, signed heads and the witness, JSON logs, and the server-rendered pages |
-| [`xtask`](xtask) | `cargo xtask demo`, `check`, `witness`, `subscribers test`, `check-feed`, `qr`, the recovery drill, and the workspace guards |
+| [`emob-events`](crates/emob-events) | The `de.emob.*` CloudEvents catalogue, its payload types, and the envelope a sender builds and a receiver opens |
+| [`emob-service`](crates/emob-service) | The daemon shell: the estate file, health probes, OCPI-party authority, webhook signatures, Cedar policies, data keys, the sealed hash-chained journal with actors, signed heads and the witness, JSON logs, and the server-rendered pages — [service guide](https://hupe1980.github.io/emob/docs/service-sdk/) |
+| [`xtask`](xtask) | `cargo xtask demo`, `check`, `witness`, `subscribers test`, `check-feed`, `qr`, the recovery drill, and the workspace guards (unpublished) |
 
 And one Python package, on PyPI:
 

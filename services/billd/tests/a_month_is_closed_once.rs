@@ -1754,12 +1754,9 @@ mod an_invoice_reaches_its_recipient {
         let state = books.lock().unwrap();
         let issued = state.state().documents().next().unwrap();
         assert_eq!(seen[1].0, issued.invoice.number, "webhook-id is the number");
-        let event: emob_service::cloudevent::CloudEvent<String> =
-            emob_service::cloudevent::open_as(
-                seen[1].1.as_bytes(),
-                &emob_service::events::invoice::ISSUED,
-            )
-            .expect("a de.emob.invoice.issued CloudEvent");
+        let event: emob_events::envelope::CloudEvent<String> =
+            emob_events::envelope::open_as(seen[1].1.as_bytes(), &emob_events::invoice::ISSUED)
+                .expect("a de.emob.invoice.issued CloudEvent");
         assert_eq!(
             event.data,
             invoice_page::file(issued, Syntax::Ubl).unwrap(),
@@ -1917,6 +1914,7 @@ mod an_invoice_reaches_its_recipient {
                         "billd",
                     ),
                     &d.invoice.number,
+                    d.invoice.issued_on,
                     &xml,
                     original.invoices.url(&d.invoice.number).as_deref(),
                 )
@@ -1992,12 +1990,9 @@ mod an_invoice_reaches_its_recipient {
 
         let state = books.lock().unwrap();
         let issued = state.state().documents().next().unwrap();
-        let event: emob_service::cloudevent::CloudEvent<String> =
-            emob_service::cloudevent::open_as(
-                seen[1].1.as_bytes(),
-                &emob_service::events::invoice::ISSUED,
-            )
-            .unwrap();
+        let event: emob_events::envelope::CloudEvent<String> =
+            emob_events::envelope::open_as(seen[1].1.as_bytes(), &emob_events::invoice::ISSUED)
+                .unwrap();
         assert_eq!(
             event.source,
             "http://127.0.0.1/tenants/musterstadt/emob/billd"

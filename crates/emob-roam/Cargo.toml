@@ -1,28 +1,17 @@
 [package]
 name        = "emob-roam"
-description = "The roaming edge: one charge detail record onto OCPI 2.3.0/2.2.1 and OICP 2.3, with an account of what each crossing lost, routed by the contract identifier"
+description = "EV roaming edge: one CDR onto OCPI 2.3.0/2.2.1 and OICP 2.3, with an account of what each crossing loses, routed by eMAID"
 keywords    = ["ev-charging", "ocpi", "oicp", "roaming", "cdr"]
 categories  = ["api-bindings", "data-structures"]
 readme      = "README.md"
-
 version.workspace      = true
 authors.workspace      = true
 edition.workspace      = true
 license.workspace      = true
 repository.workspace   = true
-
+homepage.workspace     = true
 rust-version.workspace = true
 
-# `ocpi-kit` is not optional. Unlike the crates that decide money — which build
-# with no protocol implementation anywhere in their tree — this crate *is* the
-# seam onto a wire, and a build of it without that wire would have nothing to
-# translate.
-#
-# `emob-poi` is here for one reason, and it is the same reason that crate exists
-# at all: the location a partner's CDR names and the location the national
-# access point publishes are one object. A CPO whose OCPI Locations module and
-# whose Mobilithek feed disagree about a connector is the industry norm, and it
-# is only possible where the two are generated from two inventories.
 [dependencies]
 emob-cdr     = { workspace = true }
 emob-core    = { workspace = true }
@@ -30,12 +19,9 @@ emob-poi     = { workspace = true }
 emob-session = { workspace = true }
 emob-tariff  = { workspace = true }
 
+# Not optional: this crate is the seam onto the wire.
 ocpi-kit = { workspace = true }
-# The other wire, and the reason the module beside `ocpi` exists rather than a
-# generic one: OICP is hub-and-spoke, its CDR carries **no money at all**, and
-# the price crosses separately as a pricing *product* the two parties agreed on.
-# A translation layer that abstracted over the two would have to invent a total
-# for one of them.
+# OICP's CDR carries no money; the price crosses as a separately agreed pricing product.
 oicp-kit = { workspace = true }
 
 rust_decimal = { workspace = true }
@@ -45,32 +31,16 @@ time         = { workspace = true }
 
 [features]
 default = ["serde"]
-## Serialize/deserialize the routing facts a node has to write down.
-##
-## Not the documents: those are the kits' types and cross a wire already. What
-## is here is `Wire` and `Reach` — **which partner a record was addressed to,
-## and over what** — because `roamd`'s consignment ledger is the one thing in
-## this workspace that has to survive the process that wrote it, and a fact
-## about routing is part of it.
+## Serialize/deserialize the routing facts (`Wire`, `Reach`) a node journals.
 serde = ["dep:serde", "emob-cdr/serde", "emob-core/serde"]
 
 [dev-dependencies]
 ocmf           = { workspace = true }
 emob-eichrecht = { workspace = true }
-# Dev only, and only for `tests/the_same_session_over_oicp.rs`: `MockHubject` is
-# the broker in a process, so the sequence a real integration would find weeks
-# later — a CDR for a session the broker never opened — is a unit test. It is a
-# dev-dependency because a domain crate has no business holding a broker, and
-# `testkit` reaches `transport`, which is `http`'s types and no socket.
+# Dev-only: `MockHubject` for `tests/the_same_session_over_oicp.rs`.
 oicp-kit       = { workspace = true, features = ["testkit"] }
-# Dev only, and only for `tests/one_price_three_audiences.rs`: the claim that
-# one tariff reaches the driver, the partner and the national access point as
-# one number cannot be checked from inside any one of the three crates that
-# carry it.
+# Dev-only, for the cross-crate tests `one_price_three_audiences` and `the_other_hat`.
 emob-ocpp      = { workspace = true }
-# Dev only, and only for `tests/the_other_hat.rs`: the EMP half of the platform
-# is a partner's record re-rated at this side's retail price and invoiced to a
-# driver, and that composition spans four crates. No one of them can assert it.
 emob-billing   = { workspace = true }
 hex            = { workspace = true }
 p256           = { workspace = true }

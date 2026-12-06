@@ -1,6 +1,6 @@
 [package]
 name        = "emob-verify"
-description = "Verify one OCMF signed meter value against one key: natively and as a C-ABI WebAssembly module for a receipt page"
+description = "Verify one OCMF signed meter value (Eichrecht) against one key, natively or as a WebAssembly module for a receipt page"
 keywords    = ["ocmf", "eichrecht", "wasm", "verification", "ev-charging"]
 categories  = ["cryptography", "wasm"]
 readme      = "README.md"
@@ -9,17 +9,15 @@ authors.workspace      = true
 edition.workspace      = true
 license.workspace      = true
 repository.workspace   = true
+homepage.workspace     = true
 rust-version.workspace = true
 
 [lib]
-# `cdylib` is the module the receipt page loads; `rlib` is the same check for
-# the CLI and the tests.
+# `cdylib` for the receipt page, `rlib` for the CLI and tests.
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-# Not `ocmf = { workspace = true }`: the workspace entry carries `xml` and
-# `session`, which the browser does not need and which would double the module.
-# `alloc` + `verify` + the four pure-Rust curves, nothing else.
+# Not the workspace entry: `xml` and `session` would double the WebAssembly module.
 ocmf = { version = "0.2", default-features = false, features = ["alloc", "verify", "curve-p192", "curve-p256", "curve-p384", "curve-k256"] }
 
 [dev-dependencies]

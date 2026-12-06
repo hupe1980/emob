@@ -1,6 +1,6 @@
 [package]
 name        = "emob-sim"
-description = "A deterministic e-mobility fleet simulator: virtual stations that sign genuine OCMF, seeded faults, and a reconciliation of every kilowatt-hour billed or refused"
+description = "Deterministic EV charging fleet simulator: virtual stations that sign genuine OCMF, seeded faults, and every kWh reconciled"
 keywords    = ["ev-charging", "simulation", "ocmf", "testing", "eichrecht"]
 categories  = ["simulation", "development-tools::testing"]
 readme      = "README.md"
@@ -9,6 +9,7 @@ authors.workspace      = true
 edition.workspace      = true
 license.workspace      = true
 repository.workspace   = true
+homepage.workspace     = true
 rust-version.workspace = true
 
 [dependencies]

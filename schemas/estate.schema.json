@@ -1303,9 +1303,38 @@
           "format": "uint64",
           "minimum": 0,
           "default": 900
+        },
+        "plug_and_charge": {
+          "description": "The Plug & Charge ecosystems whose contracts `csmsd` accepts at\n`Authorize`. Empty: a forwarded contract certificate is refused.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PlugAndChargePool"
+          }
         }
       },
       "additionalProperties": false
+    },
+    "PlugAndChargePool": {
+      "description": "`[[csms.plug_and_charge]]`: one Plug & Charge ecosystem (Hubject,\nGIREVE, `CharIN`, …) and the roots it publishes. A contract must reach one\nof *this* pool's roots `[V2G2-925]`.",
+      "type": "object",
+      "properties": {
+        "pool": {
+          "description": "The pool's name, as the journal and the desk show it.",
+          "type": "string"
+        },
+        "roots": {
+          "description": "The pool's V2G or Mobility Operator roots, PEM files, for ISO 15118-2\nand ISO 15118-20 alike.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "pool",
+        "roots"
+      ]
     },
     "Desk": {
       "description": "What the operator page reads with; the daemons themselves are reached at\ntheir `[services]` addresses.",
@@ -1475,7 +1504,7 @@
       "additionalProperties": false
     },
     "Subscriber": {
-      "description": "`[[subscribers]]` — a system outside the estate that receives events.\n\nEach event a daemon emits whose type one of `types` admits\n([`crate::events::matches`]) is posted to `url` as a structured-mode\n[`crate::cloudevent::CloudEvent`], signed with this subscriber's own secret,\nand retried until it answers `2xx`. A subscriber added later receives what\nis emitted from then on.",
+      "description": "`[[subscribers]]` — a system outside the estate that receives events.\n\nEach event a daemon emits whose type one of `types` admits\n([`emob_events::matches`]) is posted to `url` as a structured-mode\n[`emob_events::envelope::CloudEvent`], signed with this subscriber's own secret,\nand retried until it answers `2xx`. A subscriber added later receives what\nis emitted from then on.",
       "type": "object",
       "properties": {
         "name": {
@@ -1507,7 +1536,7 @@
       ]
     },
     "Sender": {
-      "description": "`[[senders]]` — a system outside the estate that sends it events.\n\nEach sender signs with its own Standard Webhooks secret, and may send only\nthe `dataschemas` listed. Today that is `erasure@1`\n([`crate::events::ERASURE`]): `empd` answers each sender only through the\nsubscriber of the same name.",
+      "description": "`[[senders]]` — a system outside the estate that sends it events.\n\nEach sender signs with its own Standard Webhooks secret, and may send only\nthe `dataschemas` listed. Today that is `erasure@1`\n([`emob_events::ERASURE`]): `empd` answers each sender only through the\nsubscriber of the same name.",
       "type": "object",
       "properties": {
         "name": {

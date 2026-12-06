@@ -118,14 +118,8 @@ pub fn load<T: DeserializeOwned>(path: &Path, prefix: &str) -> Result<T, ConfigE
         detail: error.to_string(),
     })?;
 
-    apply_environment(&mut value, prefix, std::env::vars())?;
-
-    value
-        .try_into()
-        .map_err(|error: toml::de::Error| ConfigError::Malformed {
-            path: display,
-            detail: error.to_string(),
-        })
+    let added = apply_environment(&mut value, prefix, std::env::vars())?;
+    settle(value, &added, &display)
 }
 
 /// The same, from settings and variables a caller supplies.
@@ -147,25 +141,74 @@ where
         path: "<in memory>".to_owned(),
         detail: error.to_string(),
     })?;
-    apply_environment(&mut value, prefix, environment)?;
-    value
-        .try_into()
-        .map_err(|error: toml::de::Error| ConfigError::Malformed {
-            path: "<in memory>".to_owned(),
-            detail: error.to_string(),
-        })
+    let added = apply_environment(&mut value, prefix, environment)?;
+    settle(value, &added, "<in memory>")
 }
 
-/// Fold every matching variable into the parsed document.
+/// Deserialize the merged document.
+///
+/// A struct with `#[serde(deny_unknown_fields)]` refuses a key it does not
+/// have, which is what catches a typo in the file. A key that only a variable
+/// added is different: the process inherited it, and a daemon that refused to
+/// start over `CSMSD_HTTP_BIND` (which [`crate::serve::bind_address`] reads,
+/// not the struct) would be one nobody could deploy. So a key the environment
+/// added and the struct calls unknown is dropped, and the rest is tried again.
+fn settle<T: DeserializeOwned>(
+    mut value: toml::Value,
+    added: &[Vec<String>],
+    path: &str,
+) -> Result<T, ConfigError> {
+    let mut remaining: Vec<&Vec<String>> = added.iter().collect();
+    loop {
+        let error = match value.clone().try_into::<T>() {
+            Ok(settings) => return Ok(settings),
+            Err(error) => error,
+        };
+        let detail = error.to_string();
+        let unknown = remaining.iter().position(|segments| {
+            segments
+                .last()
+                .is_some_and(|field| detail.contains(&format!("unknown field `{field}`")))
+        });
+        let Some(index) = unknown else {
+            return Err(ConfigError::Malformed {
+                path: path.to_owned(),
+                detail,
+            });
+        };
+        remove(&mut value, remaining.swap_remove(index));
+    }
+}
+
+/// Remove one dotted path, if it is there.
+fn remove(value: &mut toml::Value, segments: &[String]) {
+    let Some((last, parents)) = segments.split_last() else {
+        return;
+    };
+    let mut cursor = value;
+    for segment in parents {
+        match cursor.get_mut(segment.as_str()) {
+            Some(next) => cursor = next,
+            None => return,
+        }
+    }
+    if let Some(table) = cursor.as_table_mut() {
+        table.remove(last);
+    }
+}
+
+/// Fold every matching variable into the parsed document, and return the
+/// paths of the keys a variable added rather than overrode.
 fn apply_environment<I>(
     value: &mut toml::Value,
     prefix: &str,
     environment: I,
-) -> Result<(), ConfigError>
+) -> Result<Vec<Vec<String>>, ConfigError>
 where
     I: IntoIterator<Item = (String, String)>,
 {
     let prefix = format!("{}_", prefix.to_ascii_uppercase());
+    let mut added = Vec::new();
     for (key, raw) in environment {
         let Some(path) = key.strip_prefix(&prefix) else {
             continue;
@@ -174,9 +217,16 @@ where
         if segments.iter().any(String::is_empty) {
             continue;
         }
+        let existed = segments
+            .iter()
+            .try_fold(&*value, |cursor, segment| cursor.get(segment.as_str()))
+            .is_some();
         set(value, &segments, &raw, &key)?;
+        if !existed {
+            added.push(segments);
+        }
     }
-    Ok(())
+    Ok(added)
 }
 
 /// Set one dotted path, creating tables on the way.
@@ -350,6 +400,32 @@ retries = 3
         assert!(matches!(error, ConfigError::BadOverride { .. }), "{error}");
         assert!(error.to_string().contains("CSMSD_WORKERS"), "{error}");
         assert!(error.to_string().contains("a number"), "{error}");
+    }
+
+    #[derive(Debug, Deserialize, PartialEq, Eq)]
+    #[serde(deny_unknown_fields)]
+    struct Strict {
+        bind: String,
+        workers: i64,
+    }
+
+    #[test]
+    fn a_strict_struct_ignores_an_inherited_variable_and_refuses_a_typo_in_the_file() {
+        let strict: Strict = load_from(
+            "bind = \"127.0.0.1:9000\"\nworkers = 2\n",
+            "csmsd",
+            env(&[("CSMSD_HTTP_BIND", "0.0.0.0:9580"), ("CSMSD_WORKERS", "3")]),
+        )
+        .unwrap();
+        assert_eq!(strict.workers, 3, "a variable naming a field still wins");
+
+        let typo = load_from::<Strict, _>(
+            "bind = \"127.0.0.1:9000\"\nworkres = 2\n",
+            "csmsd",
+            env(&[]),
+        )
+        .unwrap_err();
+        assert!(typo.to_string().contains("workres"), "{typo}");
     }
 
     #[test]

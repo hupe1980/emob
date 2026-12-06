@@ -15,9 +15,9 @@
 use std::io::Write;
 use std::time::{Duration, Instant};
 
+use emob_events as events;
 use emob_service::cloudevent::Emitter;
 use emob_service::estate::{self, Estate};
-use emob_service::events;
 use emob_service::webhook::transport;
 
 /// How far the receiver's own answer is indented under its line.
@@ -249,11 +249,11 @@ fn sample(emitter: &Emitter, entry: &'static events::EventType, id: &str) -> Str
             false,
         )
     };
-    let cause = emob_service::cloudevent::Cause::by(&emob_service::Actor::Timer);
-    let Ok(event) = emitter.event(id, entry, subject.clone(), &cause, data) else {
+    let cause = emob_events::envelope::Cause::by(&emob_service::Actor::Timer);
+    let Ok(event) = emitter.event(id, entry, subject.clone(), &cause, now, data) else {
         return String::new();
     };
-    let mut event = event.about(subject).at(now);
+    let mut event = event.about(subject);
     if xml {
         event = event.content_type("application/xml");
     }

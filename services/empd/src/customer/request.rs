@@ -26,11 +26,11 @@ use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use emob_events as events;
+use emob_events::envelope::Cause;
 use emob_service::Actor;
-use emob_service::cloudevent::Cause;
-use emob_service::cloudevent::{self, Emitter};
+use emob_service::cloudevent::Emitter;
 use emob_service::estate::Sending;
-use emob_service::events;
 use emob_service::journal::Journal;
 use emob_service::journal::Personal;
 use emob_service::vault::{DataKey, Sealed};
@@ -342,10 +342,9 @@ fn encode(
     cause: &Cause<'_>,
 ) -> Result<(String, String), StatusCode> {
     let event = emitter
-        .event(id, entry, subject.clone(), cause, data)
+        .event(id, entry, subject.clone(), cause, at, data)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .about(subject)
-        .at(at);
+        .about(subject);
     let body = serde_json::to_string(&event).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok((event.id, body))
 }
@@ -730,7 +729,7 @@ fn decide<J: Journal>(
             format!("{} may not send erasure@1", sender.name),
         )));
     }
-    let event = cloudevent::open::<serde_json::Value>(body, events::ERASURE)
+    let event = emob_events::envelope::open::<serde_json::Value>(body, events::ERASURE)
         .map_err(|refusal| unprocessable(refusal.to_string()))?;
     if event.id != id {
         return Err(unprocessable("webhook-id is not the event id".to_owned()));

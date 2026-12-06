@@ -1,7 +1,7 @@
 +++
-title = "Plug & Charge"
+title = "Plug & Charge (ISO 15118)"
 weight = 9
-description = "ISO 15118-2 and -20 Plug & Charge for CPOs and EMPs: contract chains verified under named PKI roots, the eMAID read off the certificate, revocation status."
+description = "ISO 15118-2 and -20 Plug & Charge: contract chains verified per PKI pool, the eMAID read off the certificate, revocation, and OCPP Authorize in the CSMS."
 
 [extra]
 state = "built"
@@ -173,6 +173,45 @@ Annex F profiles.
 Those certificates expired in 2022 and still validate, because **the instant is
 an argument**: a question about a two-year-old session is the same call as one
 about today.
+
+## How does csmsd authorise a Plug & Charge contract?
+
+A station that runs Plug & Charge forwards the vehicle's contract chain in OCPP
+`Authorize` (PEM, leaf first). `csmsd` checks it against the pools the estate
+names:
+
+```toml
+[[csms.plug_and_charge]]
+pool  = "hubject"
+roots = ["pki/hubject-v2g-root.pem", "pki/hubject-v2g-root-20.pem"]
+```
+
+- The chain is tried in every pool, under ISO 15118-20 rules and then -2 rules,
+  because `Authorize` does not say which one the vehicle spoke. The rules differ
+  by curve, so a chain cannot pass under the weaker set.
+- The eMAID comes off the leaf and must be the token the station sent beside
+  it. A mismatch is refused, and the reason names both.
+- A refusal answers `Invalid` with `certificateStatus`
+  (`CertificateExpired`, `CertificateRevoked`, `SignatureError`,
+  `CertChainError`) and never reaches the provider. An estate with no pool
+  refuses every chain and says why.
+- A chain that holds goes to the contract's provider, as any token does. The
+  provider's answer is the contract's standing: `csmsd` fetches no OCSP, and
+  every certificate below the root is the Mobility Operator's own. A provider
+  that blocks the contract gives `ContractCancelled`.
+- The session's authorisation is `PlugAndCharge`, whose ceiling is `SECURE`. The
+  journal keeps the pool, generation, root and expiry beside the station, so a
+  driver disputing a session can be shown where it was authorised.
+
+A station that validated the chain itself sends only the eMAID, and is asked
+about like a card.
+
+**Relay attacks.** Löw et al. (*Charge It to My Neighbor*, USENIX VehicleSec
+2026) relay a vehicle's signed authorisation to another station: the signed
+challenge names no EVSE, so -2 and -20 are both affected. A backend cannot tell
+a relayed signature from a real one. The fix is binding the EVSE into the
+signature, which is a protocol change. What the platform adds is the record of
+where each contract was used.
 
 ## No I/O, no clock
 

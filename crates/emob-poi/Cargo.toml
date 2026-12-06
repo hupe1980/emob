@@ -1,20 +1,18 @@
 [package]
 name        = "emob-poi"
-description = "The charge point register and its DATEX II AFIR feed for the national access point, built from the tariff that prices the session"
+description = "EV charge point register and its AFIR DATEX II feed for the national access point (Mobilithek), priced from the session tariff"
 keywords    = ["ev-charging", "afir", "datex2", "mobilithek", "open-data"]
-categories  = ["science", "data-structures"]
+categories  = ["data-structures", "encoding"]
 readme      = "README.md"
-
 version.workspace      = true
 authors.workspace      = true
 edition.workspace      = true
 license.workspace      = true
 repository.workspace   = true
+homepage.workspace     = true
 rust-version.workspace = true
 
-# `serde` is **not** optional here, unlike everywhere else in this workspace:
-# `Published` is what a service journals about an accepted table. The documents
-# themselves are `datex2`'s to write.
+# `serde` is not optional: `Published` is what a service journals about an accepted table.
 [dependencies]
 datex2       = { workspace = true }
 emob-core    = { workspace = true }

@@ -1,5 +1,5 @@
 +++
-title = "Sessions and settlement"
+title = "Sessions, CDRs and settlement"
 weight = 5
 description = "EV charging settlement in emob: an exact quarter-hour split, a validated CDR roaming partners settle against, and the EN 16931 e-invoice and SEPA collection."
 

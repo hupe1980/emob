@@ -177,9 +177,10 @@ pub(super) fn create(root: &Path) -> Result<()> {
     let body = emob_service::cloudevent::Emitter::new(&estate.deployment, "csmsd")
         .event(
             id.as_str(),
-            &emob_service::events::cdr::ISSUED,
+            &emob_events::cdr::ISSUED,
             format!("session/{id}"),
-            &emob_service::cloudevent::Cause::by(&emob_service::Actor::Timer),
+            &emob_events::envelope::Cause::by(&emob_service::Actor::Timer),
+            time::macros::datetime!(2026-11-19 12:00 UTC),
             serde_json::json!({"cdr":cdr,"token":{"issuer":partner.party}}),
         )?
         .about(format!("cdr/{id}"));
@@ -200,7 +201,7 @@ pub(super) fn create(root: &Path) -> Result<()> {
                 deliveries: vec![Delivery {
                     id: id.clone(),
                     to: Target::Billd,
-                    kind: emob_service::events::cdr::ISSUED.kind.to_owned(),
+                    kind: emob_events::cdr::ISSUED.kind.to_owned(),
                     body: serde_json::to_string(&body)?,
                 }],
                 at,

@@ -1,14 +1,15 @@
 [package]
 name        = "emob-tariff"
-description = "EV charging tariffs: period-based rating with VAT, the driver price display derived from the same tariff, and AFIR and PAngV conformance checks"
+description = "EV charging tariffs: period-based rating with VAT, the driver price display from the same tariff, and AFIR and PAngV checks"
 keywords    = ["ev-charging", "tariff", "pricing", "afir", "ocpi"]
-categories  = ["science", "data-structures"]
+categories  = ["finance", "data-structures"]
 readme      = "README.md"
 version.workspace      = true
 authors.workspace      = true
 edition.workspace      = true
 license.workspace      = true
 repository.workspace   = true
+homepage.workspace     = true
 rust-version.workspace = true
 
 [dependencies]

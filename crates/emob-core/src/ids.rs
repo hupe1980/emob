@@ -480,6 +480,23 @@ impl Emaid {
             return Err(IdError::BadInstance);
         }
 
+        // A separator is a section boundary, never decoration inside one
+        // [DIN SPEC 91286], [IDACS eMI3 ID format].
+        if spelling == Spelling::Separated {
+            let sections: Vec<usize> = trimmed.split(['-', '*']).map(str::len).collect();
+            let instance = grammar.instance_len();
+            let expected: &[usize] = if carried_check_digit {
+                &[2, 3, instance, 1]
+            } else {
+                &[2, 3, instance]
+            };
+            if sections != expected {
+                return Err(IdError::BadSeparators {
+                    raw: trimmed.to_owned(),
+                });
+            }
+        }
+
         let (body, supplied) = canonical.split_at(grammar.body_len());
         let computed = compute_check_digit(grammar, body).ok_or(IdError::BadInstance)?;
         if let Some(given) = supplied.chars().next()
@@ -969,6 +986,33 @@ opaque_id!(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_separator_inside_a_section_is_not_an_emaid() {
+        for word in [
+            "loyalty-9931",
+            "some-internal-id",
+            "DE-8AA-CA2B3C4D5N",
+            "DE8AA-CA2B3C4D5-N",
+        ] {
+            assert!(
+                matches!(Emaid::parse(word), Err(IdError::BadSeparators { .. })),
+                "{word}"
+            );
+        }
+        for spelled in [
+            "DE-8AA-CA2B3C4D5-L",
+            "DE*8AA*CA2B3C4D5*L",
+            "DE-8AA-CA2B3C4D5",
+            "DE8AACA2B3C4D5L",
+        ] {
+            assert_eq!(
+                Emaid::parse(spelled).unwrap().canonical(),
+                "DE8AACA2B3C4D5L",
+                "{spelled}"
+            );
+        }
+    }
     use super::*;
 
     #[test]

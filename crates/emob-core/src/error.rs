@@ -38,6 +38,18 @@ pub enum IdError {
     #[error("the provider id must be three alphanumeric characters")]
     BadProvider,
 
+    /// A separated contract id does not put its separators at the section
+    /// boundaries: after the country, after the provider, and before a check
+    /// digit. `loyalty-9931` is a word with a hyphen, not an eMAID.
+    #[error(
+        "a separated contract id puts its separators between country, provider, instance and check digit, \
+         and {raw:?} does not"
+    )]
+    BadSeparators {
+        /// The id as given.
+        raw: String,
+    },
+
     /// The instance section of a contract id contains something else.
     #[error("the contract instance must be alphanumeric")]
     BadInstance,

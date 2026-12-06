@@ -2615,9 +2615,10 @@ async fn deliver_cdr(
     let event = csmsd
         .event(
             &key,
-            &emob_service::events::cdr::ISSUED,
+            &emob_events::cdr::ISSUED,
             "session/s-roam",
-            &emob_service::cloudevent::Cause::by(&Actor::Timer),
+            &emob_events::envelope::Cause::by(&Actor::Timer),
+            time::macros::datetime!(2026-11-19 12:00 UTC),
             serde_json::json!({
                 "cdr": cdr,
                 "token": {

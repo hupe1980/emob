@@ -54,7 +54,7 @@ use std::collections::BTreeSet;
 
 use emob_core::{PartyId, Role};
 
-use crate::actor::Actor;
+use emob_events::actor::Actor;
 
 /// A set of dotted capability patterns.
 ///

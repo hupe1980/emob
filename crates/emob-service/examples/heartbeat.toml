@@ -1,0 +1,7 @@
+# The heartbeat example's configuration. Every key can be overridden from the
+# environment: HEARTBEAT_JOURNAL=/var/lib/heartbeat, HEARTBEAT_GREETING=…
+#
+# Where the journal lives. Relative paths are read from the working directory.
+journal = "target/heartbeat-journal"
+# What GET /v1/heartbeat answers beside the count.
+greeting = "still here"

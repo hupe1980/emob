@@ -208,7 +208,7 @@ pub async fn run(options: Options) -> Result<Running> {
     estate::separate_subscriber_keys(&subscriptions, &secret)?;
     let issued_to: Vec<String> = subscriptions
         .iter()
-        .filter(|s| s.takes(emob_service::events::cdr::ISSUED.kind))
+        .filter(|s| s.takes(emob_events::cdr::ISSUED.kind))
         .map(|s| s.name.clone())
         .collect();
     let service_token = estate::service_credential(&estate.services, &env, &operators)?;
@@ -297,7 +297,8 @@ pub async fn run(options: Options) -> Result<Running> {
                 .map(|s| (s.name.clone(), s.types.clone()))
                 .collect(),
         )
-        .issuing_receipts(receipts),
+        .issuing_receipts(receipts)
+        .trusting(crate::estate::plug_and_charge(&estate.csms)?),
     );
     // Spec 021: the estate seeds the registry; afterwards the registry rules.
     if csmsd.with_state(|state| state.offer_archive.has_terms()) {
@@ -443,7 +444,7 @@ pub async fn run(options: Options) -> Result<Running> {
     let archive = Arc::clone(&csmsd);
     let recovery = emob_service::recovery::router(
         subscriptions.clone(),
-        emob_service::events::cdr::ISSUED.kind,
+        emob_events::cdr::ISSUED.kind,
         move |subscriber, id| {
             let key = (
                 id.to_owned(),

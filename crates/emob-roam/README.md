@@ -1,6 +1,6 @@
 # emob-roam
 
-Carries one canonical charge detail record onto OCPI 2.3.0, OCPI 2.2.1 and OICP 2.3 — with an explicit account of what each translation cost — and routes it to the partner the contract identifier names.
+EV roaming for CPOs and eMSPs: carries one canonical charge detail record (CDR), tariff and location onto OCPI 2.3.0, OCPI 2.2.1 and OICP 2.3 (Hubject) — with an explicit account of what each translation cost — and routes it to the partner the eMAID names.
 
 [![crates.io](https://img.shields.io/crates/v/emob-roam.svg)](https://crates.io/crates/emob-roam) [![docs.rs](https://img.shields.io/docsrs/emob-roam)](https://docs.rs/emob-roam) [![MSRV 1.96](https://img.shields.io/badge/MSRV-1.96-blue)](#) [![License](https://img.shields.io/crates/l/emob-roam.svg)](#license)
 
@@ -123,7 +123,8 @@ Location it applies at carries the same one.
 ### Routing by the contract identifier
 
 `DE-ABC-C00122045-6` names its issuing eMSP in its first five characters. The
-registry routes by that prefix instead of a hand-maintained map; a direct peer
+registry parses it with `emob_core::Emaid` (grammar, separators, check digit)
+and routes by that prefix instead of a hand-maintained map; a direct peer
 beats a hub, and a partner that issues under another namespace can declare it,
 which wins over the prefix (OCPI states a party id has no fixed link to the
 issuer).
