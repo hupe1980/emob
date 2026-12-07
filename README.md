@@ -252,6 +252,18 @@ gh attestation verify emob-core-<version>.crate --repo hupe1980/emob
 
 Run `just ci` for the Rust workspace, `just a11y` for the browser checks and `just site` to preview the documentation. See the [contribution guide](CONTRIBUTING.md) and [changelog](CHANGELOG.md).
 
+## Part of the Open Utility Stack
+
+emob is the platform for charging: the charge point operator and the mobility provider in
+the [Open Utility Stack](https://hupe1980.github.io/open-utility-stack/), open source for
+energy, e-mobility and telco. Its services are a reference implementation: run them as
+they are, or build your own on `emob-events`, `emob-service` and the domain crates. It
+speaks the stack's role contracts (`erasure@1`;
+`product-lifecycle@1` next), so any system that
+speaks them can work beside it or take its place. See the
+[platforms](https://hupe1980.github.io/open-utility-stack/docs/platforms/) and the
+[contracts](https://hupe1980.github.io/open-utility-stack/docs/contracts/).
+
 ## License
 
 Licensed under either of [Apache License 2.0](LICENSE-APACHE) or
