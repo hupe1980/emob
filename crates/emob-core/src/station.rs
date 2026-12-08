@@ -35,10 +35,45 @@
 //! third profile, [`UndertakingProfile`], and the calendar knows which of the
 //! three each duty reads.
 
+use metering::time::calendar::berlin;
+use metering::vee::eichfrist::{Eichfrist, Fristbeginn, Messgeraet};
+use metering::{DayBoundary, jiff};
 use rust_decimal::Decimal;
 use time::Date;
 
 use crate::ids::{EvseId, PartyId};
+
+pub use metering::vee::eichfrist::{Beginnregel, EichfristError, Endregel, Gueltigkeit};
+
+/// A `time` date as `metering`'s civil date.
+fn civil(day: Date) -> Result<jiff::civil::Date, EichfristError> {
+    let year = i16::try_from(day.year()).map_err(|_| EichfristError::Calendar)?;
+    let month = i8::try_from(u8::from(day.month())).map_err(|_| EichfristError::Calendar)?;
+    let dom = i8::try_from(day.day()).map_err(|_| EichfristError::Calendar)?;
+    jiff::civil::Date::new(year, month, dom).map_err(|_| EichfristError::Calendar)
+}
+
+/// `metering`'s civil date as a `time` date. `None` is a period without an
+/// end, which `[MessEV Anl. 7 Nr. 6.7]` never gives a charge point.
+fn dated(day: Option<jiff::civil::Date>) -> Result<Date, EichfristRefusal> {
+    let day = day.ok_or(EichfristError::Calendar)?;
+    let month = u8::try_from(day.month())
+        .ok()
+        .and_then(|m| time::Month::try_from(m).ok())
+        .ok_or(EichfristError::Calendar)?;
+    let dom = u8::try_from(day.day()).map_err(|_| EichfristError::Calendar)?;
+    Ok(Date::from_calendar_date(i32::from(day.year()), month, dom)
+        .map_err(|_| EichfristError::Calendar)?)
+}
+
+/// The first instant of a Berlin calendar day, which is where a fact the
+/// profile states by its day takes effect.
+fn day_start(day: Date) -> Result<jiff::Timestamp, EichfristError> {
+    DayBoundary::Strom
+        .day(civil(day)?)
+        .map(|period| period.start())
+        .ok_or(EichfristError::Calendar)
+}
 
 /// Who may use a charge point.
 ///
@@ -312,14 +347,29 @@ const L_CATEGORY_CEILING_KW: Decimal = Decimal::from_parts(37, 0, 0, false, 1);
 /// Annex leaves under the older sentence.
 pub(crate) const DA656_APPLIES: Date = time::macros::date!(2026 - 01 - 08);
 
-/// The verification period `[MessEV Anl. 7 Nr. 6.7]` gives charging equipment,
-/// in years.
+/// Why a charge point's Eichfrist cannot be established.
 ///
-/// *"Messgeräte und Zusatzeinrichtungen bei der Lieferung von Elektrizität für
-/// Elektrofahrzeuge und an Ladepunkten"* — eight, where `[MessEV §34(1)]`'s
-/// default is two. Getting this from the general default rather than from the
-/// Annex would retire every meter in a German estate six years early.
-const CHARGING_VERIFICATION_YEARS: u16 = 8;
+/// Every variant fails `eichrecht-verification-period`: a period nobody can
+/// state is not one a meter may be used under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum EichfristRefusal {
+    /// `metering` refused the facts `[MessEV §34, §35]`.
+    #[error("{0}")]
+    Rule(#[from] EichfristError),
+    /// An application for verification that predates the re-verification:
+    /// it belongs to the period before, and read against the new one its check
+    /// would end the new period on the day it began `[MessEG §38]`.
+    #[error(
+        "the application for verification of {applied_on} predates the re-verification of {reverified_on}; state only the current period's application"
+    )]
+    StaleApplication {
+        /// The day the application was filed.
+        applied_on: Date,
+        /// The day of the re-verification.
+        reverified_on: Date,
+    },
+}
 
 /// The IEC 61851-1 charging mode a point offers.
 ///
@@ -1111,28 +1161,52 @@ pub struct MeteringPosture {
     /// covered both halves reported the whole duty satisfied on the strength of
     /// the half nobody could check.
     pub rectification_loss_disclosed: bool,
-    /// When the meter was last **verified** — geeicht — where it was.
+    /// The meter was verified again — geeicht — since it was placed on the
+    /// market.
     ///
     /// `None` is the ordinary case for charging hardware: `[MessEG §37(1) S. 2]`
     /// says an instrument placed on the market under the MID *"entspricht
-    /// geeichten Messgeräten"* for the whole of a verification period that
-    /// **begins with the placing on the market**, and needs no Eichung at all
-    /// inside it. So the clock starts at
-    /// [`ChargePointProfile::placed_on_market_date`] unless somebody had the
-    /// meter verified, and then it starts here `[MessEV §34(1) S. 2]`.
-    #[cfg_attr(feature = "serde", serde(with = "crate::wire::date::option"))]
-    pub last_verified_on: Option<Date>,
-    /// The verification period in whole years, where it is not the eight
-    /// `[MessEV Anl. 7 Nr. 6.7]` gives charging equipment.
+    /// geeichten Messgeräten"* for the whole of a period that **begins with the
+    /// placing on the market**, and needs no Eichung inside it. So the clock
+    /// starts at [`ChargePointProfile::placed_on_market_date`] unless somebody
+    /// had the meter verified, and then [`Reverification`] says where the new
+    /// period starts `[MessEV §34(1) S. 2–4]`.
+    pub reverification: Option<Reverification>,
+    /// The period a Bauartzulassung of the PTB issued up to 31 December 2014
+    /// states for this meter, in whole years `[MessEV §34(1) Nr. 2]`.
     ///
-    /// `None` means that row: *"Messgeräte und Zusatzeinrichtungen bei der
-    /// Lieferung von Elektrizität für Elektrofahrzeuge und an Ladepunkten"*,
-    /// eight years. An override is not a convenience — `[MessEV §34(1) Nr. 2]`
-    /// lets a Bauartzulassung issued before 2015 state a different one, and
-    /// `[MessEV §35]` lets the authority **extend** it for a lot on the strength
-    /// of a sampling procedure, which is the ordinary way a large estate avoids
-    /// replacing every meter in the same year.
-    pub verification_period_years: Option<u16>,
+    /// `None` means the row of `[MessEV Anl. 7 Nr. 6.7]`: *"Messgeräte und
+    /// Zusatzeinrichtungen bei der Lieferung von Elektrizität für
+    /// Elektrofahrzeuge und an Ladepunkten"*, eight years. Zero is refused.
+    /// An authority's extension of a lot is not a longer period: it is a
+    /// decided day, [`Self::extended_until`].
+    pub approval_period_years: Option<u8>,
+    /// The last day the authority extended the period to, for the lot the
+    /// meter belongs to, after a sampling procedure `[MessEV §35]`.
+    ///
+    /// The ordinary way a large estate avoids replacing every meter in the
+    /// same year. It is the day the decision states — not a number of years
+    /// added to the period, which lands on a different day — and it must be
+    /// later than the period's own last day, or the Eichfrist is refused.
+    #[cfg_attr(feature = "serde", serde(with = "crate::wire::date::option"))]
+    pub extended_until: Option<Date>,
+    /// The day the period ended early `[MessEG §37(2)]`: the meter failed its
+    /// requirements, somebody intervened in a way that can affect what it
+    /// measures, its markings were removed, or it was connected to a device
+    /// that may not be attached.
+    ///
+    /// That day is no longer covered. An intervention is also a record
+    /// [`Self::intervention_records_retained`] is about: a firmware push to the
+    /// meter can be both.
+    #[cfg_attr(feature = "serde", serde(with = "crate::wire::date::option"))]
+    pub ended_early_on: Option<Date>,
+    /// Verification was applied for `[MessEG §38]`.
+    ///
+    /// Applied for at least ten weeks before the period ends, with the
+    /// operator's own part done or offered, the meter counts as verified past
+    /// the end until the authority checks it. Applied for later, it changes
+    /// nothing.
+    pub application: Option<VerificationApplication>,
     /// Whether the records `[MessEG §31(2) Nr. 4]` asks for are kept:
     /// *"Nachweise über erfolgte Wartungen, Reparaturen oder sonstige Eingriffe
     /// am Messgerät, einschließlich solcher durch **elektronisch vorgenommene
@@ -1145,6 +1219,50 @@ pub struct MeteringPosture {
     /// texts give for retention, where `[PTB-A 50.7 §3.1.5]` deliberately gives
     /// none (R15).
     pub intervention_records_retained: bool,
+}
+
+/// A verification after the placing on the market `[MessEV §34(1) S. 2–4]`.
+///
+/// Where the new period starts depends on the one before it: a meter verified
+/// **after** its period ran out starts the new one *"mit Ablauf der
+/// vorausgegangenen Eichfrist"* (S. 3), so a late verification buys less than
+/// eight years, unless the meter was demonstrably unused for more than a year
+/// after that end (S. 4). That is why the previous period's last day is part of
+/// the fact and not something this crate works out: after two verifications or
+/// an extension, only the certificate knows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct Reverification {
+    /// The day of the new verification.
+    #[cfg_attr(feature = "serde", serde(with = "crate::wire::date"))]
+    pub on: Date,
+    /// The last day of the period this verification follows, extensions
+    /// included, as the previous certificate states it.
+    #[cfg_attr(feature = "serde", serde(with = "crate::wire::date"))]
+    pub previous_last_day: Date,
+    /// Evidence is held that the meter was not used for more than a year after
+    /// [`Self::previous_last_day`] (S. 4). Claimed for a verification less than
+    /// a year after that day, the Eichfrist is refused.
+    pub unused_for_over_a_year: bool,
+}
+
+/// An application for verification `[MessEG §38]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct VerificationApplication {
+    /// The day the application was filed, with the operator's own part of the
+    /// verification done or offered — *"das zur Eichung seinerseits
+    /// Erforderliche getan oder angeboten"*.
+    #[cfg_attr(feature = "serde", serde(with = "crate::wire::date"))]
+    pub applied_on: Date,
+    /// The day the authority checked the meter; `None` while it has not.
+    ///
+    /// The bridge a timely application builds ends with the check, and the
+    /// check's own day is not covered: before it the meter counts as verified,
+    /// after it the meter is either verified — a [`Reverification`] — or not,
+    /// and a day cannot be both.
+    #[cfg_attr(feature = "serde", serde(with = "crate::wire::date::option"))]
+    pub checked_on: Option<Date>,
 }
 
 /// Whether the register entry is **public** — `[38k §6(3) Nr. 1]`.
@@ -1610,81 +1728,122 @@ impl ChargePointProfile {
         has(ConnectorType::is_afir_ac_interface)
     }
 
-    /// The last day the meter's verification period runs, computed the way
-    /// `[MessEV §34]` computes it.
+    /// The meter's Eichfrist: the span in which its values may be used in
+    /// commerce `[MessEG §37(1)]`, as `metering` computes it for
+    /// `[MessEV Anl. 7 Nr. 6.7]`.
     ///
-    /// # Three sentences, and every one of them moves the answer
+    /// The rule is `metering`'s, for every row of Anlage 7; this is the one
+    /// place emob states which facts of a charge point feed it:
     ///
-    /// **Where the clock starts.** `[MessEG §37(1) S. 2]`: an instrument placed
-    /// on the market under the MID counts as verified for a period that begins
-    /// *with the placing on the market* and needs no Eichung inside it. So the
-    /// start is [`Self::placed_on_market_date`] — the field this profile already
-    /// carries for `[REA 6-A §3.2]` — unless the meter was actually verified,
-    /// and then it is that day `[MessEV §34(1) S. 2]`.
+    /// - **The period**: eight years for charging equipment, or the
+    ///   Bauartzulassung's own `[MessEV §34(1) Nr. 2]`
+    ///   ([`MeteringPosture::approval_period_years`]).
+    /// - **The start**: the placing on the market `[MessEG §37(1) S. 2]`, or a
+    ///   [`Reverification`] — on its day, or at the end of the period before
+    ///   it when it came late `[MessEV §34(1) S. 3, 4]`.
+    /// - **The end**: the end of the calendar year the period arithmetically
+    ///   ends in `[MessEV §34(2)]`, so a meter placed on the market in March
+    ///   2018 may be used until 31 December 2026; or the day the authority
+    ///   extended it to `[MessEV §35]`.
+    /// - **Early end** `[MessEG §37(2)]` and **timely application**
+    ///   `[MessEG §38]`, which move the first day the meter may not be used
+    ///   without moving the period's last day.
     ///
-    /// **How long it runs.** `[MessEV Anl. 7 Nr. 6.7]` gives *"Messgeräte und
-    /// Zusatzeinrichtungen bei der Lieferung von Elektrizität für
-    /// Elektrofahrzeuge und an Ladepunkten"* **eight years** — not the two
-    /// `[MessEV §34(1)]` gives by default, and not the eight of an ordinary
-    /// electronic electricity meter under Nr. 6.3, which is a different row that
-    /// happens to agree.
+    /// The returned [`Gueltigkeit`] says why: [`Gueltigkeit::start`] names the
+    /// sentence that fixed the start, [`Gueltigkeit::end_rule`] the one that
+    /// fixed the end.
     ///
-    /// **When it ends.** `[MessEV §34(2)]`: for a period of a year or more the
-    /// end is *"erst mit dem Ende des Jahres, in dem die Frist rechnerisch
-    /// endet"*. A meter placed on the market in March 2018 therefore runs to
-    /// **31 December 2026**, not to March 2026 — nine months an operator reading
-    /// the arithmetic alone would throw away, or, computing the other way, nine
-    /// months of kilowatt-hours billed off an unverified meter.
+    /// # Errors
     ///
-    /// # What this does not model
-    ///
-    /// `[MessEV §34(1) S. 3]`: a meter verified **after** its period has expired
-    /// starts its new one at the *end of the previous* period rather than at the
-    /// day of verification — so a late verification buys less than eight years —
-    /// unless it demonstrably went unused for more than a year (S. 4). Both need
-    /// the previous period's own end, which is a chain this profile does not
-    /// carry. A caller that knows it states the resulting start in
-    /// [`MeteringPosture::last_verified_on`] itself; what this must not do is
-    /// assume the generous reading of a rule that decides whether energy may be
-    /// billed at all.
-    #[must_use]
-    pub fn verification_expires_on(&self) -> Date {
-        let from = self
-            .metering
-            .last_verified_on
-            .unwrap_or_else(|| self.placed_on_market_date());
-        let years = self
-            .metering
-            .verification_period_years
-            .unwrap_or(CHARGING_VERIFICATION_YEARS);
-        // **Calendar years, not 365-day blocks.** Two leap days inside eight
-        // years put a day arithmetic's answer on 30 December where the calendar
-        // says 1 January — and because the next line rounds to the end of the
-        // year that day falls in, a two-day error becomes a **whole year** of
-        // kilowatt-hours billed off a meter that may not be used.
-        let target = from.year().saturating_add(i32::from(years));
-        let arithmetic_end = from.replace_year(target).unwrap_or_else(|_| {
-            // The one day that has no counterpart in a non-leap year. The
-            // conservative reading is the earlier date: a period that ends
-            // sooner cannot let an unverified meter bill.
-            Date::from_calendar_date(target, time::Month::February, 28).unwrap_or(from)
-        });
-        // `[MessEV §34(2)]` — the end of the year the period arithmetically ends
-        // in. It applies to every period of a year or more, which is every
-        // period a charge point's meter can carry; a shorter one would end with
-        // its own calendar month instead `[MessEV §34(3)]`, and no row of
-        // Anlage 7 gives charging equipment one.
-        if years == 0 {
-            return arithmetic_end;
+    /// [`EichfristRefusal::Rule`] where `metering` refuses the facts — a zero
+    /// period, disuse claimed for a verification less than a year after the
+    /// previous end, an extension that is not later — and
+    /// [`EichfristRefusal::StaleApplication`] for an application that predates
+    /// the re-verification it would have to belong to.
+    pub fn eichfrist(&self) -> Result<Gueltigkeit, EichfristRefusal> {
+        let posture = &self.metering;
+        let frist = posture
+            .approval_period_years
+            .map_or(Messgeraet::Ladeeinrichtung.eichfrist(), Eichfrist::Jahre);
+        let beginn = match posture.reverification {
+            Some(again) => Fristbeginn::Nacheichung {
+                eichung: civil(again.on)?,
+                bisheriges_ende: civil(again.previous_last_day)?,
+                ungenutzt: again.unused_for_over_a_year,
+            },
+            None => Fristbeginn::Inverkehrbringen(civil(self.placed_on_market_date())?),
+        };
+        let mut span = Gueltigkeit::new(frist, beginn)?;
+        // In this order: `metering` refuses an extension recorded after an
+        // application, because the extension moves the deadline the
+        // application was judged against.
+        if let Some(day) = posture.extended_until {
+            span = span.with_extension(civil(day)?)?;
         }
-        Date::from_calendar_date(arithmetic_end.year(), time::Month::December, 31)
-            .unwrap_or(arithmetic_end)
+        if let Some(day) = posture.ended_early_on {
+            span = span.ended_early(day_start(day)?);
+        }
+        if let Some(application) = posture.application {
+            if let Some(again) = posture.reverification
+                && application.applied_on <= again.on
+            {
+                return Err(EichfristRefusal::StaleApplication {
+                    applied_on: application.applied_on,
+                    reverified_on: again.on,
+                });
+            }
+            let checked = application.checked_on.map(day_start).transpose()?;
+            span = span.with_application(civil(application.applied_on)?, checked);
+        }
+        Ok(span)
     }
 
-    /// Whether the meter may lawfully be used on `on` `[MessEG §37(1)]`.
+    /// The period's last day: the end of the year it arithmetically ends in
+    /// `[MessEV §34(2)]`, or the day the authority extended it to
+    /// `[MessEV §35]`. An early end or an application does not move it; see
+    /// [`Self::verification_lapses_on`] for the day that counts.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::eichfrist`].
+    pub fn verification_expires_on(&self) -> Result<Date, EichfristRefusal> {
+        dated(self.eichfrist()?.last_day())
+    }
+
+    /// The last day an application for verification is timely
+    /// `[MessEG §38]`: ten weeks before the period ends. Applied for by then,
+    /// the meter stays in use until the authority checks it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::eichfrist`].
+    pub fn verification_application_due_on(&self) -> Result<Date, EichfristRefusal> {
+        dated(self.eichfrist()?.latest_application_day())
+    }
+
+    /// The first day the meter may not be used `[MessEG §37(1)]`: the day after
+    /// the period's last day, the day it ended early, or the day of the
+    /// authority's check after a timely application. `None` while a timely
+    /// application waits for its check.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::eichfrist`].
+    pub fn verification_lapses_on(&self) -> Result<Option<Date>, EichfristRefusal> {
+        self.eichfrist()?
+            .end()
+            .map(|end| dated(Some(berlin().to_datetime(end).date())))
+            .transpose()
+    }
+
+    /// Whether the meter may be used for the whole of `on` `[MessEG §37(1)]`,
+    /// judged per Berlin calendar day. A refused Eichfrist is never covered.
     #[must_use]
     pub fn verification_valid_on(&self, on: Date) -> bool {
-        on <= self.verification_expires_on()
+        match (self.eichfrist(), civil(on)) {
+            (Ok(span), Ok(day)) => span.covers_day(day),
+            _ => false,
+        }
     }
 
     /// `true` when the point is publicly accessible.

@@ -31,15 +31,17 @@ is this tariff lawful at this power. An operator's morning question is about a
 
 | Specialist | Answers |
 |---|---|
-| `compliance-sweep` | which duties the estate fails — today, and from the day each later duty commences |
+| `compliance-sweep` | which duties the estate fails — today, from the day each later duty commences, and from the day each meter's Eichfrist lapses |
 | `evidence-triage` | which single fault caused most of today's unbillable energy |
 | `tariff-review` | which points offer a tariff `[AFIR Art. 5(4)]` forbids at their power |
 
 **`compliance-sweep`** calls `emob_core::obligation::assess` once per point — no
 second implementation of any rule — and adds two things one assessment cannot:
 which duty fails across how many points, and breaches that have not started yet,
-each judged at its own commencement date. The date and horizon are inputs, so a
-run replays to the same answer.
+each judged at its own commencement date. It also names the day a meter's
+Eichfrist lapses, and the `[MessEG §38]` deadline before it, which is the last
+day an application keeps the meter in use until the check. The date and horizon
+are inputs, so a run replays to the same answer.
 
 Each headline gives the assessment date. For public points, including those
 offering free charging, the data findings use the operator's static and dynamic
@@ -55,6 +57,8 @@ Feed delivery and acknowledgements are recorded by `poid`. [AFIR Art. 20(2)(f)]
                    [DA-656 Anh. 2.1.2] from 2027-01-01
                    → TLS 1.3 and the larger certificates of -20 usually mean a
                      hardware refresh
+[compliance-sweep] 37 point(s) must apply for verification by 2026-10-22 to
+                   keep their meters in use past 2026-12-31 [MessEG §38]
 ```
 
 The suggested action is the calendar's own `remedy`. A forgone entitlement such

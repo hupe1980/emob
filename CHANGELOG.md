@@ -7,6 +7,21 @@ breaking one. Every publishable crate carries the one workspace version.
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-08
+
+### Added
+
+- `agentd`'s compliance sweep names the day each meter's Eichfrist lapses inside the horizon, and the `[MessEG §38]` deadline before it for meters with no timely application.
+- `ChargePointProfile::eichfrist()` returns the span and why it starts and ends where it does; `verification_expires_on`, `verification_application_due_on` and `verification_lapses_on` read it.
+
+### Changed
+
+- **Breaking:** emob-core takes the Eichfrist from `metering` 0.34 (Anlage 7 Nr. 6.7) and keeps no copy. `MeteringPosture::last_verified_on` and `verification_period_years` are replaced by `reverification` (a late one starts at the previous end, `[MessEV §34(1) S. 3]`), `approval_period_years`, `extended_until` (`[MessEV §35]`), `ended_early_on` (`[MessEG §37(2)]`) and `application` (`[MessEG §38]`). Facts the rule refuses fail `eichrecht-verification-period`.
+
+### Fixed
+
+- `emob-events` reads `dataregulation` as a comma-delimited list, as the CloudEvents data classification extension defines it: `GDPR,ISO-27001` is personal data instead of a refusal.
+
 ## [0.13.0] - 2026-12-06
 
 ### Changed
@@ -648,7 +663,8 @@ could not.
 First release: fifteen crates from the signed meter value to the ledger posting,
 and eight daemons.
 
-[Unreleased]: https://github.com/hupe1980/emob/compare/v0.13.0...HEAD
+[Unreleased]: https://github.com/hupe1980/emob/compare/v0.14.0...HEAD
+[0.14.0]: https://github.com/hupe1980/emob/compare/v0.13.0...v0.14.0
 [0.13.0]: https://github.com/hupe1980/emob/compare/v0.12.1...v0.13.0
 [0.12.1]: https://github.com/hupe1980/emob/compare/v0.12.0...v0.12.1
 [0.12.0]: https://github.com/hupe1980/emob/compare/v0.11.0...v0.12.0

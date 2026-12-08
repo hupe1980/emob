@@ -1302,14 +1302,17 @@ pub const CALENDAR: &[Obligation] = &[
             applicable: |p| p.metering.bills_by_energy,
             // **The one duty in this calendar that is a fact about the day it
             // is asked on.** Everything else is a property of the point; this
-            // is a date passing. See `ChargePointProfile::verification_expires_on`
-            // for the three sentences that decide it — where the clock starts
-            // `[MessEG §37(1) S. 2]`, the eight years
-            // `[MessEV Anl. 7 Nr. 6.7]` gives charging equipment, and the end
-            // of the calendar year `[MessEV §34(2)]` adds to it.
+            // is a date passing. `metering` computes it — see
+            // `ChargePointProfile::eichfrist` for the facts that feed it: where
+            // the clock starts `[MessEG §37(1) S. 2]` `[MessEV §34(1) S. 3]`,
+            // the eight years `[MessEV Anl. 7 Nr. 6.7]` gives charging
+            // equipment, the end of the calendar year `[MessEV §34(2)]`, an
+            // extension `[MessEV §35]`, an early end `[MessEG §37(2)]` and a
+            // timely application `[MessEG §38]`. A period that cannot be
+            // established is not one the meter may be used under.
             satisfied: ChargePointProfile::verification_valid_on,
         },
-        remedy: "have the meter re-verified, or replace it: every kilowatt-hour billed after the period expires is a measured value used without a properly used meter [MessEG §33(1)], whatever else the record carries",
+        remedy: "apply for verification at least ten weeks before the period ends, which keeps the meter in use until the authority's check [MessEG §38], or replace it: every kilowatt-hour billed after the period expires is a measured value used without a properly used meter [MessEG §33(1)], whatever else the record carries",
     },
     Obligation {
         id: ObligationId::EichrechtInterventionRecords,
@@ -1932,10 +1935,11 @@ mod tests {
     use crate::ids::{EvseId, PartyId};
     use crate::station::{
         Accessibility, AdHocPayment, AdditionalPrices, ArbeitspreisIndication, ChargePointProfile,
-        ConnectorType, CurrentType, DataPublication, EnergyMeasurementPoint, FurtherIdentifiers,
-        MeteringPosture, Nis2Class, Notice, OperatorChange, Ownership, PriceTransparency,
-        ProviderProfile, QuotaPosture, RegisterPublication, Registration, RiskManagement,
-        UndertakingProfile, V2gCommunication,
+        ConnectorType, CurrentType, DataPublication, EichfristError, EichfristRefusal,
+        EnergyMeasurementPoint, FurtherIdentifiers, MeteringPosture, Nis2Class, Notice,
+        OperatorChange, Ownership, PriceTransparency, ProviderProfile, QuotaPosture,
+        RegisterPublication, Registration, Reverification, RiskManagement, UndertakingProfile,
+        V2gCommunication, VerificationApplication,
     };
     use rust_decimal::Decimal;
 
@@ -3543,8 +3547,23 @@ mod tests {
 
         assert_eq!(
             point.verification_expires_on(),
-            date!(2026 - 12 - 31),
+            Ok(date!(2026 - 12 - 31)),
             "eight years from March 2018 is March 2026, and § 34(2) carries it to the year's end"
+        );
+        assert_eq!(
+            point.verification_lapses_on(),
+            Ok(Some(date!(2027 - 01 - 01)))
+        );
+        assert_eq!(
+            point.verification_application_due_on(),
+            Ok(date!(2026 - 10 - 22)),
+            "ten weeks before the end of 31 December [MessEG §38]"
+        );
+        let span = point.eichfrist().expect("an Eichfrist");
+        assert_eq!(
+            span.start().map(|start| start.rule),
+            Some(crate::station::Beginnregel::Inverkehrbringen),
+            "the span says why it starts where it does"
         );
         assert!(point.verification_valid_on(date!(2026 - 12 - 31)));
         assert!(!point.verification_valid_on(date!(2027 - 01 - 01)));
@@ -3572,7 +3591,10 @@ mod tests {
         // into a whole year.
         let mut new_year = point.clone();
         new_year.placed_on_market_on = Some(date!(2018 - 01 - 01));
-        assert_eq!(new_year.verification_expires_on(), date!(2026 - 12 - 31));
+        assert_eq!(
+            new_year.verification_expires_on(),
+            Ok(date!(2026 - 12 - 31))
+        );
 
         // Commissioning is not the placing on the market, and the fallback is
         // the later of the two — which makes the period end later and is the
@@ -3581,19 +3603,16 @@ mod tests {
         // accident.
         let mut unknown = point.clone();
         unknown.placed_on_market_on = None;
-        assert_eq!(unknown.verification_expires_on(), date!(2027 - 12 - 31));
+        assert_eq!(unknown.verification_expires_on(), Ok(date!(2027 - 12 - 31)));
 
-        // A meter that was actually verified starts its period there
-        // `[MessEV §34(1) S. 2]`.
-        let mut verified = point.clone();
-        verified.metering.last_verified_on = Some(date!(2024 - 05 - 02));
-        assert_eq!(verified.verification_expires_on(), date!(2032 - 12 - 31));
-
-        // …and an authority that extended the period for a lot under
-        // `[MessEV §35]` is a fact the profile can state rather than a rule
-        // this calendar has to invent.
-        verified.metering.verification_period_years = Some(12);
-        assert_eq!(verified.verification_expires_on(), date!(2036 - 12 - 31));
+        // A Bauartzulassung issued before 2015 may state its own period
+        // `[MessEV §34(1) Nr. 2]`.
+        let mut approved = point.clone();
+        approved.metering.approval_period_years = Some(6);
+        assert_eq!(
+            approved.verification_expires_on(),
+            Ok(date!(2024 - 12 - 31))
+        );
 
         // A point that does not bill by energy is outside it, like the rest of
         // the Eichrecht rows.
@@ -3605,6 +3624,225 @@ mod tests {
                 ObligationId::EichrechtVerificationPeriod
             ),
             Status::NotApplicable
+        );
+    }
+
+    /// A meter placed on the market on 15 March 2018, whose period ends on
+    /// 31 December 2026.
+    fn eichfrist_point() -> ChargePointProfile {
+        let mut point = compliant_point(date!(2019 - 06 - 01));
+        point.placed_on_market_on = Some(date!(2018 - 03 - 15));
+        point
+    }
+
+    fn verification_status(point: &ChargePointProfile, on: Date) -> Status {
+        status_of(
+            &assess(point, on),
+            ObligationId::EichrechtVerificationPeriod,
+        )
+    }
+
+    // 057-eichfrist-from-metering/SR-415
+    #[test]
+    fn eichfrist_a_late_reverification_starts_where_the_old_period_ended() {
+        // `[MessEV §34(1) S. 3]`: "Wird ein Messgerät nach Ablauf der
+        // Eichfrist geeicht, beginnt die neue Eichfrist mit Ablauf der
+        // vorausgegangenen Eichfrist." Five months late buys seven years and
+        // seven months, not eight — and a calendar that counted from the day
+        // of verification would let the meter bill for a year it may not.
+        let mut late = eichfrist_point();
+        late.metering.reverification = Some(Reverification {
+            on: date!(2027 - 06 - 01),
+            previous_last_day: date!(2026 - 12 - 31),
+            unused_for_over_a_year: false,
+        });
+        assert_eq!(late.verification_expires_on(), Ok(date!(2034 - 12 - 31)));
+        assert_eq!(
+            verification_status(&late, date!(2034 - 12 - 31)),
+            Status::Satisfied
+        );
+        assert_eq!(
+            verification_status(&late, date!(2035 - 01 - 01)),
+            Status::Failing
+        );
+
+        // Verified in time, the new period starts on the day of verification
+        // `[MessEV §34(1) S. 2]`.
+        let mut early = late.clone();
+        early.metering.reverification = Some(Reverification {
+            on: date!(2026 - 11 - 02),
+            previous_last_day: date!(2026 - 12 - 31),
+            unused_for_over_a_year: false,
+        });
+        assert_eq!(early.verification_expires_on(), Ok(date!(2034 - 12 - 31)));
+
+        // S. 4: demonstrably unused for more than a year, it starts on the day
+        // of verification after all…
+        let mut stored = late.clone();
+        stored.metering.reverification = Some(Reverification {
+            on: date!(2028 - 03 - 01),
+            previous_last_day: date!(2026 - 12 - 31),
+            unused_for_over_a_year: true,
+        });
+        assert_eq!(stored.verification_expires_on(), Ok(date!(2036 - 12 - 31)));
+
+        // …and claimed for a verification less than a year after the end, it is
+        // refused, and a refused period is never one the meter may be used under.
+        let mut claimed = late;
+        claimed.metering.reverification = Some(Reverification {
+            on: date!(2027 - 06 - 01),
+            previous_last_day: date!(2026 - 12 - 31),
+            unused_for_over_a_year: true,
+        });
+        assert!(matches!(
+            claimed.eichfrist(),
+            Err(EichfristRefusal::Rule(
+                EichfristError::DisuseTooShort { .. }
+            ))
+        ));
+        assert_eq!(
+            verification_status(&claimed, date!(2027 - 07 - 01)),
+            Status::Failing
+        );
+    }
+
+    // 057-eichfrist-from-metering/SR-415
+    #[test]
+    fn eichfrist_an_extension_is_the_day_the_authority_decided() {
+        // `[MessEV §35]`: a lot's period is extended after sampling, to a day.
+        let mut lot = eichfrist_point();
+        lot.metering.extended_until = Some(date!(2032 - 12 - 31));
+        assert_eq!(lot.verification_expires_on(), Ok(date!(2032 - 12 - 31)));
+        assert_eq!(
+            lot.eichfrist().ok().and_then(|span| span.end_rule()),
+            Some(crate::station::Endregel::Verlaengerung)
+        );
+        assert_eq!(
+            verification_status(&lot, date!(2032 - 12 - 31)),
+            Status::Satisfied
+        );
+        assert_eq!(
+            verification_status(&lot, date!(2033 - 01 - 01)),
+            Status::Failing
+        );
+
+        // An "extension" that does not end later is not one.
+        lot.metering.extended_until = Some(date!(2026 - 12 - 31));
+        assert!(matches!(
+            lot.eichfrist(),
+            Err(EichfristRefusal::Rule(
+                EichfristError::ExtensionNotLater { .. }
+            ))
+        ));
+        assert_eq!(
+            verification_status(&lot, date!(2026 - 06 - 01)),
+            Status::Failing
+        );
+    }
+
+    // 057-eichfrist-from-metering/SR-415
+    #[test]
+    fn eichfrist_an_early_end_ends_it_on_its_day() {
+        // `[MessEG §37(2)]`: an intervention, a removed mark, a failed
+        // requirement. The day itself is no longer covered.
+        let mut point = eichfrist_point();
+        point.metering.ended_early_on = Some(date!(2025 - 05 - 10));
+        assert_eq!(
+            verification_status(&point, date!(2025 - 05 - 09)),
+            Status::Satisfied
+        );
+        assert_eq!(
+            verification_status(&point, date!(2025 - 05 - 10)),
+            Status::Failing
+        );
+        assert_eq!(
+            point.verification_lapses_on(),
+            Ok(Some(date!(2025 - 05 - 10)))
+        );
+        // The period's own last day does not move.
+        assert_eq!(point.verification_expires_on(), Ok(date!(2026 - 12 - 31)));
+    }
+
+    // 057-eichfrist-from-metering/SR-415
+    #[test]
+    fn eichfrist_a_timely_application_bridges_to_the_check() {
+        // `[MessEG §38]`: applied for at least ten weeks before the end, the
+        // meter counts as verified past it until the authority checks it.
+        let mut timely = eichfrist_point();
+        timely.metering.application = Some(VerificationApplication {
+            applied_on: date!(2026 - 10 - 22),
+            checked_on: None,
+        });
+        assert_eq!(
+            verification_status(&timely, date!(2027 - 03 - 01)),
+            Status::Satisfied
+        );
+        assert_eq!(timely.verification_lapses_on(), Ok(None));
+
+        // The check ends the bridge, and its own day is not covered.
+        timely.metering.application = Some(VerificationApplication {
+            applied_on: date!(2026 - 10 - 22),
+            checked_on: Some(date!(2027 - 02 - 15)),
+        });
+        assert_eq!(
+            verification_status(&timely, date!(2027 - 02 - 14)),
+            Status::Satisfied
+        );
+        assert_eq!(
+            verification_status(&timely, date!(2027 - 02 - 15)),
+            Status::Failing
+        );
+
+        // A day late, it changes nothing.
+        let mut late = eichfrist_point();
+        late.metering.application = Some(VerificationApplication {
+            applied_on: date!(2026 - 10 - 23),
+            checked_on: None,
+        });
+        assert_eq!(
+            verification_status(&late, date!(2027 - 01 - 01)),
+            Status::Failing
+        );
+        assert_eq!(
+            late.verification_lapses_on(),
+            Ok(Some(date!(2027 - 01 - 01)))
+        );
+
+        // An application from the period before a re-verification is not this
+        // period's: read against it, its check would end the new period on the
+        // day it began.
+        let mut stale = eichfrist_point();
+        stale.metering.reverification = Some(Reverification {
+            on: date!(2027 - 02 - 15),
+            previous_last_day: date!(2026 - 12 - 31),
+            unused_for_over_a_year: false,
+        });
+        stale.metering.application = Some(VerificationApplication {
+            applied_on: date!(2026 - 10 - 22),
+            checked_on: Some(date!(2027 - 02 - 15)),
+        });
+        assert!(matches!(
+            stale.eichfrist(),
+            Err(EichfristRefusal::StaleApplication { .. })
+        ));
+        assert_eq!(
+            verification_status(&stale, date!(2027 - 03 - 01)),
+            Status::Failing
+        );
+    }
+
+    // 057-eichfrist-from-metering/SR-415
+    #[test]
+    fn eichfrist_a_zero_period_is_refused() {
+        let mut point = eichfrist_point();
+        point.metering.approval_period_years = Some(0);
+        assert!(matches!(
+            point.eichfrist(),
+            Err(EichfristRefusal::Rule(EichfristError::ZeroPeriod))
+        ));
+        assert_eq!(
+            verification_status(&point, date!(2019 - 06 - 01)),
+            Status::Failing
         );
     }
 

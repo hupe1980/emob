@@ -340,16 +340,36 @@ impl<D> CloudEvent<D> {
                 "dataclassification is not public, internal, confidential or restricted",
             );
         };
-        let personal = match (self.dataregulation.as_deref(), self.datacategory.as_deref()) {
-            (None, None) => None,
-            (Some(GDPR), Some(category)) => match Category::parse(category) {
+        // `dataregulation` is a comma-delimited list [EXT data-classification]:
+        // `GDPR,ISO-27001` is one event under two regimes, and personal data
+        // wherever GDPR stands in it.
+        let gdpr = match self.dataregulation.as_deref() {
+            None => None,
+            Some(list) => {
+                let mut gdpr = false;
+                for entry in list.split(',').map(str::trim) {
+                    if entry.is_empty() || entry.contains(char::is_whitespace) {
+                        return refuse(
+                            "dataregulation has an empty entry or one with inner whitespace",
+                        );
+                    }
+                    gdpr |= entry == GDPR;
+                }
+                Some(gdpr)
+            }
+        };
+        let personal = match (gdpr, self.datacategory.as_deref()) {
+            (None | Some(false), None) => None,
+            (Some(true), Some(category)) => match Category::parse(category) {
                 Some(category) => Some(category),
                 None => {
                     return refuse("datacategory is not standard, sensitive or special-category");
                 }
             },
-            (Some(GDPR), None) => return refuse("datacategory is missing"),
-            (Some(_), _) => return refuse("dataregulation is not GDPR"),
+            (Some(true), None) => return refuse("datacategory is missing"),
+            // The category is GDPR's own term (Art. 9): without GDPR it
+            // classifies nothing.
+            (Some(false), Some(_)) => return refuse("datacategory needs GDPR in dataregulation"),
             (None, Some(_)) => return refuse("dataregulation is missing"),
         };
         if personal.is_some() && level < Level::Confidential {
@@ -630,6 +650,63 @@ mod tests {
             },
             "at least confidential under GDPR",
         );
+    }
+
+    /// SR-417: `dataregulation` is a list, read the way cloudevents-kit 0.2
+    /// reads it; GDPR in any position is personal data.
+    // 057-eichfrist-from-metering/SR-417
+    #[test]
+    fn sr_417_dataregulation_is_a_list() {
+        let good = serde_json::to_value(
+            emitter("csmsd")
+                .event(
+                    "A-1",
+                    &events::cdr::ISSUED,
+                    "session/S-1",
+                    &Cause::by(&Actor::Timer),
+                    at(),
+                    1,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        let open = |regulation: Option<&str>, category: Option<&str>| {
+            let mut event = good.clone();
+            let o = event.as_object_mut().unwrap();
+            match regulation {
+                Some(r) => o.insert("dataregulation".into(), r.into()),
+                None => o.remove("dataregulation"),
+            };
+            match category {
+                Some(c) => o.insert("datacategory".into(), c.into()),
+                None => o.remove("datacategory"),
+            };
+            o.insert("type".into(), events::point::CHANGED.kind.into());
+            o.insert(
+                "dataschema".into(),
+                events::point::CHANGED.dataschema.into(),
+            );
+            let bytes = serde_json::to_vec(&event).unwrap();
+            open_as::<u8>(&bytes, &events::point::CHANGED).map(|e| e.classification())
+        };
+        for list in ["GDPR,ISO-27001", "ISO-27001,GDPR", " GDPR , HIPAA "] {
+            let read = open(Some(list), Some("standard")).unwrap().unwrap();
+            assert_eq!(read.personal, Some(Category::Standard), "{list}");
+        }
+        let read = open(Some("ISO-27001"), None).unwrap().unwrap();
+        assert_eq!(read.personal, None);
+        for bad in ["GDPR,", ",GDPR", "GD PR", ""] {
+            match open(Some(bad), Some("standard")) {
+                Err(Refusal::Classification(why)) => {
+                    assert!(why.contains("dataregulation"), "{bad}: {why}");
+                }
+                other => panic!("{bad}: {other:?}"),
+            }
+        }
+        match open(Some("ISO-27001"), Some("standard")) {
+            Err(Refusal::Classification(why)) => assert!(why.contains("GDPR"), "{why}"),
+            other => panic!("{other:?}"),
+        }
     }
 
     // 045-classified-events-erasure/SR-108

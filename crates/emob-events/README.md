@@ -6,7 +6,7 @@ The CloudEvents emob sends: the `de.emob.*` catalogue, the payload types, and th
 
 ```toml
 [dependencies]
-emob-events = { version = "0.13", features = ["envelope"] }
+emob-events = { version = "0.14", features = ["envelope"] }
 ```
 
 ## Open what arrives
@@ -25,7 +25,7 @@ println!("{} for {}", event.kind, event.extensions["partitionkey"]);
 - a `specversion` other than 1.0;
 - another `dataschema` or another `type`;
 - a missing `time` or `partitionkey`;
-- a classification that is missing, unknown, or below the entry's (personal data is at least `confidential` under `GDPR`).
+- a classification that is missing, unknown, or below the entry's (personal data is at least `confidential` under `GDPR`). `dataregulation` is a comma-delimited list: `GDPR,ISO-27001` is personal data; an empty or spaced entry, or a `datacategory` without `GDPR`, is refused.
 
 ## Filter without parsing
 

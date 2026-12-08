@@ -486,7 +486,10 @@ against every duty, grouped by duty (four hundred posts without a CSMS
 connection is one firmware programme, not four hundred findings), and every
 upcoming duty judged at its own start date against the estate as it stands. A
 point due for renovation in March 2027 that speaks only ISO 15118-2 is compliant
-today and is flagged as a breach from the day it is renovated. The date is an
+today and is flagged as a breach from the day it is renovated. A meter whose
+*Eichfrist* runs out inside the horizon is flagged from the day it lapses. The
+`[MessEG §38]` deadline ten weeks earlier gets its own line: an application by
+then keeps the meter in use until the authority checks it. The date is an
 argument, so a run replays to the same answer. The specialist runs in the
 `agentd` daemon under the read-only advisory principal; nothing in the estate
 starts a run on its own.

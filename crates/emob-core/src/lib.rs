@@ -95,9 +95,10 @@ pub use period::{ClockResolution, ClockResolutionError, QuarterHour};
 pub use quantity::{APPORTIONED_SCALE, Currency, Direction, Energy, Money, apportion};
 pub use station::{
     Accessibility, AdHocPayment, AdditionalPrices, ArbeitspreisIndication, ChargePointProfile,
-    ChargingMode, ConnectorType, CurrentType, DataPublication, EnergyMeasurementPoint, Formelsatz,
-    FurtherIdentifiers, MeteringPosture, MispelPosture, Nis2Class, Notice, OperatorChange,
-    Ownership, PriceConduct, PriceTransparency, ProviderProfile, QuotaPosture, RegisterPublication,
-    Registration, RiskManagement, UndertakingProfile, V2gCommunication, V2gProtocol,
+    ChargingMode, ConnectorType, CurrentType, DataPublication, EichfristRefusal,
+    EnergyMeasurementPoint, Formelsatz, FurtherIdentifiers, MeteringPosture, MispelPosture,
+    Nis2Class, Notice, OperatorChange, Ownership, PriceConduct, PriceTransparency, ProviderProfile,
+    QuotaPosture, RegisterPublication, Registration, Reverification, RiskManagement,
+    UndertakingProfile, V2gCommunication, V2gProtocol, VerificationApplication,
 };
 pub use zone::{Local, TimeZone, ZoneError};

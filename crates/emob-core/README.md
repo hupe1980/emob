@@ -265,8 +265,14 @@ How the calendar reads the law:
   (`installed_or_renovated_on()`, for `[DA-656 Anh. 2.1]`). The DA-656 legacy
   exemption is a date, not a technology.
 - **Calibration paperwork is a duty too.** The `[MessEG]` rows cover the
-  verification period: eight years `[MessEV Anl. 7 Nr. 6.7]` from placing on the
-  market `[MessEG §37(1) S. 2]`, ending with the calendar year `[MessEV §34(2)]`.
+  verification period, computed by the `metering` crate for
+  `[MessEV Anl. 7 Nr. 6.7]`: eight years from placing on the market
+  `[MessEG §37(1) S. 2]`, ending with the calendar year `[MessEV §34(2)]`.
+  `MeteringPosture` states a re-verification, which starts late at the old
+  period's end `[MessEV §34(1) S. 3]`, an extension `[MessEV §35]`, an early end
+  `[MessEG §37(2)]` and an application `[MessEG §38]`.
+  `ChargePointProfile::eichfrist()` returns the span and why it starts and ends
+  where it does, or the refusal.
 - **German price indication is wider than AFIR.** `[PAngV §14]` requires the
   energy price (*Arbeitspreis*) at the post since 28.05.2022 at any power, so a
   22 kW post priced per minute alone is lawful under `[AFIR Art. 5(4)]` and an

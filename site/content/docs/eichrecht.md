@@ -1,7 +1,7 @@
 +++
 title = "Eichrecht: verifying OCMF meter values"
 weight = 3
-description = "How emob verifies OCMF signed meter values under German Eichrecht (MessEG §33): key registry, chain checks, energy vs duration, and the transparency file."
+description = "How emob verifies OCMF signed meter values under German Eichrecht (MessEG §33) and tracks each meter's Eichfrist: key registry, chain checks, transparency file."
 
 [extra]
 state = "built"
@@ -425,8 +425,20 @@ about the operation, not the records, so they live in the
 - **Verification period.** `[MessEG §37(1)]` forbids using a meter after its
   *Eichfrist*. It starts at **placing on the market** `[MessEG §37(1) S. 2]`,
   runs **eight** years for charging equipment `[MessEV Anl. 7 Nr. 6.7]`, and ends
-  at the end of that calendar year `[MessEV §34(2)]` — so a meter placed in March
-  2018 may be used until 31 December 2026.
+  at the end of that calendar year `[MessEV §34(2)]`, so a meter placed in March
+  2018 may be used until 31 December 2026. The rule comes from the `metering`
+  crate, which implements it for every Anlage 7 row. The profile states what
+  happened to the meter, and the calendar follows from it:
+
+  | Fact | Effect |
+  | --- | --- |
+  | Verified again (`reverification`) | The new period starts on that day. If the meter was verified late, it starts where the old period ended `[MessEV §34(1) S. 3]`, unless the meter was demonstrably unused for more than a year (S. 4). |
+  | Extended for a lot (`extended_until`) | The meter may be used until the day the authority decided `[MessEV §35]`. |
+  | Ended early (`ended_early_on`) | The meter may not be used from that day: an intervention, a removed mark, a failed requirement `[MessEG §37(2)]`. |
+  | Applied for verification (`application`) | If the application was filed at least ten weeks before the end, the meter stays in use until the authority checks it `[MessEG §38]`. |
+
+  Facts the rule refuses fail the duty, with the reason. `agentd`'s compliance
+  sweep names the day each meter lapses and the § 38 deadline before it.
 - **Interventions.** `[MessEG §31(2) Nr. 4]` requires a record of every
   maintenance, repair or electronic measure on the meter — including firmware
   pushes from the CSMS.

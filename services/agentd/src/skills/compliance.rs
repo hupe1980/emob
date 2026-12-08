@@ -21,6 +21,14 @@
 //! enforcement letter later, and that forecast is the only compliance advice
 //! arriving before the breach rather than after it.
 //!
+//! **And the meters that lapse.** One duty starts failing while the point
+//! stays exactly as it is: the Eichfrist `[MessEG §37(1)]`. Its commencement
+//! is long past, so it is forecast from the day each meter lapses instead —
+//! and, separately, from the `[MessEG §38]` deadline ten weeks before the
+//! period ends, the last day an application keeps the meter in use until the
+//! authority's check. A sweep that warned only of the lapse would warn after
+//! the cheaper remedy had gone.
+//!
 //! # What it does not do
 //!
 //! It does not decide whether a fact about a point is true. Every field of a
@@ -105,7 +113,13 @@ pub fn sweep(estate: &Estate) -> Proposal {
     // programme, one contract clause, one retrofit. Grouping by point instead
     // produces four hundred findings that are the same finding.
     let mut failing: BTreeMap<ObligationId, (Obligation, Vec<String>)> = BTreeMap::new();
-    let mut forecast: BTreeMap<ObligationId, (Obligation, Vec<String>)> = BTreeMap::new();
+    // Keyed by the duty *and the day*: a commencement date is one day for the
+    // whole estate, an Eichfrist lapses on each meter's own.
+    let mut forecast: BTreeMap<(ObligationId, time::Date), (Obligation, Vec<String>)> =
+        BTreeMap::new();
+    // The `[MessEG §38]` deadlines inside the horizon, by day, with the period
+    // end they bridge.
+    let mut deadlines: BTreeMap<time::Date, (time::Date, Vec<String>)> = BTreeMap::new();
 
     for point in &estate.points {
         let subject = point.evse_id.to_string();
@@ -129,8 +143,39 @@ pub fn sweep(estate: &Estate) -> Proposal {
                     // renovated by then is a plan the inventory does not carry.
                     if status_on(point, finding.obligation.id, starts) == Some(Status::Failing) {
                         forecast
-                            .entry(finding.obligation.id)
+                            .entry((finding.obligation.id, starts))
                             .or_insert_with(|| (finding.obligation, Vec::new()))
+                            .1
+                            .push(subject.clone());
+                    }
+                }
+                Status::Satisfied
+                    if finding.obligation.id == ObligationId::EichrechtVerificationPeriod =>
+                {
+                    // **The one duty that starts failing while the point stays
+                    // the same.** Judged on its commencement it never shows up;
+                    // judged on the day the meter lapses it does — and so does
+                    // the `[MessEG §38]` deadline, which is the day an operator
+                    // can still keep the meter in use rather than replace it.
+                    if let Ok(Some(lapses)) = point.verification_lapses_on()
+                        && within(estate, lapses)
+                    {
+                        forecast
+                            .entry((finding.obligation.id, lapses))
+                            .or_insert_with(|| (finding.obligation, Vec::new()))
+                            .1
+                            .push(subject.clone());
+                    }
+                    if let (Ok(due), Ok(expires)) = (
+                        point.verification_application_due_on(),
+                        point.verification_expires_on(),
+                    ) && due >= estate.on
+                        && within(estate, due)
+                        && !applied_in_time(point)
+                    {
+                        deadlines
+                            .entry(due)
+                            .or_insert_with(|| (expires, Vec::new()))
                             .1
                             .push(subject.clone());
                     }
@@ -148,8 +193,15 @@ pub fn sweep(estate: &Estate) -> Proposal {
         .map(|(obligation, points)| advise(&obligation, &points, When::Now, estate.on))
         .chain(
             forecast
-                .into_values()
-                .map(|(obligation, points)| advise(&obligation, &points, When::From, estate.on)),
+                .into_iter()
+                .map(|((_, from), (obligation, points))| {
+                    advise(&obligation, &points, When::From(from), estate.on)
+                }),
+        )
+        .chain(
+            deadlines
+                .into_iter()
+                .map(|(due, (expires, points))| apply_by(due, expires, &points, estate.on)),
         )
         .collect();
 
@@ -170,6 +222,44 @@ fn within(estate: &Estate, starts: time::Date) -> bool {
     })
 }
 
+/// Whether a timely `[MessEG §38]` application is on record.
+fn applied_in_time(point: &ChargePointProfile) -> bool {
+    point
+        .eichfrist()
+        .is_ok_and(|span| span.application_timely() == Some(true))
+}
+
+/// The `[MessEG §38]` deadline: not a duty — a late application is lawful —
+/// but the last day the cheap remedy is still available, which is why it is
+/// worded as a date to act by and never as a breach (D219).
+fn apply_by(
+    due: time::Date,
+    expires: time::Date,
+    points: &[String],
+    assessed_on: time::Date,
+) -> Advice {
+    Advice {
+        specialist: NAME.to_owned(),
+        headline: format!(
+            "{} point(s) must apply for verification by {due} to keep their meters in use past {expires} [MessEG §38] (assessed {assessed_on})",
+            points.len()
+        ),
+        at_risk: AtRisk::Count {
+            n: points.len(),
+            of: "charge points".to_owned(),
+        },
+        evidence: points
+            .iter()
+            .take(Proposal::EVIDENCE_SHOWN)
+            .cloned()
+            .collect(),
+        covers: points.len(),
+        suggested: format!(
+            "apply to the Eichbehörde by {due} with your own part of the verification done or offered: the meters then count as verified past {expires} until the authority checks them [MessEG §38]. Record the application on each profile so the next sweep knows; applied for later, only the authority's permission keeps them in use"
+        ),
+    }
+}
+
 /// One duty's status for one point on one date.
 fn status_on(point: &ChargePointProfile, id: ObligationId, on: time::Date) -> Option<Status> {
     assess(point, on).status_of(id)
@@ -180,8 +270,9 @@ fn status_on(point: &ChargePointProfile, id: ObligationId, on: time::Date) -> Op
 enum When {
     /// In force today, and failing.
     Now,
-    /// Not yet in force, and this estate would fail it on the day it starts.
-    From,
+    /// Not in force, or not failing, yet: this estate would fail it from the
+    /// day given — a commencement date, or the day a meter lapses.
+    From(time::Date),
 }
 
 /// The headline, in the words the consequence actually has.
@@ -203,17 +294,17 @@ fn advise(
             "{n} point(s) fail `{}` {}: {}",
             obligation.id, obligation.citation, obligation.title
         ),
-        (Consequence::Breach, When::From) => format!(
-            "{n} point(s) will fail `{}` {} from {}: {}",
-            obligation.id, obligation.citation, obligation.applies_from, obligation.title
+        (Consequence::Breach, When::From(from)) => format!(
+            "{n} point(s) will fail `{}` {} from {from}: {}",
+            obligation.id, obligation.citation, obligation.title
         ),
         (Consequence::ForgoneEntitlement, When::Now) => format!(
             "{n} point(s) forgo an entitlement — lawful, and worth money: `{}` {}: {}",
             obligation.id, obligation.citation, obligation.title
         ),
-        (Consequence::ForgoneEntitlement, When::From) => format!(
-            "{n} point(s) will forgo an entitlement from {} — lawful, and worth money: `{}` {}: {}",
-            obligation.applies_from, obligation.id, obligation.citation, obligation.title
+        (Consequence::ForgoneEntitlement, When::From(from)) => format!(
+            "{n} point(s) will forgo an entitlement from {from} — lawful, and worth money: `{}` {}: {}",
+            obligation.id, obligation.citation, obligation.title
         ),
     };
     Advice {
@@ -413,6 +504,150 @@ mod tests {
             "{:?}",
             fixed.advice
         );
+    }
+
+    /// A post that bills by energy off a meter placed on the market on 15 March
+    /// 2018: its period ends on 31 December 2026, its `[MessEG §38]` deadline
+    /// is 22 October 2026.
+    fn metered(id: &str) -> ChargePointProfile {
+        let mut point = compliant(id, date!(2019 - 06 - 01));
+        point.metering.bills_by_energy = true;
+        point.placed_on_market_on = Some(date!(2018 - 03 - 15));
+        point
+    }
+
+    fn about<'a>(proposal: &'a Proposal, needle: &str) -> Vec<&'a Advice> {
+        proposal
+            .advice
+            .iter()
+            .filter(|a| a.headline.contains(needle))
+            .collect()
+    }
+
+    // 057-eichfrist-from-metering/SR-416
+    #[test]
+    fn a_meter_that_lapses_inside_the_horizon_is_named_with_its_day_and_its_deadline() {
+        let mut points = vec![metered("DE*ABC*E00001"), metered("DE*ABC*E00002")];
+        let mut later = metered("DE*ABC*E00003");
+        later.placed_on_market_on = Some(date!(2019 - 03 - 15));
+        points.push(later);
+        let proposal = sweep(&Estate {
+            on: date!(2026 - 09 - 01),
+            points,
+            horizon_days: Some(180),
+        });
+
+        let lapse = about(&proposal, "eichrecht-verification-period");
+        assert_eq!(lapse.len(), 1, "{:?}", proposal.advice);
+        assert!(lapse[0].headline.contains("will fail"), "{:?}", lapse[0]);
+        assert!(
+            lapse[0].headline.contains("from 2027-01-01"),
+            "{:?}",
+            lapse[0]
+        );
+        assert!(
+            lapse[0].headline.contains("[MessEG §37(1)]"),
+            "{:?}",
+            lapse[0]
+        );
+        assert_eq!(lapse[0].evidence, ["DE*ABC*E00001", "DE*ABC*E00002"]);
+        assert!(lapse[0].suggested.contains("ten weeks"), "{:?}", lapse[0]);
+
+        let deadline = about(&proposal, "[MessEG §38]");
+        assert_eq!(deadline.len(), 1, "{:?}", proposal.advice);
+        assert!(
+            deadline[0].headline.contains("by 2026-10-22"),
+            "{:?}",
+            deadline[0]
+        );
+        assert!(
+            deadline[0].headline.contains("past 2026-12-31"),
+            "{:?}",
+            deadline[0]
+        );
+        assert!(
+            !deadline[0].headline.contains("fail"),
+            "a deadline is not a breach"
+        );
+        assert_eq!(deadline[0].covers, 2);
+    }
+
+    // 057-eichfrist-from-metering/SR-416
+    #[test]
+    fn a_timely_application_takes_the_meter_off_both_lists() {
+        let mut applied = metered("DE*ABC*E00001");
+        applied.metering.application = Some(emob_core::VerificationApplication {
+            applied_on: date!(2026 - 09 - 01),
+            checked_on: None,
+        });
+        let proposal = sweep(&Estate {
+            on: date!(2026 - 09 - 01),
+            points: vec![applied],
+            horizon_days: Some(180),
+        });
+        assert!(
+            about(&proposal, "eichrecht-verification-period").is_empty(),
+            "{:?}",
+            proposal.advice
+        );
+        assert!(
+            about(&proposal, "[MessEG §38]").is_empty(),
+            "{:?}",
+            proposal.advice
+        );
+    }
+
+    #[test]
+    fn a_lapsed_meter_is_a_failure_today_and_a_passed_deadline_is_not_repeated() {
+        // Lapsed: a current failure, not also a forecast.
+        let lapsed = sweep(&Estate {
+            on: date!(2027 - 01 - 01),
+            points: vec![metered("DE*ABC*E00001")],
+            horizon_days: Some(180),
+        });
+        let advice = about(&lapsed, "eichrecht-verification-period");
+        assert_eq!(advice.len(), 1, "{:?}", lapsed.advice);
+        assert!(
+            advice[0].headline.starts_with("1 point(s) fail"),
+            "{:?}",
+            advice[0]
+        );
+
+        // Past the deadline but not yet lapsed: the lapse is forecast, the
+        // deadline that can no longer be met is not.
+        let late = sweep(&Estate {
+            on: date!(2026 - 11 - 01),
+            points: vec![metered("DE*ABC*E00001")],
+            horizon_days: Some(180),
+        });
+        assert_eq!(about(&late, "eichrecht-verification-period").len(), 1);
+        assert!(about(&late, "[MessEG §38]").is_empty(), "{:?}", late.advice);
+    }
+
+    #[test]
+    fn without_a_horizon_every_lapse_is_forecast_and_a_short_one_holds_it_back() {
+        let far = sweep(&estate(
+            vec![metered("DE*ABC*E00001")],
+            date!(2020 - 01 - 01),
+        ));
+        assert!(
+            about(&far, "eichrecht-verification-period")
+                .iter()
+                .any(|a| a.headline.contains("from 2027-01-01")),
+            "{:?}",
+            far.advice
+        );
+        let near = sweep(&Estate {
+            on: date!(2020 - 01 - 01),
+            points: vec![metered("DE*ABC*E00001")],
+            horizon_days: Some(365),
+        });
+        assert!(
+            about(&near, "eichrecht-verification-period").is_empty(),
+            "{:?}",
+            near.advice
+        );
+        assert!(about(&near, "[MessEG §38]").is_empty(), "{:?}", near.advice);
     }
 
     #[test]
