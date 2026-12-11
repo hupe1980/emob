@@ -17,13 +17,13 @@ use emob_service::estate::{Env, EstateError, Sender, Subscription};
 pub const ERASURE: &str = "urn:open-utility-stack:erasure:1";
 
 /// The URN of an `erasure@1` answer.
-pub const ERASURE_CONFIRMATION: &str = "urn:open-utility-stack:erasure:1#/$defs/Confirmation";
+pub const ERASURE_CONFIRMATION: &str = "urn:open-utility-stack:erasure:1:confirmation";
 
 /// The URN of the `order@1` role contract: an order's outcome.
 pub const ORDER: &str = "urn:open-utility-stack:order:1";
 
 /// The URN of an `order@1` request: the command another platform hands over.
-pub const ORDER_REQUEST: &str = "urn:open-utility-stack:order:1#/$defs/Request";
+pub const ORDER_REQUEST: &str = "urn:open-utility-stack:order:1:request";
 
 /// The URN of the `product-lifecycle@1` role contract.
 pub const PRODUCT_LIFECYCLE: &str = "urn:open-utility-stack:product-lifecycle:1";
@@ -119,7 +119,8 @@ pub const CONTRACTS: &[(&str, &str)] = &[
 ];
 
 /// A validator for `dataschema`, a role contract or one of emob's own
-/// schemas, fragment included (`…erasure:1#/$defs/Confirmation`).
+/// schemas, by its `$id` (`…erasure:1:confirmation` names a definition with
+/// its own `$id` inside its profile, D-025).
 ///
 /// # Panics
 ///

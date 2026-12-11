@@ -40,7 +40,7 @@ WEBHOOKS = {
     "erasureAnswered": (
         "deliverErasureAnswer",
         "de.emob.erasure.answered",
-        ERASURE + "#/$defs/Confirmation",
+        ERASURE + ":confirmation",
     ),
     "orderChanged": ("deliverOrderChanged", "de.emob.order.changed", ORDER),
     "agreementChanged": (

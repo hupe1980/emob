@@ -51,6 +51,7 @@
 
 use std::collections::BTreeMap;
 
+use cloudevents_kit::Profile;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -186,7 +187,7 @@ impl Emitter {
         put("authid", cause.actor.to_string());
         if let Some(traceparent) = cause
             .traceparent
-            .filter(|t| trace::is_traceparent(t))
+            .filter(|t| is_traceparent(t))
             .map(str::to_owned)
         {
             put("traceparent", traceparent);
@@ -273,25 +274,15 @@ const fn authtype(actor: &Actor) -> &'static str {
     }
 }
 
-/// W3C trace context, as the envelope and the webhook headers carry it.
-pub mod trace {
-    /// Whether `value` is a version-00 `traceparent` with non-zero ids.
-    #[must_use]
-    pub fn is_traceparent(value: &str) -> bool {
-        let parts: Vec<&str> = value.split('-').collect();
-        let hex = |s: &str, n: usize| {
-            s.len() == n
-                && s.bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        };
-        parts.len() == 4
-            && parts[0] == "00"
-            && hex(parts[1], 32)
-            && parts[1].bytes().any(|b| b != b'0')
-            && hex(parts[2], 16)
-            && parts[2].bytes().any(|b| b != b'0')
-            && hex(parts[3], 2)
-    }
+/// Whether `value` is a W3C Trace Context `traceparent`, by the kit's rule: the
+/// one the receiver applies, so the emitter never writes one a receiver drops.
+/// The kit keeps its predicate private, so a probe event asks it
+/// (`FEEDBACK_CLOUDEVENTS_KIT.md`).
+fn is_traceparent(value: &str) -> bool {
+    cloudevents_kit::Event::builder("t", "/", "t")
+        .traceparent(value)
+        .build()
+        .is_ok_and(|probe| probe.traceparent().is_some())
 }
 
 impl<D> CloudEvent<D> {
@@ -396,12 +387,15 @@ impl<D> CloudEvent<D> {
 /// Why a body is not the event a receiver takes.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum Refusal {
-    /// Not a structured-mode `CloudEvent` with this data.
-    #[error("not a CloudEvent this receiver reads: {0}")]
+    /// Not one valid `CloudEvents` 1.0 event, or without an attribute every emob
+    /// event carries. The kit's `code()` and `attribute()` are stable: a metric
+    /// label and the attribute a problem names.
+    #[error(transparent)]
+    CloudEvent(#[from] cloudevents_kit::Refusal),
+    /// A valid event that is not the one this receiver reads: its data has
+    /// another shape, or it came from another sender.
+    #[error("not the event this receiver reads: {0}")]
     Malformed(String),
-    /// Another `specversion`.
-    #[error("specversion {0} is not {SPEC_VERSION}")]
-    Version(String),
     /// Another schema than the one this endpoint routes.
     #[error("this endpoint takes dataschema {expected}, not {}", found.as_deref().unwrap_or("none"))]
     Schema {
@@ -421,9 +415,33 @@ pub enum Refusal {
         /// What the event said.
         found: String,
     },
-    /// An attribute every emob event carries is absent.
-    #[error("the event has no {0}")]
-    Missing(&'static str),
+}
+
+/// What [`open`] requires beyond the `CloudEvents` specification: nothing; the
+/// schema and the classification are emob's own checks.
+const ANY: Profile = Profile::new();
+
+/// What every catalogue event carries (CE-5, CE-12).
+const CATALOGUED: Profile = Profile::new().require(&["time", "partitionkey"]);
+
+/// Read `body` by the kit's rules, then as emob's typed view.
+fn read<D: DeserializeOwned>(body: &[u8], profile: &Profile) -> Result<CloudEvent<D>, Refusal> {
+    let checked = cloudevents_kit::json::from_slice(body)?;
+    profile.check(&checked)?;
+    let length = checked.id().chars().count();
+    if length > MAX_ID {
+        return Err(Refusal::Malformed(format!(
+            "an event id is 1 to {MAX_ID} characters, not {length}"
+        )));
+    }
+    let mut event: CloudEvent<D> =
+        serde_json::from_slice(body).map_err(|error| Refusal::Malformed(error.to_string()))?;
+    // A `traceparent` that is not W3C is ignored [EXT distributed-tracing]:
+    // it never reaches a cause, so it is never forwarded.
+    if checked.traceparent().is_none() {
+        event.extensions.remove("traceparent");
+    }
+    Ok(event)
 }
 
 /// Read a body as an event whose `data` follows `dataschema`.
@@ -435,22 +453,12 @@ pub enum Refusal {
 ///
 /// A [`Refusal`] naming what is wrong.
 pub fn open<D: DeserializeOwned>(body: &[u8], dataschema: &str) -> Result<CloudEvent<D>, Refusal> {
-    let event: CloudEvent<D> =
-        serde_json::from_slice(body).map_err(|error| Refusal::Malformed(error.to_string()))?;
-    if event.specversion != SPEC_VERSION {
-        return Err(Refusal::Version(event.specversion));
-    }
+    let event = read::<D>(body, &ANY)?;
     if event.dataschema.as_deref() != Some(dataschema) {
         return Err(Refusal::Schema {
             expected: dataschema.to_owned(),
             found: event.dataschema,
         });
-    }
-    let length = event.id.chars().count();
-    if length == 0 || length > MAX_ID {
-        return Err(Refusal::Malformed(format!(
-            "an event id is 1 to {MAX_ID} characters, not {length}"
-        )));
     }
     event.classification()?;
     Ok(event)
@@ -466,15 +474,18 @@ pub fn open_as<D: DeserializeOwned>(
     body: &[u8],
     entry: &'static EventType,
 ) -> Result<CloudEvent<D>, Refusal> {
-    let event = open::<D>(body, entry.dataschema)?;
+    let event = read::<D>(body, &CATALOGUED)?;
+    if event.dataschema.as_deref() != Some(entry.dataschema) {
+        return Err(Refusal::Schema {
+            expected: entry.dataschema.to_owned(),
+            found: event.dataschema,
+        });
+    }
     if event.kind != entry.kind {
         return Err(Refusal::Type {
             expected: entry.kind,
             found: event.kind,
         });
-    }
-    if event.time.is_none() {
-        return Err(Refusal::Missing("time"));
     }
     let partitioned = event
         .extensions
@@ -482,7 +493,10 @@ pub fn open_as<D: DeserializeOwned>(
         .and_then(serde_json::Value::as_str)
         .is_some_and(|key| !key.is_empty());
     if !partitioned {
-        return Err(Refusal::Missing("partitionkey"));
+        return Err(Refusal::CloudEvent(cloudevents_kit::Refusal::Invalid {
+            attribute: "partitionkey".into(),
+            reason: "is empty; an emob event names the aggregate it is about (CE-5)",
+        }));
     }
     let stated = event.classification()?;
     let floor = entry.classification;
@@ -568,7 +582,7 @@ mod tests {
     fn a_bare_body_is_not_an_event() {
         assert!(matches!(
             open::<serde_json::Value>(br#"{"cdr":{}}"#, events::cdr::ISSUED.dataschema),
-            Err(Refusal::Malformed(_))
+            Err(Refusal::CloudEvent(refusal)) if refusal.code() == "missing-attribute"
         ));
     }
 
@@ -586,10 +600,10 @@ mod tests {
             .unwrap();
         event.specversion = "0.3".to_owned();
         let bytes = serde_json::to_vec(&event).unwrap();
-        assert_eq!(
+        assert!(matches!(
             open_as::<u8>(&bytes, &events::cdr::ISSUED),
-            Err(Refusal::Version("0.3".to_owned()))
-        );
+            Err(Refusal::CloudEvent(refusal)) if refusal.code() == "unsupported-version"
+        ));
     }
 
     /// SR-108: a receiver refuses an event whose classification is missing,
@@ -820,18 +834,23 @@ mod tests {
     }
 
     // 048-stack-conformance/SR-133
+    // 058-afir-evidence/SR-420
     #[test]
     fn sr_133_only_a_w3c_traceparent_is_kept() {
-        assert!(trace::is_traceparent(
-            "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
-        ));
+        // A later version is read as version 00 (W3C Trace Context, section 4.3).
+        for good in [
+            "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01",
+            "01-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01",
+        ] {
+            assert!(is_traceparent(good), "{good}");
+        }
         for bad in [
             "x",
-            "01-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01",
+            "ff-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01",
             "00-00000000000000000000000000000000-b7ad6b7169203331-01",
             "00-0AF7651916CD43DD8448EB211C80319C-b7ad6b7169203331-01",
         ] {
-            assert!(!trace::is_traceparent(bad), "{bad}");
+            assert!(!is_traceparent(bad), "{bad}");
         }
         let event = emitter("csmsd")
             .event(
@@ -844,6 +863,13 @@ mod tests {
             )
             .unwrap();
         assert!(!event.extensions.contains_key("traceparent"));
+
+        // A receiver drops one that is not W3C, so it is never forwarded.
+        let mut wire = serde_json::to_value(&event).unwrap();
+        wire["traceparent"] = "00-xyz".into();
+        let read =
+            open_as::<()>(&serde_json::to_vec(&wire).unwrap(), &events::cdr::ISSUED).unwrap();
+        assert!(!read.extensions.contains_key("traceparent"));
     }
 
     #[test]
@@ -875,13 +901,17 @@ mod tests {
             open(&|e| {
                 e.as_object_mut().unwrap().remove("time");
             }),
-            Err(Refusal::Missing("time"))
+            Err(Refusal::CloudEvent(cloudevents_kit::Refusal::Missing {
+                attribute: "time".into()
+            }))
         );
         assert_eq!(
             open(&|e| {
                 e.as_object_mut().unwrap().remove("partitionkey");
             }),
-            Err(Refusal::Missing("partitionkey"))
+            Err(Refusal::CloudEvent(cloudevents_kit::Refusal::Missing {
+                attribute: "partitionkey".into()
+            }))
         );
     }
 }

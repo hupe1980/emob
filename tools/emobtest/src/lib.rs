@@ -325,7 +325,7 @@ const TYPES: [(&str, &str); 4] = [
     ("de.emob.customer.erased", "urn:open-utility-stack:erasure:1"),
     (
         "de.emob.erasure.answered",
-        "urn:open-utility-stack:erasure:1#/$defs/Confirmation",
+        "urn:open-utility-stack:erasure:1:confirmation",
     ),
 ];
 

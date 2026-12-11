@@ -428,15 +428,13 @@ const MAX_TRACESTATE: usize = 512;
 
 /// Continue the caller's trace: a well-formed W3C `traceparent` becomes the
 /// request span's parent (CE-8 allows that for an inbound request outside any
-/// other span). A malformed one, or a `tracestate` over 512 bytes, is dropped,
-/// never stored (SR-133).
+/// other span). The W3C propagator parses it; a malformed one yields no valid
+/// context and is dropped, as is a `tracestate` over 512 bytes, never stored
+/// (SR-133).
 fn continue_trace(span: &tracing::Span, headers: &axum::http::HeaderMap) {
+    use opentelemetry::trace::TraceContextExt as _;
     use tracing_opentelemetry::OpenTelemetrySpanExt as _;
-    let Some(traceparent) = headers
-        .get("traceparent")
-        .and_then(|v| v.to_str().ok())
-        .filter(|v| emob_events::envelope::trace::is_traceparent(v))
-    else {
+    let Some(traceparent) = headers.get("traceparent").and_then(|v| v.to_str().ok()) else {
         return;
     };
     let mut carrier = std::collections::HashMap::new();
@@ -449,7 +447,9 @@ fn continue_trace(span: &tracing::Span, headers: &axum::http::HeaderMap) {
         carrier.insert("tracestate".to_owned(), state.to_owned());
     }
     let context = opentelemetry::global::get_text_map_propagator(|p| p.extract(&carrier));
-    let _ = span.set_parent(context);
+    if context.span().span_context().is_valid() {
+        let _ = span.set_parent(context);
+    }
 }
 
 /// Say who a request is acting as: the [`crate::Actor`] a gate authenticated,

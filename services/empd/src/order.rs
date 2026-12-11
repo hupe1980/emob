@@ -151,6 +151,8 @@ pub struct Suspension {
     pub sender: String,
     /// Its order.
     pub client_reference: String,
+    /// The suspend item's `id` in that order: what a resume's `lifts` names.
+    pub item: String,
     /// Who decided it at the sender, as the sender says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reviewer: Option<String>,
@@ -318,6 +320,16 @@ fn ext<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
     value.get("extensions")?.get("de.emob")?.get(key)
 }
 
+/// The suspension a resume item names it ends: its order's `client_reference`
+/// and the suspend item's `id`.
+fn lifts(item: &Value) -> Option<(&str, &str)> {
+    let lifts = item.get("lifts")?;
+    Some((
+        lifts["client_reference"].as_str().unwrap_or_default(),
+        lifts["item"].as_str().unwrap_or_default(),
+    ))
+}
+
 fn decide<J: Journal>(
     shared: &Shared<J>,
     sender: &str,
@@ -359,7 +371,7 @@ fn decide<J: Journal>(
                 Err(code) => ("failed", Some(code), None),
             },
             "suspend" | "resume" | "delete" => {
-                match book.change_allowed(sender, agreement.as_deref(), &action) {
+                match book.change_allowed(sender, agreement.as_deref(), &action, lifts(raw)) {
                     Ok(()) => ("completed", None, None),
                     Err(code) => ("failed", Some(code), None),
                 }
@@ -396,6 +408,7 @@ fn decide<J: Journal>(
     let suspension = Suspension {
         sender: sender.to_owned(),
         client_reference: order.client_reference.clone(),
+        item: String::new(),
         reviewer: None,
         decided_on: None,
         evidence: None,
@@ -491,6 +504,7 @@ impl<J: Journal> Book<J> {
         sender: &str,
         agreement: Option<&str>,
         action: &str,
+        lifts: Option<(&str, &str)>,
     ) -> Result<(), &'static str> {
         let unknown = if action == "suspend" {
             "suspension.unknown-product"
@@ -512,6 +526,18 @@ impl<J: Journal> Book<J> {
             } else {
                 "order.refused"
             });
+        }
+        // A resume that names the suspension it ends lifts that one and no
+        // other (order@1): a stale or foreign reference changes nothing.
+        if let Some((client_reference, item)) = lifts {
+            let named = state.orders.suspended.get(agreement).is_some_and(|held| {
+                held.sender == sender
+                    && held.client_reference == client_reference
+                    && held.item == item
+            });
+            if !named {
+                return Err("order.refused");
+            }
         }
         Ok(())
     }
@@ -547,7 +573,13 @@ impl<J: Journal> Book<J> {
             let (state, previous, card_state) = match item.action.as_str() {
                 "suspend" => {
                     let review = suspensions.get(&item.id).unwrap_or(suspension);
-                    suspend.push((agreement.to_owned(), review.clone()));
+                    suspend.push((
+                        agreement.to_owned(),
+                        Suspension {
+                            item: item.id.clone(),
+                            ..review.clone()
+                        },
+                    ));
                     ("suspended", Some("active"), "blocked")
                 }
                 "resume" => {

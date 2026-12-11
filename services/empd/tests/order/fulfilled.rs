@@ -265,9 +265,27 @@ async fn an_order_is_fulfilled_suspended_resumed_and_ended() {
     let lifecycle = events_of(&seen, roles::agreement::CHANGED.kind, 2).await;
     assert_eq!(lifecycle[1]["data"]["state"], "suspended");
 
+    // 058-afir-evidence/SR-421
+    // A resume that names another suspension lifts nothing.
+    let stale = json!({
+        "profile": "order@1", "client_reference": "RES-0",
+        "items": [{ "id": "1", "action": "resume", "product": { "id": agreement },
+                    "lifts": { "client_reference": "SUSP-0", "item": "1" } }]
+    });
+    let (_, refused) = order(addr, ESALES_SEND, frozen, &stale).await;
+    assert_eq!(
+        refused["items"][0]["reason"]["code"], "order.refused",
+        "{refused}"
+    );
+    assert_eq!(
+        authorize_card(addr, "04AB0000000004").await["status"],
+        "Blocked"
+    );
+
     let resume = json!({
         "profile": "order@1", "client_reference": "RES-1",
-        "items": [{ "id": "1", "action": "resume", "product": { "id": agreement } }]
+        "items": [{ "id": "1", "action": "resume", "product": { "id": agreement },
+                    "lifts": { "client_reference": "SUSP-1", "item": "1" } }]
     });
     assert_eq!(order(addr, ESALES_SEND, frozen, &resume).await.0, 202);
     assert_eq!(

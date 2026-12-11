@@ -1513,6 +1513,11 @@ impl<J: Journal> Csmsd<J> {
                     at: self.now(),
                     station: identity.to_string(),
                     transaction,
+                    plug_and_charge: answer
+                        .contract
+                        .as_ref()
+                        .filter(|_| answer.is_accepted())
+                        .map(|contract| contract.generation),
                     answer: crate::journal::answered(answer.clone()),
                 },
             )

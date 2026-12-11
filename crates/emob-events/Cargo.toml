@@ -18,9 +18,10 @@ default  = []
 ## The payload types (`cdr::RetailAuthorization`, `session::Changed`, `point::Changed`).
 serde    = ["dep:serde", "dep:time", "dep:emob-core", "dep:rust_decimal", "emob-core/serde", "rust_decimal/serde"]
 ## The envelope: `envelope::Emitter`, `CloudEvent`, `open`, `open_as`, and `Actor`.
-envelope = ["serde", "dep:serde_json", "dep:thiserror"]
+envelope = ["serde", "dep:serde_json", "dep:thiserror", "dep:cloudevents-kit"]
 
 [dependencies]
+cloudevents-kit = { workspace = true, optional = true }
 emob-core    = { workspace = true, optional = true }
 rust_decimal = { workspace = true, optional = true }
 serde        = { workspace = true, optional = true }

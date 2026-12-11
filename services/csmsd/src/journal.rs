@@ -79,6 +79,11 @@ pub enum Event {
         /// What was answered, with its reason. It names the card: kept in
         /// the spool under the contract it bills, erased with it.
         answer: Personal<Box<Answer>>,
+        /// The generation of an accepted Plug & Charge contract, outside the
+        /// personal answer: the point's AFIR evidence outlives the eMAID
+        /// (spec 058).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plug_and_charge: Option<emob_pnc::Generation>,
         /// When `csmsd` decided it — the instant that dates the attempt it
         /// ends (spec 007).
         #[serde(with = "time::serde::rfc3339")]
@@ -662,6 +667,53 @@ pub struct StationTariff {
     pub retry: bool,
 }
 
+/// What a point has shown, in operation, of the duties that bind from
+/// 1 January 2027: a settled card payment `[AFIR Art. 5(1)]` and a Plug &
+/// Charge contract under each ISO 15118 generation `[DA-656 Anh. 2.1.2]`.
+///
+/// Evidence, not a verdict: whether a duty binds this point is the obligation
+/// calendar's question, asked of the profile. What the journal can add is that
+/// the point did it, when first and when last.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct Afir {
+    /// Settled payments its own terminal reported (`NotifySettlement`).
+    pub card: Shown,
+    /// Accepted contracts verified under ISO 15118-2 rules.
+    pub iso15118_2: Shown,
+    /// Accepted contracts verified under ISO 15118-20 rules.
+    pub iso15118_20: Shown,
+}
+
+/// How often something was shown, first and last.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct Shown {
+    /// How many times.
+    pub count: u64,
+    /// The first time.
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub first: Option<time::OffsetDateTime>,
+    /// The last time.
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub last: Option<time::OffsetDateTime>,
+}
+
+impl Shown {
+    fn saw(&mut self, at: time::OffsetDateTime) {
+        self.count = self.count.saturating_add(1);
+        self.first = Some(self.first.map_or(at, |first| first.min(at)));
+        self.last = Some(self.last.map_or(at, |last| last.max(at)));
+    }
+}
+
+impl Afir {
+    fn contract(&mut self, generation: emob_pnc::Generation, at: time::OffsetDateTime) {
+        match generation {
+            emob_pnc::Generation::Iso2 => self.iso15118_2.saw(at),
+            emob_pnc::Generation::Iso20 => self.iso15118_20.saw(at),
+        }
+    }
+}
+
 /// One station, as the facts describe it. Every list is bounded
 /// ([`crate::station::KEPT`]).
 #[derive(Debug, Clone, Default)]
@@ -698,6 +750,8 @@ pub struct Known {
     pub notes_written: u64,
     /// The reservation holding it, if one is open (spec 025).
     pub reservation: Option<Reservation>,
+    /// What it has shown of the AFIR 2027 duties in operation (spec 058).
+    pub afir: Afir,
     /// How many reservations were ever made on it — the next one's number.
     pub reservations_made: u64,
 }
@@ -1169,8 +1223,17 @@ pub fn apply(state: &mut State, event: Event) {
             station,
             transaction,
             answer,
+            plug_and_charge,
             at,
         } => {
+            if let Some(generation) = plug_and_charge {
+                state
+                    .stations
+                    .entry(station.clone())
+                    .or_default()
+                    .afir
+                    .contract(generation, at);
+            }
             // Past its retention the answer is erased and nothing remains to fold.
             let Some(answer) = answer.into_value().map(|answer| *answer) else {
                 return;
@@ -1221,12 +1284,19 @@ pub fn apply(state: &mut State, event: Event) {
             open.transaction.events.push(event);
         }
         Event::Paid {
-            station, payment, ..
+            station,
+            payment,
+            at,
         } => {
-            state
+            let entry = state
                 .payments
-                .entry((station, payment.psp_ref.clone()))
-                .or_insert(payment);
+                .entry((station.clone(), payment.psp_ref.clone()));
+            if let std::collections::btree_map::Entry::Vacant(vacant) = entry {
+                if payment.is_settled() {
+                    state.stations.entry(station).or_default().afir.card.saw(at);
+                }
+                vacant.insert(payment);
+            }
         }
         Event::ReliabilityPublished { month, publication } => {
             state.published.entry(month).or_insert(publication);
@@ -1455,6 +1525,49 @@ mod tests {
         AT + time::Duration::seconds(seconds)
     }
 
+    // 058-afir-evidence/SR-418
+    // 058-afir-evidence/SR-419
+    #[test]
+    fn a_point_shows_card_payments_and_each_generation() {
+        let mut state = berlin();
+        let paid = |psp: &str, status: &str, at: time::OffsetDateTime| Event::Paid {
+            station: "CP-1".into(),
+            payment: Payment {
+                psp_ref: psp.into(),
+                status: status.into(),
+                amount: rust_decimal::Decimal::TEN,
+                settled_at: at,
+                transaction: None,
+            },
+            at,
+        };
+        apply(&mut state, paid("P-1", "Settled", at(60)));
+        // A repeat of the same reference and a refused payment show nothing.
+        apply(&mut state, paid("P-1", "Settled", at(120)));
+        apply(&mut state, paid("P-2", "Rejected", at(180)));
+        apply(&mut state, paid("P-3", "Settled", at(240)));
+        let contract = |generation, at| Event::Authorized {
+            station: "CP-1".into(),
+            transaction: None,
+            // An erased answer leaves the evidence: it never named the driver.
+            answer: Personal::Erased,
+            plug_and_charge: generation,
+            at,
+        };
+        apply(
+            &mut state,
+            contract(Some(emob_pnc::Generation::Iso20), at(300)),
+        );
+        apply(&mut state, contract(None, at(360)));
+        let afir = state.stations["CP-1"].afir;
+        assert_eq!(afir.card.count, 2);
+        assert_eq!(afir.card.first, Some(at(60)));
+        assert_eq!(afir.card.last, Some(at(240)));
+        assert_eq!(afir.iso15118_20.count, 1);
+        assert_eq!(afir.iso15118_20.last, Some(at(300)));
+        assert_eq!(afir.iso15118_2, Shown::default());
+    }
+
     fn report(state: &mut State, status: &str, reported: i64, received: i64) {
         apply(
             state,
@@ -1645,6 +1758,7 @@ mod tests {
                 station: "CP-1".into(),
                 transaction: None,
                 answer: answered(Answer::invalid("blocked")),
+                plug_and_charge: None,
                 at: AT,
             },
         );
@@ -1654,6 +1768,7 @@ mod tests {
                 station: "CP-1".into(),
                 transaction: Some("6".into()),
                 answer: answered(Answer::invalid("blocked")),
+                plug_and_charge: None,
                 at: AT,
             },
         );

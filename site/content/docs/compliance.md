@@ -494,6 +494,17 @@ argument, so a run replays to the same answer. The specialist runs in the
 `agentd` daemon under the read-only advisory principal; nothing in the estate
 starts a run on its own.
 
+## Showing it in operation
+
+The calendar judges what the inventory says a point is. The station page in the
+desk adds what the point **did**: under "AFIR 2027 in operation", how often and
+when first and last it settled a card payment `[AFIR Art. 5(1)]` and verified a
+Plug & Charge contract under ISO 15118-20 and -2 `[DA-656 Anh. 2.1.2]`, or "never
+shown". It is evidence, not a verdict. `csmsd` counts a payment once per PSP
+reference and only when it settled. It keeps a contract's generation apart from
+the driver's answer, so erasing the driver leaves the point's record. The same
+figures are under `afir` in the station's JSON, for an export to the regulator.
+
 ## Limits
 
 - A stated support period and update channel for operators: the calendar

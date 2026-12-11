@@ -80,6 +80,38 @@ pub struct StationPage {
     /// Last sessions, newest first.
     #[serde(default)]
     pub recent: Vec<Recent>,
+    /// What it has shown of the 2027 duties (spec 058).
+    #[serde(default)]
+    pub afir: Afir,
+}
+
+/// What a point has shown in operation of the duties binding from
+/// 1 January 2027 (spec 058).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Afir {
+    /// Settled card payments `[AFIR Art. 5(1)]`.
+    #[serde(default)]
+    pub card: Shown,
+    /// Plug & Charge under ISO 15118-2.
+    #[serde(default)]
+    pub iso15118_2: Shown,
+    /// Plug & Charge under ISO 15118-20 `[DA-656 Anh. 2.1.2]`.
+    #[serde(default)]
+    pub iso15118_20: Shown,
+}
+
+/// How often, first and last.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Shown {
+    /// How many times.
+    #[serde(default)]
+    pub count: u64,
+    /// The first time.
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub first: Option<time::OffsetDateTime>,
+    /// The last time.
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub last: Option<time::OffsetDateTime>,
 }
 
 /// Where a station stands, as the registry holds it.
@@ -352,6 +384,7 @@ pub fn render(
     body.push_str(&asset(page, &ctx, receipts));
     body.push_str(&place(page, &ctx));
     body.push_str(&meters(page, &ctx));
+    body.push_str(&afir(page, &ctx));
     body.push_str(&firmware(page, &ctx));
     body.push_str(&reports(page, &ctx));
     body.push_str(&recent(page, &ctx, receipts));
@@ -1033,6 +1066,61 @@ fn meters(page: &StationPage, ctx: &Ctx<'_>) -> String {
     )
 }
 
+/// What the point has shown, in operation, of the duties that bind from
+/// 1 January 2027 (spec 058). Evidence from the journal, never a verdict:
+/// whether a duty binds this point is the obligation calendar's question,
+/// asked of the profile. A point that never showed one says so plainly.
+fn afir(page: &StationPage, ctx: &Ctx<'_>) -> String {
+    let lang = ctx.lang;
+    let row = |what: &str, cite: &str, shown: &Shown| {
+        let seen = match (shown.first, shown.last) {
+            (Some(first), Some(last)) => format!(
+                "<span class=\"badge tone-good\">{times}</span> {latest} {last} · {since} {first}",
+                times = match (shown.count, lang) {
+                    (1, Lang::De) => "1-mal".to_owned(),
+                    (1, Lang::En) => "once".to_owned(),
+                    (n, Lang::De) => format!("{n}-mal"),
+                    (n, Lang::En) => format!("{n} times"),
+                },
+                latest = lang.pick("zuletzt", "last"),
+                last = ctx.when(last),
+                since = lang.pick("zuerst", "first"),
+                first = ctx.when(first),
+            ),
+            _ => format!(
+                "<span class=\"badge tone-warn\">{}</span>",
+                lang.pick("noch nie gezeigt", "never shown")
+            ),
+        };
+        format!(
+            "<tr><th scope=\"row\">{what} <span class=\"cite\">{cite}</span></th><td>{seen}</td></tr>",
+            what = escape(what),
+            cite = escape(cite),
+        )
+    };
+    let afir = &page.afir;
+    format!(
+        "<section class=\"card\" aria-labelledby=\"afir-h\"><h2 id=\"afir-h\">{title}</h2>\
+         <p class=\"muted\">{says}</p><table><tbody>{card}{iso20}{iso2}</tbody></table></section>",
+        title = lang.pick("AFIR 2027 im Betrieb", "AFIR 2027 in operation"),
+        says = lang.pick(
+            "Was dieser Ladepunkt im Betrieb gezeigt hat, aus dem Journal. Ob eine Pflicht ihn bindet, sagt der Pflichtenkalender.",
+            "What this point has shown in operation, from the journal. Whether a duty binds it is the obligation calendar's answer.",
+        ),
+        card = row(
+            lang.pick("Kartenzahlung abgerechnet", "Card payment settled"),
+            "[AFIR Art. 5(1)]",
+            &afir.card
+        ),
+        iso20 = row(
+            "Plug & Charge, ISO 15118-20",
+            "[DA-656 Anh. 2.1.2]",
+            &afir.iso15118_20
+        ),
+        iso2 = row("Plug & Charge, ISO 15118-2", "[DA-656 Anh. 2.1.2]", &afir.iso15118_2),
+    )
+}
+
 /// The intervention record.
 fn firmware(page: &StationPage, ctx: &Ctx<'_>) -> String {
     let lang = ctx.lang;
@@ -1265,6 +1353,44 @@ mod tests {
         for sec1 in &points {
             assert!(html.contains(&format!(">{sec1}</code>")));
         }
+    }
+
+    // 058-afir-evidence/US2
+    #[test]
+    fn the_page_shows_what_the_point_showed_of_afir_2027() {
+        let mut station = page();
+        station.afir = serde_json::from_value(serde_json::json!({
+            "card": {"count": 3, "first": "2026-11-01T09:00:00Z", "last": "2026-11-20T08:00:00Z"}
+        }))
+        .unwrap();
+        let html = render(
+            &station,
+            Lang::En,
+            &TimeZone::new("Europe/Berlin").unwrap(),
+            time::macros::datetime!(2026-11-20 12:00 UTC),
+            "",
+            true,
+            crate::stations::FleetView::default(),
+        );
+        let section = &html[html.find("id=\"afir-h\"").expect("the AFIR card")..];
+        assert!(section.contains("3 times"));
+        assert!(section.contains("[AFIR Art. 5(1)]"));
+        // A generation never shown says so, under the duty it would show.
+        assert_eq!(section.matches("never shown").count(), 2);
+        assert!(section.contains("[DA-656 Anh. 2.1.2]"));
+
+        let html = render(
+            &station,
+            Lang::De,
+            &TimeZone::new("Europe/Berlin").unwrap(),
+            time::macros::datetime!(2026-11-20 12:00 UTC),
+            "",
+            true,
+            crate::stations::FleetView::default(),
+        );
+        let section = &html[html.find("id=\"afir-h\"").expect("die AFIR-Karte")..];
+        assert!(section.contains("3-mal"));
+        assert_eq!(section.matches("noch nie gezeigt").count(), 2);
     }
 
     #[test]

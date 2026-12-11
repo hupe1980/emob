@@ -7,6 +7,20 @@ breaking one. Every publishable crate carries the one workspace version.
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-12
+
+### Added
+
+- The desk's station page shows AFIR 2027 in operation: settled card payments `[AFIR Art. 5(1)]` and Plug & Charge contracts per ISO 15118 generation `[DA-656 Anh. 2.1.2]`, with count, first and last, or "never shown". The station JSON carries it as `afir`.
+- `csmsd` journals an accepted contract's generation outside the driver's answer, so erasure keeps the point's evidence.
+- `empd` reads `lifts` on an `order@1` resume item: it lifts the suspension that order and item placed, and refuses any other with `order.refused`.
+
+### Changed
+
+- **Breaking:** `emob-events` reads every event with `cloudevents-kit` 0.2 before its typed view. `Refusal::Version` and `Refusal::Missing` become `Refusal::CloudEvent`, with the kit's stable `code()`. `envelope::trace` is removed: a non-W3C `traceparent` is dropped on reading, and a later version is accepted.
+- **Breaking:** role-contract `dataschema`s carry no fragment (Open Utility Stack D-025): the erasure answer is `urn:open-utility-stack:erasure:1:confirmation`, an order request `urn:open-utility-stack:order:1:request`. A `[[senders]]` entry names the new URN. The contracts are re-vendored at open-utility-stack `3c0fcb3`.
+- Dependencies: metering 0.36, cloudevents-kit 0.2, p521 0.14.1 and ecdsa 0.17.1 (RUSTSEC-2026-0662), serde 1.0.230 (1.0.229 was yanked).
+
 ## [0.14.0] - 2026-12-08
 
 ### Added
@@ -663,7 +677,8 @@ could not.
 First release: fifteen crates from the signed meter value to the ledger posting,
 and eight daemons.
 
-[Unreleased]: https://github.com/hupe1980/emob/compare/v0.14.0...HEAD
+[Unreleased]: https://github.com/hupe1980/emob/compare/v0.15.0...HEAD
+[0.15.0]: https://github.com/hupe1980/emob/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/hupe1980/emob/compare/v0.13.0...v0.14.0
 [0.13.0]: https://github.com/hupe1980/emob/compare/v0.12.1...v0.13.0
 [0.12.1]: https://github.com/hupe1980/emob/compare/v0.12.0...v0.12.1

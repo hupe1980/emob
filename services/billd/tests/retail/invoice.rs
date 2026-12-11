@@ -899,3 +899,83 @@ async fn sr_030_a_charge_at_a_partner_point_bills_the_offer_and_keeps_the_partne
     assert_eq!(json_call(&again, "lookup", &june()).await, issued);
     again.kill().await;
 }
+
+// 043-roaming-retail-close/SR-031
+#[tokio::test]
+async fn sr_031_the_payer_reads_the_roamed_invoice_and_nobody_sees_the_partners_claim() {
+    let (roster, offer, agreement) = roaming_fixture();
+    let access = CustomerAccess::default();
+    {
+        let mut users = access.lock().unwrap();
+        users.insert(
+            "payer-session".into(),
+            json!({"subject":"driver-r", "accounts":[FLEET], "agreements":[]}),
+        );
+        users.insert(
+            "stranger-session".into(),
+            json!({"subject":"other", "accounts":["PAYER-PRIVATE"], "agreements":[]}),
+        );
+    }
+    let url = provider_with_customers(Arc::new(Mutex::new(roster)), Arc::clone(&access)).await;
+    let dir = Scratch::new("retail-roaming-read");
+    let running = run(&dir, &url, env()).await;
+    let reference = emob_service::estate::roaming_reference(&agreement);
+    assert_eq!(
+        hand_over(&running, &offer, 1, "PRT-1", &reference, true).await,
+        StatusCode::OK
+    );
+    let mut close = june();
+    close["review"] = json_call(&running, "review", &june()).await["review"].clone();
+    let issued = json_call(&running, "close", &close).await;
+    assert_eq!(issued["gross"], "4.76", "{issued}");
+
+    let read = |session: &'static str, route: &'static str, body: Value| {
+        let http = running.http;
+        async move {
+            reqwest::Client::new()
+                .post(format!("http://{http}/v1/billd/customer/{route}"))
+                .bearer_auth(session)
+                .json(&body)
+                .send()
+                .await
+                .unwrap()
+        }
+    };
+    let number = json!({"number": issued["number"]});
+
+    // The payer finds it in their history and opens it.
+    let history: Value = read("payer-session", "history", json!({}))
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        history["invoices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["number"] == issued["number"]),
+        "{history}"
+    );
+    let document = read("payer-session", "document", number.clone()).await;
+    assert_eq!(document.status(), StatusCode::OK);
+    let xml = document.text().await.unwrap();
+    assert!(xml.contains("4.76"), "the retail amount");
+    assert!(
+        !xml.contains("3.57"),
+        "the partner's wholesale claim is finance's, never the customer's"
+    );
+
+    // Another payer gets nothing, not even that it exists.
+    let stranger: Value = read("stranger-session", "history", json!({}))
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(stranger["invoices"], json!([]), "{stranger}");
+    assert_eq!(
+        read("stranger-session", "document", number).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    running.kill().await;
+}

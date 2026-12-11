@@ -17,7 +17,7 @@ tagline    = "open-source charging operations for the European market"
 msrv       = "1.96"
 # check-concepts verifies the calendar, workspace test and crate counts.
 stat_obligations = "51"
-stat_tests = "1613"
+stat_tests = "1616"
 stat_crates      = "18"
 stat_floats      = "0"
 stat_curves      = "5"
@@ -48,6 +48,9 @@ a = "Yes. The compliance calendar computes each meter's Eichfrist under MessEV Â
 [[extra.faq]]
 q = "Can a driver pay by card at the station?"
 a = "Yes, on OCPP 2.x stations with their own payment terminal. The session is billed at the ad-hoc price, the terminal's OCPP 2.1 settlement is recorded once, and the receipt shows what the card paid."
+[[extra.faq]]
+q = "How does an operator show AFIR 2027 compliance per charge point?"
+a = "The compliance calendar judges each point's profile against every AFIR duty. The station page adds what the point did: when it last settled a card payment and verified an ISO 15118-20 Plug & Charge contract, or that it never did. Erasing a driver keeps this record."
 [[extra.faq]]
 q = "Can an operator publish a charging success rate?"
 a = "Yes. The desk computes each month's share of recorded sessions that settled, with its fraction, causes and method. A closed month is published once as JSON and a script-free page, with groups of fewer than five sessions withheld."

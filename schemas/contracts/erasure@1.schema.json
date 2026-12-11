@@ -143,7 +143,8 @@
   },
   "$defs": {
     "Confirmation": {
-      "description": "A consumer's answer: what it did with its copies, or that it will finish by a date (`pending`). Validate against `urn:open-utility-stack:erasure:1#/$defs/Confirmation`.",
+      "$id": "urn:open-utility-stack:erasure:1:confirmation",
+      "description": "A consumer's answer: what it did with its copies, or that it will finish by a date (`pending`). Validate against `urn:open-utility-stack:erasure:1:confirmation`.",
       "type": "object",
       "additionalProperties": false,
       "required": [
@@ -168,7 +169,7 @@
               ],
               "properties": {
                 "kind": {
-                  "$ref": "#/$defs/Kind"
+                  "$ref": "urn:open-utility-stack:erasure:1#/$defs/Kind"
                 },
                 "id": {
                   "description": "The emitter's reference, as consumers received it; never a name.",

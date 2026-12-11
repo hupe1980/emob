@@ -237,7 +237,8 @@
       }
     },
     "Request": {
-      "description": "The order a party hands over: the command, sent over REST with `Idempotency-Key` = `client_reference` (REF-3). Validate against `urn:open-utility-stack:order:1#/$defs/Request`. The answer is an acknowledgement; the outcome arrives as order@1 events.",
+      "$id": "urn:open-utility-stack:order:1:request",
+      "description": "The order a party hands over: the command, sent over REST with `Idempotency-Key` = `client_reference` (REF-3). Validate against `urn:open-utility-stack:order:1:request`. The answer is an acknowledgement; the outcome arrives as order@1 events.",
       "type": "object",
       "additionalProperties": false,
       "required": [
@@ -328,7 +329,26 @@
                 }
               },
               "suspension": {
-                "$ref": "#/$defs/Suspension"
+                "$ref": "urn:open-utility-stack:order:1#/$defs/Suspension"
+              },
+              "lifts": {
+                "description": "On a `resume` item: the suspend item it ends, by the order's `client_reference` and the item's `id` (TMF622 productOrderItemRelationship). The engine lifts that suspension and no other.",
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "client_reference",
+                  "item"
+                ],
+                "properties": {
+                  "client_reference": {
+                    "$ref": "urn:open-utility-stack:common:reference:1#/$defs/ClientReference"
+                  },
+                  "item": {
+                    "type": "string",
+                    "pattern": "\\S",
+                    "maxLength": 64
+                  }
+                }
               },
               "extensions": {
                 "type": "object",
@@ -386,6 +406,26 @@
                   "required": [
                     "product"
                   ]
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "action": {
+                      "const": "resume"
+                    }
+                  },
+                  "required": [
+                    "action"
+                  ]
+                },
+                "then": {},
+                "else": {
+                  "not": {
+                    "required": [
+                      "lifts"
+                    ]
+                  }
                 }
               }
             ]

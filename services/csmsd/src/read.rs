@@ -1320,6 +1320,9 @@ pub struct StationPage {
     /// The price a session starting now is rated with, as the price page
     /// shows it (spec 015).
     pub price: Option<PriceView>,
+    /// What it has shown of the duties binding from 1 January 2027: card
+    /// payment and Plug & Charge per ISO 15118 generation (spec 058).
+    pub afir: crate::journal::Afir,
 }
 
 /// A reservation, as the asset card shows it — the card's tail, never its
@@ -1487,6 +1490,7 @@ impl StationPage {
         });
         let week_ago = now - time::Duration::days(7);
         Self {
+            afir: known.afir,
             station_tariff: known.station_tariff.clone(),
             publicly_accessible: entry.publicly_accessible,
             show_price: entry.show_price,

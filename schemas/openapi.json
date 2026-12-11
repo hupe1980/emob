@@ -822,14 +822,14 @@
                 "const": "de.emob.erasure.answered"
               },
               "dataschema": {
-                "const": "urn:open-utility-stack:erasure:1#/$defs/Confirmation"
+                "const": "urn:open-utility-stack:erasure:1:confirmation"
               },
               "datacontenttype": {
                 "const": "application/json"
               },
               "data": {
                 "type": "object",
-                "description": "Validates against contracts/erasure@1.schema.json#/$defs/Confirmation, the Open Utility Stack contract dataschema names, vendored unchanged."
+                "description": "Validates against urn:open-utility-stack:erasure:1:confirmation in contracts/erasure@1.schema.json, vendored unchanged."
               }
             }
           }

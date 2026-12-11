@@ -217,7 +217,7 @@ def sample_answer_event(*, origin: str = SAMPLE_ORIGIN) -> dict:
     return _sample(
         "empd",
         "de.emob.erasure.answered",
-        f"{_ERASURE}#/$defs/Confirmation",
+        f"{_ERASURE}:confirmation",
         f"erasure/{key}",
         {
             "profile": "erasure@1",

@@ -606,8 +606,9 @@ meter **signs** about itself in the records of its last billed session (vendor,
 model, serial, firmware, gateway version) and whether its key is registered;
 where it stands — address, coordinates, time zone and a small map drawn from a bundled outline (no tile, script or tracker reaches the operator's browser), with links that open it in OpenStreetMap or the phone's maps app; every firmware change, which is the intervention record
 `[MessEG §31(2) Nr. 4]` makes the operator keep; its firmware and security
-reports; its success rate today and over seven days; reboots; its last twenty
-sessions with their receipts.
+reports; what it has shown of AFIR 2027 in operation (a settled card payment,
+an ISO 15118-20 or -2 contract: how often, first and last); its success rate
+today and over seven days; reboots; its last twenty sessions with their receipts.
 
 A daemon that does not answer is named in its section with since when, and the
 rest of the page renders. Sign in with HTTP Basic: any user name, an
@@ -752,7 +753,7 @@ types = ["de.emob.cdr.issued", "de.emob.invoice.*"]
 | `de.emob.cdr.received` | `roamd` | `cdr/<key>` | [`…/v1/de.emob.cdr.received.json`](https://hupe1980.github.io/emob/schemas/events/v1/de.emob.cdr.received.json) | a partner CPO's record of this provider's driver's charge, its signed values checked against emob's meter keys; `billd` rates the retail line from it |
 | `de.emob.invoice.issued` | `billd` | `invoice/<number>` | [`…/v1/de.emob.invoice.issued.json`](https://hupe1980.github.io/emob/schemas/events/v1/de.emob.invoice.issued.json) | the invoice file (`application/xml`); the page link as `invoiceurl` |
 | `de.emob.customer.erased` | `empd` | `account/<id>` or `contract/<id>` | `urn:open-utility-stack:erasure:1` | the [`erasure@1`](https://hupe1980.github.io/emob/schemas/contracts/erasure@1.schema.json) document: the customer's accounts, agreements and eMAIDs, why, and what emob keeps until when |
-| `de.emob.erasure.answered` | `empd` | `erasure/<id>` | `urn:open-utility-stack:erasure:1#/$defs/Confirmation` | emob's answer to another platform's erasure |
+| `de.emob.erasure.answered` | `empd` | `erasure/<id>` | `urn:open-utility-stack:erasure:1:confirmation` | emob's answer to another platform's erasure |
 | `de.emob.order.changed` | `empd` | the order's `client_reference` | `urn:open-utility-stack:order:1` | an order another platform handed over: acknowledged, in progress, completed or failed |
 | `de.emob.agreement.changed` | `empd` | `agreement/<id>` | `urn:open-utility-stack:product-lifecycle:1` | a charging agreement became active, was suspended, resumed or terminated |
 | `de.emob.card.changed` | `empd` | `agreement/<id>` | [`…/v1/de.emob.card.changed.json`](https://hupe1980.github.io/emob/schemas/events/v1/de.emob.card.changed.json) | a card was activated, first used, blocked, unblocked or ended (named by its printed label) |
@@ -865,14 +866,14 @@ through `empd`'s journalled outbox, so a restart loses neither.
 
 A platform that sells emob's charging contracts, or bills them, hands orders
 over as `order@1` requests. Name it in `[[senders]]` with
-`urn:open-utility-stack:order:1#/$defs/Request` and give it a `[[subscribers]]`
+`urn:open-utility-stack:order:1:request` and give it a `[[subscribers]]`
 entry of the same name that takes `de.emob.order.changed`, where the outcomes go.
 
 ```toml
 [[senders]]
 name = "esales"
 secret_env = "ESALES_ORDER_SECRET"
-dataschemas = ["urn:open-utility-stack:order:1#/$defs/Request"]
+dataschemas = ["urn:open-utility-stack:order:1:request"]
 
 [[subscribers]]
 name = "esales"
@@ -888,7 +889,7 @@ The sender posts to `POST /v1/empd/orders`, signed with its key, the
 |---|---|---|
 | `add` | checks the `account` and the plan in `extensions["de.emob"]` (`point`, `plan`); the order waits on the enrolment queue until an operator issues the card | `inProgress`, then `completed` with the agreement |
 | `suspend` | refuses every card of an agreement this sender ordered, at once | `completed` |
-| `resume` | lifts that suspension | `completed` |
+| `resume` | lifts the suspension; with `lifts`, only the one that names its order and item (`order.refused` otherwise) | `completed` |
 | `delete` | ends the agreement and retires its card | `completed` |
 | `modify`, `noChange` | nothing | `failed`, `order.invalid` |
 

@@ -2,6 +2,8 @@
 
 **A self-hosted EV charging platform in Rust for charge point operators (CPO) and mobility providers (eMSP): an OCPP 1.6/2.0.1/2.1 CSMS, OCPI and OICP roaming, Eichrecht-verified OCMF meter values, ISO 15118 Plug & Charge, AFIR price display and DATEX II feeds, CDRs and EN 16931 invoices.**
 
+Run the eleven services as they are, or build your own on [`emob-events`](crates/emob-events), [`emob-service`](https://hupe1980.github.io/emob/docs/service-sdk/) and the domain crates.
+
 [![CI](https://github.com/hupe1980/emob/actions/workflows/ci.yml/badge.svg)](https://github.com/hupe1980/emob/actions/workflows/ci.yml)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 [![MSRV 1.96](https://img.shields.io/badge/MSRV-1.96-blue)](#crates)
@@ -92,7 +94,7 @@ flowchart LR
 
 ## Running the estate
 
-Eleven daemons share one estate file. The workspace has **1613 tests**. Start
+Eleven daemons share one estate file. The workspace has **1616 tests**. Start
 from the [example estate](deploy/estate.example.toml), validate it with
 `cargo xtask check`, and keep keys and journals out of version control.
 [Run the estate](https://hupe1980.github.io/emob/docs/run-the-estate/) covers
@@ -256,10 +258,8 @@ Run `just ci` for the Rust workspace, `just a11y` for the browser checks and `ju
 
 emob is the platform for charging: the charge point operator and the mobility provider in
 the [Open Utility Stack](https://hupe1980.github.io/open-utility-stack/), open source for
-energy, e-mobility and telco. Its services are a reference implementation: run them as
-they are, or build your own on `emob-events`, `emob-service` and the domain crates. It
-speaks the stack's role contracts (`erasure@1`;
-`product-lifecycle@1` next), so any system that
+energy, e-mobility and telco. It
+speaks the stack's role contracts (`erasure@1`, `order@1`, `product-lifecycle@1`), so any system that
 speaks them can work beside it or take its place. See the
 [platforms](https://hupe1980.github.io/open-utility-stack/docs/platforms/) and the
 [contracts](https://hupe1980.github.io/open-utility-stack/docs/contracts/).

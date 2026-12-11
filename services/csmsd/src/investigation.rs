@@ -290,6 +290,7 @@ mod tests {
                 station: key.0.clone(),
                 transaction: Some(key.1.clone()),
                 at,
+                plug_and_charge: None,
                 answer: crate::journal::answered(Answer {
                     status: Status::Accepted,
                     reason: "active contract".into(),

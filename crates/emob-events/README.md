@@ -6,7 +6,7 @@ The CloudEvents emob sends: the `de.emob.*` catalogue, the payload types, and th
 
 ```toml
 [dependencies]
-emob-events = { version = "0.14", features = ["envelope"] }
+emob-events = { version = "0.15", features = ["envelope"] }
 ```
 
 ## Open what arrives
@@ -19,12 +19,10 @@ let event = open_as::<serde_json::Value>(&body, &cdr::ISSUED)?;
 println!("{} for {}", event.kind, event.extensions["partitionkey"]);
 ```
 
-`open_as` refuses, each with its own `Refusal`:
+`open_as` reads the body with [`cloudevents-kit`](https://crates.io/crates/cloudevents-kit)'s strict reader first, the rules ems and the other platforms of the stack read by, and refuses:
 
-- a body that is not a CloudEvent;
-- a `specversion` other than 1.0;
+- a body that is not one valid CloudEvent, another `specversion`, or a missing `time` or `partitionkey`: `Refusal::CloudEvent`, with the kit's stable `code()` and `attribute()`;
 - another `dataschema` or another `type`;
-- a missing `time` or `partitionkey`;
 - a classification that is missing, unknown, or below the entry's (personal data is at least `confidential` under `GDPR`). `dataregulation` is a comma-delimited list: `GDPR,ISO-27001` is personal data; an empty or spaced entry, or a `datacategory` without `GDPR`, is refused.
 
 ## Filter without parsing
@@ -48,7 +46,7 @@ let csmsd = Emitter::new("https://emob.example/tenants/swm/emob/csmsd");
 let event = csmsd.event(id, &cdr::ISSUED, "session/S-1", &Cause::by(&Actor::Timer), at, data)?;
 ```
 
-The entry decides `type`, `dataschema` and the least classification. An emitter may raise the classification and never lower it. The partition key, the cause (`correlationid`, `causationid`, `authtype`, `authid`, `traceparent`) and the instant are arguments, so none of them can be left out. Nothing reads a clock or mints an id.
+The entry decides `type`, `dataschema` and the least classification. An emitter may raise the classification and never lower it. The partition key, the cause (`correlationid`, `causationid`, `authtype`, `authid`, `traceparent`) and the instant are arguments, so none of them can be left out. A `traceparent` is written only when it is W3C Trace Context, and one that is not is dropped on reading, so it is never forwarded. Nothing reads a clock or mints an id.
 
 ## Role events
 
