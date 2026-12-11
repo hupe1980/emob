@@ -48,6 +48,15 @@ curve = "secp256r1"
 key = "042d356388ae4082b9d5d77278f29947f9893b272cd58ba98151272cf5b3861f48dbfd493d2686037dcc7ecd64312b498ed13b44734010be5e6526480d6a906808"
 provenance = "emob-sim virtual meter 1 — demonstration only"
 
+# A partner CPO's meter (Rng::stream(2026, "partner")), which emobtest's fake
+# CPO signs its CDRs with: a partner's signed values count only against a key
+# emob holds, never against the one its CDR carries.
+[[meter_keys]]
+meter = "SIM-METER-00002"
+curve = "secp256r1"
+key = "0451af3f272107a73e26c1f7012cbe43e5078549e5f6b8d929cb414965350ad8f62ea06bc4b3cc3fe43e2dce474df99c6447b8353353bdbe10cffff64858e1b472"
+provenance = "emob-sim virtual meter 2 of a partner CPO — demonstration only"
+
 [[tariffs]]
 id = "ad-hoc"
 currency = "EUR"

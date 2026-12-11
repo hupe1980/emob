@@ -5,7 +5,10 @@ import json
 import secrets
 import threading
 import time
+from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
 
 from emobtest import ocpi
 
@@ -249,3 +252,13 @@ def test_a_charge_started_by_command_is_accepted_and_its_result_arrives():
         assert partner.commands[0]["location_id"] == "GOOD"
     finally:
         partner.close()
+
+
+def test_a_cdr_carries_its_amounts_as_the_decimals_they_are():
+    body = ocpi._encode({"total_energy": Decimal("10.125"), "taxes": [Decimal("0.62")]})
+    assert body == b'{"total_energy": 10.125, "taxes": [0.62]}'
+
+
+def test_a_cpo_that_has_not_registered_pushes_nothing():
+    with ocpi.Cpo(party="DE*PRT") as cpo, pytest.raises(RuntimeError, match="rehearse first"):
+        cpo.authorize("04A1B2", location="L1", evse_uid="E1")

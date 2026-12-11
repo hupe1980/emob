@@ -164,6 +164,8 @@ async fn rises(counter: &AtomicU64) -> bool {
     false
 }
 
+// OCA TC_085_CSMS
+// OCA TC_086_CSMS
 #[tokio::test]
 async fn sr_040_a_profile_2_station_with_its_password_is_admitted_over_tls_and_a_wrong_one_is_refused()
  {
@@ -232,6 +234,7 @@ fn profile_3() -> csmsd::estate::Estate {
     estate
 }
 
+// OCA TC_087_CSMS
 #[tokio::test]
 async fn sr_041_a_profile_3_station_is_admitted_by_its_own_certificate() {
     let running = start(profile_3()).await.unwrap();
@@ -437,6 +440,7 @@ async fn a_station_registered_on_a_version_no_estate_station_uses_connects_at_on
 
 /// A station that would rather speak a newer version is held to the one it
 /// was provisioned for: CP-1 offers 2.1 first and boots on 1.6.
+// OCA TC_088_CSMS
 #[tokio::test]
 async fn a_station_offering_several_versions_speaks_its_own() {
     let running = start(demo()).await.expect("csmsd starts with TLS");

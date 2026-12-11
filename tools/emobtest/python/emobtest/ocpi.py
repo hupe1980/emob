@@ -2,7 +2,9 @@
 
 `emobtest ocpi cpo` plays a CPO against emob: it serves its own versions and
 credentials so emob can reach back, registers with emob's Token A, reads emob's
-tokens, asks a real-time authorisation, and reports a session.
+tokens, asks a real-time authorisation, and reports a session. In pytest it
+also authorises a card at one of its points and pushes the charge's CDR with
+a meter's signed values and the reference emob gave it.
 
 `emobtest ocpi emsp` plays an eMSP against a CPO — a partner's platform, or
 emob's own CPO side: it registers with the CPO's Token A, reads and judges its
@@ -25,13 +27,15 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import secrets
 import threading
 import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 SPOKEN = ("2.3.0", "2.2.1")
@@ -45,9 +49,21 @@ def _header(token: str) -> str:
     return "Token " + base64.b64encode(token.encode()).decode()
 
 
+def _encode(body: object) -> bytes:
+    """JSON in which a `Decimal` is the number it is, never a float's."""
+
+    def exact(value: object) -> str:
+        if isinstance(value, Decimal):
+            return "\x00" + format(value, "f")
+        raise TypeError(f"{type(value).__name__} is not JSON")
+
+    text = json.dumps(body, default=exact)
+    return re.sub(r'"\\u0000(-?[0-9.]+)"', r"\1", text).encode()
+
+
 def call(method: str, url: str, token: str, body: object | None = None) -> tuple[int, dict]:
     """One OCPI request: the HTTP status and the decoded envelope."""
-    data = None if body is None else json.dumps(body).encode()
+    data = None if body is None else _encode(body)
     request = urllib.request.Request(url, data=data, method=method)
     request.add_header("Authorization", _header(token))
     request.add_header("X-Request-ID", secrets.token_hex(8))
@@ -134,6 +150,8 @@ class Cpo:
         self.token_b = secrets.token_urlsafe(24)
         self.token_c: str | None = None
         self.version = SPOKEN[0]
+        self.endpoints: dict[tuple[str, str], str] = {}
+        self.cdrs: list[dict] = []
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), self._handler())
         self.base = f"http://127.0.0.1:{self._server.server_address[1]}/ocpi"
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
@@ -229,6 +247,7 @@ class Cpo:
             (e["identifier"], e["role"]): e["url"]
             for e in (details.get("data") or {}).get("endpoints", [])
         }
+        self.endpoints = endpoints
         has_credentials = ("credentials", "SENDER") in endpoints or (
             "credentials",
             "RECEIVER",
@@ -308,6 +327,89 @@ class Cpo:
                 f"HTTP {status} {answer.get('status_message', '')}".strip(),
             )
         return report
+
+    def _registered(self, module: str, role: str) -> str:
+        url = self.endpoints.get((module, role))
+        if not (self.token_c and url):
+            raise RuntimeError(f"not registered with a {module} {role}: rehearse first")
+        return url
+
+    def authorize(self, uid: str, *, location: str, evse_uid: str) -> dict:
+        """Ask in real time whether card `uid` may charge at this CPO's EVSE
+        `evse_uid` (§ mod_tokens: POST authorize with LocationReferences);
+        the AuthorizationInfo, whose `token` and `authorization_reference` the
+        charge's CDR carries."""
+        tokens = self._registered("tokens", "SENDER")
+        where = {"location_id": location, "evse_uids": [evse_uid]}
+        status, answer = call("POST", f"{tokens}/{uid}/authorize", self.token_c, where)
+        if status != 200 or not answer.get("data"):
+            raise RuntimeError(f"authorize: HTTP {status} {answer.get('status_message', '')}")
+        return answer["data"]
+
+    def push_cdr(
+        self,
+        authorized: dict,
+        location: dict,
+        records: list[str],
+        *,
+        start: datetime,
+        minutes: int,
+        kwh: Decimal,
+        gross: Decimal,
+        vat: Decimal = Decimal("19"),
+    ) -> tuple[int, dict]:
+        """Push the CDR of a charge `authorize` allowed (§ mod_cdrs: POST to
+        the Receiver): `location` is the OCPI CdrLocation, `records` the
+        meter's signed OCMF records, `gross` what this CPO charges, VAT
+        included. It echoes the token and `authorization_reference`. The HTTP
+        status and the envelope; the CDR is kept in `cdrs`."""
+        url = self._registered("cdrs", "RECEIVER")
+        stamp = "%Y-%m-%dT%H:%M:%SZ"
+        start = start.astimezone(UTC)
+        net = (gross / (1 + vat / 100)).quantize(Decimal("0.01"))
+        price = {
+            "before_taxes": net,
+            "taxes": [{"name": "VAT", "percentage": vat, "amount": gross - net}],
+        }
+        token = authorized["token"]
+        last = len(records) - 1
+        cdr = {
+            "country_code": self.country,
+            "party_id": self.party_id,
+            "id": "EMOBTEST-" + secrets.token_hex(4).upper(),
+            "start_date_time": start.strftime(stamp),
+            "end_date_time": (start + timedelta(minutes=minutes)).strftime(stamp),
+            "cdr_token": {k: token[k] for k in ("country_code", "party_id", "uid", "type")}
+            | {"contract_id": token["contract_id"]},
+            "auth_method": "AUTH_REQUEST",
+            "authorization_reference": authorized.get("authorization_reference"),
+            "cdr_location": location,
+            "currency": "EUR",
+            "charging_periods": [
+                {
+                    "start_date_time": start.strftime(stamp),
+                    "dimensions": [{"type": "ENERGY", "volume": kwh}],
+                }
+            ],
+            "signed_data": {
+                "encoding_method": "OCMF",
+                "signed_values": [
+                    {
+                        "nature": "Start" if i == 0 else "End" if i == last else "Intermediate",
+                        "plain_data": record,
+                        "signed_data": record,
+                    }
+                    for i, record in enumerate(records)
+                ],
+            },
+            "total_cost": price,
+            "total_energy": kwh,
+            "total_energy_cost": price,
+            "total_time": (Decimal(minutes) / 60).quantize(Decimal("0.000001")),
+            "last_updated": _now(),
+        }
+        self.cdrs.append(cdr)
+        return call("POST", url, self.token_c, cdr)
 
 
 class Emsp:

@@ -134,7 +134,11 @@ step names the OCPI clause.
 
 `emobtest ocpi cpo` plays a CPO's platform against emob: it registers with
 emob's Token A, reads emob's tokens, asks two authorisations and reports a
-session.
+session. In Python, after `rehearse`, `Cpo.authorize(uid, location=…,
+evse_uid=…)` asks for a card at one of the CPO's points and
+`Cpo.push_cdr(info, location, meter.charge(…), …)` pushes that charge's CDR
+with the meter's signed OCMF values and the `authorization_reference` emob
+answered.
 
 `emobtest ocpi emsp` plays an eMSP against a CPO: a partner's platform with no
 emob running, or emob's own CPO side. It registers with the CPO's Token A,

@@ -14,6 +14,7 @@ use actions::check_actions;
 
 mod check;
 mod check_feed;
+mod conformance;
 mod demo;
 mod qr;
 mod recovery;
@@ -48,6 +49,10 @@ fn guards() -> Result<()> {
         Some("check-constructors") => check_constructors(&root),
         Some("check-actions") => check_actions(&root),
         Some("check-docs") => check_docs(&root),
+        Some("check-conformance") => conformance::check_conformance(
+            &root,
+            std::env::args().nth(2).as_deref() == Some("--write"),
+        ),
         Some("check-all") => {
             no_floats(&root)?;
             check_actions(&root)?;
@@ -60,6 +65,7 @@ fn guards() -> Result<()> {
             check_api(&root)?;
             check_constructors(&root)?;
             check_docs(&root)?;
+            conformance::check_conformance(&root, false)?;
             check_graph(&root)
         }
         Some("help" | "--help" | "-h") | None => {
@@ -85,6 +91,9 @@ cargo xtask <task>
                     daemon's router, and every emob release a document names
                     has a git tag — the 404 and the release that never existed
                     were the two findings spec 012 started from
+  check-conformance every `// OCA TC_…_CSMS` marker above a test names an Open
+                    Charge Alliance test case, and the site's conformance
+                    table is what the markers say (`--write` rewrites it)
   check-citations   every regulatory citation in the code *and the docs* names a
                     document that concepts/REFERENCES.md actually indexes
   check-manifests   every publishable crate can be packaged *and accepted*: the

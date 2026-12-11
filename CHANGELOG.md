@@ -7,6 +7,15 @@ breaking one. Every publishable crate carries the one workspace version.
 
 ## [Unreleased]
 
+### Added
+
+- [OCPP conformance](https://hupe1980.github.io/emob/docs/ocpp-conformance/): the Open Charge Alliance OCPP 1.6 Central System test cases emob's own tests exercise, each linked to its test. `cargo xtask check-conformance` keeps the table equal to the `// OCA TC_…_CSMS` markers and refuses an ID the OCA's list does not hold.
+- `emobtest`'s fake CPO authorizes in real time and pushes a CDR whose signed values come from a partner meter in `[[meter_keys]]`. The estate run closes the month with the roamed line billed at the retail price beside the partner's claim.
+
+### Fixed
+
+- The desk's AFIR card reflows at 320 px: it lists its three duties instead of a table that scrolled sideways.
+
 ## [0.15.0] - 2026-12-12
 
 ### Added

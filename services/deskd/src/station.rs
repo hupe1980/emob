@@ -1093,7 +1093,7 @@ fn afir(page: &StationPage, ctx: &Ctx<'_>) -> String {
             ),
         };
         format!(
-            "<tr><th scope=\"row\">{what} <span class=\"cite\">{cite}</span></th><td>{seen}</td></tr>",
+            "<dt>{what} <span class=\"cite\">{cite}</span></dt><dd>{seen}</dd>",
             what = escape(what),
             cite = escape(cite),
         )
@@ -1101,7 +1101,7 @@ fn afir(page: &StationPage, ctx: &Ctx<'_>) -> String {
     let afir = &page.afir;
     format!(
         "<section class=\"card\" aria-labelledby=\"afir-h\"><h2 id=\"afir-h\">{title}</h2>\
-         <p class=\"muted\">{says}</p><table><tbody>{card}{iso20}{iso2}</tbody></table></section>",
+         <p class=\"muted\">{says}</p><dl class=\"kv\">{card}{iso20}{iso2}</dl></section>",
         title = lang.pick("AFIR 2027 im Betrieb", "AFIR 2027 in operation"),
         says = lang.pick(
             "Was dieser Ladepunkt im Betrieb gezeigt hat, aus dem Journal. Ob eine Pflicht ihn bindet, sagt der Pflichtenkalender.",

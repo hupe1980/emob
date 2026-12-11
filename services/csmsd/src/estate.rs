@@ -281,7 +281,7 @@ mod tests {
         let point = fleet.get(&Identity::new("CP-1").unwrap()).unwrap();
         assert_eq!(point.evse_id.to_string(), "DE*ABC*E00001");
         assert_eq!(point.ocpp, Version::V1_6);
-        assert_eq!(registry(&estate.meter_keys).unwrap().len(), 1);
+        assert_eq!(registry(&estate.meter_keys).unwrap().len(), 2);
     }
 
     #[test]

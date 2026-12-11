@@ -479,6 +479,7 @@ async fn get(url: &str, token: Option<&str>) -> (u16, String) {
 
 // ── the story ───────────────────────────────────────────────────────────────
 
+// OCA TC_004_1_CSMS
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_session_becomes_an_invoice_line_and_a_consignment_with_the_same_energy() {
     // SC-001: the whole story, in well under thirty seconds.
@@ -1161,6 +1162,7 @@ async fn a_session_whose_evidence_fails_never_leaves_csmsd_and_says_why() {
     empd.kill().await;
 }
 
+// OCA TC_023_3_CSMS
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_token_the_provider_blocked_is_answered_blocked_and_opens_no_transaction() {
     // US2.1, SR-006.
@@ -1637,6 +1639,7 @@ async fn reserve(
     .await
 }
 
+// OCA TC_046_CSMS
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sr_178_a_held_point_charges_only_its_card_and_ends_honoured() {
     let estate = Estate::new("held");
@@ -1723,6 +1726,8 @@ async fn sr_177_a_point_is_not_held_for_a_refused_card_a_refusing_station_or_too
     empd.kill().await;
 }
 
+// OCA TC_047_CSMS
+// OCA TC_051_CSMS
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_held_point_is_cancelled_on_the_station_and_expires_on_time() {
     let estate = Estate::new("cancel-hold");

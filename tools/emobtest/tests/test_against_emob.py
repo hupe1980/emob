@@ -612,6 +612,77 @@ def test_enrol_a_stocked_card_at_its_agreed_point(station, onboarded):
     Path(os.environ["EMOB_TEST_AGREEMENT"]).write_text(operation)
 
 
+# A partner CPO's point in the private estate (run_estate.py), its meter one the
+# estate's [[meter_keys]] lists, and the charge its CDR reports (spec 043).
+PARTNER_POINT = "DE*PRT*E00001"
+PARTNER_LOCATION = {
+    "id": "PRT-1",
+    "address": "Ring 2",
+    "city": "München",
+    "postal_code": "80331",
+    "country": "DEU",
+    "coordinates": {"latitude": "48.137", "longitude": "11.575"},
+    "evse_uid": "PRT-EVSE-1",
+    "evse_id": PARTNER_POINT,
+    "connector_id": "1",
+    "connector_standard": "IEC_62196_T2",
+    "connector_format": "SOCKET",
+    "connector_power_type": "AC_3_PHASE",
+}
+PARTNER_METER = {"seed": 2026, "index": 2, "stream": "partner"}
+# Spec 043's worked fixture: the partner's 0.357 per kWh, the plan's 0.119 on top.
+ROAMED_KWH = Decimal("10")
+PARTNER_GROSS = Decimal("3.57")
+ROAMED_GROSS = Decimal("4.76")
+
+
+@pytest.mark.skipif(os.environ.get("EMOB_TEST_ESTATE") != "private", reason="private estate only")
+def test_a_partner_cpo_pushes_the_signed_record_of_a_drivers_charge():
+    """043-roaming-retail-close/SR-030: a driver enrolled at a partner's point
+    charges there; the partner authorises the card, gets the agreement's
+    reference, and pushes its CDR with the meter's signed values."""
+    from emobtest import ocpi
+
+    listing = _DeskPage(_read_desk("/contracts?lang=en"))
+    selected = next(
+        value for value in listing.options["selection"] if value.startswith(PARTNER_POINT + "|")
+    )
+    preview_path, fields = listing.form("/contracts/preview")
+    fields.update(selection=selected, stock="STOCK-ROAM", account="PAYER-ROAM")
+    confirm_path, form = _DeskPage(_read_desk(preview_path, fields)).form("/contracts/confirm")
+    assert "Agreement issued" in _read_desk(confirm_path, form)
+    agreement = form["operation"]
+
+    roamd = os.environ.get("EMOB_ROAMD", "http://127.0.0.1:9583")
+    started = datetime.fromisoformat(os.environ["EMOB_TEST_USAGE_START"]) + timedelta(hours=5)
+    records = et.Meter(**PARTNER_METER).charge(ROAMED_KWH, start=started, minutes=30)
+    with ocpi.Cpo(party="DE*PRT", name="emobtest partner CPO") as cpo:
+        report = cpo.rehearse(f"{roamd}/ocpi/versions", os.environ["EMOB_PARTNER_DE_PRT_TOKEN_A"])
+        assert report.passed, report
+        info = cpo.authorize("04AB0000000008", location="PRT-1", evse_uid="PRT-EVSE-1")
+        assert info["allowed"] == "ALLOWED", info
+        assert re.fullmatch(r"A[0-9a-f]{35}", info["authorization_reference"]), info
+        status, answer = cpo.push_cdr(
+            info,
+            PARTNER_LOCATION,
+            records,
+            start=started,
+            minutes=30,
+            kwh=ROAMED_KWH,
+            gross=PARTNER_GROSS,
+        )
+        assert status in (200, 201) and answer.get("status_code") == 1000, (
+            f"HTTP {status} {answer} {_warnings('roamd')}"
+        )
+        # A retry of the same document is a duplicate, never a second charge.
+        cdrs = cpo.endpoints[("cdrs", "RECEIVER")]
+        status, answer = ocpi.call("POST", cdrs, cpo.token_c, cpo.cdrs[-1])
+        assert status in (200, 201) and answer.get("status_code") == 1000, answer
+    Path(os.environ["EMOB_TEST_ROAMED"]).write_text(
+        json.dumps({"period": started.strftime("%Y-%m"), "agreement": agreement})
+    )
+
+
 def _set_point_offer(published):
     edit = _DeskPage(_read_desk("/station/CP-1/edit?lang=en"))
     path, fields = edit.form("/station/CP-1/edit")
@@ -694,7 +765,7 @@ def test_close_the_fleet_billing_month():
     with anonymous.value as response:
         assert response.code == 401
     page = _DeskPage(_read_desk("/retail-invoices?lang=en"))
-    assert set(page.options["account"]) == {"PAYER-FLEET", "PAYER-PRIVATE"}
+    assert set(page.options["account"]) == {"PAYER-FLEET", "PAYER-PRIVATE", "PAYER-ROAM"}
     review_path, request = page.form("/retail-invoices/review")
     request.update(account="PAYER-FLEET", period=expected["period"])
     deadline = time.monotonic() + 15
@@ -741,6 +812,40 @@ def test_close_the_fleet_billing_month():
         assert reply.code in (403, 404)
     expected.update(close=form, number=fields["number"], document=document)
     path.write_text(json.dumps(expected))
+
+
+@pytest.mark.skipif(os.environ.get("EMOB_TEST_ESTATE") != "closed", reason="after billing cutoff")
+def test_close_the_month_with_the_roamed_line():
+    """043-roaming-retail-close SC-001–SC-003: the month bills the partner
+    charge at the driver's offer, keeps the partner's claim beside it for
+    finance, and never shows that claim to the payer."""
+    roamed = json.loads(Path(os.environ["EMOB_TEST_ROAMED"]).read_text())
+    reader = os.environ["EMOB_DESK_READ_TOKEN"]
+    page = _DeskPage(_read_desk("/retail-invoices?lang=en"))
+    review_path, request = page.form("/retail-invoices/review")
+    request.update(account="PAYER-ROAM", period=roamed["period"])
+    line = f"Charging session at a partner · {ROAMED_GROSS} EUR"
+    deadline = time.monotonic() + 15
+    while line not in (preview := _read_desk(review_path, request, token=reader)):
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"no roamed line: {preview}")
+        time.sleep(0.15)
+    assert preview.count("Charging session") == 1, "the record is billed once"
+    assert f"{PARTNER_GROSS} EUR · DE*PRT" in preview, "the partner's claim, beside it"
+    assert roamed["agreement"] in preview
+    finance = os.environ["EMOB_CASE_FINANCE_TOKEN"]
+    close_path, form = _DeskPage(_read_desk(review_path, request, token=finance)).form(
+        "/retail-invoices/close"
+    )
+    issued = _read_desk(close_path, form, token=finance)
+    assert "Issued retail invoice" in issued
+    assert _read_desk(close_path, form, token=finance) == issued, "a repeat close is the same"
+    download, fields = _DeskPage(issued).form("/retail-invoices/document")
+    document = _read_desk(download, fields, token=os.environ["EMOB_FINANCE_TOKEN"])
+    xml = ElementTree.fromstring(document)
+    payable = Decimal(xml.findtext("./{*}LegalMonetaryTotal/{*}PayableAmount"))
+    assert payable == ROAMED_GROSS, "10 kWh × (0.357 + 0.119), to the cent"
+    assert str(PARTNER_GROSS) not in document, "the partner's claim is finance's, not the payer's"
 
 
 @pytest.mark.skipif(os.environ.get("EMOB_TEST_ESTATE") != "issued", reason="after billing restart")

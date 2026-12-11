@@ -176,6 +176,78 @@ city = "Amsterdam"
 country = "NL"
 vat_id = "NL123456789B01"
 
+# A CPO partner whose point emob's drivers charge at under an emob offer (spec 043):
+# `ocpi.Cpo` authorises the card there and pushes the CDR, signed by the
+# estate's SIM-METER-00002, which the partner's prices pass through.
+[[partners]]
+party = "DE*PRT"
+cdr_owners = ["DE*PRT"]
+token_a_env = "EMOB_PARTNER_DE_PRT_TOKEN_A"
+signed_data = true
+[partners.billing]
+name = "PRT Laden GmbH"
+street = "Ring 2"
+post_code = "80331"
+city = "München"
+country = "DE"
+vat_id = "DE222333444"
+
+[[external_points]]
+evse = "DE*PRT*E00001"
+operator = "DE*PRT"
+uid = "PRT-EVSE-1"
+tariff = "prt-adhoc"
+[external_points.location]
+id = "PRT-1"
+name = "Partner Hub"
+street = "Ring"
+house_number = "2"
+postal_code = "80331"
+city = "München"
+country = "DE"
+latitude = "48.137"
+longitude = "11.575"
+time_zone = "Europe/Berlin"
+
+[[tariffs]]
+id = "prt-adhoc"
+currency = "EUR"
+time_zone = "Europe/Berlin"
+energy = "0.357"
+vat = "19"
+
+# The worked fixture of spec 043: 10 kWh at the partner's 0.357 is its 3.57
+# claim; with this plan's 0.119 the driver pays 4.76.
+[[public_plans]]
+provider = "DE*MSP"
+code = "partner"
+name = "MSP Partner"
+uniform_public_terms = true
+points = ["DE*PRT*E00001"]
+
+[[public_plans.schedules]]
+version = "v1"
+from = "2020-01-01T00:00:00Z"
+currency = "EUR"
+vat = "19"
+energy = "0.119"
+session = "0"
+roaming = "0"
+monthly = "0"
+
+[[retail_accounts]]
+id = "PAYER-ROAM"
+kind = "private"
+name = "Robin Roaming"
+street = "Beispielweg 6"
+post_code = "10115"
+city = "Berlin"
+country = "DE"
+
+[[card_stock]]
+code = "STOCK-ROAM"
+uid = "04AB0000000008"
+
 # An eMSP partner for `emobtest ocpi emsp`: its drivers charge at emob's stations.
 [[partners]]
 party = "DE*EMT"
@@ -211,6 +283,7 @@ types = ["{cdr_type}"]
             EMOB_TEST_SUBSCRIBER_SECRET=inbox.secret,
             EMOB_TEST_AGREEMENT=str(work / "agreement-reference"),
             EMOB_TEST_INVOICE=str(work / "retail-result.json"),
+            EMOB_TEST_ROAMED=str(work / "roamed.json"),
             EMOB_JOURNAL_DIR=str(journals),
             EMPD_CUSTODY_DIR=str(work / "custody"),
             EMOB_PRIVACY_TOKEN=secrets.token_hex(32),
@@ -226,6 +299,7 @@ types = ["{cdr_type}"]
             EMOB_ROAMD=f"http://{hosts['roamd']}",
             EMOB_PARTNER_NL_TNM_TOKEN_A=secrets.token_urlsafe(24),
             EMOB_PARTNER_DE_EMT_TOKEN_A=secrets.token_urlsafe(24),
+            EMOB_PARTNER_DE_PRT_TOKEN_A=secrets.token_urlsafe(24),
             EMOB_TARIFFD=f"http://{hosts['tariffd']}",
             EMOB_DESKD=f"http://{hosts['deskd']}",
             CSMSD_BIND=hosts["ocpp"],
@@ -256,6 +330,7 @@ types = ["{cdr_type}"]
             ]
 
             closing = suite + "::test_close_the_fleet_billing_month"
+            roamed = suite + "::test_close_the_month_with_the_roamed_line"
             reopening = suite + "::test_reopen_the_issued_fleet_invoice"
 
             lifecycle = suite + "::test_replace_and_end_one_fleet_agreement"
@@ -294,7 +369,7 @@ types = ["{cdr_type}"]
                 suite,
                 *(
                     f"--deselect={test}"
-                    for test in [*replay, closing, reopening, lifecycle, retired]
+                    for test in [*replay, closing, roamed, reopening, lifecycle, retired]
                 ),
             )
             if status == 0:
@@ -321,7 +396,7 @@ types = ["{cdr_type}"]
                 status = run_tests("replayed", *replay)
             if status == 0:
                 restart("billd", closed_at)
-                status = run_tests("closed", closing)
+                status = run_tests("closed", closing, roamed)
             if status == 0:
                 restart("billd", closed_at)
                 status = run_tests("issued", reopening)

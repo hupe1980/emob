@@ -751,6 +751,7 @@ async fn sr_096_a_journal_cut_by_one_record_does_not_start() {
 
 /// A station sets its own clock from the `currentTime` it is answered, and
 /// every timestamp on a transaction follows from it.
+// OCA TC_001_CSMS
 #[tokio::test]
 async fn a_station_is_told_the_time_and_not_the_epoch() {
     let csmsd = csmsd(registry(), Memory::new());
@@ -760,6 +761,8 @@ async fn a_station_is_told_the_time_and_not_the_epoch() {
     let before = time::OffsetDateTime::now_utc().unix_timestamp();
     let booted = handle.call(boot()).await.expect("the CSMS answers a boot");
     let after = time::OffsetDateTime::now_utc().unix_timestamp();
+    assert_eq!(booted.status, v1_6::RegistrationStatus::Accepted);
+    assert!(booted.interval > 0, "a heartbeat interval");
     let told = emob_ocpp::kit::instant(booted.current_time).unix_timestamp();
     assert!(
         (before - 1..=after + 1).contains(&told),

@@ -17,7 +17,7 @@ tagline    = "open-source charging operations for the European market"
 msrv       = "1.96"
 # check-concepts verifies the calendar, workspace test and crate counts.
 stat_obligations = "51"
-stat_tests = "1616"
+stat_tests = "1617"
 stat_crates      = "18"
 stat_floats      = "0"
 stat_curves      = "5"
@@ -54,6 +54,9 @@ a = "The compliance calendar judges each point's profile against every AFIR duty
 [[extra.faq]]
 q = "Can an operator publish a charging success rate?"
 a = "Yes. The desk computes each month's share of recorded sessions that settled, with its fraction, causes and method. A closed month is published once as JSON and a script-free page, with groups of fewer than five sessions withheld."
+[[extra.faq]]
+q = "Is emob OCPP certified?"
+a = "No. emob has no OCA certification. Its CSMS tests exercise a set of the Open Charge Alliance's OCPP 1.6 test cases, and the OCPP conformance page lists each one with the test that covers it."
 [[extra.faq]]
 q = "What deployment has been tested?"
 a = "Acceptance runs use a single-host estate, simulated stations and local recipients. External connections and physical charging equipment require installation-specific checks."

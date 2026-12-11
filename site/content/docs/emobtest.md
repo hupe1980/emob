@@ -137,6 +137,10 @@ emobtest ocpi emsp http://127.0.0.1:9583/ocpi/versions --token-a "$EMOB_TOKEN_A"
 
 In pytest: `with ocpi.Cpo(party="NL*TNM") as cpo: assert cpo.rehearse(url, token_a).passed`,
 and `with ocpi.Emsp(cards={"04A1B2": True}) as emsp: emsp.rehearse(url, token_a, wait=60)`.
+A registered `Cpo` also authorises a card at its point (`cpo.authorize(uid,
+location=…, evse_uid=…)`) and pushes the charge's CDR, signed by an emobtest
+`Meter` whose key the estate lists, with the reference emob answered
+(`cpo.push_cdr(info, location, records, …)`).
 [Onboarding a CPO partner](@/docs/roaming.md#onboarding-a-cpo-partner) ·
 [Onboarding an eMSP partner](@/docs/roaming.md#onboarding-an-emsp-partner)
 

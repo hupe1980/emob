@@ -231,8 +231,10 @@ See [Run the estate](@/docs/run-the-estate.md) and
 - The OCPP 2.1 tariff object has no expiry field, so a version's expiry is
   reported in the crossing's notes and retiring a version is a separate
   `ClearTariffs` call. When a version takes effect is `tariffd`'s decision.
+- emob is not OCA-certified. [OCPP conformance](@/docs/ocpp-conformance.md)
+  lists the OCA test cases its own tests exercise.
 
-**Related:** [Eichrecht](@/docs/eichrecht.md) ·
+**Related:** [OCPP conformance](@/docs/ocpp-conformance.md) · [Eichrecht](@/docs/eichrecht.md) ·
 [Tariffs and price transparency](@/docs/pricing.md) ·
 [Sessions and settlement](@/docs/settlement.md) ·
 [Glossary](@/docs/glossary.md)
