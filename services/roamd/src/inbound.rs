@@ -503,6 +503,7 @@ impl Handoff {
         }
         let key = inbound.cdr.key.to_string();
         let data = serde_json::json!({
+            "signed_values": verified_payloads(document, &inbound.cdr),
             "cdr": inbound.cdr,
             "token": { "issuer": issuer, "contract_id": token.contract_id.as_str() },
             "partner": inbound.cdr.key.party,
@@ -553,6 +554,34 @@ fn evidence(
     verified
         .is_billable()
         .then(|| emob_cdr::EvidenceRef::from_evidence(&verified, "OCMF"))
+}
+
+/// The partner's signed values that verified against emob's keys, in the
+/// record's order: what the driver checks in transparency software (spec 043,
+/// FR-005). A value emob could not verify is left out.
+fn verified_payloads(
+    document: &ocpi_kit::v2_3_0::cdrs::Cdr,
+    cdr: &emob_cdr::Cdr,
+) -> Vec<serde_json::Value> {
+    let Some(digests) = cdr.evidence.as_ref().map(|e| &e.payload_digests) else {
+        return Vec::new();
+    };
+    emob_roam::ocpi::cdr::inbound_payloads(document)
+        .into_iter()
+        .filter(|payload| {
+            ocmf::RecordBuf::new(
+                payload.signed_data.clone(),
+                ocmf::Profile::Interop,
+                ocmf::Limits::default(),
+            )
+            .ok()
+            .and_then(|buf| buf.record().ok().map(|r| r.payload_digest()))
+            .is_some_and(|digest| digests.contains(&digest))
+        })
+        .map(|payload| {
+            serde_json::json!({ "nature": payload.nature, "signed_data": payload.signed_data })
+        })
+        .collect()
 }
 
 // OCPI CDR ids are CiString<39>. Keep the original spelling in the document.

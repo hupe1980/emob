@@ -16,7 +16,7 @@ Use it to build a service that runs beside emob's daemons and looks the same to 
 
 ```toml
 [dependencies]
-emob-service = "0.15"
+emob-service = "0.16"
 ```
 
 The [service guide](https://hupe1980.github.io/emob/docs/service-sdk/) walks through the [heartbeat example](https://docs.rs/crate/emob-service/latest/source/examples/heartbeat.rs). It records a fact per start in its journal, serves its count and answers the probes. From an emob checkout:

@@ -536,6 +536,17 @@ pub struct Received {
     pub period: String,
     /// The driver's receipt link, when `csmsd` sent one (spec 003).
     pub receipt: Option<String>,
+    /// A partner's signed values that verified, empty once erased (spec 043).
+    pub signed_values: Vec<SignedValue>,
+}
+
+/// One signed value of a partner's record, as OCPI carries it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SignedValue {
+    /// `Start`, `End` or `Intermediate`.
+    pub nature: String,
+    /// The signed record, as the partner sent it (OCMF).
+    pub signed_data: String,
 }
 
 /// A partner CPO's record of a charge by this provider's driver, as `roamd`

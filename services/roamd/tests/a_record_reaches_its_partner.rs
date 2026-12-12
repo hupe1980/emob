@@ -2753,6 +2753,24 @@ fn sr_030_a_partner_record_for_this_providers_driver_is_owed_to_billing_with_its
     assert_eq!(event["data"]["cdr"]["evidence"]["energy_billable"], true);
     assert_eq!(event["data"]["token"]["contract_id"], "NL-TNM-C00122045-K");
     assert_eq!(event["dataclassification"], "confidential");
+    // The driver's verification material: each signed value that verified,
+    // as the partner sent it.
+    let sent: Vec<&str> = document
+        .signed_data
+        .as_ref()
+        .unwrap()
+        .signed_values
+        .iter()
+        .map(|v| v.signed_data.as_str())
+        .collect();
+    let handed = event["data"]["signed_values"].as_array().unwrap();
+    assert_eq!(handed.len(), ours.payload_digests.len());
+    assert!(
+        handed
+            .iter()
+            .all(|v| sent.contains(&v["signed_data"].as_str().unwrap())),
+        "{handed:?}"
+    );
 
     // Owed across a restart, until billing takes it.
     let records = held.journal().records().unwrap();

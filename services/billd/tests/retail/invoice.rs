@@ -802,6 +802,7 @@ async fn hand_over(
                     "cdr": record,
                     "token": {"issuer": offer.terms.provider, "contract_id": "driver-r"},
                     "partner": "DE*PRT", "stated_gross": "3.57", "currency": "EUR",
+                    "signed_values": [{"nature": "End", "signed_data": format!("OCMF|{id}")}],
                 }),
             )
             .unwrap(),
@@ -905,15 +906,23 @@ async fn sr_030_a_charge_at_a_partner_point_bills_the_offer_and_keeps_the_partne
 async fn sr_031_the_payer_reads_the_roamed_invoice_and_nobody_sees_the_partners_claim() {
     let (roster, offer, agreement) = roaming_fixture();
     let access = CustomerAccess::default();
+    // A driver's grant names its home point; a partner's record is theirs by
+    // the agreement's reference and their contract, wherever they charged.
+    let grant = |agreement: &str, emaid: &str| {
+        json!({"agreement": agreement, "emaid": emaid,
+               "reference": offer.reference, "point": "DE*ABC*E00001"})
+    };
     {
         let mut users = access.lock().unwrap();
         users.insert(
             "payer-session".into(),
-            json!({"subject":"driver-r", "accounts":[FLEET], "agreements":[]}),
+            json!({"subject":"driver-r", "accounts":[FLEET],
+                   "agreements":[grant(&agreement, "driver-r")]}),
         );
         users.insert(
             "stranger-session".into(),
-            json!({"subject":"other", "accounts":["PAYER-PRIVATE"], "agreements":[]}),
+            json!({"subject":"other", "accounts":["PAYER-PRIVATE"],
+                   "agreements":[grant(&agreement, "driver-x"), grant(&"s".repeat(64), "driver-r")]}),
         );
     }
     let url = provider_with_customers(Arc::new(Mutex::new(roster)), Arc::clone(&access)).await;
@@ -957,6 +966,15 @@ async fn sr_031_the_payer_reads_the_roamed_invoice_and_nobody_sees_the_partners_
             .any(|row| row["number"] == issued["number"]),
         "{history}"
     );
+    // The charge is in the driver's history with the partner's signed values.
+    let session = &history["receipts"][0];
+    assert_eq!(session["source"], "DE*PRT/PRT-1", "{history}");
+    assert_eq!(session["cpo"], "DE*PRT");
+    assert_eq!(
+        session["signed_values"],
+        json!([{"nature": "End", "signed_data": "OCMF|PRT-1"}])
+    );
+    assert!(session.get("receipt").is_none(), "{session}");
     let document = read("payer-session", "document", number.clone()).await;
     assert_eq!(document.status(), StatusCode::OK);
     let xml = document.text().await.unwrap();
@@ -973,6 +991,11 @@ async fn sr_031_the_payer_reads_the_roamed_invoice_and_nobody_sees_the_partners_
         .await
         .unwrap();
     assert_eq!(stranger["invoices"], json!([]), "{stranger}");
+    assert_eq!(
+        stranger["receipts"],
+        json!([]),
+        "neither another contract on the agreement nor the contract on another agreement sees it"
+    );
     assert_eq!(
         read("stranger-session", "document", number).await.status(),
         StatusCode::NOT_FOUND

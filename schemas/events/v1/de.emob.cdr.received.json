@@ -19,6 +19,19 @@
     },
     "partner": { "type": "string", "pattern": "^[A-Za-z]{2}[-*]?[A-Za-z0-9]{3}$", "description": "The CPO whose record it is." },
     "stated_gross": { "type": "string", "pattern": "^-?[0-9]+(\\.[0-9]+)?$", "description": "What the partner's record says the charge came to, gross." },
-    "currency": { "type": "string", "pattern": "^[A-Z]{3}$" }
+    "currency": { "type": "string", "pattern": "^[A-Z]{3}$" },
+    "signed_values": {
+      "type": "array",
+      "description": "The partner's signed values that verified against emob's meter keys, in the record's order: what the driver checks in transparency software. Empty when none verified.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["nature", "signed_data"],
+        "properties": {
+          "nature": { "type": "string", "description": "OCPI SignedValue.nature: Start, End or Intermediate." },
+          "signed_data": { "type": "string", "minLength": 1, "description": "The signed record as the partner sent it (OCMF)." }
+        }
+      }
+    }
   }
 }

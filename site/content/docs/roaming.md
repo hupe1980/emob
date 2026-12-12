@@ -300,7 +300,9 @@ point, emob answers with the agreement's reference (`A` and 35 hex digits),
 which the partner echoes in its CDR. `roamd` checks the CDR's signed values
 against `[[meter_keys]]` and hands it to `billd` as `de.emob.cdr.received`.
 The retail line is rated from the accepted offer; the partner's own amount is
-shown beside it on the desk. A record without verifiable values, naming
+shown beside it on the desk. The driver finds the charge in the portal's
+history with the partner's verified signed values, ready for transparency
+software. A record without verifiable values, naming
 another reference, or restating a measurement already billed is not billed and
 does not hold the month.
 

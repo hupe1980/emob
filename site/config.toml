@@ -29,7 +29,7 @@ q = "How do I try emob?"
 a = "Run just demo in the checkout. It starts seven services, three simulated charging stations and a local OCPI peer. The printed links open Heute, the driver receipt and a customer portal with an issued invoice."
 [[extra.faq]]
 q = "How can a driver check a charge?"
-a = "The receipt shows energy, price lines and the meter key. Drivers can verify signed OCMF readings in the browser or download the transparency file for S.A.F.E. Transparenzsoftware."
+a = "The receipt shows energy, price lines and the meter key. Drivers can verify signed OCMF readings in the browser or download the transparency file for S.A.F.E. Transparenzsoftware. A charge at a roaming partner's point appears in the portal history with the partner's verified signed values."
 [[extra.faq]]
 q = "What can an operator do in Heute?"
 a = "Investigate refused sessions, manage stations and reservations, issue or replace driver cards, grant customer access and review monthly invoices. Finance staff can import a statement and allocate payments."

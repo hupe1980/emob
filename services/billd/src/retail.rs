@@ -181,6 +181,8 @@ pub(crate) struct Ledger {
     credited_invoices: BTreeMap<String, String>,
     credit_issues: BTreeMap<String, String>,
     agreement_receipts: BTreeMap<String, BTreeSet<(OffsetDateTime, String)>>,
+    // A partner's records by the authorization reference emob gave it (spec 043).
+    roamed_receipts: BTreeMap<String, BTreeSet<(OffsetDateTime, String)>>,
     // In journal order, including a reversal immediately before its replacement.
     document_numbers: Vec<String>,
 }
@@ -213,6 +215,13 @@ impl Ledger {
     pub(crate) fn index_receipt(&mut self, binding: &Binding, end: OffsetDateTime, key: String) {
         self.agreement_receipts
             .entry(binding.agreement.clone())
+            .or_default()
+            .insert((end, key));
+    }
+
+    pub(crate) fn index_roamed(&mut self, reference: &str, end: OffsetDateTime, key: String) {
+        self.roamed_receipts
+            .entry(reference.to_owned())
             .or_default()
             .insert((end, key));
     }

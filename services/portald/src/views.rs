@@ -314,11 +314,47 @@ fn render_receipt(body: &mut String, receipt: &Receipt, lang: Lang, owners: &Own
         lang.pick("Vertragsreferenz", "Agreement reference"),
         &receipt.agreement,
     );
-    if owners.receipt_allowed(&receipt.link) {
+    if let Some(cpo) = &receipt.cpo {
+        field(body, lang.pick("Betreiber", "Operator"), cpo);
+        body.push_str("</dl>");
+        if receipt.signed_values.is_empty() {
+            let _ = write!(
+                body,
+                "<p>{}</p>",
+                lang.pick(
+                    "Keine signierten Messwerte vorhanden.",
+                    "No signed values held."
+                )
+            );
+        } else {
+            let _ = write!(
+                body,
+                r#"<details class="signed"><summary>{}</summary><p class="muted">{}</p>"#,
+                lang.pick("Signierte Messwerte (OCMF)", "Signed values (OCMF)"),
+                lang.pick(
+                    "Prüfbar mit einer Transparenzsoftware, etwa der S.A.F.E.-Transparenzsoftware.",
+                    "Check them with transparency software, such as the S.A.F.E. Transparenzsoftware."
+                ),
+            );
+            for value in &receipt.signed_values {
+                let _ = write!(
+                    body,
+                    "<p><strong>{}</strong></p><pre>{}</pre>",
+                    escape(&value.nature),
+                    escape(&value.signed_data)
+                );
+            }
+            body.push_str("</details>");
+        }
+    } else if let Some(link) = receipt
+        .link
+        .as_deref()
+        .filter(|l| owners.receipt_allowed(l))
+    {
         let _ = write!(
             body,
             r#"</dl><p class="back"><a href="{}">{}</a></p>"#,
-            escape(&receipt.link),
+            escape(link),
             lang.pick("Ladebeleg öffnen", "Open charging receipt")
         );
     } else {

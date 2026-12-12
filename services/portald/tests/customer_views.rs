@@ -79,7 +79,9 @@ async fn history(
     if d.granted.load(Ordering::SeqCst) {
         invoices.push(json!({"number":"DE-1","period":"2026-10","account":"PAYER","currency":"EUR","kind":"invoice","payable":"4.26"}));
     }
-    let receipts = [RECEIPT,"https://foreign.example/r/AAAAAAAAAAAAAAAAAAAAAA"].map(|r|json!({"agreement":"agreement", "source":"CDR","receipt":r,"ended_at":"2026-10-12T10:05:00Z","point":"CP-1","kwh":"4.21"}));
+    let mut receipts = [RECEIPT,"https://foreign.example/r/AAAAAAAAAAAAAAAAAAAAAA"].map(|r|json!({"agreement":"agreement", "source":"CDR","receipt":r,"ended_at":"2026-10-12T10:05:00Z","point":"CP-1","kwh":"4.21"})).to_vec();
+    // A charge at a partner's point: no receipt link, its signed values instead.
+    receipts.push(json!({"agreement":"agreement","source":"DE*PRT/PRT-1","ended_at":"2026-10-14T18:00:00Z","point":"DE*PRT*E1","kwh":"10","cpo":"DE*PRT","signed_values":[{"nature":"End","signed_data":"OCMF|{\"RD\":[]}|<sig>"}]}));
     Ok(Json(
         json!({"invoices":invoices,"receipts":receipts,"next_page":null}),
     ))
@@ -404,6 +406,10 @@ async fn customer_login_scope_download_and_logout_follow_the_owners() {
         RECEIPT,
         "4.21 kWh",
         "View agreed prices",
+        "Operator",
+        "DE*PRT",
+        "Signed values (OCMF)",
+        "OCMF|{&quot;RD&quot;:[]}|&lt;sig&gt;",
     ] {
         assert!(html.contains(s), "{s}");
     }

@@ -111,6 +111,10 @@ pub enum Event {
         /// A partner CPO's record, as `roamd` handed it over (spec 043).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         roamed: Option<crate::Roamed>,
+        /// The partner's signed values that verified, for the driver's history.
+        /// They carry the card's identification, so they name the driver.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signed_values: Option<Personal<Vec<crate::SignedValue>>>,
     },
 }
 
@@ -546,8 +550,16 @@ impl<J: Journal> Books<J> {
         partner: emob_core::PartyId,
         retail: crate::retail::Binding,
         roamed: crate::Roamed,
+        signed_values: Vec<crate::SignedValue>,
     ) -> Result<bool, BooksError> {
-        self.receive_record(by, cdr, partner, None, Some(retail), Some(roamed))
+        self.receive_record(
+            by,
+            cdr,
+            partner,
+            None,
+            Some(retail),
+            Some((roamed, signed_values)),
+        )
     }
 
     fn receive_record(
@@ -557,9 +569,15 @@ impl<J: Journal> Books<J> {
         partner: emob_core::PartyId,
         receipt: Option<String>,
         retail: Option<crate::retail::Binding>,
-        roamed: Option<crate::Roamed>,
+        roamed: Option<(crate::Roamed, Vec<crate::SignedValue>)>,
     ) -> Result<bool, BooksError> {
         self.guard()?;
+        let (roamed, signed) = roamed.unzip();
+        // The signed values carry the card's identification: the driver's.
+        let signed_values = signed
+            .filter(|values| !values.is_empty())
+            .zip(retail.as_ref())
+            .map(|(values, binding)| Personal::new(binding.emaid.clone(), values));
         let key = cdr.key.to_string();
         if let Some(prior) = self.state().received.get(&key) {
             if prior.cdr != cdr
@@ -579,6 +597,7 @@ impl<J: Journal> Books<J> {
             period,
             receipt,
             roamed,
+            signed_values,
         };
         self.commit(by, &event, &key)?;
         self.folded.state_mut().apply(event);
@@ -779,39 +798,60 @@ impl Billd {
             Event::Booked { number } => {
                 let _ = self.book(&number);
             }
-            Event::Received {
-                cdr,
+            event @ Event::Received { .. } => self.fold_received(event),
+        }
+    }
+
+    /// Folds a received record, indexing it for the history that may show it.
+    fn fold_received(&mut self, event: Event) {
+        let Event::Received {
+            cdr,
+            retail,
+            partner,
+            period,
+            receipt,
+            roamed,
+            signed_values,
+        } = event
+        else {
+            return;
+        };
+        let key = cdr.key.to_string();
+        let billable = cdr
+            .evidence
+            .as_ref()
+            .is_some_and(|e| e.energy_billable && !e.payload_digests.is_empty())
+            && emob_cdr::validate(&cdr).is_settleable();
+        // A partner's record is the driver's under the reference emob
+        // gave the partner for the agreement (spec 043).
+        if roamed.is_some()
+            && billable
+            && let Some(reference) = cdr.authorization_reference.as_deref()
+        {
+            self.retail
+                .index_roamed(reference, cdr.ended_at, key.clone());
+        }
+        if let Some(binding) = retail.as_ref().filter(|b| !b.agreement.is_empty())
+            && receipt.is_some()
+            && billable
+        {
+            self.retail
+                .index_receipt(binding, cdr.ended_at, key.clone());
+        }
+        self.received.insert(
+            key,
+            crate::Received {
+                cdr: *cdr,
                 retail,
+                roamed,
                 partner,
                 period,
                 receipt,
-                roamed,
-            } => {
-                let key = cdr.key.to_string();
-                if let Some(binding) = retail.as_ref().filter(|b| !b.agreement.is_empty())
-                    && receipt.is_some()
-                    && cdr
-                        .evidence
-                        .as_ref()
-                        .is_some_and(|e| e.energy_billable && !e.payload_digests.is_empty())
-                    && emob_cdr::validate(&cdr).is_settleable()
-                {
-                    self.retail
-                        .index_receipt(binding, cdr.ended_at, key.clone());
-                }
-                self.received.insert(
-                    key,
-                    crate::Received {
-                        cdr: *cdr,
-                        retail,
-                        roamed,
-                        partner,
-                        period,
-                        receipt,
-                    },
-                );
-            }
-        }
+                signed_values: signed_values
+                    .and_then(Personal::into_value)
+                    .unwrap_or_default(),
+            },
+        );
     }
 
     /// Which period this document closes, if any.

@@ -70,6 +70,8 @@ struct Roamed {
     #[serde(with = "rust_decimal::serde::str")]
     stated_gross: rust_decimal::Decimal,
     currency: emob_core::Currency,
+    #[serde(default)]
+    signed_values: Vec<crate::SignedValue>,
 }
 
 /// A partner CPO's record of this provider's driver's charge, from `roamd`
@@ -119,6 +121,7 @@ fn roamed<J: Journal>(shared: &Shared<J>, body: &[u8], id: &str) -> Response {
         data.token.issuer,
         binding,
         roamed,
+        data.signed_values,
     ) {
         Ok(fresh) => Json(Receipt { duplicate: !fresh }).into_response(),
         Err(crate::BooksError::ConflictingDelivery) => {

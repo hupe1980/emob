@@ -106,8 +106,21 @@ pub(crate) struct Receipt {
     pub point: String,
     pub agreement: String,
     pub source: String,
-    #[serde(rename = "receipt")]
-    pub link: String,
+    /// A session at emob's own point has a receipt link.
+    #[serde(rename = "receipt", default)]
+    pub link: Option<String>,
+    /// A session at a partner's point names the partner (spec 043).
+    #[serde(default)]
+    pub cpo: Option<String>,
+    /// And carries the partner's signed values that verified.
+    #[serde(default)]
+    pub signed_values: Vec<SignedValue>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct SignedValue {
+    pub nature: String,
+    pub signed_data: String,
 }
 
 pub(crate) fn valid_session(token: &str) -> bool {

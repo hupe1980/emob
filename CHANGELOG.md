@@ -7,10 +7,16 @@ breaking one. Every publishable crate carries the one workspace version.
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-12
+
 ### Added
 
 - [OCPP conformance](https://hupe1980.github.io/emob/docs/ocpp-conformance/): the Open Charge Alliance OCPP 1.6 Central System test cases emob's own tests exercise, each linked to its test. `cargo xtask check-conformance` keeps the table equal to the `// OCA TC_…_CSMS` markers and refuses an ID the OCA's list does not hold.
 - `emobtest`'s fake CPO authorizes in real time and pushes a CDR whose signed values come from a partner meter in `[[meter_keys]]`. The estate run closes the month with the roamed line billed at the retail price beside the partner's claim.
+
+### Changed
+
+- **Breaking** (`billd`): `Books::receive_roamed` takes the partner's signed values. `de.emob.cdr.received` carries `signed_values`: the partner's signed values that verified against `[[meter_keys]]`. `billd` keeps them as personal data, and the portal history shows a charge at a partner's point with them to the driver whose contract and agreement it was billed under.
 
 ### Fixed
 
@@ -686,7 +692,8 @@ could not.
 First release: fifteen crates from the signed meter value to the ledger posting,
 and eight daemons.
 
-[Unreleased]: https://github.com/hupe1980/emob/compare/v0.15.0...HEAD
+[Unreleased]: https://github.com/hupe1980/emob/compare/v0.16.0...HEAD
+[0.16.0]: https://github.com/hupe1980/emob/compare/v0.15.0...v0.16.0
 [0.15.0]: https://github.com/hupe1980/emob/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/hupe1980/emob/compare/v0.13.0...v0.14.0
 [0.13.0]: https://github.com/hupe1980/emob/compare/v0.12.1...v0.13.0

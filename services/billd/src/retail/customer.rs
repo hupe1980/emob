@@ -59,7 +59,15 @@ struct ChargingSession {
     ended_at: time::OffsetDateTime,
     agreement: String,
     source: String,
-    receipt: String,
+    /// The receipt link of a session at emob's own point.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    receipt: Option<String>,
+    /// The partner CPO whose point it was (spec 043).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cpo: Option<String>,
+    /// The partner's signed values that verified, for transparency software.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    signed_values: Vec<crate::SignedValue>,
 }
 
 fn trusted_receipt<'a>(url: &'a str, prefix: Option<&str>) -> Option<&'a str> {
@@ -106,36 +114,52 @@ impl Access {
             .filter_map(|n| ledger.document_row(n))
             .collect();
         let rows = self.agreements.iter().flat_map(|grant| {
-            ledger
+            let own = ledger
                 .agreement_receipts
                 .get(&grant.agreement)
                 .into_iter()
-                .flat_map(|keys| keys.iter().rev())
-                .filter_map(move |(_, key)| {
-                    let received = state.received.get(key)?;
-                    let binding = received.retail.as_ref()?;
-                    if &received.partner != provider
-                        || binding.emaid != grant.emaid
-                        || binding.agreement != grant.agreement
+                .flatten();
+            let reference = emob_service::estate::roaming_reference(&grant.agreement);
+            let roamed = ledger.roamed_receipts.get(&reference).into_iter().flatten();
+            let mut keys: Vec<_> = own.chain(roamed).collect();
+            keys.sort_unstable_by(|a, b| b.cmp(a));
+            keys.into_iter().filter_map(move |(_, key)| {
+                let received = state.received.get(key)?;
+                let binding = received.retail.as_ref()?;
+                if &received.partner != provider || binding.emaid != grant.emaid {
+                    return None;
+                }
+                let receipt = if received.roamed.is_some() {
+                    // Named by the reference emob gave the partner for this
+                    // agreement; the point is the partner's.
+                    if received.cdr.authorization_reference.as_deref() != Some(reference.as_str()) {
+                        return None;
+                    }
+                    None
+                } else {
+                    if binding.agreement != grant.agreement
                         || binding.reference != grant.reference
                         || received.cdr.evse_id != grant.point
                     {
                         return None;
                     }
-                    let link = trusted_receipt(received.receipt.as_deref()?, prefix)?;
-                    Some((grant, key, link, &received.cdr))
-                })
+                    Some(trusted_receipt(received.receipt.as_deref()?, prefix)?)
+                };
+                Some((grant, key, receipt, received))
+            })
         });
         let (rows, more_receipts) = page(rows, offset);
         let receipts = rows
             .into_iter()
-            .map(|(grant, key, link, cdr)| ChargingSession {
-                point: cdr.evse_id.clone(),
-                kwh: cdr.total_energy.kwh().normalize().to_string(),
-                ended_at: cdr.ended_at.to_offset(time::UtcOffset::UTC),
+            .map(|(grant, key, receipt, received)| ChargingSession {
+                point: received.cdr.evse_id.clone(),
+                kwh: received.cdr.total_energy.kwh().normalize().to_string(),
+                ended_at: received.cdr.ended_at.to_offset(time::UtcOffset::UTC),
                 agreement: grant.agreement.clone(),
                 source: key.clone(),
-                receipt: link.to_owned(),
+                receipt: receipt.map(str::to_owned),
+                cpo: received.roamed.as_ref().map(|r| r.cpo.to_string()),
+                signed_values: received.signed_values.clone(),
             })
             .collect();
         History {
