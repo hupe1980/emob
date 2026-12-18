@@ -141,8 +141,11 @@ checked only against DER this repository produced. `fixtures::iso20` holds three
 `gireve-test`, `charin-test`, each P-521 with a sub-CA and a contract — and an
 Ed448 set that proves the refusal. Each root validates its own contract and
 refuses the other two's. `tests/a_contract_is_installed.rs`
-also runs the provisioning chain against Hubject's published open test PKI when
-that archive is present locally, and says so by name when it is not
+also runs Hubject's published open test PKI when that archive is present
+locally: the chain validates, and provisioning is refused for the one bit Annex F
+asks for that the certificate lacks (`keyAgreement`; it carries
+`keyEncipherment` instead). When the archive is not
+there, the test says so by name
 (`just pnc-fixtures` re-mints both files; `scripts/make-test-pki.sh iso2` or
 `iso20` re-mints one).
 

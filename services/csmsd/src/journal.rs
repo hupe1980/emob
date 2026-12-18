@@ -327,6 +327,32 @@ pub enum Event {
         #[serde(with = "time::serde::rfc3339")]
         at: time::OffsetDateTime,
     },
+    /// A remote start was admitted on its station's feeder (spec 060): the feeder holds
+    /// `limit_kw` for it until its transaction ends, the start is released, or nobody
+    /// plugged in within [`ADMISSION_LAPSES`] after its delay.
+    Admitted {
+        /// Which station.
+        station: String,
+        /// Which feeder.
+        feeder: String,
+        /// The most the start may draw.
+        limit_kw: rust_decimal::Decimal,
+        /// How long it waits before drawing.
+        delay_seconds: u32,
+        /// When.
+        #[serde(with = "time::serde::rfc3339")]
+        at: time::OffsetDateTime,
+    },
+    /// An admitted start did not happen: the station refused it or did not answer.
+    Released {
+        /// Which station.
+        station: String,
+        /// Why, as the station or the CSMS said it.
+        why: String,
+        /// When.
+        #[serde(with = "time::serde::rfc3339")]
+        at: time::OffsetDateTime,
+    },
     /// A reservation is over.
     ReservationEnded {
         /// Which station.
@@ -382,6 +408,8 @@ impl Kinded for Event {
             Self::NoteRemoved { .. } => "note_removed",
             Self::Reserved { .. } => "reserved",
             Self::ReservationEnded { .. } => "reservation_ended",
+            Self::Admitted { .. } => "admitted",
+            Self::Released { .. } => "released",
         }
     }
 }
@@ -606,6 +634,23 @@ pub struct State {
     pub payments: BTreeMap<Key, Payment>,
     /// The months published, each once (spec 018).
     pub published: BTreeMap<emob_session::reliability::Month, crate::reliability::Publication>,
+    /// Starts admitted on a feeder, by station (spec 060).
+    pub admitted: BTreeMap<String, Admitted>,
+}
+
+/// How long an admitted start may wait for its transaction after its delay.
+pub const ADMISSION_LAPSES: time::Duration = time::Duration::minutes(10);
+
+/// A start a feeder holds power for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Admitted {
+    /// Which feeder.
+    pub feeder: String,
+    /// What it holds.
+    pub limit_kw: rust_decimal::Decimal,
+    /// When the hold lapses unless a transaction started.
+    #[serde(with = "time::serde::rfc3339")]
+    pub lapses: time::OffsetDateTime,
 }
 
 /// A card payment the station's terminal settled, or failed to (spec 053).
@@ -930,6 +975,7 @@ impl State {
             receipt_of: BTreeMap::new(),
             payments: BTreeMap::new(),
             published: BTreeMap::new(),
+            admitted: BTreeMap::new(),
             receipt_for: BTreeMap::new(),
             stations: BTreeMap::new(),
             registry: BTreeMap::new(),
@@ -1107,6 +1153,27 @@ pub fn apply(state: &mut State, event: Event) {
                 until,
                 by,
             });
+        }
+        Event::Admitted {
+            station,
+            feeder,
+            limit_kw,
+            delay_seconds,
+            at,
+        } => {
+            state.admitted.insert(
+                station,
+                Admitted {
+                    feeder,
+                    limit_kw,
+                    lapses: at
+                        + time::Duration::seconds(i64::from(delay_seconds))
+                        + ADMISSION_LAPSES,
+                },
+            );
+        }
+        Event::Released { station, .. } => {
+            state.admitted.remove(&station);
         }
         Event::ReservationEnded {
             station,
@@ -1368,6 +1435,7 @@ pub fn apply(state: &mut State, event: Event) {
                 }
             }
             let open = state.inflight.remove(&key);
+            state.admitted.remove(&key.0);
             state.authorized.remove(&key);
             if matches!(outcome, Outcome::Settled { .. } | Outcome::Refused { .. }) {
                 state.investigations.record(
@@ -1441,6 +1509,7 @@ pub fn apply(state: &mut State, event: Event) {
             if let Some(key) = closes {
                 state.authorized.remove(&key);
                 let open = state.inflight.remove(&key);
+                state.admitted.remove(&key.0);
                 if let Outcome::Refused { findings, .. } = &outcome {
                     let events = open
                         .as_ref()

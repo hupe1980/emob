@@ -17,7 +17,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Router};
 use emob_service::authority::OperatorAccess;
-use emob_service::ui::{Lang, escape};
+use emob_service::ui::{self, Lang, Status, escape};
 use emob_session::reliability::{Month, Public, Unavailable, Withheld};
 use emob_session::success::{Cause, Rate};
 use serde::Deserialize;
@@ -335,7 +335,8 @@ fn figure(review: &Review, month: Month, view: &View<'_>) -> String {
     if !report.coverage.closed && report.unavailable != Some(Unavailable::NotBegun) {
         let _ = write!(
             out,
-            "<p class=\"callout tone-warn\">{}</p>",
+            "<p class=\"callout\" data-status=\"info\">{}{}</p>",
+            ui::icon(Status::Info.icon()),
             lang.pick(
                 "Der Monat läuft noch: die Zahlen ändern sich bis zu seinem Ende.",
                 "The month is still running: the figures change until it ends."
@@ -524,7 +525,8 @@ fn published_note(review: &Review, published: &Published, month: Month, view: &V
     };
     let _ = write!(
         out,
-        "<p class=\"callout tone-good\">{} {} · {}.{link}</p>",
+        "<p class=\"callout\" data-status=\"done\">{}{} {} · {}.{link}</p>",
+        ui::icon(Status::Done.icon()),
         lang.pick("Veröffentlicht von", "Published by"),
         escape(&published.by),
         crate::investigation::moment(published.at, view.zone, lang)
@@ -554,7 +556,8 @@ fn publication(review: &Review, month: Month, view: &View<'_>) -> String {
     if let Some(refused) = view.refused {
         let _ = write!(
             out,
-            "<p role=\"alert\" class=\"callout tone-warn\">{}</p>",
+            "<p role=\"alert\" class=\"callout\" data-status=\"critical\">{}{}</p>",
+            ui::icon(Status::Critical.icon()),
             refusal(lang, refused)
         );
     }

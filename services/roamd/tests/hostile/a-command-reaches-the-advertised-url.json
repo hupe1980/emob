@@ -1,0 +1,29 @@
+{
+  "seed": 6352930,
+  "failure": "found by seed 0x60f022: every POST to the Commands receiver at the URL the version details advertise (\u2026/receiver/commands/{command}) was answered HTTP 404, because ocpi-kit 0.10 mounts it without the receiver prefix. Fixed in services/roamd/src/inbound.rs (commands_where_advertised).",
+  "sequences": [
+    {
+      "mutations": [],
+      "pushes": [
+        {
+          "partner": 2,
+          "method": "POST",
+          "module": "commands",
+          "role": "RECEIVER",
+          "path": "/START_SESSION",
+          "body": "{\"response_url\": \"http://127.0.0.1:9/hostile/commands\", \"token\": {\"country_code\": \"DE\", \"party_id\": \"EMX\", \"uid\": \"HX0000000000C1\", \"type\": \"APP_USER\", \"contract_id\": \"DE-EMX-C00000001-1\", \"issuer\": \"EMX\", \"valid\": true, \"whitelist\": \"ALLOWED\", \"last_updated\": \"2026-12-18T10:00:00Z\"}, \"location_id\": \"LOC-1\", \"evse_uid\": \"DE*ABC*E00001\", \"authorization_reference\": \"HX-AUTH-1\"}",
+          "owner": null
+        },
+        {
+          "partner": 2,
+          "method": "POST",
+          "module": "commands",
+          "role": "RECEIVER",
+          "path": "/STOP_SESSION",
+          "body": "{\"response_url\": \"http://127.0.0.1:9/hostile/commands\", \"session_id\": \"HX-S-NONE\"}",
+          "owner": null
+        }
+      ]
+    }
+  ]
+}

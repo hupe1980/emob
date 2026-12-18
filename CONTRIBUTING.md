@@ -23,6 +23,9 @@ documented route that no daemon serves, a release that was never tagged, a
 citation nothing indexes, a binary float, a clock in a domain crate — each
 fails the build with the file and the line.
 
+By opening a pull request, you license your contribution under the
+[Platform Contributor License Agreement](CLA.md).
+
 ## The rules that are tests
 
 - **Domain crates do no I/O.** No clock, socket, file or environment in
@@ -36,7 +39,9 @@ fails the build with the file and the line.
 - **Refuse rather than guess.** An unknown estate key, a malformed identifier,
   an unset secret: a refusal that names the key.
 - **Pages, not an app.** Server-rendered, no build step, under 30 kB, usable
-  without script, WCAG 2.2 AA (`just a11y`).
+  without script, WCAG 2.2 AA (`just a11y`, with axe `just ui-check`). The look
+  is the stack's `stack.css` and `icons.svg`, copied unchanged; `ui.css` keeps
+  only emob's own rules in its tokens (`cargo xtask lint-ui`).
 
 ## How a change is specified
 

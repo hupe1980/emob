@@ -168,7 +168,10 @@ against its own opinions. The fixtures are minted by **OpenSSL** with absolute
 validity windows so they never rot. Where the working copy has the archive, the
 tests also run Hubject's published open ISO 15118-2 Plug & Charge test PKI — a real V2G Root,
 real OEM sub-CAs and a real provisioning certificate — against ISO 15118's
-Annex F profiles.
+Annex F profiles. Its chain is genuine and its signatures verify. Its
+provisioning certificate carries `keyEncipherment` where Annex F requires
+`keyAgreement`, and emob refuses it for that and nothing else. A vehicle with such a certificate
+would be refused, so the test says so rather than accepting it.
 
 Those certificates expired in 2022 and still validate, because **the instant is
 an argument**: a question about a two-year-old session is the same call as one

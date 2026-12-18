@@ -113,9 +113,11 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs, clippy::pedantic, clippy::nursery)]
 
+pub mod feeder;
 pub mod site;
 pub mod steuve;
 
+pub use feeder::{Admission, Feeder, FeederError};
 pub use site::{
     Allocation, Curtailment, Demand, Failsafe, GridLimit, Site, SmartNote, allocate,
     is_one_ems_group,

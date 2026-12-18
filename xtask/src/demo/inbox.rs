@@ -186,9 +186,9 @@ fn render(cdrs: &[Value], lang: Lang) -> String {
             let net = text(cdr, &["total_cost", "before_taxes"]);
             let start = text(cdr, &["start_date_time"]);
             body.push_str(&format!(
-                "<li class=\"edge-info\"><div><p class=\"what\"><strong>{id}</strong> · {evse}</p>\
+                "<li data-status=\"{status}\"><div><p class=\"what\"><strong>{id}</strong> · {evse}</p>\
                  <p class=\"why num\"><time datetime=\"{start}\">{start_shown}</time> · {energy} kWh · {net} € {net_word}</p></div>\
-                 <span class=\"badge {tone}\"><span aria-hidden=\"true\">{icon}</span> {word}</span></li>",
+                 {badge}</li>",
                 id = escape(&text(cdr, &["id"])),
                 evse = escape(&text(cdr, &["cdr_location", "evse_id"])),
                 start = escape(&start),
@@ -199,12 +199,11 @@ fn render(cdrs: &[Value], lang: Lang) -> String {
                 energy = escape(&energy),
                 net = escape(&net),
                 net_word = lang.pick("netto", "net"),
-                tone = if signed { "tone-good" } else { "tone-warn" },
-                icon = if signed { "✓" } else { "⚠" },
-                word = if signed {
-                    lang.pick("signiert", "signed")
+                status = if signed { "done" } else { "critical" },
+                badge = if signed {
+                    ui::status(ui::Status::Done, lang.pick("signiert", "signed"))
                 } else {
-                    lang.pick("ohne Signatur", "unsigned")
+                    ui::status(ui::Status::Critical, lang.pick("ohne Signatur", "unsigned"))
                 },
             ));
         }

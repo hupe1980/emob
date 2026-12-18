@@ -16,6 +16,9 @@ use serde::Deserialize;
 /// The portal's three estate sections.
 #[derive(Clone, Deserialize)]
 pub struct Estate {
+    /// Whom to tell about a vulnerability: `/.well-known/security.txt`.
+    #[serde(default)]
+    pub security: Option<emob_service::estate::Security>,
     /// Browser-facing origin used for form and cookie security.
     pub portal: Portal,
     /// Owner addresses on the private service network.
@@ -120,7 +123,12 @@ pub async fn run(opts: Options) -> Result<Running> {
     let owners = client::Owners::new(&opts.estate)?;
     let ready = Readiness::new().expecting("portal");
     ready.up("portal");
-    let service = Server::new(opts.identity, ready, opts.shutdown).with(browser::routes(owners));
+    let service = Server::new(opts.identity, ready, opts.shutdown)
+        .disclosing(
+            opts.estate.security.as_ref(),
+            Some(opts.estate.portal.public_url.clone()),
+        )
+        .with(browser::routes(owners));
     let serve::Listeners {
         public: listener,
         public_addr: http,

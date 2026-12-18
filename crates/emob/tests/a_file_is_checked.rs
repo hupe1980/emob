@@ -110,3 +110,47 @@ fn what_is_not_a_transparency_file_is_named_as_such() {
     assert_eq!(emob(&["--help"]).0, 0);
     let _ = std::fs::remove_file(path);
 }
+
+// all-platforms requirement 61: the operator's file, drafted from the estate.
+#[test]
+fn security_txt_is_drafted_from_the_estate_with_a_canonical_per_public_url() {
+    let estate = write(
+        "estate.toml",
+        r#"
+[security]
+contact = ["mailto:security@example.org", "https://example.org/report"]
+expires = "2027-06-30T00:00:00Z"
+encryption = ["https://example.org/pgp.asc"]
+preferred_languages = ["de", "en"]
+csaf = ["https://example.org/.well-known/csaf/provider-metadata.json"]
+
+[portal]
+public_url = "https://portal.example.org"
+
+[receipts]
+public_url = "https://receipts.example.org/"
+"#,
+    );
+    let (code, out) = emob(&["security-txt", estate.to_str().unwrap()]);
+    assert_eq!(code, 0, "{out}");
+    for line in [
+        "Contact: mailto:security@example.org\nContact: https://example.org/report\n",
+        "Expires: 2027-06-30T00:00:00Z\n",
+        "Encryption: https://example.org/pgp.asc\n",
+        "Preferred-Languages: de, en\n",
+        "CSAF: https://example.org/.well-known/csaf/provider-metadata.json\n",
+        "Canonical: https://portal.example.org/.well-known/security.txt\n",
+        "Canonical: https://receipts.example.org/.well-known/security.txt\n",
+    ] {
+        assert!(out.contains(line), "{line}\n{out}");
+    }
+
+    // No expiry, no file worth signing: refused, by name.
+    let undated = write(
+        "undated.toml",
+        "[security]\ncontact = [\"mailto:security@example.org\"]\n",
+    );
+    let (code, out) = emob(&["security-txt", undated.to_str().unwrap()]);
+    assert_eq!(code, 66, "{out}");
+    assert!(out.contains("contact and expires"), "{out}");
+}

@@ -10,7 +10,8 @@ to relieve local overload; the Bundesnetzagentur's Festlegung BK6-22-300 sets
 the details. This crate decides which charge points are SteuVE, computes the
 guaranteed minimum (*Mindestleistung*), and allocates power across a site so
 that no caller — dynamic tariff, fleet schedule or driver — can exceed the grid
-limit. It reads no clock and opens no socket.
+limit. A `Feeder` admits each start under a rating with a random delay, so a
+price signal does not start every car in the same second. It reads no clock and opens no socket.
 
 ```console
 cargo add emob-smart
@@ -118,6 +119,7 @@ practical experience, so the table here is the one in force.
 | `Site`, `Demand`, `GridLimit` | a site's connection and devices, the market plan, the grid state |
 | `allocate`, `Allocation`, `Curtailment`, `SmartNote` | the only way to obtain an allocation, and its notes |
 | `GridConnection`, `GridLevel` | re-exported from `emob-core` |
+| `Feeder`, `Admission`, `draw` | a grid rating over a set of stations: admit a start at what is free, after a random delay drawn from what names the start, or refuse it below the 6 A floor |
 
 ## Feature flags
 
@@ -130,6 +132,7 @@ practical experience, so the table here is the one in force.
 - `[EnWG §14a]`; Bundesnetzagentur Festlegung `[BK6-22-300 Ziff. 2.4.1]`, Ziff. 2.4.2, 4.5, 4.5.2, 4.6
 - EEBUS Limitation of Power Consumption: `[LPC §2.3.2]`, `[LPC-901/1]`, `[LPC-922]`, `[LPC-912]`, `[LPC-022]`
 - DIN EN 61851-1 (control pilot current floor)
+- UK SI 2021/1467 reg. 11 (randomised delay, 600 s default, 1800 s ceiling): a design reference for `Feeder`, not German law
 
 Not covered: heat pumps, space cooling and storage. A site with a heat pump over
 11 kW on the same EMS is owed more than `minimum_for` returns.

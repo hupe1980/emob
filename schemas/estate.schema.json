@@ -20,6 +20,24 @@
       },
       "default": []
     },
+    "feeders": {
+      "description": "The grid operator's feeders: a limit over a set of stations (`csmsd`).",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/FeederSpec"
+      }
+    },
+    "security": {
+      "description": "Whom to tell about a vulnerability in this deployment: every daemon the\ninternet reaches answers `/.well-known/security.txt` with it.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Security"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "meter_keys": {
       "description": "The keys that make energy billable.",
       "type": "array",
@@ -443,6 +461,118 @@
         "longitude",
         "time_zone"
       ]
+    },
+    "FeederSpec": {
+      "description": "A feeder the grid operator limits, and the stations on it.\n\nA start at one of these stations is admitted only into the power free under\n`rating_kw` less `margin_percent`, and waits a random delay of up to\n`delay_seconds` (`emob_smart::Feeder`). List only stations that do smart charging: one\nwithout it ignores the start's profile and still answers `Accepted`\n`[OCPP 2.0.1 F01.FR.12]`.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "description": "The grid operator's name for it.",
+          "type": "string"
+        },
+        "rating_kw": {
+          "description": "What it may carry, in kW.",
+          "type": "string",
+          "pattern": "^\\d+(\\.\\d+)?$"
+        },
+        "margin_percent": {
+          "description": "How much of the rating is kept free, 0 to 50 %.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "default": 10
+        },
+        "delay_seconds": {
+          "description": "The longest random delay before a start draws, at most 1800 s.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "default": 600
+        },
+        "stations": {
+          "description": "The OCPP identities of its stations.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "rating_kw",
+        "stations"
+      ]
+    },
+    "Security": {
+      "type": "object",
+      "properties": {
+        "file": {
+          "description": "The operator's signed security.txt, served as written.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "contact": {
+          "description": "For the draft: `mailto:`, `https://` or `tel:` URIs, most preferred first.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "expires": {
+          "description": "For the draft: when the file lapses, RFC 3339, under a year ahead.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "encryption": {
+          "description": "For the draft: where the operator's encryption key is (`https://`,\n`openpgp4fpr:` or `dns:`).",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "acknowledgments": {
+          "description": "For the draft: an `https://` page thanking reporters.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "policy": {
+          "description": "For the draft: an `https://` link to the disclosure policy.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "preferred_languages": {
+          "description": "For the draft: language tags a report may be written in (`de`, `en`).",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "csaf": {
+          "description": "For the draft: `https://` links to the operator's CSAF provider metadata.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        }
+      },
+      "additionalProperties": false
     },
     "MeterKey": {
       "description": "`[[meter_keys]]` — a meter's public key, out of band, with where it came\nfrom `[OCMF §Relation of Serial Numbers]`.",

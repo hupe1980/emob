@@ -4,7 +4,7 @@
 //! the failure it catches is silent: nothing crashes, nothing logs, the system
 //! is simply wrong in a way that surfaces on an invoice months later.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -16,6 +16,7 @@ mod check;
 mod check_feed;
 mod conformance;
 mod demo;
+mod lint_ui;
 mod qr;
 mod recovery;
 mod subscribers;
@@ -49,6 +50,7 @@ fn guards() -> Result<()> {
         Some("check-constructors") => check_constructors(&root),
         Some("check-actions") => check_actions(&root),
         Some("check-docs") => check_docs(&root),
+        Some("lint-ui") => lint_ui::lint_ui(&root),
         Some("check-conformance") => conformance::check_conformance(
             &root,
             std::env::args().nth(2).as_deref() == Some("--write"),
@@ -66,6 +68,7 @@ fn guards() -> Result<()> {
             check_constructors(&root)?;
             check_docs(&root)?;
             conformance::check_conformance(&root, false)?;
+            lint_ui::lint_ui(&root)?;
             check_graph(&root)
         }
         Some("help" | "--help" | "-h") | None => {
@@ -137,6 +140,10 @@ cargo xtask <task>
                     `FROM` in the Dockerfile a digest, and every workflow
                     declares its token `permissions:` — a tag is a pointer its
                     owner can move under a release
+  lint-ui           the stack design in emob's own pages: no raw colour, raw
+                    duration or font size off the ramp in a stylesheet (the
+                    copied stack.css aside), no inline style, and no aria-label
+                    that is a literal rather than a word from the catalogue
   check-all         all of the above
 "
     );
@@ -1715,6 +1722,11 @@ fn is_requirement_id(phrase: &str) -> bool {
 /// reports a citation as checked when nothing checked it.
 const CITATION_SOURCES: &[(&str, &str, &str)] = &[
     ("[RFC 9110 ", "HTTP Semantics", "rfc9110.txt"),
+    (
+        "[RFC 9116",
+        "A File Format to Aid in Security Vulnerability Disclosure",
+        "rfc9116.txt",
+    ),
     ("[AFIR ", "Regulation (EU) 2023/1804", "afir-2023-1804"),
     (
         "[DA-656",
@@ -2397,8 +2409,9 @@ fn check_docs(root: &Path) -> Result<()> {
         .map(|(version, _)| version.to_owned())
         .collect();
 
+    let required = library_versions(&std::fs::read_to_string(root.join("Cargo.toml"))?);
     let mut problems = Vec::new();
-    let (mut paths, mut releases) = (0usize, 0usize);
+    let (mut paths, mut releases, mut libraries) = (0usize, 0usize, 0usize);
     for file in prose_sources(root)? {
         if file.starts_with(root.join("concepts")) {
             continue;
@@ -2428,6 +2441,23 @@ fn check_docs(root: &Path) -> Result<()> {
                         "{relative}:{}: {path} is served by no router",
                         n + 1
                     ));
+                }
+            }
+            // Libraries: a table row naming a crate's crates.io page and a
+            // version states what `Cargo.toml` requires (the architecture
+            // page once named eebus 0.16 four releases after 0.19).
+            if let Some((name, stated)) = library_row(line) {
+                libraries += 1;
+                match required.get(&name) {
+                    Some(wanted) if *wanted == stated => {}
+                    Some(wanted) => problems.push(format!(
+                        "{relative}:{}: {name} {stated} is stated, Cargo.toml requires {wanted}",
+                        n + 1
+                    )),
+                    None => problems.push(format!(
+                        "{relative}:{}: {name} is not a workspace dependency",
+                        n + 1
+                    )),
                 }
             }
             // Releases: "emob 0.4", "release 0.4.0", "0.4.0 release".
@@ -2505,9 +2535,52 @@ fn check_docs(root: &Path) -> Result<()> {
         );
     }
     println!(
-        "📖 check-docs: {paths} documented route(s), every one served; {releases} release(s) named, every one released; {links} README link(s), every one a file"
+        "📖 check-docs: {paths} documented route(s), every one served; {releases} release(s) named, every one released; {libraries} library version(s), every one required; {links} README link(s), every one a file"
     );
     Ok(())
+}
+
+/// The workspace's dependency requirements: `name = "x.y"` or `name = { version = "x.y", … }`.
+fn library_versions(manifest: &str) -> BTreeMap<String, String> {
+    manifest
+        .lines()
+        .filter_map(|line| {
+            let (name, rest) = line.split_once('=')?;
+            let name = name.trim();
+            if name.is_empty() || name.contains(' ') || name.starts_with('#') {
+                return None;
+            }
+            let rest = rest.trim();
+            let quoted = match rest.strip_prefix('"') {
+                Some(quoted) => quoted,
+                None => {
+                    rest.strip_prefix('{')?
+                        .split_once("version")?
+                        .1
+                        .split_once('"')?
+                        .1
+                }
+            };
+            let version = quoted.split('"').next()?;
+            version
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_digit())
+                .then(|| (name.to_owned(), version.to_owned()))
+        })
+        .collect()
+}
+
+/// A table row `| [`name`](https://crates.io/crates/name)… | x.y | … |`: the
+/// crate and the version it states.
+fn library_row(line: &str) -> Option<(String, String)> {
+    let rest = line.strip_prefix("| [`")?;
+    let (name, rest) = rest.split_once('`')?;
+    if !rest.starts_with(&format!("](https://crates.io/crates/{name})")) {
+        return None;
+    }
+    let version = rest.split('|').nth(1)?.trim();
+    Some((name.to_owned(), version.to_owned()))
 }
 
 /// Every API the published prose names is one this workspace has.

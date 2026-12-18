@@ -834,5 +834,21 @@ pub fn router<J: emob_service::journal::Journal>(
                 next.run(request).await
             },
         ));
-    axum::Router::new().nest(path, inner)
+    // ocpi-kit 0.10 advertises the Commands Receiver at `{base}/receiver/commands`
+    // and mounts it at `{base}/commands`: a partner following emob's own version
+    // details was answered 404. The advertised path is taken here, before the
+    // kit routes it, until the kit mounts where it advertises.
+    let inner = tower::ServiceExt::map_request(inner, |mut request: axum::extract::Request| {
+        if let Some(rest) = request.uri().path().strip_prefix("/receiver/commands/") {
+            let query = request
+                .uri()
+                .query()
+                .map_or_else(String::new, |query| format!("?{query}"));
+            if let Ok(uri) = format!("/commands/{rest}{query}").parse() {
+                *request.uri_mut() = uri;
+            }
+        }
+        request
+    });
+    axum::Router::new().nest_service(path, inner)
 }

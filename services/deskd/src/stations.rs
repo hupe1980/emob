@@ -10,7 +10,7 @@
 use core::fmt::Write as _;
 
 use axum::http::HeaderMap;
-use emob_service::ui::{self, Lang, escape};
+use emob_service::ui::{self, Lang, Status, escape};
 use serde::Deserialize;
 
 /// One row of `csmsd`'s search.
@@ -446,7 +446,7 @@ pub fn render_list(listing: &Listing<'_>, lang: Lang, can_write: bool) -> String
     if let Some(area) = area {
         let _ = write!(
             body,
-            "<p class=\"chips\"><span class=\"badge tone-info\">{inside} {area}</span> \
+            "<p class=\"chips\"><span class=\"chip\">{inside} {area}</span> \
              <a href=\"{href}\">{all}</a></p>",
             inside = lang.pick("Im Gebiet", "In the area"),
             area = escape(area),
@@ -584,15 +584,19 @@ fn table(rows: &[Row], view: FleetView<'_>, lang: Lang) -> String {
     }
     body.push_str("</tr></thead><tbody>");
     for row in rows {
-        let (tone, word) = match row.presence.as_str() {
-            "online" => ("tone-good", lang.pick("online", "online")),
-            "offline" => ("tone-warn", lang.pick("still", "silent")),
-            _ => ("tone-info", lang.pick("nie gehört", "never heard")),
+        let state = match row.presence.as_str() {
+            "online" => ui::status(Status::Done, lang.pick("online", "online")),
+            "offline" => ui::status(Status::Critical, lang.pick("still", "silent")),
+            // Never heard is no state of the four: grey text.
+            _ => format!(
+                "<span class=\"muted\">{}</span>",
+                lang.pick("nie gehört", "never heard")
+            ),
         };
         let _ = write!(
             body,
             "<tr><td><a href=\"{href}\"><strong>{identity}</strong></a></td><td>{evse}</td><td>{ocpp}</td>\
-             <td><span class=\"badge {tone}\">{word}</span>{held}</td><td>{model}</td><td>{firmware}</td><td>{network}</td></tr>",
+             <td>{state}{held}</td><td>{model}</td><td>{firmware}</td><td>{network}</td></tr>",
             href = escape(&view.href(&crate::station::href(&row.identity), lang)),
             identity = escape(&row.identity),
             evse = escape(&row.evse),
@@ -601,9 +605,11 @@ fn table(rows: &[Row], view: FleetView<'_>, lang: Lang) -> String {
                 .reserved_until
                 .as_deref()
                 .map_or_else(String::new, |until| format!(
-                    " <span class=\"badge tone-info\">{} {}</span>",
-                    lang.pick("reserviert bis", "held until"),
-                    escape(until)
+                    " {}",
+                    ui::status(
+                        Status::Info,
+                        &format!("{} {until}", lang.pick("reserviert bis", "held until"))
+                    )
                 )),
             model = escape(&format!(
                 "{} {}",
@@ -672,7 +678,8 @@ fn text_field(
         (
             format!(" aria-invalid=\"true\" aria-describedby=\"{name}-err\""),
             format!(
-                "<p class=\"why tone-bad\" id=\"{name}-err\">{}</p>",
+                "<p class=\"status\" data-status=\"critical\" id=\"{name}-err\">{}{}</p>",
+                ui::icon(Status::Critical.icon()),
                 escape(reason)
             ),
         )
@@ -718,7 +725,8 @@ pub fn render_form(
         .filter(|(field, _)| input_of(field).is_none())
         .map_or_else(String::new, |(_, reason)| {
             format!(
-                "<div class=\"verdict tone-bad\" role=\"alert\"><p>{}</p></div>",
+                "<div class=\"verdict\" data-status=\"critical\" role=\"alert\">{}<p>{}</p></div>",
+                ui::icon(Status::Critical.icon()),
                 escape(reason)
             )
         });
@@ -1022,11 +1030,12 @@ pub fn render_sheet(
         ));
     }
     let body = format!(
-        "<div class=\"verdict tone-good\"><span class=\"icon\" aria-hidden=\"true\">✓</span><div>\
+        "<div class=\"verdict\" data-status=\"done\">{icon}<div>\
          <h1>{done}</h1><p>{connect}</p></div></div>\
          <section class=\"card\" aria-labelledby=\"sheet-h\"><h2 id=\"sheet-h\">{title}</h2><dl class=\"kv\">{sheet}</dl>\
          {warning}</section>\
          <p class=\"noprint\"><a class=\"btn\" href=\"{station}\">{open}</a> <a href=\"/stations/new\">{another}</a></p>",
+        icon = ui::icon(Status::Done.icon()),
         done = lang.pick("Station angelegt", "Station created"),
         connect = lang.pick(
             "Sie kann sich jetzt verbinden — ein Neustart ist nicht nötig.",
@@ -1035,7 +1044,8 @@ pub fn render_sheet(
         title = lang.pick("Datenblatt für die Installation", "Installer sheet"),
         warning = if password.is_some() {
             format!(
-                "<p class=\"why tone-warn\">{}</p>",
+                "<p class=\"callout\">{}{}</p>",
+                ui::icon("lock"),
                 lang.pick(
                     "Das Passwort wird nur jetzt angezeigt und nirgends gespeichert. Drucken Sie diese Seite oder übertragen Sie es in die Station.",
                     "The password is shown only now and stored nowhere. Print this page or enter it into the station.",

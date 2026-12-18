@@ -8,6 +8,10 @@
 //!
 //! `emob mcp` serves the same check to an MCP host over stdio — see [`mcp`].
 //!
+//! `emob security-txt [estate]` drafts the deployment's security.txt from the
+//! estate's `[security]` section, with a `Canonical` for every public URL its
+//! daemons answer on, for the operator to read and sign [RFC 9116].
+//!
 //! Exit status: `0` every value verified · `1` at least one did not ·
 //! `2` none failed but one could not be checked · `64` usage · `66` the file is
 //! unreadable or not a transparency file.
@@ -19,11 +23,13 @@ use emob_verify::Verdict;
 
 mod mcp;
 
-const USAGE: &str = "usage: emob verify <transparency-file>\n       emob mcp\n\n\
+const USAGE: &str = "usage: emob verify <transparency-file>\n       emob mcp\n       emob security-txt [estate]\n\n\
     verify  Checks every signed meter value in a S.A.F.E. transparency file against\n\
             the key it carries, offline. Exit 0 = all verified, 1 = one did not\n\
             verify, 2 = one could not be checked here.\n\
-    mcp     Serves the same check to an MCP host over stdio.\n";
+    mcp     Serves the same check to an MCP host over stdio.\n\
+    security-txt  Drafts security.txt from the estate's [security] section (default:\n\
+            $EMOB_ESTATE or ./estate.toml), to sign with gpg --clearsign.\n";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -41,6 +47,12 @@ fn main() -> ExitCode {
             };
         }
         [command, path] if command == "verify" => verify(path, &mut out, &mut err),
+        [command] if command == "security-txt" => {
+            security_txt(&emob_service::estate::path(), &mut out, &mut err)
+        }
+        [command, path] if command == "security-txt" => {
+            security_txt(std::path::Path::new(path), &mut out, &mut err)
+        }
         [flag] if flag == "-h" || flag == "--help" => {
             let _ = out.write_all(USAGE.as_bytes());
             0
@@ -145,5 +157,31 @@ fn verify(path: &str, out: &mut impl std::io::Write, err: &mut impl std::io::Wri
         2
     } else {
         0
+    }
+}
+
+fn security_txt(
+    estate: &std::path::Path,
+    out: &mut impl std::io::Write,
+    err: &mut impl std::io::Write,
+) -> u8 {
+    let text = match std::fs::read_to_string(estate) {
+        Ok(text) => text,
+        Err(error) => {
+            let _ = writeln!(err, "emob security-txt: {}: {error}", estate.display());
+            return 66;
+        }
+    };
+    match emob_service::security_txt::draft_estate(&text) {
+        Ok(draft) => {
+            if out.write_all(draft.as_bytes()).is_err() {
+                return 74;
+            }
+            0
+        }
+        Err(error) => {
+            let _ = writeln!(err, "emob security-txt: {}: {error}", estate.display());
+            66
+        }
     }
 }

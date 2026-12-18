@@ -29,6 +29,7 @@
 
 pub mod day;
 pub mod fault;
+pub mod hostile;
 pub mod rng;
 pub mod station;
 

@@ -1,0 +1,59 @@
+{
+  "seed": 6352930,
+  "failure": "found by seed 0x60f022, sequence 6: after PATCH sessions/NL/TNM/HX-S-E64C5-7 the session went from COMPLETED to RESERVATION; a PUT took it back to ACTIVE. Fixed in services/roamd/src/emsp.rs (moves_forward).",
+  "sequences": [
+    {
+      "mutations": [
+        "status_regression_to_RESERVATION",
+        "status_put_ACTIVE"
+      ],
+      "pushes": [
+        {
+          "partner": 0,
+          "method": "PUT",
+          "module": "sessions",
+          "role": "RECEIVER",
+          "path": "/NL/TNM/HX-S-E64C5-7",
+          "body": "{\"country_code\":\"NL\",\"party_id\":\"TNM\",\"id\":\"HX-S-E64C5-7\",\"start_date_time\":\"2024-01-15T10:00:00Z\",\"kwh\":12,\"cdr_token\":{\"country_code\":\"DE\",\"party_id\":\"TNM\",\"uid\":\"012345678\",\"type\":\"APP_USER\",\"contract_id\":\"DE8ACC12E46L89\"},\"auth_method\":\"WHITELIST\",\"location_id\":\"LOC1\",\"evse_uid\":\"3256\",\"connector_id\":\"1\",\"currency\":\"EUR\",\"charging_periods\":[{\"start_date_time\":\"2024-01-15T10:00:00Z\",\"dimensions\":[{\"type\":\"ENERGY\",\"volume\":12},{\"type\":\"TIME\",\"volume\":1}]}],\"status\":\"ACTIVE\",\"last_updated\":\"2024-01-15T10:00:00Z\"}",
+          "owner": "NL*TNM"
+        },
+        {
+          "partner": 0,
+          "method": "PATCH",
+          "module": "sessions",
+          "role": "RECEIVER",
+          "path": "/NL/TNM/HX-S-E64C5-7",
+          "body": "{\"kwh\":7.5,\"last_updated\":\"2026-12-18T10:30:00Z\"}",
+          "owner": "NL*TNM"
+        },
+        {
+          "partner": 0,
+          "method": "PATCH",
+          "module": "sessions",
+          "role": "RECEIVER",
+          "path": "/NL/TNM/HX-S-E64C5-7",
+          "body": "{\"status\":\"COMPLETED\",\"end_date_time\":\"2026-12-18T11:00:00Z\",\"last_updated\":\"2026-12-18T11:00:00Z\"}",
+          "owner": "NL*TNM"
+        },
+        {
+          "partner": 0,
+          "method": "PATCH",
+          "module": "sessions",
+          "role": "RECEIVER",
+          "path": "/NL/TNM/HX-S-E64C5-7",
+          "body": "{\"status\":\"RESERVATION\",\"last_updated\":\"2026-12-18T11:10:00Z\"}",
+          "owner": "NL*TNM"
+        },
+        {
+          "partner": 0,
+          "method": "PUT",
+          "module": "sessions",
+          "role": "RECEIVER",
+          "path": "/NL/TNM/HX-S-E64C5-7",
+          "body": "{\"country_code\":\"NL\",\"party_id\":\"TNM\",\"id\":\"HX-S-E64C5-7\",\"start_date_time\":\"2024-01-15T10:00:00Z\",\"kwh\":12,\"cdr_token\":{\"country_code\":\"DE\",\"party_id\":\"TNM\",\"uid\":\"012345678\",\"type\":\"APP_USER\",\"contract_id\":\"DE8ACC12E46L89\"},\"auth_method\":\"WHITELIST\",\"location_id\":\"LOC1\",\"evse_uid\":\"3256\",\"connector_id\":\"1\",\"currency\":\"EUR\",\"charging_periods\":[{\"start_date_time\":\"2024-01-15T10:00:00Z\",\"dimensions\":[{\"type\":\"ENERGY\",\"volume\":12},{\"type\":\"TIME\",\"volume\":1}]}],\"status\":\"ACTIVE\",\"last_updated\":\"2024-01-15T10:00:00Z\"}",
+          "owner": "NL*TNM"
+        }
+      ]
+    }
+  ]
+}

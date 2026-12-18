@@ -15,6 +15,7 @@ emob-core      = { workspace = true }
 emob-eichrecht = { workspace = true }
 ocmf           = { workspace = true }
 emob-ocpp      = { workspace = true }
+emob-smart     = { workspace = true }
 emob-pnc       = { workspace = true }
 emob-poi       = { workspace = true }
 emob-roam      = { workspace = true }
@@ -58,6 +59,8 @@ tracing-subscriber = { workspace = true }
 billd          = { path = "../billd" }
 empd           = { path = "../empd" }
 roamd          = { path = "../roamd" }
+# N72: an agent's principal, delegated over one party, held to it.
+agentd         = { path = "../agentd" }
 emob-sim       = { workspace = true }
 ocpp-kit       = { workspace = true, features = ["std", "tokio", "csms", "station", "testkit", "rustls", "v1_6", "v2_0_1", "v2_1"] }
 # Reading a fixture certificate's DER in a unit test.

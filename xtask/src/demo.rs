@@ -566,7 +566,24 @@ async fn demo(
                 .ok()
         })
         .context("the day the demo's price changes")?;
-    let text = estate::text(options.seed, &ports, &hashes, &tls, price_change);
+    let mut text = estate::text(options.seed, &ports, &hashes, &tls, price_change);
+    // The operator's security.txt: drafted from the estate as `emob security-txt`
+    // does, and served by every page daemon as written. Real time, not the
+    // demo's clock: the daemons judge `Expires` against today.
+    let disclosure = scratch.0.join("security.txt");
+    let expires = (time::OffsetDateTime::now_utc() + time::Duration::days(180))
+        .replace_time(time::Time::MIDNIGHT)
+        .format(&time::format_description::well_known::Rfc3339)?;
+    text.push_str(&format!(
+        "\n[security]\ncontact = [\"mailto:security@stadtwerke-musterstadt.example\"]\n\
+         expires = \"{expires}\"\npreferred_languages = [\"de\", \"en\"]\nfile = {:?}\n",
+        disclosure.display().to_string()
+    ));
+    std::fs::write(
+        &disclosure,
+        emob_service::security_txt::draft_estate(&text).map_err(anyhow::Error::msg)?,
+    )
+    .context("writing security.txt")?;
     std::fs::write(scratch.0.join("estate.toml"), &text).context("writing the estate")?;
     // Spec 012: the estate the demo runs is one `cargo xtask check` passes — the
     // demo is the first estate anybody reads.
@@ -1115,6 +1132,36 @@ async fn demo(
                 failures.extend(invoice::judge(&fetched, said_receipt.as_deref()));
             }
             None => failures.push("billd issues the month's invoice".to_owned()),
+        }
+        // all-platforms requirement 61: every daemon the internet reaches serves
+        // the operator's file byte for byte; the internal desk serves none.
+        let written = std::fs::read(scratch.0.join("security.txt")).unwrap_or_default();
+        for (daemon, at) in [
+            ("csmsd", ports.csmsd),
+            ("billd", ports.billd),
+            ("portald", ports.portald),
+        ] {
+            let served = match reqwest::get(format!("http://{at}/.well-known/security.txt")).await {
+                Ok(answer) if answer.status().is_success() => answer
+                    .bytes()
+                    .await
+                    .map(|bytes| bytes.to_vec())
+                    .unwrap_or_default(),
+                _ => Vec::new(),
+            };
+            if served != written {
+                failures.push(format!(
+                    "{daemon} serves the operator's security.txt as written"
+                ));
+            }
+        }
+        if reqwest::get(format!("http://{}/.well-known/security.txt", ports.deskd))
+            .await
+            .map_or(true, |answer| {
+                answer.status() != reqwest::StatusCode::NOT_FOUND
+            })
+        {
+            failures.push("deskd, the internal desk, serves no security.txt".to_owned());
         }
         out.say(format!("  records  {}", settled.join(" ")));
         for (number, ..) in &invoices {

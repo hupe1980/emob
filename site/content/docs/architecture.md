@@ -136,7 +136,7 @@ model behind the operator token. `cargo xtask demo` runs the daemons' own
 configured rather than forked — and `deskd` takes its clock as a parameter, so
 the demo can play a morning at 60×. See [Run the estate](@/docs/run-the-estate.md).
 
-**1617 tests** cover the workspace.
+**1661 tests** cover the workspace.
 
 An end-to-end test drives the full chain: OCMF records signed with a real key at
 test time, verified, matched against a session, split into quarter hours, built
@@ -377,16 +377,16 @@ emob does not implement charging protocols; it depends on these libraries:
 | Library | Version | What emob uses |
 |---|---|---|
 | [`ocmf`](https://crates.io/crates/ocmf) | 0.2 | Parsing and verifying OCMF records without disturbing the signed bytes; the S.A.F.E. transparency container |
-| [`ocpp-kit`](https://crates.io/crates/ocpp-kit) | 0.9 | OCPP 1.6J / 2.0.1 / 2.1 messages, transport and the CSMS ledger |
-| [`ocpi-kit`](https://crates.io/crates/ocpi-kit) | 0.9 | OCPI 2.1.1 / 2.2.1 / 2.3.0 models, version translation and the client. **Not** its tariff engine: one pricing engine means one answer |
+| [`ocpp-kit`](https://crates.io/crates/ocpp-kit) | 0.11 | OCPP 1.6J / 2.0.1 / 2.1 messages, transport and the CSMS ledger |
+| [`ocpi-kit`](https://crates.io/crates/ocpi-kit) | 0.10 | OCPI 2.1.1 / 2.2.1 / 2.3.0 models, version translation and the client. **Not** its tariff engine: one pricing engine means one answer |
 | [`oicp-kit`](https://crates.io/crates/oicp-kit) | 0.2 | Hubject OICP, CPO and EMP sides |
 | [`datex2`](https://crates.io/crates/datex2) | 0.3 | DATEX II for the AFIR feed to the Mobilithek |
-| [`iso15118`](https://crates.io/crates/iso15118) | 0.9 | Certificate path validation for Plug & Charge |
-| [`eebus`](https://crates.io/crates/eebus) | 0.16 | SHIP and SPINE for § 14a; used without its runtime, so `emob-eebus` stays sans-I/O |
-| [`en16931`](https://crates.io/crates/en16931), `en16931-formats` | 0.11 | The European e-invoice model, validation, UBL and CII |
+| [`iso15118`](https://crates.io/crates/iso15118) | 0.12 | Certificate path validation for Plug & Charge |
+| [`eebus`](https://crates.io/crates/eebus) | 0.19 | SHIP and SPINE for § 14a; used without its runtime, so `emob-eebus` stays sans-I/O |
+| [`en16931`](https://crates.io/crates/en16931), `en16931-formats` | 0.14 | The European e-invoice model, validation, UBL and CII |
 | [`sepa`](https://crates.io/crates/sepa) | 0.10 | SEPA direct debit (pain.008) |
-| [`doubleentry`](https://crates.io/crates/doubleentry) | 0.10 | Bookkeeping in `billd` |
-| [`agentplane`](https://crates.io/crates/agentplane) | 0.61 | The run journal for `agentd` |
+| [`doubleentry`](https://crates.io/crates/doubleentry) | 0.11 | Bookkeeping in `billd` |
+| [`agentplane`](https://crates.io/crates/agentplane) | 0.66 | The run journal for `agentd` |
 
 All workspace members require Rust 1.96. Run `just msrv` to check the locked dependency graph at that floor.
 

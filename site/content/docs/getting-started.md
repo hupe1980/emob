@@ -69,7 +69,7 @@ restores your search after a note or reservation change.
 </div>
 
 `cargo xtask demo --check` plays the same morning at full speed and asserts
-every outcome; CI runs it on every push, followed by `just a11y`. For a
+every outcome; CI runs it on every push, and `just ui-check` beside it. For a
 persistent estate with all eleven services, the estate file and running the
 daemons yourself, see [Run the estate](@/docs/run-the-estate.md).
 
@@ -366,6 +366,7 @@ just ci         # fmt, clippy, purity, tests, guards, cargo-deny, docs — what 
 just guards     # the workspace's consistency checks (citations, API names, counts …)
 just msrv       # check all workspace members on Rust 1.96
 just a11y       # accessibility of every page, light and dark, 320 and 1280 px
+just ui-check   # the same plus axe-core on every page and each /ui/gallery
 ```
 
 To run the daemons — `just demo`, `just desk`, `just up` with compose, the

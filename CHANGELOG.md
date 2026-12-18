@@ -7,6 +7,35 @@ breaking one. Every publishable crate carries the one workspace version.
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-18
+
+### Added
+
+- `csmsd` feeders: a `[[feeders]]` entry is a grid rating over a set of stations. Every remote start on one is admitted at what is free, up to the EVSE's rating, after a random delay drawn from the feeder, the station and the start (`emob_smart::Feeder`; 600 s by default, at most 1800 s). The start's `TxProfile` carries both: a leading 0 W period on OCPP 1.6 and 2.0.1, `randomizedDelay` on 2.1 (`emob_ocpp::StartProfile`). A start below the 6 A floor is refused with `409`, naming the feeder and what is free. A simulation of 100 cars on a 400 kVA feeder keeps the night under the rating, at most two starts in any second.
+- A station's `Rejected` to a start carries its `reasonCode` back to the partner, for example `InvalidProfile` `[OCPP 2.0.1 F01.FR.26]`; [OCPP conformance](https://hupe1980.github.io/emob/docs/ocpp-conformance/) lists the OCPP 2.0.1 CSMS test cases (OCA Part 6, Edition 4) beside 1.6's.
+- `security.txt` as RFC 9116 means it (all-platforms requirement 61). `emob security-txt` drafts the file from the estate's new `[security]` section, with a `Canonical` per public URL, for the operator to sign with `gpg --clearsign`. `csmsd`, `billd` and `portald`, the daemons the internet reaches, serve the signed file named by `[security] file` as written, and redirect `/security.txt` to it; `deskd`, the internal desk, serves none. They read the file on every request, so a renewed file is served without a restart. They check it at start and in `/readyz`: it needs a `Contact`, an `Expires` under a year ahead and a `Canonical` naming the daemon. `/readyz` warns 30 days before `Expires`, and after it the file is still served, since a stale contact beats none. A file that fails, or is missing, is answered 404, and `/readyz` says why. None of it makes a daemon unready.
+- `services/csmsd/tests/parties_stay_apart.rs`: every credential kind against every resource family of another party, in one estate.
+- `CLA.md`: contributions are licensed under the Platform Contributor License Agreement.
+- Hostile stations and partners: `emob-sim::hostile` writes seeded OCPP 1.6, 2.0.1 and 2.1 sequences and OCPI pushes, then mutates their fields and their order. `csmsd` and `roamd` run them and are checked after each one: nothing panics, every call is answered, an ended transaction never reopens, no signed reading is billed twice, and a session only moves forward. `just fuzz 60` runs it locally; CI runs a fixed seed and a fresh one for a minute each, four minutes in all. A failing sequence is committed under `tests/hostile/` and replayed by every `cargo test`.
+- The stack design: every page loads the umbrella's `stack.css` and `icons.svg`, copied unchanged and served ahead of `ui.css`, which keeps only emob's own rules on stack tokens. A status shows as word, icon and tint, through one helper. `/ui/gallery` shows every shared part in light and dark. `cargo xtask lint-ui` refuses a raw colour, duration or font size, an inline `style=` and a literal `aria-label`. `just ui-check` runs axe-core over every page and the galleries in CI.
+
+### Changed
+
+- **Breaking** (`csmsd`): `POST /v1/csmsd/stations/{identity}/start` answers `{"status", "reason_code"}`, what the station said. The journal gains `admitted` and `released`.
+- **Breaking** (`xtask`): `check-conformance` keeps one table per OCA list: the markers are `<!-- oca-1.6:begin -->` and `<!-- oca-2.0.1:begin -->`.
+- The Hubject open Plug & Charge test asserts what Hubject's published provisioning certificate is: its chain is genuine, and provisioning is refused because it carries `keyEncipherment` where ISO 15118-2 Annex F requires `keyAgreement`. The fixture PKI's ISO 15118-2 leaves now carry `keyAgreement`.
+- Dependencies: ocpp-kit 0.11, ocpi-kit 0.10, iso15118 0.12, eebus 0.19, en16931 and en16931-formats 0.14, factlog 0.7, agentplane 0.66, standardwebhooks 1.4.2, rustls 0.23.49. Station TLS runs on `aws-lc-rs` and prefers the post-quantum hybrid `X25519MLKEM768`. A non-conforming WebSocket upgrade is refused before OCPP.
+
+### Fixed
+
+- `roamd` answered a partner's `START_SESSION` `ACCEPTED` when `csmsd`'s answer carried no status, and kept a card pre-authorised after a start that failed or was rejected. Only a station's `Accepted` now does either.
+- `roamd` let one partner reuse another's reservation id or authorisation reference and take over its hold. It is now `REJECTED`.
+- `roamd` accepted a token or session patch that renamed the record or moved it to another party, overwriting another record. It is now answered `2001`.
+- `csmsd` answered a 2.0.1 or 2.1 `MeterValues` sent outside a transaction with `NotSupported`; it now answers it, as 1.6 does.
+- `roamd` stored a partner's session going backwards, from `COMPLETED` to `ACTIVE`, so a finished charge showed as running. A `COMPLETED` or `INVALID` session is final, and a started one does not return to `PENDING` or `RESERVATION`: such a push is answered `2001`.
+- `roamd` answered 404 at the Commands Receiver URL its own version details advertise (`/ocpi/receiver/commands/…`; ocpi-kit mounts it at `/ocpi/commands/…`). A partner following the document could not start, stop or reserve. Both paths now answer.
+- [Architecture](https://hupe1980.github.io/emob/docs/architecture/) named seven libraries at versions emob no longer requires (eebus 0.16 where it requires 0.19). `cargo xtask check-docs` now holds every library version a page states to `Cargo.toml`.
+
 ## [0.16.0] - 2026-12-12
 
 ### Added

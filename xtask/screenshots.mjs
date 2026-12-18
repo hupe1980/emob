@@ -7,6 +7,7 @@
 //
 //   node xtask/screenshots.mjs <links-file> [out-dir]     # default site/static/img
 //   node xtask/screenshots.mjs <links-file> --a11y        # `just a11y`: checks, no images
+//   … --a11y --axe=<axe.min.js> --ui-shots=<dir>             # `just ui-check`: and axe, and the stack's screenshots
 //
 // The links file is the one `cargo xtask demo --links` writes (heute, token, receipt,
 // refused, inbox, and invoice once billd serves one). Fails if any page scrolls
@@ -24,6 +25,14 @@
 // least 24×24 CSS px (WCAG 2.2 2.5.8 — a link inside a sentence is exempt);
 // and nothing past the right edge at 320 px. Each violation names the page,
 // the scheme, the width and the element (SR-135).
+//
+// `--axe=<file>` (`just ui-check`) also runs axe-core (WCAG 2.2 A and AA) in
+// every view, and adds each daemon's `/ui/gallery` in light and dark with and
+// without "more contrast"; zero violations allowed. The file is axe-core's
+// own build, fetched by the recipe at a pinned version and digest and injected
+// over DevTools, so no page loads a script it does not serve. `--ui-shots=<dir>`
+// writes Heute at 1440×900 in light and dark as PNG, for the stack's platforms
+// page.
 import { spawn } from "node:child_process";
 import { mkdirSync, writeFileSync, readFileSync, rmSync, mkdtempSync, existsSync } from "node:fs";
 import { join, extname, normalize } from "node:path";
@@ -33,7 +42,10 @@ import { setTimeout as sleep } from "node:timers/promises";
 
 const argv = process.argv.slice(2);
 const A11Y = argv.includes("--a11y");
-const [linksFile, dir = "site/static/img"] = argv.filter((a) => a !== "--a11y");
+const flag = (name) => argv.find((a) => a.startsWith(`--${name}=`))?.slice(name.length + 3);
+const AXE = flag("axe") ? readFileSync(flag("axe"), "utf8") : null;
+const UI_SHOTS = flag("ui-shots");
+const [linksFile, dir = "site/static/img"] = argv.filter((a) => !a.startsWith("--"));
 if (!linksFile) { console.error("usage: node xtask/screenshots.mjs <links-file> [out-dir | --a11y]"); process.exit(64); }
 const links = Object.fromEntries(readFileSync(linksFile, "utf8").trim().split("\n").map((l) => l.split(/=(.*)/s).slice(0, 2)));
 for (const need of ["heute", "token", "receipt", "refused"]) {
@@ -116,11 +128,12 @@ async function within(promise, label, milliseconds = 20000) {
   } finally { clearTimeout(timer); }
 }
 
-async function open(url, metrics, scheme = "light", headers = {}) {
+async function open(url, metrics, scheme = "light", headers = {}, contrast = "no-preference") {
   await send("Network.setExtraHTTPHeaders", { headers });
   await send("Emulation.setDeviceMetricsOverride", metrics);
   await send("Emulation.setEmulatedMedia", { features: [
-    { name: "prefers-color-scheme", value: scheme }, { name: "prefers-reduced-motion", value: "reduce" }] });
+    { name: "prefers-color-scheme", value: scheme }, { name: "prefers-reduced-motion", value: "reduce" },
+    { name: "prefers-contrast", value: contrast }] });
   const loaded = event("Page.loadEventFired");
   const navigation = await within(send("Page.navigate", { url }), "browser navigation");
   if (navigation.errorText) throw new Error(`Navigation failed: ${navigation.errorText}`);
@@ -223,7 +236,7 @@ const PRICE_FIRST = `(() => {
 })()`;
 const SELF_CHECK = `(async () => {
     document.getElementById('self-check-run').click();
-    for (let i = 0; i < 50 && !document.querySelector('.check.tone-good, .check.tone-bad'); i++) await new Promise((r) => setTimeout(r, 100));
+    for (let i = 0; i < 50 && !document.querySelector('.check[data-status]'); i++) await new Promise((r) => setTimeout(r, 100));
     return true;
   })()`;
 
@@ -369,16 +382,31 @@ async function treeFindings() {
   return found;
 }
 
-async function accessible(url, metrics, scheme, headers, then) {
-  await open(url, { ...metrics, deviceScaleFactor: 1 }, scheme, headers);
+// axe-core in the page, over DevTools: WCAG 2.2 A and AA, every violation by
+// its rule and the elements it names.
+async function axeFindings() {
+  if (!AXE) return [];
+  if (!await js("typeof axe === 'object'")) await js(`${AXE};true`);
+  const violations = await js(`axe.run(document, { runOnly: { type: "tag",
+    values: ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"] }, resultTypes: ["violations"] })
+    .then((r) => r.violations.map((v) => "axe " + v.id + ": " + v.help + " — " +
+      v.nodes.slice(0, 3).map((n) => n.target.join(" ")).join(", ")))`);
+  return violations ?? ["axe did not run"];
+}
+
+async function accessible(url, metrics, scheme, headers, then, contrast) {
+  await open(url, { ...metrics, deviceScaleFactor: 1 }, scheme, headers, contrast);
   // A step to take first; when it answers with findings, they count too.
   const said = typeof then === "function" ? await then() : then ? await js(then) : null;
   if (then) await sleep(300);
   if (typeof then === "function") await send("Emulation.setEmulatedMedia", { media: "screen", features: [
-    { name: "prefers-color-scheme", value: scheme }, { name: "prefers-reduced-motion", value: "reduce" }] });
-  const found = [...(Array.isArray(said) ? said : []), ...await js(PAGE_CHECKS), ...await treeFindings()];
+    { name: "prefers-color-scheme", value: scheme }, { name: "prefers-reduced-motion", value: "reduce" },
+    { name: "prefers-contrast", value: contrast ?? "no-preference" }] });
+  const found = [...(Array.isArray(said) ? said : []), ...await js(PAGE_CHECKS), ...await treeFindings(), ...await axeFindings()];
   const navCount = await js('document.querySelectorAll("header nav.workspace-nav").length');
-  if (navCount !== (new URL(url).origin === new URL(links.heute).origin ? 1 : 0))
+  // The gallery is the stack's, not a workspace of the desk: no bar there.
+  const desk = new URL(url).origin === new URL(links.heute).origin && new URL(url).pathname !== "/ui/gallery";
+  if (navCount !== (desk ? 1 : 0))
     found.push("operator workspace bar missing or shown outside the desk");
   if (metrics.width <= 320) {
     const overflow = await js("document.documentElement.scrollWidth - document.documentElement.clientWidth");
@@ -785,14 +813,22 @@ if (A11Y) {
     ...["status", "review", "receipt"].map(stage => [
       `erasure ${stage}`, erasureDesk, basic, () => erasureJourney(stage),
     ]),
+    // The stack design's gallery on every daemon that serves pages.
+    ...(AXE ? [
+      ["gallery (deskd)", new URL("/ui/gallery?lang=de", heute).href, basic],
+      ["gallery (csmsd)", new URL("/ui/gallery?lang=en", links.receipt).href],
+      ["gallery (portald)", new URL("/ui/gallery?lang=de", portal).href],
+      ...(links.invoice ? [["gallery (billd)", new URL("/ui/gallery?lang=en", links.invoice).href]] : []),
+    ] : []),
   ];
   let checked = 0;
   for (const [name, url, headers = {}, then] of pages) {
     for (const scheme of ["light", "dark"]) {
       for (const metrics of [{ ...PHONE, width: 320 }, DESKTOP]) {
-        const where = `${name} (${scheme}, ${metrics.width} px)`;
+      for (const contrast of name.startsWith("gallery") ? ["no-preference", "more"] : ["no-preference"]) {
+        const where = `${name} (${scheme}${contrast === "more" ? ", more contrast" : ""}, ${metrics.width} px)`;
         try {
-          for (const found of await within(accessible(url, metrics, scheme, headers, then), where, 45000)) {
+          for (const found of await within(accessible(url, metrics, scheme, headers, then, contrast), where, 45000)) {
             problems.push(`${where}: ${found}`);
           }
         } catch (error) {
@@ -801,11 +837,22 @@ if (A11Y) {
         }
         checked++;
       }
+      }
+    }
+  }
+  if (UI_SHOTS) {
+    // The stack's platforms page: Heute at 1440×900, invented data, the demo's fixed clock.
+    mkdirSync(UI_SHOTS, { recursive: true });
+    for (const scheme of ["light", "dark"]) {
+      await open(heute, { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false }, scheme, basic);
+      const { data } = await send("Page.captureScreenshot", { format: "png" });
+      writeFileSync(join(UI_SHOTS, `heute-${scheme}.png`), Buffer.from(data, "base64"));
+      console.log(`  ${join(UI_SHOTS, `heute-${scheme}.png`)}`);
     }
   }
   done();
   if (problems.length) { console.error(problems.join("\n")); console.error(`✕ ${problems.length} accessibility violation(s)`); process.exit(1); }
-  console.log(`✓ accessibility: ${pages.length} pages × 2 schemes × 2 widths (${checked} views), 0 violations${links.invoice ? "" : " — no invoice page in the links file"}`);
+  console.log(`✓ accessibility${AXE ? " and axe" : ""}: ${pages.length} pages × 2 schemes × 2 widths (${checked} views), 0 violations${links.invoice ? "" : " — no invoice page in the links file"}`);
   process.exit(0);
 }
 
@@ -856,7 +903,7 @@ await shot("receipt-checked.webp", {
   url: receipt, metrics: PHONE,
   then: `(async () => {
     document.getElementById('self-check-run').click();
-    for (let i = 0; i < 50 && !document.querySelector('.check.tone-good, .check.tone-bad'); i++) await new Promise((r) => setTimeout(r, 100));
+    for (let i = 0; i < 50 && !document.querySelector('.check[data-status]'); i++) await new Promise((r) => setTimeout(r, 100));
     document.querySelector('ol.values').scrollIntoView({ block: 'start' }); window.scrollBy(0, -72);
     return true;
   })()`,

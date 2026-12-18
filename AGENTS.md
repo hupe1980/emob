@@ -8,9 +8,11 @@ How to work in this repository, for a coding agent. People start at
 ```console
 just doctor   # what is missing on this machine
 just test     # every test in the workspace
+just fuzz 60  # hostile stations and partners against csmsd and roamd, 60 s each
 just lint     # clippy, warnings as errors
 just fmt      # rustfmt
 just ci       # everything CI runs: fmt, lint, purity, tests, guards, deny, docs
+just ui-check # every page in Chromium: accessibility, axe, the gallery
 just demo     # the seeded estate in one command
 just dev      # the eleven daemons from source
 ```
@@ -40,6 +42,8 @@ differs.
 
 - `schemas/contracts/`: the umbrella's role contracts, vendored unchanged.
 - `services/csmsd/assets/emob_verify.wasm` by hand: run `just wasm`.
+- `crates/emob-service/src/stack.css` and `icons.svg`: the umbrella's design
+  files, copied unchanged; copy them again to update.
 - Signed fixtures and test vectors (`*.pem`, OCMF samples, recovery fixtures).
 - The gitignored folders: `concepts/`, `specs/`, `.specify/`, `FEEDBACK_*.md`.
 - Secrets: `.env`, keys under `target/dev-tls/`. Never commit them.

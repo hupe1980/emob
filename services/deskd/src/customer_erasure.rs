@@ -9,7 +9,7 @@ use axum::response::Response;
 use axum::routing::{get, post};
 use axum::{Extension, Router};
 use emob_service::authority::OperatorAccess;
-use emob_service::ui::{Lang, escape};
+use emob_service::ui::{self, Lang, Status, escape};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -154,11 +154,8 @@ fn requests(lang: Lang, requested: Result<&[Requested], &Why>) -> String {
             Lang::En => format!("{} days left", r.days_left),
         };
         let due = match r.days_left {
-            ..0 => format!(
-                r#"<span class="badge tone-bad">{}</span>"#,
-                lang.pick("überfällig", "overdue")
-            ),
-            0..=7 => format!(r#"<span class="badge tone-warn">{left}</span>"#),
+            ..0 => ui::status(Status::Critical, lang.pick("überfällig", "overdue")),
+            0..=7 => ui::status(Status::Soon, &left),
             _ => format!(r#"<span class="muted">{left}</span>"#),
         };
         let reference = r.reference.as_ref().map_or_else(String::new, |reference| {
@@ -176,14 +173,14 @@ fn requests(lang: Lang, requested: Result<&[Requested], &Why>) -> String {
         for subject in &r.subjects {
             let _ = write!(
                 reviews,
-                r#"<form method="post" action="{PATH}/review?lang={tag}"><input type="hidden" name="subject" value="{subject}"><button class="btn">{review} <span class="mono">{subject}</span></button></form>"#,
+                r#"<form method="post" action="{PATH}/review?lang={tag}"><input type="hidden" name="subject" value="{subject}"><button class="btn">{review} {subject}</button></form>"#,
                 subject = escape(subject),
                 review = lang.pick("Prüfen:", "Review:"),
             );
         }
         let _ = write!(
             rows,
-            r#"<tr><td>{expected}<br>{due}</td><td>{sender}</td><td>{reference}<br><span class="muted mono">{client}</span></td><td>{reviews}</td></tr>"#,
+            r#"<tr><td>{expected}<br>{due}</td><td>{sender}</td><td>{reference}<br><span class="muted">{client}</span></td><td>{reviews}</td></tr>"#,
             expected = r.expected_by,
             sender = escape(&r.sender),
             client = escape(r.client_reference.as_deref().unwrap_or(&r.erasure)),
@@ -430,7 +427,7 @@ impl Outcome {
             } => {
                 let body = format!(
                     r#"<section class="card"><h2>{erased}</h2>{counts}<dl class="kv">
-<dt>{who}</dt><dd>{actor}</dd><dt>{when}</dt><dd>{at}</dd><dt>{reference}</dt><dd class="mono">{operation}</dd></dl></section>{retained}{back}"#,
+<dt>{who}</dt><dd>{actor}</dd><dt>{when}</dt><dd>{at}</dd><dt>{reference}</dt><dd>{operation}</dd></dl></section>{retained}{back}"#,
                     erased = lang.pick("Portalzugriff gelöscht", "Portal access erased"),
                     who = lang.pick("Bestätigt von", "Confirmed by"),
                     actor = escape(&actor.to_string()),
@@ -478,7 +475,7 @@ mod tests {
             let html = requests(lang, Ok(&list));
             assert!(!html.contains("<script>"), "{html}");
             assert!(html.contains("&lt;script&gt;"));
-            assert!(html.contains("tone-bad"));
+            assert!(html.contains("data-status=\"critical\""));
             assert!(html.contains("2026-11-01"));
             assert!(html.contains(r#"action="/customer-erasure/review?lang="#));
         }

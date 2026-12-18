@@ -284,7 +284,7 @@ fn a_duty_says_how_far_off_it_is_and_gives_the_exact_date_on_focus() {
 #[test]
 fn nothing_to_do_is_one_sentence_and_no_empty_list() {
     let page = render(&quiet(), Lang::De);
-    assert!(page.contains("class=\"calm tone-good\""));
+    assert!(page.contains("class=\"calm status\" data-status=\"done\""));
     assert!(page.contains("Heute braucht nichts deine Aufmerksamkeit"));
     assert!(!page.contains(r##"href="#queue""##));
     assert!(
@@ -360,12 +360,13 @@ fn sr_051_text_from_a_read_model_never_becomes_markup() {
         1,
         "only the page's own script tag"
     );
-    assert!(
-        !page.contains("<img")
-            && !page.contains("<svg")
-            && !page.contains("<b>")
-            && !page.contains("<i>")
+    // The only SVG is the stack's own decorative icon.
+    assert_eq!(
+        page.matches("<svg").count(),
+        page.matches("<svg class=\"icon\" aria-hidden=\"true\" focusable=\"false\"><use href=\"/ui/icons.svg#")
+            .count()
     );
+    assert!(!page.contains("<img") && !page.contains("<b>") && !page.contains("<i>"));
     assert!(page.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
     assert!(!page.contains("onerror=alert(2)>"));
 }

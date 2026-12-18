@@ -23,6 +23,8 @@ emob-tariff    = { workspace = true }
 hex            = { workspace = true }
 p256           = { workspace = true }
 rust_decimal   = { workspace = true }
+# The hostile sequences are JSON documents (`hostile`).
+serde_json     = { workspace = true }
 sha2           = { workspace = true }
 thiserror      = { workspace = true }
 time           = { workspace = true }

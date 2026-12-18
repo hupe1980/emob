@@ -8,8 +8,12 @@
 //!
 //! What lives here and nowhere else:
 //!
-//! - [`STYLESHEET`], served at [`STYLESHEET_PATH`] by [`assets`] — one accent,
-//!   status as word + icon + tint, light/dark/high-contrast, 320 px reflow;
+//! - [`STYLESHEET`], served at [`STYLESHEET_PATH`] by [`assets`]: the stack's
+//!   `stack.css`, copied unchanged, then emob's own rules in its tokens —
+//!   light, dark and more contrast, 320 px reflow;
+//! - [`ICONS`], the stack's sprite at [`ICONS_PATH`], and [`Status`] with
+//!   [`status`] and [`icon`]: status as the word, an icon and the tint;
+//! - [`gallery`], every shared part in light and dark at [`GALLERY_PATH`];
 //! - [`page`], the document shell (skip link, header, `lang`, viewport);
 //! - [`hardened`], the headers every page carries (a `default-src 'self'`
 //!   content security policy, no framing, no sniffing, no referrer);
@@ -26,8 +30,25 @@ use axum::http::{HeaderValue, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 
-/// The shared stylesheet.
-pub const STYLESHEET: &str = include_str!("ui.css");
+/// The stack's design tokens and base layer, copied unchanged from the
+/// umbrella's `design/stack.css`; its first line carries the stamp.
+pub const STACK_CSS: &str = include_str!("stack.css");
+
+/// emob's own rules, written in the stack's tokens.
+pub const OWN_CSS: &str = include_str!("ui.css");
+
+/// The shared stylesheet: [`STACK_CSS`], then [`OWN_CSS`].
+pub const STYLESHEET: &str = concat!(include_str!("stack.css"), "\n", include_str!("ui.css"));
+
+/// The stack's icons as one sprite, copied unchanged from the umbrella's
+/// `design/icons.svg`.
+pub const ICONS: &str = include_str!("icons.svg");
+
+/// Where [`assets`] serves the sprite.
+pub const ICONS_PATH: &str = "/ui/icons.svg";
+
+/// Where [`gallery`] shows every shared part.
+pub const GALLERY_PATH: &str = "/ui/gallery";
 
 /// Where [`assets`] serves the stylesheet.
 pub const STYLESHEET_PATH: &str = "/ui/emob.css";
@@ -146,6 +167,71 @@ pub fn escape(text: &str) -> String {
         }
     }
     out
+}
+
+/// The four states a page colours. Anything else stays grey text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    /// Refused, failed, overdue.
+    Critical,
+    /// A deadline is near; nothing else.
+    Soon,
+    /// Accepted, delivered, settled.
+    Done,
+    /// In progress, waiting on someone.
+    Info,
+}
+
+impl Status {
+    /// Every status, in the order the stack lists them.
+    pub const ALL: [Self; 4] = [Self::Critical, Self::Soon, Self::Done, Self::Info];
+
+    /// The stack's token name, the value of `data-status`.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Critical => "critical",
+            Self::Soon => "soon",
+            Self::Done => "done",
+            Self::Info => "info",
+        }
+    }
+
+    /// The stack's `STATUS_ICON`: the icon this status always shows.
+    #[must_use]
+    pub const fn icon(self) -> &'static str {
+        match self {
+            Self::Critical => "warn",
+            Self::Soon => "clock",
+            Self::Done => "check",
+            Self::Info => "info",
+        }
+    }
+}
+
+/// A decorative icon from the stack's sprite, hidden from screen readers: the
+/// word beside it says what it means. `name` is a symbol in [`ICONS`].
+#[must_use]
+pub fn icon(name: &'static str) -> String {
+    format!(
+        "<svg class=\"icon\" aria-hidden=\"true\" focusable=\"false\"><use href=\"{ICONS_PATH}#{name}\"/></svg>"
+    )
+}
+
+/// Status as the word, its icon and the tint: `word` is text, escaped here.
+#[must_use]
+pub fn status(status: Status, word: &str) -> String {
+    status_markup(status, &escape(word))
+}
+
+/// [`status`] around trusted markup the caller built with [`escape`].
+#[must_use]
+pub fn status_markup(status: Status, markup: &str) -> String {
+    format!(
+        "<span class=\"status\" data-status=\"{name}\">{icon}{markup}</span>",
+        name = status.name(),
+        icon = icon(status.icon()),
+    )
 }
 
 /// What a page says about itself in its shell.
@@ -302,22 +388,232 @@ fn basic_password(value: &str) -> Option<String> {
     Some(password.to_owned())
 }
 
-/// The shared assets: the stylesheet at [`STYLESHEET_PATH`].
+/// A compiled-in asset with the page headers, cacheable for an hour.
+fn asset(body: &'static str, content_type: &'static str) -> Response {
+    let mut response = hardened(body.into_response(), CSP);
+    response
+        .headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=3600"),
+    );
+    response
+}
+
+/// The shared assets: the stylesheet at [`STYLESHEET_PATH`] and the icon
+/// sprite at [`ICONS_PATH`].
 pub fn assets() -> Router {
+    Router::new()
+        .route(
+            STYLESHEET_PATH,
+            get(|| async { asset(STYLESHEET, "text/css; charset=utf-8") }),
+        )
+        .route(
+            ICONS_PATH,
+            get(|| async { asset(ICONS, "image/svg+xml; charset=utf-8") }),
+        )
+}
+
+#[derive(serde::Deserialize)]
+struct GalleryQuery {
+    lang: Option<String>,
+}
+
+/// Every shared part of a page, light and dark side by side, at [`GALLERY_PATH`].
+///
+/// It shows invented text and no data, so a daemon may serve it publicly; one
+/// whose pages are an operator's mounts it behind [`operator_page`]. Under the
+/// system's "more contrast" both sides show the stack's more-contrast values.
+pub fn gallery() -> Router {
     Router::new().route(
-        STYLESHEET_PATH,
-        get(|| async {
-            let mut response = hardened(STYLESHEET.into_response(), CSP);
-            response.headers_mut().insert(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("text/css; charset=utf-8"),
-            );
-            response.headers_mut().insert(
-                header::CACHE_CONTROL,
-                HeaderValue::from_static("public, max-age=3600"),
-            );
-            response
-        }),
+        GALLERY_PATH,
+        get(
+            |query: axum::extract::Query<GalleryQuery>, headers: axum::http::HeaderMap| async move {
+                let lang = Lang::negotiate(
+                    query.lang.as_deref(),
+                    headers
+                        .get(header::ACCEPT_LANGUAGE)
+                        .and_then(|value| value.to_str().ok()),
+                );
+                html(gallery_page(lang))
+            },
+        ),
+    )
+}
+
+/// The gallery's markup: one pane per scheme, each with every part.
+#[must_use]
+pub fn gallery_page(lang: Lang) -> String {
+    let parts = gallery_parts(lang);
+    let pane = |scheme: &str, title: &str| {
+        format!(
+            "<section data-theme=\"{scheme}\" aria-labelledby=\"g-{scheme}\"><h2 id=\"g-{scheme}\">{title}</h2>{}</section>",
+            parts
+                .replace(" id=\"", &format!(" id=\"{scheme}-"))
+                .replace(" for=\"", &format!(" for=\"{scheme}-"))
+                .replace(
+                    "aria-labelledby=\"",
+                    &format!("aria-labelledby=\"{scheme}-")
+                )
+                .replace(
+                    "aria-describedby=\"",
+                    &format!("aria-describedby=\"{scheme}-")
+                ),
+        )
+    };
+    let body = format!(
+        "<h1>{title}</h1><p class=\"muted\">{lead}</p><div class=\"gallery\">{light}{dark}</div>",
+        title = lang.pick("Galerie", "Gallery"),
+        lead = lang.pick(
+            "Jeder gemeinsame Teil einer Seite, hell und dunkel nebeneinander. Mit „mehr Kontrast“ im System zeigen beide Seiten die Werte dafür.",
+            "Every shared part of a page, light and dark side by side. With “more contrast” set in the system, both sides show its values.",
+        ),
+        light = pane("light", lang.pick("Hell", "Light")),
+        dark = pane("dark", lang.pick("Dunkel", "Dark")),
+    );
+    page(
+        &Shell {
+            title: lang.pick("Galerie", "Gallery"),
+            place: lang.pick("Galerie", "Gallery"),
+            lang,
+            reading: false,
+            script: None,
+        },
+        &body,
+    )
+}
+
+/// Each of the four states as a status, a verdict and a row of a queue.
+fn gallery_states(lang: Lang) -> [String; 3] {
+    use core::fmt::Write as _;
+    let words = [
+        (Status::Critical, lang.pick("Abgelehnt", "Refused")),
+        (Status::Soon, lang.pick("Fällig in 2 Std.", "Due in 2 h")),
+        (Status::Done, lang.pick("Abgerechnet", "Billed")),
+        (
+            Status::Info,
+            lang.pick("Wartet auf Partner", "Waiting on the partner"),
+        ),
+    ];
+    let [mut statuses, mut verdicts, mut rows] = [String::new(), String::new(), String::new()];
+    for (state, word) in words {
+        let _ = write!(statuses, "<li>{}</li>", status(state, word));
+        let _ = write!(
+            verdicts,
+            "<div class=\"verdict\" data-status=\"{name}\">{icon}<div><h4>{word}</h4><p>{says}</p></div></div>",
+            name = state.name(),
+            icon = icon(state.icon()),
+            says = lang.pick(
+                "Was geschah, warum, und der nächste Schritt.",
+                "What happened, why, and the next step."
+            ),
+        );
+        let _ = write!(
+            rows,
+            "<li data-status=\"{name}\"><div><p class=\"what\">{badge} <strong>CP-3</strong> · DE*MUS*E00003</p>\
+             <p class=\"why\">{why}</p></div><a class=\"act\" href=\"#\">{open}</a></li>",
+            name = state.name(),
+            badge = status(state, word),
+            why = lang.pick(
+                "Ein Satz, der den Grund nennt.",
+                "One sentence naming the reason."
+            ),
+            open = lang.pick("Öffnen", "Open"),
+        );
+    }
+    [statuses, verdicts, rows]
+}
+
+/// Every shared part, once, for one pane of the gallery.
+fn gallery_parts(lang: Lang) -> String {
+    let [statuses, verdicts, rows] = gallery_states(lang);
+    format!(
+        "<h3>{status_h}</h3><ul class=\"chips\">{statuses}</ul>\
+         <h3>{verdict_h}</h3>{verdicts}\
+         <h3>{stats_h}</h3><div class=\"card\"><div class=\"stats\">\
+         <div class=\"stat\"><span class=\"muted\">{energy}</span><span class=\"value\">26,984 kWh</span></div>\
+         <div class=\"stat\"><span class=\"muted\">{amount}</span><span class=\"value\">13,22 €</span></div></div></div>\
+         <h3>{card_h}</h3><section class=\"card\" aria-labelledby=\"card-h\"><h4 id=\"card-h\">{card_title}</h4>\
+         <dl class=\"kv\"><dt>EVSE</dt><dd>DE*MUS*E00003</dd><dt>{power}</dt><dd>150 kW</dd></dl>\
+         <p><span class=\"cite\">[MessEG §33]</span></p></section>\
+         <h3>{table_h}</h3><div class=\"scroll\"><table><thead><tr><th>{station}</th><th class=\"num\">{energy}</th><th>{state}</th></tr></thead>\
+         <tbody><tr><td><a href=\"#\">CP-1</a></td><td class=\"num\">12,5 kWh</td><td>{done}</td></tr>\
+         <tr><td><a href=\"#\">CP-2</a></td><td class=\"num\">0 kWh</td><td>{critical}</td></tr></tbody></table></div>\
+         <h3>{rows_h}</h3><ol class=\"rows\">{rows}</ol>\
+         <h3>{form_h}</h3><form class=\"card\" action=\"#\" method=\"get\"><p><label for=\"reason\">{reason}</label><br>\
+         <input id=\"reason\" name=\"reason\" type=\"text\" aria-describedby=\"reason-hint\"></p>\
+         <p class=\"muted\" id=\"reason-hint\">{hint}</p><p><label for=\"bad\">{amount}</label><br>\
+         <input id=\"bad\" name=\"amount\" type=\"text\" value=\"1,2,3\" aria-invalid=\"true\" aria-describedby=\"bad-err\"></p>\
+         <p class=\"status\" data-status=\"critical\" id=\"bad-err\" role=\"alert\">{bad_icon}{bad_says}</p>\
+         <p class=\"card-controls\"><button class=\"btn\" type=\"button\">{primary}</button>\
+         <button class=\"btn ghost\" type=\"button\">{secondary}</button>\
+         <button class=\"btn danger\" type=\"button\">{danger}</button></p></form>\
+         <h3>{map_h}</h3><figure class=\"map\"><svg viewBox=\"0 0 120 60\" role=\"img\" aria-label=\"{map_label}\">\
+         <rect class=\"land\" x=\"4\" y=\"4\" width=\"112\" height=\"52\" rx=\"6\"/>\
+         <circle class=\"dot\" data-status=\"done\" cx=\"30\" cy=\"30\" r=\"6\"/>\
+         <circle class=\"dot\" data-status=\"critical\" cx=\"60\" cy=\"24\" r=\"6\"/>\
+         <circle class=\"dot\" cx=\"90\" cy=\"36\" r=\"6\"/></svg>\
+         <figcaption>{online} {offline} <span>{never}</span></figcaption></figure>\
+         <h3>{callout_h}</h3><p class=\"callout\" data-status=\"soon\">{soon_icon}{callout}</p>\
+         <ol class=\"notes\"><li><span class=\"muted\">ops · 08:15</span><p class=\"text\">{note}</p></li></ol>\
+         <h3>{states_h}</h3><p class=\"empty\">{empty}</p>\
+         <div class=\"verdict\" data-status=\"critical\" role=\"alert\">{bad_icon}<div><p>{error}</p></div></div>\
+         <p class=\"callout\" data-status=\"info\">{info_icon}{partial}</p>",
+        status_h = lang.pick("Status", "Status"),
+        verdict_h = lang.pick("Ergebnis", "Verdict"),
+        stats_h = lang.pick("Kennzahlen", "Figures"),
+        energy = lang.pick("Energie", "Energy"),
+        amount = lang.pick("Betrag", "Amount"),
+        card_h = lang.pick("Karte", "Card"),
+        card_title = lang.pick("Ladepunkt", "Charging point"),
+        power = lang.pick("Leistung", "Power"),
+        table_h = lang.pick("Tabelle", "Table"),
+        station = lang.pick("Station", "Station"),
+        state = lang.pick("Zustand", "State"),
+        done = status(Status::Done, lang.pick("abgerechnet", "billed")),
+        critical = status(Status::Critical, lang.pick("abgelehnt", "refused")),
+        rows_h = lang.pick("Warteschlange", "Queue"),
+        form_h = lang.pick("Formular", "Form"),
+        reason = lang.pick("Grund", "Reason"),
+        hint = lang.pick("Mindestens zehn Zeichen.", "At least ten characters."),
+        bad_icon = icon(Status::Critical.icon()),
+        bad_says = lang.pick(
+            "Kein Betrag: ein Komma zu viel. Einen Betrag wie 1,20 eingeben.",
+            "Not an amount: one comma too many. Enter an amount like 1.20."
+        ),
+        primary = lang.pick("Gutschrift prüfen", "Review the credit"),
+        secondary = lang.pick("Zurück zur Liste", "Back to the list"),
+        danger = lang.pick("Außer Betrieb nehmen", "Retire"),
+        map_h = lang.pick("Karte mit Legende", "Map with legend"),
+        map_label = lang.pick(
+            "Drei Stationen: eine online, eine still, eine nie gehört",
+            "Three stations: one online, one silent, one never heard"
+        ),
+        online = status(Status::Done, lang.pick("online", "online")),
+        offline = status(Status::Critical, lang.pick("still", "silent")),
+        never = lang.pick("nie gehört", "never heard"),
+        callout_h = lang.pick("Hinweis und Notiz", "Callout and note"),
+        soon_icon = icon(Status::Soon.icon()),
+        callout = lang.pick(
+            "Die Eichfrist endet in 14 Tagen.",
+            "The calibration period ends in 14 days."
+        ),
+        note = lang.pick("Zugang über Tor 3.", "Access through gate 3."),
+        states_h = lang.pick("Leer, Fehler, unvollständig", "Empty, error, partial"),
+        empty = lang.pick(
+            "Noch kein Ladevorgang. Sobald eine Station lädt, steht er hier.",
+            "No session yet. Once a station charges, it appears here."
+        ),
+        error = lang.pick(
+            "billd antwortet nicht, darum fehlen die Rechnungen. Der Rest der Seite ist aktuell.",
+            "billd is not answering, so the invoices are missing. The rest of the page is current."
+        ),
+        info_icon = icon(Status::Info.icon()),
+        partial = lang.pick(
+            "20 von 143 gezeigt; die übrigen liegen auf der nächsten Seite.",
+            "20 of 143 shown; the rest are on the next page."
+        ),
     )
 }
 
@@ -349,8 +645,53 @@ mod tests {
         assert!(markup.contains("Heute &amp; morgen"));
         assert!(markup.contains("lang=\"en\""));
         assert!(!markup.contains("http://") && !markup.contains("https://"));
-        assert!(!STYLESHEET.contains("http://") && !STYLESHEET.contains("https://"));
-        assert!(!STYLESHEET.contains("@import"));
+    }
+
+    #[test]
+    fn the_stylesheet_is_the_stack_s_then_emob_s_and_imports_nothing() {
+        assert!(STYLESHEET.starts_with("/* stack.css "));
+        assert!(STYLESHEET.ends_with(OWN_CSS));
+        assert!(ICONS.starts_with("<!-- icons.svg "));
+        // stack.css names Tailwind's import in a comment; no rule imports anything.
+        let rules = strip_comments(STYLESHEET);
+        assert!(!rules.contains("@import") && !rules.contains("url("));
+        assert!(!OWN_CSS.contains("http://") && !OWN_CSS.contains("https://"));
+        for state in Status::ALL {
+            assert!(ICONS.contains(&format!("<symbol id=\"{}\"", state.icon())));
+        }
+    }
+
+    fn strip_comments(css: &str) -> String {
+        let mut out = String::new();
+        let mut rest = css;
+        while let Some(start) = rest.find("/*") {
+            out.push_str(&rest[..start]);
+            rest = rest[start..]
+                .find("*/")
+                .map_or("", |end| &rest[start + end + 2..]);
+        }
+        out.push_str(rest);
+        out
+    }
+
+    #[test]
+    fn status_is_the_word_its_icon_and_the_tint() {
+        assert_eq!(
+            status(Status::Done, "<billed>"),
+            "<span class=\"status\" data-status=\"done\"><svg class=\"icon\" aria-hidden=\"true\" \
+             focusable=\"false\"><use href=\"/ui/icons.svg#check\"/></svg>&lt;billed&gt;</span>"
+        );
+        let gallery = gallery_page(Lang::En);
+        for state in Status::ALL {
+            assert!(gallery.contains(&format!("data-status=\"{}\"", state.name())));
+        }
+        assert!(
+            gallery.contains("data-theme=\"light\"") && gallery.contains("data-theme=\"dark\"")
+        );
+        assert!(
+            gallery.contains(" id=\"dark-reason\"") && gallery.contains(" for=\"dark-reason\"")
+        );
+        assert!(gallery.contains("aria-invalid=\"true\" aria-describedby=\"light-bad-err\""));
     }
 
     #[test]

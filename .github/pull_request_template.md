@@ -5,3 +5,6 @@
 - [ ] `just ci` is green
 - [ ] Docs, READMEs and CHANGELOG say what is now true (and nothing that is not)
 - [ ] No secret, no personal data, no binary float
+
+By opening this pull request, you license your contribution under the Platform Contributor License Agreement
+(`CLA.md` in this repository).

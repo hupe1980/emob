@@ -20,6 +20,8 @@ path = "src/main.rs"
 [dependencies]
 emob-eichrecht = { workspace = true }
 emob-verify    = { workspace = true }
+# `emob security-txt` drafts the file from the estate's `[security]` section.
+emob-service   = { workspace = true }
 anyhow         = { workspace = true }
 rmcp           = { version = "3.12", default-features = false, features = ["macros", "server", "transport-io"] }
 schemars       = { workspace = true }

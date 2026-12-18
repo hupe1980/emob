@@ -325,7 +325,8 @@ fn router(desk: Arc<Page>, operators: emob_service::Operators) -> axum::Router {
             navigation::scope,
         ))
         .with_state(desk);
-    ui::operator_page(page, operators.clone())
+    // The gallery behind the same door as every page of the desk.
+    ui::operator_page(page.merge(ui::gallery()), operators.clone())
         .merge(emob_service::serve::operator_only(agent, operators))
         .merge(ui::assets())
         .merge(ui::script(heute::SCRIPT_PATH, SCRIPT))
@@ -755,12 +756,13 @@ fn reservation_result(
             .to_owned(),
     };
     let body = format!(
-        "<div class=\"verdict tone-bad\"><span class=\"icon\" aria-hidden=\"true\">✗</span><div>\
+        "<div class=\"verdict\" data-status=\"critical\">{icon}<div>\
          <h1>{title}</h1><p>{reason}</p></div></div>{again_form}<p><a href=\"{back}\">{back_label}</a></p>",
         title = match lang {
             Lang::De => format!("{} ist nicht reserviert", ui::escape(identity)),
             Lang::En => format!("{} is not held", ui::escape(identity)),
         },
+        icon = ui::icon(ui::Status::Critical.icon()),
         reason = ui::escape(&reason),
         // What was typed stays, so a changed card or time is one click.
         again_form = typed.map_or_else(String::new, |typed| format!(

@@ -88,6 +88,8 @@ pub mod policy;
 pub mod publication;
 #[cfg(feature = "serde")]
 pub mod recovery;
+#[cfg(feature = "serde")]
+pub mod security_txt;
 pub mod serve;
 pub mod shutdown;
 pub mod telemetry;

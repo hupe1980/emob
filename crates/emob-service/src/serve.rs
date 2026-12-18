@@ -152,6 +152,87 @@ impl Listeners {
 struct Infra {
     identity: Identity,
     readiness: Readiness,
+    #[cfg(feature = "serde")]
+    security: Option<Disclosure>,
+}
+
+/// A daemon's security.txt: where the operator's file comes from, the daemon's
+/// own public origin, and the clock that judges the file's `Expires`.
+#[cfg(feature = "serde")]
+#[derive(Clone)]
+struct Disclosure {
+    source: Source,
+    own: Option<String>,
+    clock: crate::Clock,
+}
+
+/// The operator's file: read from its path on every request, so a renewed and
+/// re-signed file is served without a restart, or held in memory for a test.
+#[cfg(feature = "serde")]
+#[derive(Clone)]
+enum Source {
+    File(std::path::PathBuf),
+    Held(std::sync::Arc<crate::security_txt::SecurityTxt>),
+}
+
+#[cfg(feature = "serde")]
+impl std::fmt::Debug for Disclosure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Disclosure")
+            .field("own", &self.own)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "serde")]
+impl Disclosure {
+    /// The file as it is now, or why it cannot be read.
+    fn file(&self) -> Result<std::sync::Arc<crate::security_txt::SecurityTxt>, String> {
+        match &self.source {
+            Source::Held(file) => Ok(file.clone()),
+            Source::File(path) => std::fs::read(path)
+                .map(|bytes| std::sync::Arc::new(crate::security_txt::SecurityTxt::read(bytes)))
+                .map_err(|error| format!("{} cannot be read: {error}", path.display())),
+        }
+    }
+
+    /// The file and what the daemon does with it now.
+    fn judged(
+        &self,
+    ) -> (
+        Option<std::sync::Arc<crate::security_txt::SecurityTxt>>,
+        crate::security_txt::Standing,
+    ) {
+        match self.file() {
+            Ok(file) => {
+                let standing = file.standing(self.own.as_deref(), (self.clock)());
+                (Some(file), standing)
+            }
+            Err(reason) => (None, crate::security_txt::Standing::Refused { reason }),
+        }
+    }
+
+    /// What `/readyz` says about it, when anything. Never a reason to be
+    /// unready: a security contact does not take a service out of its load
+    /// balancer.
+    fn note(&self) -> Option<String> {
+        use crate::security_txt::Standing;
+        match self.judged().1 {
+            Standing::Good => None,
+            Standing::Expiring { expires } => Some(format!(
+                "degraded: security.txt expires on {}; the operator renews and re-signs it",
+                expires.date()
+            )),
+            Standing::Expired { expires } => Some(format!(
+                "degraded: security.txt expired on {} and is still served, since a stale \
+                 contact beats none; the operator renews and re-signs it",
+                expires.date()
+            )),
+            Standing::Refused { reason } => Some(format!(
+                "degraded: /.well-known/security.txt answers 404: {reason}"
+            )),
+        }
+    }
 }
 
 /// A daemon's HTTP server.
@@ -162,6 +243,8 @@ pub struct Server {
     shutdown: Shutdown,
     routes: Router,
     drain: std::time::Duration,
+    #[cfg(feature = "serde")]
+    security: Option<Disclosure>,
 }
 
 impl Server {
@@ -174,6 +257,8 @@ impl Server {
             shutdown,
             routes: Router::new(),
             drain: std::time::Duration::from_secs(5),
+            #[cfg(feature = "serde")]
+            security: None,
         }
     }
 
@@ -181,6 +266,59 @@ impl Server {
     #[must_use]
     pub fn with(mut self, routes: Router) -> Self {
         self.routes = self.routes.merge(routes);
+        self
+    }
+
+    /// Serve the operator's signed security.txt as written [RFC 9116], judged
+    /// for the daemon's own public origin `own`. A file that fails the check
+    /// answers 404 and `/readyz` says why; 30 days before `Expires`, and after
+    /// it, `/readyz` says so and the file is still served. None of it makes the
+    /// daemon unready. Without a file the route answers 404.
+    #[cfg(feature = "serde")]
+    #[must_use]
+    pub fn security(
+        mut self,
+        file: Option<crate::security_txt::SecurityTxt>,
+        own: Option<String>,
+    ) -> Self {
+        self.security = file.map(|file| Disclosure {
+            source: Source::Held(std::sync::Arc::new(file)),
+            own,
+            clock: crate::system_clock(),
+        });
+        self
+    }
+
+    /// [`security`](Self::security) with the file the estate's `[security]`
+    /// names ([`crate::estate::Security::path`]), read on every request: a
+    /// renewed file is served without a restart, and a missing one is a 404
+    /// that `/readyz` names, not a daemon that will not start.
+    #[cfg(feature = "serde")]
+    #[must_use]
+    pub fn disclosing(
+        mut self,
+        security: Option<&crate::estate::Security>,
+        own: Option<String>,
+    ) -> Self {
+        let beside = crate::estate::path();
+        let beside = beside.parent().unwrap_or_else(|| std::path::Path::new("."));
+        self.security = security
+            .and_then(|security| security.path(beside))
+            .map(|path| Disclosure {
+                source: Source::File(path),
+                own,
+                clock: crate::system_clock(),
+            });
+        self
+    }
+
+    /// Judge the security.txt at the instants `clock` gives, for a test.
+    #[cfg(feature = "serde")]
+    #[must_use]
+    pub fn judged_by(mut self, clock: crate::Clock) -> Self {
+        if let Some(security) = &mut self.security {
+            security.clock = clock;
+        }
         self
     }
 
@@ -202,6 +340,23 @@ impl Server {
         // stateless router *before* the merge, so a daemon's routes keep whatever
         // state they were built with.
         let shell: Router = Router::new().route("/about", get(about)).with_state(infra);
+        #[cfg(feature = "serde")]
+        let shell = match self.security.clone() {
+            Some(security) => shell
+                .route(
+                    crate::security_txt::PATH,
+                    get(move || std::future::ready(security_txt(&security))),
+                )
+                .route(
+                    "/security.txt",
+                    get(|| {
+                        std::future::ready(axum::response::Redirect::permanent(
+                            crate::security_txt::PATH,
+                        ))
+                    }),
+                ),
+            None => shell,
+        };
         let daemon = self.identity.name;
         self.routes
             .clone()
@@ -224,6 +379,8 @@ impl Server {
         Infra {
             identity: self.identity,
             readiness: self.readiness.clone(),
+            #[cfg(feature = "serde")]
+            security: self.security.clone(),
         }
     }
 
@@ -269,6 +426,12 @@ impl Server {
         listener: tokio::net::TcpListener,
         ops: tokio::net::TcpListener,
     ) -> Result<(), ServerError> {
+        // Checked at start as in the health check, so a file that will not be
+        // served is in the first lines an operator reads.
+        #[cfg(feature = "serde")]
+        if let Some(note) = self.security.as_ref().and_then(Disclosure::note) {
+            tracing::warn!(daemon = self.identity.name, "{note}");
+        }
         let router = self.router();
         let ops_router = self.ops_router();
         let addr = listener
@@ -519,14 +682,20 @@ async fn live() -> StatusCode {
 ///
 /// The body lists what is not, because an operator reading a `503` needs the
 /// reason in the same request rather than in a log they have to go and find.
+///
+/// A degraded note (a security.txt about to lapse, or not served) is listed
+/// with a `200`: it is the operator's to fix, and no reason to take traffic away.
 async fn ready(State(infra): State<Infra>) -> (StatusCode, String) {
+    #[cfg(feature = "serde")]
+    let notes: Vec<String> = infra.security.iter().filter_map(Disclosure::note).collect();
+    #[cfg(not(feature = "serde"))]
+    let notes: Vec<String> = Vec::new();
     if infra.readiness.is_ready() {
-        return (StatusCode::OK, String::new());
+        return (StatusCode::OK, notes.join("\n"));
     }
-    (
-        StatusCode::SERVICE_UNAVAILABLE,
-        infra.readiness.blockers().join("\n"),
-    )
+    let mut lines = infra.readiness.blockers();
+    lines.extend(notes);
+    (StatusCode::SERVICE_UNAVAILABLE, lines.join("\n"))
 }
 
 /// `/metrics`: the process's metrics as `OpenMetrics` text.
@@ -538,6 +707,27 @@ async fn metrics() -> ([(axum::http::header::HeaderName, &'static str); 1], Stri
         )],
         crate::metrics::render(),
     )
+}
+
+/// The operator's file as written, or 404 when it fails the check.
+#[cfg(feature = "serde")]
+fn security_txt(security: &Disclosure) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    match security.judged() {
+        (Some(file), standing)
+            if !matches!(standing, crate::security_txt::Standing::Refused { .. }) =>
+        {
+            (
+                [(
+                    axum::http::header::CONTENT_TYPE,
+                    "text/plain; charset=utf-8",
+                )],
+                file.bytes().to_vec(),
+            )
+                .into_response()
+        }
+        _ => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 /// Who this is.
@@ -692,6 +882,167 @@ mod tests {
             .await
             .expect("a body");
         (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// The signed fixture: a throwaway `OpenPGP` key's cleartext signature over
+    /// a file that expires on 2027-06-30 and names `https://receipts.example.org`.
+    #[cfg(feature = "serde")]
+    const SIGNED: &[u8] = include_bytes!("../tests/fixtures/security.txt.asc");
+
+    #[cfg(feature = "serde")]
+    fn on(day: &str) -> crate::Clock {
+        let at = time::OffsetDateTime::parse(day, &time::format_description::well_known::Rfc3339)
+            .unwrap();
+        std::sync::Arc::new(move || at)
+    }
+
+    #[cfg(feature = "serde")]
+    fn serving(fixture: &[u8], own: &str, day: &str) -> Server {
+        server(Readiness::new().expecting("up"))
+            .security(
+                Some(crate::security_txt::SecurityTxt::read(fixture.to_vec())),
+                Some(own.into()),
+            )
+            .judged_by(on(day))
+    }
+
+    // all-platforms requirement 61.
+    #[cfg(feature = "serde")]
+    #[tokio::test]
+    async fn the_operators_signed_security_txt_is_served_as_written_and_kept_past_its_expiry() {
+        let own = "https://receipts.example.org";
+        let mut silent = server(Readiness::new()).router();
+        assert_eq!(
+            call(&mut silent, crate::security_txt::PATH).await.0,
+            StatusCode::NOT_FOUND,
+            "no file, no contact guessed"
+        );
+
+        // Byte for byte, and the short path redirects to it.
+        let fine = serving(SIGNED, own, "2027-01-01T00:00:00Z");
+        let response = fine
+            .router()
+            .call(
+                Request::builder()
+                    .uri(crate::security_txt::PATH)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[axum::http::header::CONTENT_TYPE],
+            "text/plain; charset=utf-8"
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(&bytes[..], SIGNED);
+        let short = fine
+            .router()
+            .call(
+                Request::builder()
+                    .uri("/security.txt")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(short.status(), StatusCode::PERMANENT_REDIRECT);
+        assert_eq!(
+            short.headers()[axum::http::header::LOCATION],
+            crate::security_txt::PATH
+        );
+        fine.readiness.up("up");
+        assert_eq!(
+            call(&mut fine.ops_router(), "/readyz").await,
+            (StatusCode::OK, String::new())
+        );
+
+        // Thirty days ahead the health check says so; the file is still served.
+        let soon = serving(SIGNED, own, "2027-06-10T00:00:00Z");
+        soon.readiness.up("up");
+        let (status, body) = call(&mut soon.ops_router(), "/readyz").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            body.contains("security.txt expires on 2027-06-30"),
+            "{body}"
+        );
+        assert_eq!(
+            call(&mut soon.router(), crate::security_txt::PATH).await.0,
+            StatusCode::OK
+        );
+
+        // Past its Expires it is still served, since a stale contact beats
+        // none, and the health check says so while the daemon stays ready.
+        let stale = serving(SIGNED, own, "2027-07-01T00:00:00Z");
+        stale.readiness.up("up");
+        let (status, body) = call(&mut stale.router(), crate::security_txt::PATH).await;
+        assert_eq!((status, body.as_bytes()), (StatusCode::OK, SIGNED));
+        let (status, body) = call(&mut stale.ops_router(), "/readyz").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(
+            body.contains("expired on 2027-06-30 and is still served"),
+            "{body}"
+        );
+
+        // Not naming this daemon, or naming no one: 404, and why.
+        let anonymous = String::from_utf8_lossy(SIGNED)
+            .replace("Contact: mailto:security@example.org\n", "")
+            .into_bytes();
+        for (fixture, own, why) in [
+            (SIGNED.to_vec(), "https://desk.example.org", "no Canonical"),
+            (anonymous, own, "no Contact"),
+        ] {
+            let refused = serving(&fixture, own, "2027-01-01T00:00:00Z");
+            refused.readiness.up("up");
+            assert_eq!(
+                call(&mut refused.router(), crate::security_txt::PATH).await,
+                (StatusCode::NOT_FOUND, String::new()),
+                "{why}"
+            );
+            let (status, body) = call(&mut refused.ops_router(), "/readyz").await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "the operator's to fix, not a reason to drain"
+            );
+            assert!(body.contains(why), "{why}: {body}");
+        }
+    }
+
+    // A missing file is a 404 the health check names, not a daemon that will
+    // not start; the renewed file is served without a restart.
+    #[cfg(feature = "serde")]
+    #[tokio::test]
+    async fn the_operators_file_is_read_as_it_is_now() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("security.txt");
+        let mut server = server(Readiness::new().expecting("up"));
+        server.security = Some(Disclosure {
+            source: Source::File(path.clone()),
+            own: Some("https://receipts.example.org".into()),
+            clock: on("2027-01-01T00:00:00Z"),
+        });
+        server.readiness.up("up");
+        assert_eq!(
+            call(&mut server.router(), crate::security_txt::PATH)
+                .await
+                .0,
+            StatusCode::NOT_FOUND
+        );
+        let (status, body) = call(&mut server.ops_router(), "/readyz").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("cannot be read"), "{body}");
+
+        std::fs::write(&path, SIGNED).unwrap();
+        let (status, body) = call(&mut server.router(), crate::security_txt::PATH).await;
+        assert_eq!((status, body.as_bytes()), (StatusCode::OK, SIGNED));
+        assert_eq!(
+            call(&mut server.ops_router(), "/readyz").await,
+            (StatusCode::OK, String::new())
+        );
     }
 
     #[tokio::test]

@@ -144,7 +144,7 @@ impl Access {
             for reference in ids {
                 let _ = write!(
                     out,
-                    r#"<form method="post" action="/customer-access/review?lang={}" class="card">{scope}{}{}{}<strong>{}</strong><p class="mono">{}</p><button class="btn ghost">{}</button></form>"#,
+                    r#"<form method="post" action="/customer-access/review?lang={}" class="card">{scope}{}{}{}<strong>{}</strong><p>{}</p><button class="btn ghost">{}</button></form>"#,
                     lang.tag(),
                     hidden("kind", kind.key()),
                     hidden("reference", reference),

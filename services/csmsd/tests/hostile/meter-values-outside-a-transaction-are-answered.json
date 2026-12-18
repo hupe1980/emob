@@ -1,0 +1,24 @@
+{
+  "seed": 6352930,
+  "failure": "found by seed 0x60f022: a compliant OCPP 2.0.1/2.1 MeterValues outside a transaction was answered NotSupported, while 1.6 answers it. Fixed in services/csmsd/src/lib.rs (answer_v2_0_1, answer_v2_1).",
+  "sequences": [
+    {
+      "seed": 6352930,
+      "dialect": "ocpp2.0.1",
+      "mutations": [],
+      "frames": [
+        "[2,\"mv-boot\",\"BootNotification\",{\"reason\":\"PowerUp\",\"chargingStation\":{\"model\":\"HX-1\",\"vendorName\":\"HostileWorks\"}}]",
+        "[2,\"mv-1\",\"MeterValues\",{\"evseId\":1,\"meterValue\":[{\"timestamp\":\"2026-12-18T06:00:00Z\",\"sampledValue\":[{\"value\":1234.5,\"measurand\":\"Energy.Active.Import.Register\"}]}]}]"
+      ]
+    },
+    {
+      "seed": 6352930,
+      "dialect": "ocpp2.1",
+      "mutations": [],
+      "frames": [
+        "[2,\"mv-boot\",\"BootNotification\",{\"reason\":\"PowerUp\",\"chargingStation\":{\"model\":\"HX-1\",\"vendorName\":\"HostileWorks\"}}]",
+        "[2,\"mv-1\",\"MeterValues\",{\"evseId\":1,\"meterValue\":[{\"timestamp\":\"2026-12-18T06:00:00Z\",\"sampledValue\":[{\"value\":1234.5,\"measurand\":\"Energy.Active.Import.Register\"}]}]}]"
+      ]
+    }
+  ]
+}

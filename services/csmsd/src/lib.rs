@@ -283,6 +283,8 @@ pub struct Csmsd<J: Journal> {
     statuses: Mutex<std::collections::BTreeMap<String, String>>,
     /// When each partner session was last announced.
     paced: Mutex<std::collections::BTreeMap<Key, time::OffsetDateTime>>,
+    /// The grid operator's feeders and the stations on each (spec 060).
+    feeders: Vec<(emob_smart::Feeder, std::collections::BTreeSet<String>)>,
 }
 
 impl<J: Journal> core::fmt::Debug for Csmsd<J> {
@@ -331,6 +333,7 @@ impl<J: Journal> Csmsd<J> {
             public_plans: std::collections::BTreeMap::new(),
             external_points: std::collections::BTreeMap::new(),
             tariffs: std::collections::BTreeMap::new(),
+            feeders: Vec::new(),
             provider: None,
             announcing: Vec::new(),
             statuses: Mutex::new(std::collections::BTreeMap::new()),
@@ -663,6 +666,16 @@ impl<J: Journal> Csmsd<J> {
                 report,
             },
         )
+    }
+
+    /// The feeders a remote start is admitted on (spec 060).
+    #[must_use]
+    pub fn on_feeders(
+        mut self,
+        feeders: Vec<(emob_smart::Feeder, std::collections::BTreeSet<String>)>,
+    ) -> Self {
+        self.feeders = feeders;
+        self
     }
 
     /// The tariffs a registered station may name (spec 021).
@@ -2726,6 +2739,10 @@ fn answer_v2_0_1(
         v2_0_1::CsRequest::StatusNotification(_) => {
             ctx.reply(&v2_0_1::StatusNotificationResponse::new())
         }
+        // A reading outside a transaction bills nothing — a transaction's
+        // readings arrive in `TransactionEvent` — but the station is owed its
+        // answer `[OCPP 2.0.1 Part 2 §J01]`, or it retries the message.
+        v2_0_1::CsRequest::MeterValues(_) => ctx.reply(&v2_0_1::MeterValuesResponse::new()),
         // Spec 053: a defined `Failed`, not a protocol error, so the station
         // falls back to what it holds.
         v2_0_1::CsRequest::Get15118EVCertificate(_) => ctx.reply(
@@ -2760,6 +2777,10 @@ fn answer_v2_1(
         v2_1::CsRequest::StatusNotification(_) => {
             ctx.reply(&v2_1::StatusNotificationResponse::new())
         }
+        // A reading outside a transaction bills nothing — a transaction's
+        // readings arrive in `TransactionEvent` — but the station is owed its
+        // answer `[OCPP 2.0.1 Part 2 §J01]`, or it retries the message.
+        v2_1::CsRequest::MeterValues(_) => ctx.reply(&v2_1::MeterValuesResponse::new()),
         // Spec 053: a defined `Failed`, not a protocol error, so the station
         // falls back to what it holds.
         v2_1::CsRequest::Get15118EVCertificate(_) => ctx.reply(

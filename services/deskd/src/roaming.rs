@@ -20,7 +20,7 @@ use axum::response::{IntoResponse as _, Response};
 use axum::routing::{get, post};
 use emob_core::TimeZone;
 use emob_service::authority::OperatorAccess;
-use emob_service::ui::{Lang, escape};
+use emob_service::ui::{self, Lang, Status, escape};
 use serde::Deserialize;
 use time::OffsetDateTime;
 
@@ -111,6 +111,43 @@ struct Token {
     uid: String,
 }
 
+/// Whether a partner is registered, as a status, and why not.
+fn registration(partner: &Partner, lang: Lang) -> String {
+    if partner.registered {
+        format!(
+            "{}<br><small>{}</small>",
+            ui::status(Status::Done, lang.pick("registriert", "registered")),
+            escape(&partner.roles.join(" · "))
+        )
+    } else {
+        let why = partner
+            .attempt
+            .as_ref()
+            .and_then(|a| a.failed.as_deref())
+            .map(|why| format!("<br><small>{}</small>", escape(why)))
+            .unwrap_or_default();
+        let waiting = if partner.open {
+            lang.pick(
+                "Token A wartet auf den Partner",
+                "Token A waits for the partner",
+            )
+        } else {
+            lang.pick("Token A verbraucht", "Token A spent")
+        };
+        format!(
+            "{} · {waiting}{why}",
+            ui::status(
+                if partner.open {
+                    Status::Info
+                } else {
+                    Status::Critical
+                },
+                lang.pick("nicht registriert", "not registered")
+            )
+        )
+    }
+}
+
 fn partners(rows: &BTreeMap<String, Partner>, zone: &TimeZone, lang: Lang) -> String {
     if rows.is_empty() {
         return format!(
@@ -123,32 +160,7 @@ fn partners(rows: &BTreeMap<String, Partner>, zone: &TimeZone, lang: Lang) -> St
     }
     let mut body = String::new();
     for (party, partner) in rows {
-        let state = if partner.registered {
-            format!(
-                "<span class=\"ok\">{}</span><br><small>{}</small>",
-                lang.pick("registriert", "registered"),
-                escape(&partner.roles.join(" · "))
-            )
-        } else {
-            let why = partner
-                .attempt
-                .as_ref()
-                .and_then(|a| a.failed.as_deref())
-                .map(|why| format!("<br><small>{}</small>", escape(why)))
-                .unwrap_or_default();
-            let waiting = if partner.open {
-                lang.pick(
-                    "Token A wartet auf den Partner",
-                    "Token A waits for the partner",
-                )
-            } else {
-                lang.pick("Token A verbraucht", "Token A spent")
-            };
-            format!(
-                "<span class=\"bad\">{}</span> · {waiting}{why}",
-                lang.pick("nicht registriert", "not registered")
-            )
-        };
+        let state = registration(partner, lang);
         let tried = partner
             .attempt
             .as_ref()
@@ -184,7 +196,7 @@ fn partners(rows: &BTreeMap<String, Partner>, zone: &TimeZone, lang: Lang) -> St
                     );
                 }
                 if let Some(why) = &pushed.failed {
-                    let _ = write!(cell, "<br><small class=\"bad\">{}</small>", escape(why));
+                    let _ = write!(cell, "<br>{}", ui::status(Status::Critical, why));
                 }
                 cell
             },
@@ -236,7 +248,8 @@ fn published(view: &Published, lang: Lang) -> String {
         }
         let _ = write!(
             body,
-            "<p class=\"bad\">{}</p><ul>{rows}</ul>",
+            "<p class=\"callout\" data-status=\"critical\">{}{}</p><ul>{rows}</ul>",
+            ui::icon(Status::Critical.icon()),
             lang.pick(
                 "Nicht veröffentlicht, weil es nicht ohne Kürzung übertragbar ist:",
                 "Not published, because it cannot cross without being cut:"

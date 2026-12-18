@@ -133,8 +133,16 @@ accessibility tree and computed styles (no npm packages). It checks `lang`, one
 `h1` and ordered headings, named controls, alt text, banner and main landmarks,
 a visible focus on every Tab stop, text contrast (4.5:1, 3:1 for large text),
 24×24 px targets and no sideways scroll at 320 px. Without Node or Chrome it
-says so and skips; in CI, where it runs after the demo check, a missing tool
-fails it.
+says so and skips; in CI a missing tool fails it.
+
+Every page takes its look from the stack's `stack.css` and its icons from
+`icons.svg`, copied unchanged into `emob-service`; status is always the word,
+an icon and the tint. Each page daemon serves `/ui/gallery` (deskd behind the
+operator's sign-in), every shared part in light and dark side by side.
+`just ui-check` runs everything `just a11y` does plus axe-core (WCAG 2.2 A and
+AA, zero violations) on every page and gallery — the gallery also under "more
+contrast" — and writes Heute at 1440×900 in light and dark to
+`target/ui-screenshots/`. CI runs it.
 
 ## Allocate a payment
 
@@ -267,6 +275,7 @@ complete keys, show what each means and flag a typo as you type.
 | `[deployment]` | all | `origin` and `tenant`, which every event's `source` names |
 | `[parties]` | all | the operator (CPO) and provider (eMSP) party ids |
 | `[[stations]]` | `csmsd`, `poid`, `roamd` | identity, OCPP version, `security_profile`, `password_hash`, EVSE id, power, tariff, location; optional `receipt_display_minutes` and `commissioned` (`YYYY-MM-DD`, the station page shows its age) |
+| `[[feeders]]` | `csmsd` | a grid rating over a set of stations: `rating_kw`, `margin_percent`, `delay_seconds`; every remote start on one is admitted ([Smart charging](@/docs/smart-charging.md#a-feeder-that-does-not-herd)) |
 | `[[meter_keys]]` | `csmsd` | each meter's public key and where it came from — never the key a station sends itself |
 | `[[tariffs]]` | `csmsd`, `tariffd` | the tariff that rates and the one that is published, built by one function |
 | `[[partners]]`, `[billing]` | `billd`, `roamd` | roaming partners, their Token A, billing address, invoice `specification`, `buyer_reference` and `mandate`; the invoice series, seller, `iban`, `creditor_id`, `contact`, `public_url` and `[billing.delivery]` |
@@ -282,6 +291,7 @@ complete keys, show what each means and flag a typo as you type.
 | `[receipts]` | `csmsd` | `public_url`, where a driver's phone reaches the receipts |
 | `[desk]` | `deskd` | the CSMS address, the dedicated read-only token variable and the page’s time zone |
 | `[witness]` | `deskd` | optional `keys = { <daemon> = "<verifier key>" }`; a daemon not named is pinned at first sight |
+| `[security]` | `csmsd`, `billd`, `portald`; `emob security-txt` | the deployment's security.txt [RFC 9116]. `file` names the operator's signed file, which the daemons the internet reaches serve as written. `contact`, `expires`, `encryption`, `acknowledgments`, `policy`, `preferred_languages` and `csaf` are what `emob security-txt` drafts it from ([below](#security-txt-the-operator-s-file)) |
 | `[services]`, `[roaming]` | several | the daemons' addresses, the secrets' variable names, retry timing; OCPI `public_url` and `reach_back_allow` |
 
 Secrets never go in the file. A field ending in `_env` names an environment
@@ -430,6 +440,39 @@ not be read · `64` usage. A head that moved forward is accepted as it is: the
 journal is a chain, not a Merkle tree, so a history rewritten **and** extended
 past the witnessed position is out of the witness's reach.
 
+### security.txt: the operator's file
+
+A `security.txt` names whoever runs the deployment, so the operator writes it
+and signs it; emob helps and checks, and never writes a field [RFC 9116]:
+
+```console
+emob security-txt estate.toml > draft.txt          # Contact, Expires, … and a Canonical per public URL
+gpg --clearsign --output security.txt draft.txt     # signed offline; no daemon holds the key
+```
+
+Name the signed file in `[security] file`. `csmsd`, `billd` and `portald`,
+the daemons the internet reaches, serve it at `/.well-known/security.txt` as
+written, and redirect `/security.txt` there; `deskd` is the operator's own desk
+and serves none. They read the file on every request, so a renewed file is
+served at once, without a restart.
+
+Each checks it at start and in `/readyz`. It needs a `Contact`, one `Expires`
+under a year ahead, and a `Canonical` naming the daemon's own `public_url`, over
+HTTPS (`http://` on loopback only). The daemon takes its URL from the estate,
+never from a `Forwarded` header, so a request cannot change which file it
+judges.
+
+| The file | `/.well-known/security.txt` | `/readyz` |
+|---|---|---|
+| holds | `200`, as written | nothing to say |
+| expires within 30 days | `200`, as written | names the date |
+| past its `Expires` | `200`, as written: a stale contact beats none | says it lapsed |
+| lacks `Contact` or its `Canonical`, is missing or unreadable | `404` | says why |
+
+None of it makes a daemon unready: a security contact never takes a service
+out of its load balancer. `Expires` is the operator's date and is never moved:
+renewing it is the review it exists to force.
+
 ### Probes, metrics and traces
 
 | On the operations port | Answers |
@@ -468,7 +511,12 @@ printf '%s' "$PASSWORD" | cargo run -q -p csmsd -- hash-password 2.0.1
 ```
 
 `csmsd` refuses to listen on a non-loopback address without TLS, caps
-connections, budgets messages per connection and closes idle ones. `just
+connections, budgets messages per connection and closes idle ones. TLS runs on
+`aws-lc-rs`, and TLS 1.3 prefers the post-quantum hybrid `X25519MLKEM768`, so
+a recorded session cannot be decrypted later by a quantum computer. A station
+that does not offer it gets P-384, X25519 or P-256, in that order. A WebSocket upgrade that does not
+conform to RFC 6455 is refused before any OCPP message is read: a version other
+than 13 is answered `426`. `just
 dev-ca` mints a throwaway CA, a loopback server certificate and client
 certificates into `target/dev-tls/`, which the example estate's `[csms]` names.
 In that estate, `CP-1` is profile 2 with the `AuthorizationKey`

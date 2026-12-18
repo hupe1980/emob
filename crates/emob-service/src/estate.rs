@@ -153,6 +153,13 @@ pub struct Estate {
     /// The fleet.
     #[serde(default)]
     pub stations: Vec<Station>,
+    /// The grid operator's feeders: a limit over a set of stations (`csmsd`).
+    #[serde(default)]
+    pub feeders: Vec<FeederSpec>,
+    /// Whom to tell about a vulnerability in this deployment: every daemon the
+    /// internet reaches answers `/.well-known/security.txt` with it.
+    #[serde(default)]
+    pub security: Option<Security>,
     /// The keys that make energy billable.
     #[serde(default)]
     pub meter_keys: Vec<MeterKey>,
@@ -219,6 +226,43 @@ pub struct Estate {
     /// A shared store for the journals, where an instance can take over.
     #[serde(default)]
     pub journal: Option<JournalStore>,
+}
+
+/// A feeder the grid operator limits, and the stations on it.
+///
+/// A start at one of these stations is admitted only into the power free under
+/// `rating_kw` less `margin_percent`, and waits a random delay of up to
+/// `delay_seconds` (`emob_smart::Feeder`). List only stations that do smart charging: one
+/// without it ignores the start's profile and still answers `Accepted`
+/// `[OCPP 2.0.1 F01.FR.12]`.
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct FeederSpec {
+    /// The grid operator's name for it.
+    pub id: String,
+    /// What it may carry, in kW.
+    #[cfg_attr(
+        feature = "schema",
+        schemars(with = "String", regex(pattern = r"^\d+(\.\d+)?$"))
+    )]
+    pub rating_kw: Decimal,
+    /// How much of the rating is kept free, 0 to 50 %.
+    #[serde(default = "feeder_margin")]
+    pub margin_percent: u32,
+    /// The longest random delay before a start draws, at most 1800 s.
+    #[serde(default = "feeder_delay")]
+    pub delay_seconds: u32,
+    /// The OCPP identities of its stations.
+    pub stations: Vec<String>,
+}
+
+const fn feeder_margin() -> u32 {
+    10
+}
+
+const fn feeder_delay() -> u32 {
+    600
 }
 
 /// Where the journals live when more than one instance can reach them.
@@ -408,6 +452,239 @@ impl EnvRef {
 impl fmt::Debug for EnvRef {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "${}", self.0)
+    }
+}
+
+/// `[security]` — the deployment's own security.txt [RFC 9116].
+///
+/// The file names whoever runs the deployment, so the operator writes and signs
+/// it; `file` names the signed result, which `csmsd`, `billd` and `portald`
+/// serve as written. The other fields are the input of `emob security-txt`, which drafts
+/// the file from them. Without `file` no daemon answers
+/// `/.well-known/security.txt`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Security {
+    file: Option<PathBuf>,
+    contact: Vec<String>,
+    expires: Option<String>,
+    encryption: Vec<String>,
+    acknowledgments: Option<String>,
+    policy: Option<String>,
+    preferred_languages: Vec<String>,
+    csaf: Vec<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+struct RawSecurity {
+    /// The operator's signed security.txt, served as written.
+    #[serde(default)]
+    file: Option<PathBuf>,
+    /// For the draft: `mailto:`, `https://` or `tel:` URIs, most preferred first.
+    #[serde(default)]
+    contact: Vec<String>,
+    /// For the draft: when the file lapses, RFC 3339, under a year ahead.
+    #[serde(default)]
+    expires: Option<String>,
+    /// For the draft: where the operator's encryption key is (`https://`,
+    /// `openpgp4fpr:` or `dns:`).
+    #[serde(default)]
+    encryption: Vec<String>,
+    /// For the draft: an `https://` page thanking reporters.
+    #[serde(default)]
+    acknowledgments: Option<String>,
+    /// For the draft: an `https://` link to the disclosure policy.
+    #[serde(default)]
+    policy: Option<String>,
+    /// For the draft: language tags a report may be written in (`de`, `en`).
+    #[serde(default)]
+    preferred_languages: Vec<String>,
+    /// For the draft: `https://` links to the operator's CSAF provider metadata.
+    #[serde(default)]
+    csaf: Vec<String>,
+}
+
+#[cfg(feature = "schema")]
+impl schemars::JsonSchema for Security {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "Security".into()
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        RawSecurity::json_schema(generator)
+    }
+}
+
+impl<'de> Deserialize<'de> for Security {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error as _;
+        // Through `new`, so a value that could add a line to the draft is
+        // refused wherever it comes from.
+        let raw = RawSecurity::deserialize(deserializer)?;
+        Self::new(SecurityFields {
+            file: raw.file,
+            contact: raw.contact,
+            expires: raw.expires,
+            encryption: raw.encryption,
+            acknowledgments: raw.acknowledgments,
+            policy: raw.policy,
+            preferred_languages: raw.preferred_languages,
+            csaf: raw.csaf,
+        })
+        .map_err(D::Error::custom)
+    }
+}
+
+/// What [`Security::new`] is built from: the `[security]` section's fields.
+#[derive(Debug, Clone, Default)]
+pub struct SecurityFields {
+    /// The operator's signed file.
+    pub file: Option<PathBuf>,
+    /// `Contact` URIs.
+    pub contact: Vec<String>,
+    /// `Expires`, RFC 3339.
+    pub expires: Option<String>,
+    /// `Encryption` URIs.
+    pub encryption: Vec<String>,
+    /// `Acknowledgments`.
+    pub acknowledgments: Option<String>,
+    /// `Policy`.
+    pub policy: Option<String>,
+    /// `Preferred-Languages`.
+    pub preferred_languages: Vec<String>,
+    /// `CSAF`.
+    pub csaf: Vec<String>,
+}
+
+impl Security {
+    /// The section, each value checked against the field it fills [RFC 9116 §2.5]:
+    /// `Contact` a `mailto:`, `https://` or `tel:` URI; `Expires` RFC 3339;
+    /// `Encryption` `https://`, `openpgp4fpr:` or `dns:`; the other links
+    /// `https://`; a language a tag. No value may hold a space or a control
+    /// character, so none can add a line.
+    ///
+    /// # Errors
+    ///
+    /// Names the first value that does not fit its field.
+    pub fn new(fields: SecurityFields) -> Result<Self, String> {
+        let line =
+            |text: &str| !text.is_empty() && !text.chars().any(|c| c.is_control() || c == ' ');
+        let check = |field: &str, values: &[&String], schemes: &[&str]| {
+            values
+                .iter()
+                .find(|value| !line(value) || !schemes.iter().any(|s| value.starts_with(s)))
+                .map_or(Ok(()), |bad| {
+                    Err(format!(
+                        "security.{field} {bad:?} is not a {} URI",
+                        schemes.join(" or ")
+                    ))
+                })
+        };
+        check(
+            "contact",
+            &fields.contact.iter().collect::<Vec<_>>(),
+            &["mailto:", "https://", "tel:"],
+        )?;
+        check(
+            "encryption",
+            &fields.encryption.iter().collect::<Vec<_>>(),
+            &["https://", "openpgp4fpr:", "dns:"],
+        )?;
+        check(
+            "acknowledgments",
+            &fields.acknowledgments.iter().collect::<Vec<_>>(),
+            &["https://"],
+        )?;
+        check(
+            "policy",
+            &fields.policy.iter().collect::<Vec<_>>(),
+            &["https://"],
+        )?;
+        check(
+            "csaf",
+            &fields.csaf.iter().collect::<Vec<_>>(),
+            &["https://"],
+        )?;
+        if let Some(bad) = fields.expires.as_ref().filter(|at| {
+            time::OffsetDateTime::parse(at, &time::format_description::well_known::Rfc3339).is_err()
+        }) {
+            return Err(format!(
+                "security.expires {bad:?} is not an RFC 3339 date-time"
+            ));
+        }
+        if let Some(bad) = fields.preferred_languages.iter().find(|tag| {
+            tag.is_empty() || !tag.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        }) {
+            return Err(format!(
+                "security.preferred_languages {bad:?} is not a language tag"
+            ));
+        }
+        Ok(Self {
+            file: fields.file,
+            contact: fields.contact,
+            expires: fields.expires,
+            encryption: fields.encryption,
+            acknowledgments: fields.acknowledgments,
+            policy: fields.policy,
+            preferred_languages: fields.preferred_languages,
+            csaf: fields.csaf,
+        })
+    }
+
+    /// The signed file the daemons serve.
+    #[must_use]
+    pub fn file(&self) -> Option<&Path> {
+        self.file.as_deref()
+    }
+
+    /// `Contact` URIs for the draft.
+    #[must_use]
+    pub fn contact(&self) -> &[String] {
+        &self.contact
+    }
+
+    /// `Expires` for the draft.
+    #[must_use]
+    pub fn expires(&self) -> Option<&str> {
+        self.expires.as_deref()
+    }
+
+    /// `Encryption` URIs for the draft.
+    #[must_use]
+    pub fn encryption(&self) -> &[String] {
+        &self.encryption
+    }
+
+    /// `Acknowledgments` for the draft.
+    #[must_use]
+    pub fn acknowledgments(&self) -> Option<&str> {
+        self.acknowledgments.as_deref()
+    }
+
+    /// `Policy` for the draft.
+    #[must_use]
+    pub fn policy(&self) -> Option<&str> {
+        self.policy.as_deref()
+    }
+
+    /// `Preferred-Languages` for the draft.
+    #[must_use]
+    pub fn preferred_languages(&self) -> &[String] {
+        &self.preferred_languages
+    }
+
+    /// `CSAF` URIs for the draft.
+    #[must_use]
+    pub fn csaf(&self) -> &[String] {
+        &self.csaf
+    }
+
+    /// The signed file `[security] file` names, a relative path taken from
+    /// the estate file's directory `beside`, or `None` without one.
+    #[must_use]
+    pub fn path(&self, beside: &Path) -> Option<PathBuf> {
+        self.file.as_ref().map(|file| beside.join(file))
     }
 }
 

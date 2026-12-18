@@ -19,6 +19,9 @@ use crate::{ChargePoint, Provisioning};
 /// What `csmsd` reads of the estate.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Estate {
+    /// Whom to tell about a vulnerability: `/.well-known/security.txt`.
+    #[serde(default)]
+    pub security: Option<emob_service::estate::Security>,
     /// Where this estate runs: the `source` of every event.
     pub deployment: emob_service::estate::Deployment,
     /// Whom the CDRs are issued under.
@@ -49,6 +52,9 @@ pub struct Estate {
     pub receipts: ReceiptSection,
     /// The one key of the operator page's section `csmsd` reads.
     pub desk: DeskZone,
+    /// The grid operator's feeders (spec 060).
+    #[serde(default)]
+    pub feeders: Vec<emob_service::estate::FeederSpec>,
     /// Systems outside the estate that receive events.
     #[serde(default)]
     pub subscribers: Vec<emob_service::estate::Subscriber>,
@@ -161,6 +167,62 @@ pub fn provisioning(estate: &Estate) -> Result<Provisioning, EstateError> {
         );
     }
     Ok(fleet)
+}
+
+/// The feeders, each with the stations on it.
+///
+/// # Errors
+///
+/// [`EstateError::Invalid`] naming `feeders[index].<field>` for a feeder `emob_smart`
+/// refuses, a feeder id used twice, a station the estate does not list, or a station on
+/// two feeders.
+pub fn feeders(
+    estate: &Estate,
+) -> Result<Vec<(emob_smart::Feeder, std::collections::BTreeSet<String>)>, EstateError> {
+    let known: std::collections::BTreeSet<&str> = estate
+        .stations
+        .iter()
+        .map(|s| s.identity.as_str())
+        .collect();
+    let mut placed: BTreeMap<String, String> = BTreeMap::new();
+    let mut feeders = Vec::new();
+    for (index, spec) in estate.feeders.iter().enumerate() {
+        let feeder = emob_smart::Feeder::new(
+            &spec.id,
+            spec.rating_kw,
+            spec.margin_percent,
+            spec.delay_seconds,
+        )
+        .map_err(|e| invalid(format!("feeders[{index}]"), e))?;
+        if feeders
+            .iter()
+            .any(|(other, _): &(emob_smart::Feeder, _)| other.id() == feeder.id())
+        {
+            return Err(invalid(
+                format!("feeders[{index}].id"),
+                format!("{} is listed twice", feeder.id()),
+            ));
+        }
+        let mut stations = std::collections::BTreeSet::new();
+        for (at, identity) in spec.stations.iter().enumerate() {
+            let field = format!("feeders[{index}].stations[{at}]");
+            if !known.contains(identity.as_str()) {
+                return Err(invalid(
+                    field,
+                    format!("{identity} is not a [[stations]] entry"),
+                ));
+            }
+            if let Some(other) = placed.insert(identity.clone(), feeder.id().to_owned()) {
+                return Err(invalid(
+                    field,
+                    format!("{identity} is already on feeder {other}"),
+                ));
+            }
+            stations.insert(identity.clone());
+        }
+        feeders.push((feeder, stations));
+    }
+    Ok(feeders)
 }
 
 /// The estate's tariffs by id — what a station names and is priced with.

@@ -59,7 +59,7 @@ use rust_decimal::Decimal;
 ///
 /// Below this the duty cycle is not a charging current at all, so a point told
 /// to draw less does not draw less — it stops.
-const PILOT_FLOOR_AMPS: Decimal = Decimal::from_parts(6, 0, 0, false, 0);
+pub(crate) const PILOT_FLOOR_AMPS: Decimal = Decimal::from_parts(6, 0, 0, false, 0);
 
 /// The nominal phase voltage a European low-voltage connection is rated at.
 ///
@@ -67,10 +67,10 @@ const PILOT_FLOOR_AMPS: Decimal = Decimal::from_parts(6, 0, 0, false, 0);
 /// `[BK6-22-300]` was computed with it: the 4.14 kW that became 4.2 kW is
 /// `3 × 230 × 6`. A site on a different nominal voltage would be reasoning
 /// against a different regulation.
-const PHASE_VOLTS: Decimal = Decimal::from_parts(230, 0, 0, false, 0);
+pub(crate) const PHASE_VOLTS: Decimal = Decimal::from_parts(230, 0, 0, false, 0);
 
 /// Watts in a kilowatt.
-const W_PER_KW: Decimal = Decimal::from_parts(1000, 0, 0, false, 0);
+pub(crate) const W_PER_KW: Decimal = Decimal::from_parts(1000, 0, 0, false, 0);
 
 /// The connection capacity a point has to be over to be controllable, and the
 /// Mindestleistung a device is owed — one number, and that is not a coincidence.

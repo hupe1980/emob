@@ -2428,3 +2428,165 @@ async fn call_2x(
         .unwrap();
     serde_json::from_str(answer.payload().expect("a response").get()).unwrap()
 }
+
+// ── spec 060: a start on a feeder ───────────────────────────────────────────
+
+/// A 2.0.1 station that answers `RequestStartTransaction` with `status` when the
+/// request carries a charging profile and `Accepted` when it does not; every start
+/// request it saw, as JSON.
+async fn starting_station(
+    ocpp: SocketAddr,
+    identity: &str,
+    with_profile: &'static str,
+) -> (MockStation, Arc<Mutex<Vec<serde_json::Value>>>) {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&seen);
+    let station = MockStation::builder(identity)
+        .versions([ocpp_kit::Version::V2_0_1])
+        .answer(move |_, request| {
+            let body = match request.action.as_str() {
+                "RequestStartTransaction" => {
+                    let payload: serde_json::Value =
+                        serde_json::from_str(request.payload.get()).unwrap();
+                    let profiled = payload.get("chargingProfile").is_some();
+                    recorded.lock().unwrap().push(payload);
+                    if profiled && with_profile == "Rejected" {
+                        r#"{"status":"Rejected","statusInfo":{"reasonCode":"InvalidProfile"}}"#
+                    } else {
+                        r#"{"status":"Accepted"}"#
+                    }
+                }
+                other => return Err(ocpp_kit::rpc::CallError::not_supported(other)),
+            };
+            ocpp_kit::RawValue::from_string(body.to_owned())
+                .map_err(|e| ocpp_kit::rpc::CallError::internal(e.to_string()))
+        })
+        .connect(&format!("ws://{ocpp}/ocpp"))
+        .expect("a station");
+    station
+        .boot(ocpp_kit::Version::V2_0_1)
+        .await
+        .expect("the CSMS answers a boot");
+    (station, seen)
+}
+
+/// The demo estate with CP-1 and a second station, CP-2, on 2.0.1, both on feeder
+/// F1 rated `rating_kw` with no margin.
+fn on_a_feeder(estate: &Estate, rating_kw: &str) -> csmsd::estate::Estate {
+    let mut sections: csmsd::estate::Estate = estate.sections();
+    sections.stations[0].ocpp = emob_service::estate::Ocpp::V2_0_1;
+    let mut second = sections.stations[0].clone();
+    second.identity = "CP-2".into();
+    second.evse = "DE*ABC*E00002".parse().unwrap();
+    sections.stations.push(second);
+    sections.feeders = vec![
+        serde_json::from_value(serde_json::json!({
+            "id": "F1", "rating_kw": rating_kw, "margin_percent": 0,
+            "delay_seconds": 600, "stations": ["CP-1", "CP-2"],
+        }))
+        .unwrap(),
+    ];
+    sections
+}
+
+async fn remote_start(csmsd: &csmsd::daemon::Running, identity: &str) -> (u16, serde_json::Value) {
+    send(
+        reqwest::Method::POST,
+        &format!("http://{}/v1/csmsd/stations/{identity}/start", csmsd.http),
+        Some("service-token"),
+        serde_json::json!({ "uid": GOOD_CARD, "partner": "DE*EMT" }),
+    )
+    .await
+}
+
+/// A station that cannot accept the start's charging profile answers `Rejected`
+/// `[OCPP 2.0.1 F01.FR.26]`: the CSMS passes the word and the reason code on, and the
+/// feeder no longer holds power for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_whose_profile_the_station_refuses_is_rejected_and_holds_nothing() {
+    let estate = Estate::new("feeder-refused");
+    let csmsd = estate.csmsd_with(on_a_feeder(&estate, "152")).await;
+    let (station, seen) = starting_station(csmsd.ocpp, "CP-1", "Rejected").await;
+
+    let (status, said) = remote_start(&csmsd, "CP-1").await;
+    assert_eq!(status, 200, "{said}");
+    assert_eq!(said["status"], "Rejected", "{said}");
+    assert_eq!(said["reason_code"], "InvalidProfile", "{said}");
+
+    // What was asked: a TxProfile without a transaction id [F01.FR.09, F01.FR.11],
+    // 150 kW (the EVSE's rating, under the feeder's 152), after the drawn delay.
+    let asked = seen.lock().unwrap().clone();
+    assert_eq!(asked.len(), 1);
+    let profile = &asked[0]["chargingProfile"];
+    assert_eq!(profile["chargingProfilePurpose"], "TxProfile", "{profile}");
+    assert!(profile.get("transactionId").is_none(), "{profile}");
+    let periods = &profile["chargingSchedule"][0]["chargingSchedulePeriod"];
+    let last = periods.as_array().unwrap().last().unwrap();
+    assert_eq!(last["limit"].to_string(), "150000", "{profile}");
+    let delay = last["startPeriod"].as_i64().unwrap();
+    assert!((0..=600).contains(&delay), "{profile}");
+
+    assert!(
+        csmsd.csmsd.with_state(|state| state.admitted.is_empty()),
+        "a refused start holds nothing on the feeder"
+    );
+    assert!(
+        csmsd.csmsd.with_state(|state| state.inflight.is_empty()),
+        "and opened no session"
+    );
+    station.shutdown(Duration::from_secs(1)).await;
+    csmsd.kill().await;
+}
+
+/// The feeder's admissions are facts: a restarted CSMS holds the same power, and a
+/// second start whose 6 A floor does not fit in what is left is refused with it named.
+// OCA TC_K_37_CSMS
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_feeder_holds_its_admissions_across_a_restart() {
+    let estate = Estate::new("feeder-restart");
+    let sections = on_a_feeder(&estate, "152");
+    let csmsd = estate.csmsd_with(sections.clone()).await;
+    let (one, asked) = starting_station(csmsd.ocpp, "CP-1", "Accepted").await;
+    let (status, said) = remote_start(&csmsd, "CP-1").await;
+    assert_eq!(
+        (status, said["status"].as_str()),
+        (200, Some("Accepted")),
+        "{said}"
+    );
+    // The start carried its profile: purpose TxProfile, no transaction id, a relative
+    // schedule, so no startSchedule [F01.FR.08, F01.FR.09, F01.FR.11].
+    let profile = asked.lock().unwrap()[0]["chargingProfile"].clone();
+    assert_eq!(profile["chargingProfilePurpose"], "TxProfile", "{profile}");
+    assert_eq!(profile["chargingProfileKind"], "Relative", "{profile}");
+    assert!(profile.get("transactionId").is_none(), "{profile}");
+    assert!(
+        profile["chargingSchedule"][0]
+            .get("startSchedule")
+            .is_none(),
+        "{profile}"
+    );
+    one.shutdown(Duration::from_secs(1)).await;
+    csmsd.kill().await;
+
+    let csmsd = estate.csmsd_with(sections).await;
+    assert!(
+        csmsd
+            .csmsd
+            .with_state(|state| state.admitted.contains_key("CP-1")),
+        "the admission is read back from the journal"
+    );
+    let (two, seen) = starting_station(csmsd.ocpp, "CP-2", "Accepted").await;
+    let (status, said) = remote_start(&csmsd, "CP-2").await;
+    assert_eq!(status, 409, "{said}");
+    assert_eq!(said["field"], "feeder", "{said}");
+    assert!(
+        said["reason"]
+            .as_str()
+            .unwrap()
+            .contains("2 kW free, 4.14 kW needed"),
+        "{said}"
+    );
+    assert!(seen.lock().unwrap().is_empty(), "the station was not asked");
+    two.shutdown(Duration::from_secs(1)).await;
+    csmsd.kill().await;
+}

@@ -241,7 +241,9 @@ impl Held {
                     .is_some_and(|held| held.eq_ignore_ascii_case(uid.trim()))
                 && evse.is_none_or(|evse| command.evse.as_deref() == Some(evse))
                 && at - command.at <= PRE_AUTHORISED
-                && command.outcome.as_deref() != Some("REJECTED")
+                // Pending, or the station accepted it. A start that failed, timed out,
+                // found the EVSE occupied or was rejected pre-authorises nothing.
+                && command.outcome.as_deref().is_none_or(|outcome| outcome == "ACCEPTED")
         })
     }
 
@@ -1279,11 +1281,21 @@ impl<J: emob_service::journal::Journal> TokensReceiver for Cpo<J> {
         context: RequestContext,
     ) -> Handled<()> {
         let current = self
-            .token(owner.clone(), token_uid, token_type, context.clone())
+            .token(
+                owner.clone(),
+                token_uid.clone(),
+                token_type,
+                context.clone(),
+            )
             .await?;
         let patched = patch
             .apply(&current)
             .map_err(|error| remote(2001, error.to_string()))?;
+        // The kit holds a PUT's body to its URL; a patch is applied here, so a
+        // patch renaming the uid would overwrite another card (N72).
+        if patched.uid.as_str() != token_uid {
+            return Err(remote(2001, "a patch does not rename a token's uid"));
+        }
         self.put_token(owner, patched, context).await.map(|_| ())
     }
 }
@@ -1401,15 +1413,17 @@ impl<J: emob_service::journal::Journal> Cpo<J> {
                 .ok_or(NOT_ITS_CARD)?;
                 let evse = start_evse(start, published)
                     .ok_or(("REJECTED", "UNKNOWN_LOCATION: emob publishes no such EVSE"))?;
+                let reference = start.authorization_reference.as_ref().map_or_else(
+                    || format!("cmd-{}", now.unix_timestamp_nanos()),
+                    |r| r.as_str().to_owned(),
+                );
+                self.own_reference(&reference, &issuer)?;
                 Ok(Gated {
                     kind: "START_SESSION",
                     partner: issuer,
                     evse: Some(evse),
                     uid: Some(start.token.uid.as_str().to_owned()),
-                    reference: start.authorization_reference.as_ref().map_or_else(
-                        || format!("cmd-{}", now.unix_timestamp_nanos()),
-                        |r| r.as_str().to_owned(),
-                    ),
+                    reference,
                 })
             }
             Command::StopSession(stop) => {
@@ -1446,6 +1460,7 @@ impl<J: emob_service::journal::Journal> Cpo<J> {
                         "REJECTED",
                         "UNKNOWN_LOCATION: a reservation names one EVSE emob publishes",
                     ))?;
+                self.own_reference(hold.reservation_id.as_str(), &issuer)?;
                 Ok(Gated {
                     kind: "RESERVE_NOW",
                     partner: issuer,
@@ -1472,6 +1487,30 @@ impl<J: emob_service::journal::Journal> Cpo<J> {
                 })
             }
             _ => Err(("NOT_SUPPORTED", "this CPO does not support the command")),
+        }
+    }
+
+    /// Refuse a reference another partner's live command already holds (N72).
+    ///
+    /// Commands are folded by reference, and OCPI makes a reservation id or an
+    /// authorisation reference unique only within its eMSP: a second partner
+    /// reusing one would take over the first's hold — its cancellation, its
+    /// reservation number, its pre-authorised card.
+    fn own_reference(
+        &self,
+        reference: &str,
+        issuer: &PartyId,
+    ) -> Result<(), (&'static str, &'static str)> {
+        let taken = self
+            .node()
+            .state()
+            .cpo
+            .command_of(reference)
+            .is_some_and(|held| &held.partner != issuer);
+        if taken {
+            Err(("REJECTED", "the reference is another partner's"))
+        } else {
+            Ok(())
         }
     }
 
@@ -1656,15 +1695,7 @@ impl<J: emob_service::journal::Journal> Cpo<J> {
             }
             return result(CommandResultType::Accepted, "held");
         }
-        match said["status"].as_str() {
-            Some("Accepted") | None => {
-                result(CommandResultType::Accepted, "accepted by the station")
-            }
-            Some(word) => result(
-                CommandResultType::Rejected,
-                &format!("the station answered {word}"),
-            ),
-        }
+        the_stations_word(&said)
     }
 
     /// POST the result to the partner's `response_url`, only where the
@@ -1876,5 +1907,27 @@ impl<J: emob_service::journal::Journal> Cpo<J> {
                 location.as_ref(),
             )
             .await
+    }
+}
+
+/// Only the station's own `Accepted` is an accepted start. An answer without its
+/// word is not one (refuse rather than guess), and a `Rejected` — a profile the
+/// station cannot accept among them `[OCPP 2.0.1 F01.FR.26]` — is passed on with
+/// the reason code the station gave.
+fn the_stations_word(said: &serde_json::Value) -> CommandResult {
+    match (said["status"].as_str(), said["reason_code"].as_str()) {
+        (Some("Accepted"), _) => result(CommandResultType::Accepted, "accepted by the station"),
+        (None, _) => result(
+            CommandResultType::Failed,
+            "the CSMS answered without the station's word",
+        ),
+        (Some(word), Some(code)) => result(
+            CommandResultType::Rejected,
+            &format!("the station answered {word} ({code})"),
+        ),
+        (Some(word), None) => result(
+            CommandResultType::Rejected,
+            &format!("the station answered {word}"),
+        ),
     }
 }

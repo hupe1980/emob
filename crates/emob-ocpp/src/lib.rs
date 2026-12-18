@@ -114,11 +114,13 @@ pub mod error;
 pub mod fixtures;
 pub mod kit;
 pub mod setpoint;
+pub mod start;
 pub mod tariff;
 pub mod transaction;
 
 pub use error::SeamError;
 pub use setpoint::{Setpoint, to_charging_profiles};
+pub use start::StartProfile;
 pub use tariff::{cost_updated, to_ocpp};
 pub use transaction::{
     Assembled, EventKind, SignedReading, Transaction, TransactionEvent, record_of,

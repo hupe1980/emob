@@ -225,6 +225,7 @@ seller = {{ name = "Stadtwerke Musterstadt eMobility GmbH", street = "Am Stadtwe
 retail_seller = {{ name = "MSP Mobility GmbH", street = "Ring 9", post_code = "10115", city = "Berlin", country = "DE", vat_id = "DE111222333" }}
 creditor_id = "DE98ZZZ09999999999"
 contact = {{ name = "Rechnungswesen", phone = "+49 3601 4711-0", email = "rechnung@stadtwerke-musterstadt.example" }}
+public_url = "http://{billd}"
 
 # Unissued RFID for the standalone driver-enrolment walkthrough.
 [[retail_accounts]]

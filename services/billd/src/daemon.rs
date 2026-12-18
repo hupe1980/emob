@@ -42,6 +42,9 @@ const TICK: std::time::Duration = std::time::Duration::from_hours(1);
 /// What `billd` reads of the estate.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Estate {
+    /// Whom to tell about a vulnerability: `/.well-known/security.txt`.
+    #[serde(default)]
+    pub security: Option<emob_service::estate::Security>,
     /// Where this estate runs: the `source` of every event.
     pub deployment: emob_service::estate::Deployment,
     /// The operator.
@@ -431,9 +434,7 @@ pub async fn run_with_clock(options: Options, clock: emob_service::Clock) -> Res
     let books = open_books(&journal, &estate, &env, Arc::clone(&key))
         .await?
         .delivering_to(subscribers.names(), delivery_syntax(&estate));
-    let beside = journal
-        .parent()
-        .unwrap_or_else(|| std::path::Path::new("."));
+    let beside = journal.parent().unwrap_or(std::path::Path::new("."));
     let invoices = Arc::new(
         crate::invoice_page::Invoices::open(beside, estate.billing.public_url.as_deref())
             .context("opening billd's invoice.key")?,
@@ -492,6 +493,7 @@ pub async fn run_with_clock(options: Options, clock: emob_service::Clock) -> Res
         std::time::Duration::from_secs(estate.services.retry_secs.max(1)),
     ));
     let server = Server::new(identity, readiness, shutdown.clone())
+        .disclosing(estate.security.as_ref(), estate.billing.public_url.clone())
         .with(routes)
         .draining_for(std::time::Duration::from_secs(3));
     tasks.push(tokio::spawn(async move {

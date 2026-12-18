@@ -1,6 +1,8 @@
 // emob receipt: "Selbst prüfen". The WebAssembly build of `ocmf` checks every
 // signed value on this device; nothing on the server has to be trusted. The
 // module is compiled as the page loads, so the check works offline afterwards.
+// A verdict is the word, the stack's icon and the tint, as on the server.
+const STATUS = { 0: ["done", "check"], 1: ["critical", "warn"], 2: ["info", "info"] };
 const box = document.getElementById("self-check");
 const run = document.getElementById("self-check-run");
 if (box && run && "WebAssembly" in self) {
@@ -28,9 +30,12 @@ if (box && run && "WebAssembly" in self) {
       li.querySelector(".said").textContent = said.split("\n")
         .map((line) => line.split("\t").slice(0, 3).join(" ")).join(" · ");
       const out = li.querySelector(".check");
-      const tone = code === 0 ? "good" : code === 2 ? "warn" : "bad";
-      out.className = `check badge tone-${tone}`;
-      out.textContent = `${code === 0 ? "✓" : code === 2 ? "?" : "✗"} ${box.dataset["w" + code]}`;
+      const [status, name] = STATUS[code] ?? STATUS[1];
+      out.className = "check status";
+      out.dataset.status = status;
+      // A constant from STATUS, never text from the record.
+      out.innerHTML = `<svg class="icon" aria-hidden="true" focusable="false"><use href="/ui/icons.svg#${name}"/></svg>`;
+      out.append(box.dataset["w" + code]);
       all &&= code === 0;
     }
     summary.textContent = all ? box.dataset.all : box.dataset.some;

@@ -43,7 +43,7 @@ pub(crate) fn routes(owners: Owners) -> Router {
         .layer(DefaultBodyLimit::max(2048))
         .layer(middleware::map_response(private))
         .with_state(Arc::new(owners));
-    pages.merge(ui::assets())
+    pages.merge(ui::assets()).merge(ui::gallery())
 }
 
 async fn private(response: Response) -> Response {

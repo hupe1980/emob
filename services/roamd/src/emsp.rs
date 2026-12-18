@@ -15,7 +15,7 @@ use std::time::Instant;
 use ocpi_kit::server::{Created, Handled, RequestContext, SessionsReceiver, TokensSender};
 use ocpi_kit::transport::{OcpiError, Page, PageMeta, PageQuery, Patch};
 use ocpi_kit::types::PartyRef;
-use ocpi_kit::v2_3_0::sessions::Session;
+use ocpi_kit::v2_3_0::sessions::{Session, SessionStatus};
 use ocpi_kit::v2_3_0::tokens::{AuthorizationInfo, LocationReferences, Token, TokenType};
 use serde_json::{Value, json};
 
@@ -318,7 +318,11 @@ impl<J: emob_service::journal::Journal> SessionsReceiver for Sessions<J> {
         let party = self.owner(&context, &owner)?;
         let by = emob_service::Actor::partner(&party);
         let mut node = lock(&self.node);
-        let created = node.state().session(&party, session.id.as_str()).is_none();
+        let current = node.state().session(&party, session.id.as_str());
+        let created = current.is_none();
+        if let Some(current) = current {
+            moves_forward(&current.status, &session.status)?;
+        }
         node.receive_session(&by, &party, session)
             .map_err(|error| OcpiError::Remote {
                 status_code: ocpi_kit::transport::StatusCode::new(3000),
@@ -349,6 +353,8 @@ impl<J: emob_service::journal::Journal> SessionsReceiver for Sessions<J> {
             status_code: ocpi_kit::transport::StatusCode::new(2001),
             status_message: Some(error.to_string()),
         })?;
+        names(&patched, &party, &session_id)?;
+        moves_forward(&current.status, &patched.status)?;
         node.receive_session(&by, &party, patched)
             .map_err(|error| OcpiError::Remote {
                 status_code: ocpi_kit::transport::StatusCode::new(3000),
@@ -357,7 +363,106 @@ impl<J: emob_service::journal::Journal> SessionsReceiver for Sessions<J> {
     }
 }
 
+/// A patched session must still be the one its URL names (N72). The kit holds
+/// a PUT's body to its URL; a patch is applied here, so a patch renaming the
+/// party would put another CPO's name on a session it never reported, and one
+/// renaming the id would overwrite another session.
+fn names(session: &Session, owner: &emob_core::PartyId, id: &str) -> Result<(), OcpiError> {
+    let same = session.id.as_str() == id
+        && session
+            .country_code
+            .as_str()
+            .eq_ignore_ascii_case(owner.country_code())
+        && session
+            .party_id
+            .as_str()
+            .eq_ignore_ascii_case(owner.party_id());
+    if same {
+        Ok(())
+    } else {
+        Err(OcpiError::Remote {
+            status_code: ocpi_kit::transport::StatusCode::new(2001),
+            status_message: Some(format!(
+                "the patched session is {}*{} {}, the URL names {owner} {id}",
+                session.country_code.as_str(),
+                session.party_id.as_str(),
+                session.id.as_str()
+            )),
+        })
+    }
+}
+
+/// Refuse a session that would go back: a `COMPLETED` or `INVALID` one is
+/// final — "no more modifications will be made" — and one that started does
+/// not return to `PENDING` or `RESERVATION`
+/// `[OCPI 2.3.0 §mod_sessions_sessionstatus_enum]`. Stored, a partner's
+/// `ACTIVE` after `COMPLETED` would show a finished charge as running.
+fn moves_forward(before: &SessionStatus, after: &SessionStatus) -> Result<(), OcpiError> {
+    let started = |status: &SessionStatus| {
+        !matches!(status, SessionStatus::Pending | SessionStatus::Reservation)
+    };
+    let forward =
+        before == after || (!before.is_terminal() && (started(after) || !started(before)));
+    if forward {
+        return Ok(());
+    }
+    Err(OcpiError::Remote {
+        status_code: ocpi_kit::transport::StatusCode::new(2001),
+        status_message: Some(format!(
+            "a {} session cannot become {}",
+            status_word(before),
+            status_word(after)
+        )),
+    })
+}
+
+fn status_word(status: &SessionStatus) -> String {
+    serde_json::to_value(status)
+        .ok()
+        .and_then(|value| value.as_str().map(ToOwned::to_owned))
+        .unwrap_or_default()
+}
+
 fn lock<T>(held: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     held.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use SessionStatus::{Active, Completed, Invalid, Pending, Reservation};
+
+    #[test]
+    fn a_session_moves_forward_and_a_finished_one_stays_finished() {
+        for (before, after) in [
+            (Pending, Reservation),
+            (Reservation, Active),
+            (Pending, Active),
+            (Active, Active),
+            (Active, Completed),
+            (Active, Invalid),
+            (Pending, Invalid),
+            (Completed, Completed),
+        ] {
+            assert!(
+                moves_forward(&before, &after).is_ok(),
+                "{before:?} → {after:?}"
+            );
+        }
+        for (before, after) in [
+            (Completed, Active),
+            (Completed, Reservation),
+            (Completed, Invalid),
+            (Invalid, Active),
+            (Invalid, Completed),
+            (Active, Pending),
+            (Active, Reservation),
+        ] {
+            assert!(
+                moves_forward(&before, &after).is_err(),
+                "{before:?} → {after:?}"
+            );
+        }
+    }
 }

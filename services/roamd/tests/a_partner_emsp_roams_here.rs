@@ -96,8 +96,9 @@ async fn partner(delay: Duration, allowed: &'static str) -> (String, Seen) {
     (format!("http://{addr}"), seen)
 }
 
-/// `csmsd`: one public point, and a station that accepts a remote start.
-async fn csmsd() -> (String, Seen) {
+/// `csmsd`: one public point, and a station that answers a remote start with
+/// `answer`.
+async fn csmsd(answer: Value) -> (String, Seen) {
     let seen: Seen = Arc::default();
     let recorded = Arc::clone(&seen);
     let point = json!({
@@ -127,13 +128,14 @@ async fn csmsd() -> (String, Seen) {
         )
         .fallback(move |uri: axum::http::Uri, body: axum::body::Bytes| {
             let recorded = Arc::clone(&recorded);
+            let answer = answer.clone();
             async move {
                 let payload: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
                 recorded
                     .lock()
                     .unwrap()
                     .push(("POST".into(), uri.path().to_owned(), payload));
-                axum::Json(json!({ "status": "Accepted" }))
+                axum::Json(answer)
             }
         });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -205,9 +207,19 @@ struct World {
 /// emob as CPO `DE*EMB`, with an eMSP partner `DE*EMT` at `partner_base`, an
 /// eMSP `NL*XYZ` and a CPO-only `BE*CPO` registered.
 async fn world(name: &str, delay: Duration, allowed: &'static str, reach: ReachBack) -> World {
+    world_where_the_station_says(name, delay, allowed, reach, json!({ "status": "Accepted" })).await
+}
+
+async fn world_where_the_station_says(
+    name: &str,
+    delay: Duration,
+    allowed: &'static str,
+    reach: ReachBack,
+    answer: Value,
+) -> World {
     let (partner_base, partner_seen) = partner(delay, allowed).await;
     let (other_base, _) = partner(Duration::ZERO, "ALLOWED").await;
-    let (csmsd_base, csmsd_seen) = csmsd().await;
+    let (csmsd_base, csmsd_seen) = csmsd(answer).await;
     let dir = scratch(name);
     let key = Arc::new(data_key());
     let journal = Store::options()
@@ -339,14 +351,32 @@ async fn sr_390_a_partner_holds_only_cards_it_issues() {
     world
         .cpo
         .put_token(
-            own,
+            own.clone(),
             token("DE", "EMT", "04C0FFEE000001", "ALWAYS", true),
             context("DE*EMT"),
         )
         .await
         .expect("its own card is held");
+    // A patch is applied by emob, after the kit has held the URL to the body:
+    // one that renames the card, or moves it to another party, is refused.
+    for (field, value) in [("uid", "04BAD0000003"), ("party_id", "XYZ")] {
+        let renamed = world
+            .cpo
+            .patch_token(
+                own.clone(),
+                "04C0FFEE000001".into(),
+                None,
+                ocpi_kit::transport::Patch::from_value(
+                    json!({ field: value, "last_updated": "2026-12-18T10:00:00Z" }),
+                ),
+                context("DE*EMT"),
+            )
+            .await;
+        let refused = format!("{:?}", renamed.expect_err("a patch renaming the card"));
+        assert!(refused.contains("2001"), "{field}: {refused}");
+    }
 
-    for uid in ["04BAD0000001", "04BAD0000002"] {
+    for uid in ["04BAD0000001", "04BAD0000002", "04BAD0000003"] {
         let answer = authorize(
             &world.cpo,
             &Ask {
@@ -489,6 +519,12 @@ async fn sr_391_sr_392_the_whitelist_decides_who_is_asked_and_a_slow_issuer_does
     )
     .await;
     assert_eq!(ambiguous["status"], "Invalid");
+    assert!(
+        ambiguous["reason"]
+            .as_str()
+            .is_some_and(|why| why.contains("two roaming partners hold this uid")),
+        "{ambiguous}"
+    );
 
     // A prompt issuer decides, and its reference is carried.
     let prompt = world(
@@ -951,4 +987,92 @@ async fn sr_394_sr_395_only_the_cards_issuer_stops_its_session_and_the_station_i
     assert_eq!(asked.len(), 1);
     assert_eq!(asked[0].1, "/v1/csmsd/stations/CP-1/stop");
     assert_eq!(asked[0].2["transaction"], "77");
+}
+
+/// Spec 060: only the station's own `Accepted` is an accepted start. A profile the
+/// station cannot accept is `Rejected` `[OCPP 2.0.1 F01.FR.26]`, and that, an answer
+/// without the station's word, or a start the CSMS could not make pre-authorises
+/// nothing: the card that was to start is not admitted at the EVSE on its strength.
+#[tokio::test]
+async fn a_start_the_station_did_not_accept_is_never_accepted_and_pre_authorises_nothing() {
+    for (name, answer, outcome, said) in [
+        (
+            "w60a",
+            json!({ "status": "Rejected", "reason_code": "InvalidProfile" }),
+            "REJECTED",
+            "the station answered Rejected (InvalidProfile)",
+        ),
+        (
+            "w60b",
+            json!({}),
+            "FAILED",
+            "the CSMS answered without the station's word",
+        ),
+        (
+            "w60c",
+            json!({ "status": "Rejected" }),
+            "REJECTED",
+            "the station answered Rejected",
+        ),
+    ] {
+        let world = world_where_the_station_says(
+            name,
+            Duration::ZERO,
+            "ALLOWED",
+            ReachBack::strict(),
+            answer,
+        )
+        .await;
+        let results = "http://127.0.0.1:9/commands/START_SESSION/1".to_owned();
+        let asked = world
+            .cpo
+            .command(
+                start(("DE", "EMT"), "04C0FFEE000001", "site-1", EVSE, &results),
+                context("DE*EMT"),
+            )
+            .await
+            .unwrap();
+        // The command itself was taken: its result is what the station said.
+        assert_eq!(asked.result, CommandResponseType::Accepted, "{name}");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let journalled = loop {
+            let command = world
+                .node
+                .lock()
+                .unwrap()
+                .state()
+                .cpo()
+                .command_of("APP-START-1")
+                .cloned()
+                .unwrap();
+            if command.outcome.is_some() || Instant::now() > deadline {
+                break command;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(
+            journalled.outcome.as_deref(),
+            Some(outcome),
+            "{name}: {said}"
+        );
+        hold(
+            &world,
+            "DE*EMT",
+            token("DE", "EMT", "04C0FFEE000001", "NEVER", true),
+        );
+        let tap = authorize(
+            &world.cpo,
+            &Ask {
+                uid: "04C0FFEE000001".into(),
+                evse: Some(EVSE.into()),
+            },
+        )
+        .await;
+        assert_ne!(tap["status"], "Accepted", "{name}: {tap}");
+        assert!(
+            tap.get("authorization_reference")
+                .is_none_or(Value::is_null),
+            "{name}: {tap}"
+        );
+    }
 }

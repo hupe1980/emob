@@ -71,15 +71,56 @@ jobs:
       # material is `just dev-ca`'s throwaway CA, minted here by openssl.
       - run: services/csmsd/tests/fixtures/tls/mint.sh target/dev-tls
       - run: cargo xtask demo --check
-      # Every page a person reads, in light and dark at 320 and 1280 px,
-      # through the accessibility tree of the Chrome the runner already has —
-      # Node ≥ 22 for its built-in WebSocket, and no npm (spec 011). `CI` makes
-      # a missing browser a failure rather than a skip (SR-135).
+
+  ui:
+    name: Pages in Chromium (accessibility, axe, stack design)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4
+      # Every page a person reads, and each daemon's /ui/gallery, in light and
+      # dark at 320 and 1280 px, through the accessibility tree of the Chrome
+      # the runner already has and through axe-core (fetched at a pinned
+      # digest) — Node ≥ 22 for its built-in WebSocket, and no npm (spec 011).
+      # `CI` makes a missing browser a failure rather than a skip (SR-135).
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22
-      - run: just a11y
+      - run: just ui-check
+
+  # Hostile stations and partners: emob-sim's mutated OCPP 1.6, 2.0.1 and
+  # 2.1 sequences against the running csmsd, mutated OCPI pushes against the
+  # running roamd, one minute each. Once from the fixed seed, so a change
+  # that breaks a known path fails every time; once from a fresh one, printed
+  # in the log, so the search goes on. A failure leaves its sequence in
+  # target/hostile/; commit it to services/<daemon>/tests/hostile/ with the
+  # fix, and `cargo test` replays it from then on.
+  fuzz:
+    name: Hostile stations and partners
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4
+      - name: From the fixed seed
+        run: just fuzz 60
+      - name: From a fresh seed (replay with EMOB_FUZZ_SEED=<the seed printed>)
+        run: EMOB_FUZZ_SEED=random just fuzz 60
+      - name: Keep what broke
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: hostile-sequences
+          path: target/hostile/
+          if-no-files-found: ignore
 
   # emobtest, the Python toolkit (spec 024): outside the Cargo workspace, so
   # the jobs above need no Python. The wheel is built at the abi3 floor, its

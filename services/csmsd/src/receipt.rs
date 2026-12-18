@@ -43,7 +43,7 @@ use emob_cdr::Cdr;
 use emob_core::{EvseId, TimeZone};
 use emob_eichrecht::{Evidence, FindingKind, PublicKey, Record};
 use emob_service::journal::Journal;
-use emob_service::ui::{self, Lang, Shell, escape};
+use emob_service::ui::{self, Lang, Shell, Status, escape};
 use emob_tariff::{Dimension, TaxIncluded};
 use hmac::{Hmac, KeyInit as _, Mac as _};
 use rust_decimal::Decimal;
@@ -312,6 +312,7 @@ fn router_limited<J: Journal>(
         .route("/r/{token}/transparenz.xml", get(file::<J>))
         .with_state(shared)
         .merge(ui::assets())
+        .merge(ui::gallery())
 }
 
 #[derive(serde::Deserialize)]
@@ -694,8 +695,9 @@ fn render(
         Verdict::Billed(_) => {
             let _ = write!(
                 b,
-                "<section class=\"verdict tone-good\" aria-labelledby=\"v\"><span aria-hidden=\"true\" class=\"icon\">✓</span>\
+                "<section class=\"verdict\" data-status=\"done\" aria-labelledby=\"v\">{}\
                  <div><h1 id=\"v\">{}</h1><p>{} <span class=\"cite\">[MessEG §33]</span></p></div></section>",
+                ui::icon(Status::Done.icon()),
                 lang.pick("Gemessen, signiert, geprüft", "Measured, signed, checked"),
                 lang.pick(
                     "Der Zähler hat Beginn und Ende signiert, und die Signaturen passen zum Schlüssel dieses Ladepunkts. Abgerechnet wurde genau dieser Messwert.",
@@ -728,9 +730,10 @@ fn render(
             };
             let _ = write!(
                 b,
-                "<section class=\"verdict tone-bad\" aria-labelledby=\"v\"><span aria-hidden=\"true\" class=\"icon\">✗</span>\
+                "<section class=\"verdict\" data-status=\"critical\" aria-labelledby=\"v\">{}\
                  <div><h1 id=\"v\">{}</h1><p>{why} {cites}</p>\
                  <p class=\"muted\">{}</p></div></section>",
+                ui::icon(Status::Critical.icon()),
                 lang.pick("Nicht abgerechnet", "Not billed"),
                 lang.pick(
                     "Ein Messwert, den Sie nicht prüfen können, darf nicht berechnet werden. Für diesen Ladevorgang wird Ihnen nichts in Rechnung gestellt.",
@@ -879,14 +882,19 @@ fn render(
                 money(paid.amount, currency, lang) != money(cost.gross().amount(), currency, lang);
             let _ = write!(
                 b,
-                "<p class=\"paid{}\"><span class=\"muted\">{}</span> <strong>{}</strong>{}</p>",
-                if differs { " tone-warn" } else { "" },
+                "<p class=\"paid\"><span class=\"muted\">{}</span> <strong>{}</strong>{}</p>",
                 lang.pick("Mit Karte bezahlt", "Paid by card"),
                 escape(&money(paid.amount, currency, lang)),
                 if differs {
-                    lang.pick(" · weicht vom Gesamtbetrag ab", " · differs from the total")
+                    format!(
+                        " {}",
+                        ui::status(
+                            Status::Critical,
+                            lang.pick("weicht vom Gesamtbetrag ab", "differs from the total")
+                        )
+                    )
                 } else {
-                    ""
+                    String::new()
                 },
             );
         }
@@ -936,7 +944,7 @@ fn render(
             let _ = write!(
                 b,
                 "<li data-ocmf=\"{}\">{readings}\
-                 <span class=\"said muted\"></span><span class=\"check badge\" aria-live=\"polite\"></span></li>",
+                 <span class=\"said muted\"></span><span class=\"check status\" aria-live=\"polite\"></span></li>",
                 escape(value.text),
             );
         }

@@ -10,7 +10,7 @@
 use core::fmt::Write as _;
 
 use emob_core::TimeZone;
-use emob_service::ui::{self, Lang, escape};
+use emob_service::ui::{self, Lang, Status, escape};
 use emob_session::success::Rate;
 use serde::Deserialize;
 
@@ -415,7 +415,8 @@ fn reservation(page: &StationPage, ctx: &Ctx<'_>) -> String {
     if let Some(held) = &page.reservation {
         let _ = write!(
             out,
-            "<p class=\"why tone-warn\"><strong>{held_until} {until}</strong> · {left} · {for_card} <code>{card}</code> · {by}</p>",
+            "<p class=\"why\">{icon}<strong>{held_until} {until}</strong> · {left} · {for_card} <code>{card}</code> · {by}</p>",
+            icon = ui::status(Status::Info, lang.pick("Reserviert", "Held")),
             held_until = lang.pick("Reserviert bis", "Held until"),
             until = ctx.when(held.until),
             left = left(held.until - ctx.now, lang),
@@ -661,16 +662,14 @@ fn notes(page: &StationPage, ctx: &Ctx<'_>) -> String {
 /// Online since when, silent since when, or never heard.
 fn verdict(page: &StationPage, ctx: &Ctx<'_>) -> String {
     let lang = ctx.lang;
-    let (tone, icon, headline, detail) = match &page.presence {
+    let (tone, headline, detail) = match &page.presence {
         Some(p) if p.state == "online" => (
-            "tone-good",
-            "●",
+            Some(Status::Done),
             lang.pick("Online", "Online"),
             format!("{} {}", lang.pick("seit", "since"), ctx.when(p.since)),
         ),
         Some(p) => (
-            "tone-warn",
-            "◌",
+            Some(Status::Critical),
             lang.pick("Still", "Silent"),
             format!(
                 "{} {}",
@@ -679,8 +678,7 @@ fn verdict(page: &StationPage, ctx: &Ctx<'_>) -> String {
             ),
         ),
         None => (
-            "tone-info",
-            "○",
+            None,
             lang.pick("Noch nie gehört", "Never heard"),
             lang.pick(
                 "Seit dieser Station im Bestand ist, hat sie sich nicht gemeldet.",
@@ -691,10 +689,15 @@ fn verdict(page: &StationPage, ctx: &Ctx<'_>) -> String {
     };
     format!(
         "<p class=\"eyebrow back\"><a href=\"{results}\">{label}</a></p>\
-         <div class=\"verdict {tone}\"><span class=\"icon\" aria-hidden=\"true\">{icon}</span>\
+         <div class=\"verdict\"{tone}>{icon}\
          <div><h1>{identity} · {headline}</h1><p>{detail}</p></div></div>",
         results = escape(&ctx.view.href("/stations", lang)),
         label = lang.pick("Zur Stationsliste", "Back to station results"),
+        tone = tone.map_or_else(String::new, |tone| format!(
+            " data-status=\"{}\"",
+            tone.name()
+        )),
+        icon = ui::icon(tone.map_or("unknown", Status::icon)),
         identity = escape(&page.identity),
     )
 }
@@ -1013,7 +1016,8 @@ fn misplaced(lies: crate::map::Lies, country: &str, station: &str, ctx: &Ctx<'_>
         String::new()
     };
     format!(
-        "<p class=\"callout tone-warn\" role=\"note\"><span aria-hidden=\"true\">⚠</span> <strong>{what} ({country}).</strong> {next} {edit}</p>",
+        "<p class=\"callout\" data-status=\"critical\" role=\"note\">{icon}<strong>{what} ({country}).</strong> {next} {edit}</p>",
+        icon = ui::icon(Status::Critical.icon()),
         country = escape(country),
     )
 }
@@ -1075,20 +1079,23 @@ fn afir(page: &StationPage, ctx: &Ctx<'_>) -> String {
     let row = |what: &str, cite: &str, shown: &Shown| {
         let seen = match (shown.first, shown.last) {
             (Some(first), Some(last)) => format!(
-                "<span class=\"badge tone-good\">{times}</span> {latest} {last} · {since} {first}",
-                times = match (shown.count, lang) {
-                    (1, Lang::De) => "1-mal".to_owned(),
-                    (1, Lang::En) => "once".to_owned(),
-                    (n, Lang::De) => format!("{n}-mal"),
-                    (n, Lang::En) => format!("{n} times"),
-                },
+                "{times} {latest} {last} · {since} {first}",
+                times = ui::status(
+                    Status::Done,
+                    &match (shown.count, lang) {
+                        (1, Lang::De) => "1-mal".to_owned(),
+                        (1, Lang::En) => "once".to_owned(),
+                        (n, Lang::De) => format!("{n}-mal"),
+                        (n, Lang::En) => format!("{n} times"),
+                    }
+                ),
                 latest = lang.pick("zuletzt", "last"),
                 last = ctx.when(last),
                 since = lang.pick("zuerst", "first"),
                 first = ctx.when(first),
             ),
             _ => format!(
-                "<span class=\"badge tone-warn\">{}</span>",
+                "<span class=\"muted\">{}</span>",
                 lang.pick("noch nie gezeigt", "never shown")
             ),
         };
@@ -1175,16 +1182,17 @@ fn reports(page: &StationPage, ctx: &Ctx<'_>) -> String {
     );
     for report in &page.reports {
         let (tone, word) = if report.kind == "security" {
-            ("tone-bad", text(report.event.as_ref()))
+            (Status::Critical, text(report.event.as_ref()))
         } else {
             (
-                "tone-info",
+                Status::Info,
                 format!("Firmware: {}", text(report.status.as_ref())),
             )
         };
         let _ = write!(
             out,
-            "<li><span class=\"badge {tone}\">{word}</span> {at}<span class=\"said muted\">{detail}</span></li>",
+            "<li>{badge} {at}<span class=\"said muted\">{detail}</span></li>",
+            badge = ui::status_markup(tone, &word),
             at = ctx.when(report.at),
             detail = report.detail.as_deref().map(escape).unwrap_or_default(),
         );
@@ -1250,15 +1258,9 @@ fn recent(page: &StationPage, ctx: &Ctx<'_>, receipts: &str) -> String {
         out.push_str("<ol class=\"values\">");
         for session in &page.recent {
             let badge = if session.billed {
-                format!(
-                    "<span class=\"badge tone-good\">✓ {}</span>",
-                    lang.pick("abgerechnet", "billed")
-                )
+                ui::status(Status::Done, lang.pick("abgerechnet", "billed"))
             } else {
-                format!(
-                    "<span class=\"badge tone-bad\">✕ {}</span>",
-                    lang.pick("abgelehnt", "refused")
-                )
+                ui::status(Status::Critical, lang.pick("abgelehnt", "refused"))
             };
             let receipt = session
                 .receipt

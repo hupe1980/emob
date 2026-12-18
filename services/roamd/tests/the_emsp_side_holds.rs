@@ -725,6 +725,55 @@ async fn sr_155_a_received_sessions_card_is_sealed_in_the_journal_and_masked_on_
         CARD
     );
 
+    // Every push agrees with its URL: a PUT whose body is another session, or
+    // a patch that renames the one it patches, is refused with 2001 and
+    // changes nothing.
+    let mut elsewhere = session.clone();
+    elsewhere["id"] = json!("S-2");
+    let pushes = [
+        (http::Method::PUT, elsewhere),
+        (
+            http::Method::PATCH,
+            json!({ "id": "S-2", "last_updated": "2026-12-03T10:05:00Z" }),
+        ),
+        (
+            http::Method::PATCH,
+            json!({ "party_id": "XYZ", "last_updated": "2026-12-03T10:05:00Z" }),
+        ),
+    ];
+    for (method, body) in pushes {
+        let push = OcpiRequest::new(
+            method.clone(),
+            KitUrl::new_lenient(format!("{}/NL/TNM/S-1", cpo.sessions)),
+            ModuleId::Sessions,
+        )
+        .with_body(&body)
+        .unwrap();
+        let answer = cpo
+            .client
+            .transport()
+            .send::<Value>(&push, &cpo.token_c, &Default::default())
+            .await;
+        assert!(
+            format!("{answer:?}").contains("2001"),
+            "{method} {body}: {answer:?}"
+        );
+    }
+    {
+        let node = node.running.node.lock().unwrap();
+        let tnm = "NL*TNM".parse().unwrap();
+        assert!(
+            node.state().session(&tnm, "S-2").is_none(),
+            "no second session"
+        );
+        assert_eq!(
+            node.state()
+                .session(&tnm, "S-1")
+                .map(|held| held.party_id.as_str().to_owned()),
+            Some("TNM".to_owned())
+        );
+    }
+
     let desk = reqwest::Client::new()
         .get(format!("http://{}/v1/roamd/sessions", node.http))
         .bearer_auth(OPERATOR)

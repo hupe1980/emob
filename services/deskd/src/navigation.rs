@@ -59,12 +59,16 @@ impl Navigation {
             r#" aria-current="location""#
         };
         let description = if path == "/lookup" {
-            lang.pick(
-                r#" aria-label="Suche nach Vorgang oder Karte" title="Vorgang oder Karte suchen""#,
-                r#" aria-label="Search for a session or card" title="Find a session or card""#,
+            format!(
+                r#" aria-label="{}" title="{}""#,
+                lang.pick(
+                    "Suche nach Vorgang oder Karte",
+                    "Search for a session or card"
+                ),
+                lang.pick("Vorgang oder Karte suchen", "Find a session or card"),
             )
         } else {
-            ""
+            String::new()
         };
         format!(
             r#"<a class="{class}" href="{path}?lang={}"{current}{description}>{name}</a>"#,

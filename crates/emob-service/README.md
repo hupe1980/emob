@@ -16,7 +16,7 @@ Use it to build a service that runs beside emob's daemons and looks the same to 
 
 ```toml
 [dependencies]
-emob-service = "0.16"
+emob-service = "0.17"
 ```
 
 The [service guide](https://hupe1980.github.io/emob/docs/service-sdk/) walks through the [heartbeat example](https://docs.rs/crate/emob-service/latest/source/examples/heartbeat.rs). It records a fact per start in its journal, serves its count and answers the probes. From an emob checkout:
@@ -263,7 +263,13 @@ others a refusal to start.
 ### Server-rendered pages: `ui`
 
 The operator page (Heute, in `deskd`), the driver receipt (in `csmsd`) and the
-invoice page (in `billd`, with a print layout) share one stylesheet and one set of helpers: `ui::page` and `ui::escape`,
+invoice page (in `billd`, with a print layout) share one stylesheet and one set of helpers.
+The stylesheet is the stack's `stack.css`, copied unchanged with its stamp, then
+`ui.css` with emob's own rules in the stack's tokens; the icons are the stack's
+`icons.svg` at `/ui/icons.svg`. `ui::status` writes a status as the word, its
+icon and the tint (`Status::Critical`, `Soon`, `Done`, `Info`), `ui::icon` a
+decorative icon, and `ui::gallery` serves `/ui/gallery`, every shared part in
+light and dark. The rest: `ui::page` and `ui::escape`,
 `Lang::negotiate` (German first, `?lang=en`), `Lang::date` and `Lang::decimal`
 for the reader's conventions, `ui::hardened` for the security headers,
 `ui::script` for a page's same-origin script, and `ui::operator_page` — HTTP

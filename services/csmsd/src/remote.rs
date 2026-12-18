@@ -45,8 +45,20 @@ fn outcome(
     }
 }
 
-/// Ask the station to start for `uid`; its word (`Accepted`, `Rejected`), or
-/// why nothing was answered.
+/// What a station answered a start with: its word, and the reason code a 2.x
+/// station may give beside a `Rejected` (`InvalidProfile`, `InvalidSchedule`
+/// `[OCPP 2.0.1 F01.FR.26]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Answered {
+    /// `Accepted` or `Rejected`.
+    pub status: String,
+    /// The station's `statusInfo.reasonCode`, when it gave one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason_code: Option<String>,
+}
+
+/// Ask the station to start for `uid`, with `profile` when the station is on a
+/// feeder; its word, or why nothing was answered.
 ///
 /// # Errors
 ///
@@ -57,32 +69,64 @@ pub async fn start(
     ocpp: Ocpp,
     id: i32,
     uid: &str,
-) -> Result<String, String> {
+    profile: Option<&emob_ocpp::StartProfile>,
+) -> Result<Answered, String> {
     let token = json!({ "idToken": uid, "type": "ISO14443" });
+    let said = |status: String, info: Option<String>| Answered {
+        status,
+        reason_code: info,
+    };
     let answer = match ocpp {
         Ocpp::V1_6 => {
-            let request: v1_6::RemoteStartTransactionRequest =
+            let mut request: v1_6::RemoteStartTransactionRequest =
                 typed(json!({ "connectorId": 1, "idTag": uid }))?;
+            if let Some(profile) = profile {
+                request = request.with_charging_profile(profile.v1_6());
+            }
             tokio::time::timeout(TIMEOUT, handle.call(target, request))
                 .await
-                .map(|answer| answer.map(|answer| wire(&answer.status)))
+                .map(|answer| answer.map(|answer| said(wire(&answer.status), None)))
         }
         Ocpp::V2_0_1 => {
-            let request: v2_0_1::RequestStartTransactionRequest =
+            let mut request: v2_0_1::RequestStartTransactionRequest =
                 typed(json!({ "idToken": token, "remoteStartId": id, "evseId": 1 }))?;
+            if let Some(profile) = profile {
+                request = request.with_charging_profile(profile.v2_0_1());
+            }
             tokio::time::timeout(TIMEOUT, handle.call(target, request))
                 .await
-                .map(|answer| answer.map(|answer| wire(&answer.status)))
+                .map(|answer| {
+                    answer.map(|answer| {
+                        said(
+                            wire(&answer.status),
+                            answer.status_info.map(|info| info.reason_code),
+                        )
+                    })
+                })
         }
         Ocpp::V2_1 => {
-            let request: v2_1::RequestStartTransactionRequest =
+            let mut request: v2_1::RequestStartTransactionRequest =
                 typed(json!({ "idToken": token, "remoteStartId": id, "evseId": 1 }))?;
+            if let Some(profile) = profile {
+                request = request.with_charging_profile(profile.v2_1());
+            }
             tokio::time::timeout(TIMEOUT, handle.call(target, request))
                 .await
-                .map(|answer| answer.map(|answer| wire(&answer.status)))
+                .map(|answer| {
+                    answer.map(|answer| {
+                        said(
+                            wire(&answer.status),
+                            answer.status_info.map(|info| info.reason_code),
+                        )
+                    })
+                })
         }
     };
-    outcome(answer)
+    match answer {
+        Ok(Ok(answered)) => Ok(answered),
+        Ok(Err(failure)) => Err(failure_name(&failure).to_owned()),
+        Err(_) => Err("no answer".to_owned()),
+    }
 }
 
 /// Ask the station to stop `transaction`; its word, or why nothing was
@@ -161,16 +205,23 @@ impl<J: Journal> Csmsd<J> {
     /// Ask `identity` to start a charge for `uid` on a partner's behalf; the
     /// station's word.
     ///
+    /// A station on a feeder is admitted first (spec 060): the start carries a
+    /// `TxProfile` with the power the feeder has free and a randomised delay, and
+    /// the admission is a fact, so a restarted CSMS holds the same feeder. A full
+    /// feeder refuses the start with the free power named; a station that refuses
+    /// the profile answers `Rejected` `[OCPP 2.0.1 F01.FR.26]` and the admission
+    /// is released.
+    ///
     /// # Errors
     ///
-    /// An unknown, offline or unconnected station, one already charging, or
-    /// one that does not answer.
+    /// An unknown, offline or unconnected station, one already charging, a full
+    /// feeder, or one that does not answer.
     pub async fn remote_start(
         &self,
         by: &Actor,
         identity: &str,
         uid: &str,
-    ) -> Result<String, Refusal> {
+    ) -> Result<Answered, Refusal> {
         let (station, target, handle) = self.connected(identity)?;
         let busy = self.with_state(|state| state.inflight.keys().any(|(at, _)| at == identity));
         if busy {
@@ -181,14 +232,139 @@ impl<J: Journal> Csmsd<J> {
         }
         let id =
             i32::try_from(self.now().unix_timestamp().rem_euclid(i64::from(i32::MAX))).unwrap_or(1);
-        let word = start(handle, &target, station.ocpp, id, uid.trim())
-            .await
-            .map_err(|why| Refusal {
-                field: "station".to_owned(),
-                reason: format!("{identity}: {why}"),
+        let profile = self.admit(by, identity, id)?;
+        let answered = start(
+            handle,
+            &target,
+            station.ocpp,
+            id,
+            uid.trim(),
+            profile.as_ref(),
+        )
+        .await;
+        let release = |why: String| {
+            if profile.is_some() {
+                let now = self.now();
+                if let Err(error) = self.record(
+                    by,
+                    crate::journal::Event::Released {
+                        station: identity.to_owned(),
+                        why,
+                        at: now,
+                    },
+                ) {
+                    tracing::error!(station = %identity, ?error, "a feeder admission could not be released");
+                }
+            }
+        };
+        let answered = match answered {
+            Ok(answered) => answered,
+            Err(why) => {
+                release(why.clone());
+                return Err(Refusal {
+                    field: "station".to_owned(),
+                    reason: format!("{identity}: {why}"),
+                });
+            }
+        };
+        if answered.status != "Accepted" {
+            release(answered.reason_code.clone().map_or_else(
+                || format!("the station answered {}", answered.status),
+                |code| format!("the station answered {} ({code})", answered.status),
+            ));
+        }
+        tracing::info!(
+            station = %identity,
+            %by,
+            answered = %answered.status,
+            reason = ?answered.reason_code,
+            profiled = profile.is_some(),
+            "remote start"
+        );
+        Ok(answered)
+    }
+
+    /// Admit a start at `identity` on its feeder, if it is on one: the profile it
+    /// carries, recorded as `Admitted` under the same lock that read what the
+    /// feeder holds, so two starts cannot both take the same free power.
+    fn admit(
+        &self,
+        by: &Actor,
+        identity: &str,
+        id: i32,
+    ) -> Result<Option<emob_ocpp::StartProfile>, Refusal> {
+        let Some((feeder, stations)) = self
+            .feeders
+            .iter()
+            .find(|(_, stations)| stations.contains(identity))
+        else {
+            return Ok(None);
+        };
+        let refuse = |reason: String| Refusal {
+            field: "feeder".to_owned(),
+            reason,
+        };
+        let now = self.now();
+        let mut folded = crate::lock(&self.folded);
+        let state = folded.state();
+        let charging = |station: &str| state.inflight.keys().any(|(at, _)| at.as_str() == station);
+        let holding: rust_decimal::Decimal = stations
+            .iter()
+            .filter(|station| station.as_str() != identity)
+            .map(|station| {
+                match state.admitted.get(station) {
+                    Some(held) if charging(station) || now < held.lapses => held.limit_kw,
+                    // A session emob did not admit draws what its EVSE can.
+                    _ if charging(station) => state
+                        .registry
+                        .get(station)
+                        .map_or(rust_decimal::Decimal::ZERO, |s| s.rated_power_kw),
+                    _ => rust_decimal::Decimal::ZERO,
+                }
+            })
+            .sum();
+        let rated = state
+            .registry
+            .get(identity)
+            .map_or(rust_decimal::Decimal::ZERO, |s| s.rated_power_kw);
+        let admission = feeder.admit(
+            holding,
+            rated,
+            3,
+            emob_smart::feeder::draw(&[feeder.id(), &id.to_string()]),
+        );
+        let emob_smart::Admission::Start {
+            limit_kw,
+            delay_seconds,
+        } = admission
+        else {
+            let emob_smart::Admission::Full { free_kw, needed_kw } = admission else {
+                unreachable!("an admission starts or is full")
+            };
+            return Err(refuse(format!(
+                "feeder {} is full: {free_kw} kW free, {needed_kw} kW needed",
+                feeder.id()
+            )));
+        };
+        let profile = emob_ocpp::StartProfile::of(&admission, id, feeder.delay_seconds())
+            .ok_or_else(|| {
+                refuse(format!(
+                    "{limit_kw} kW is not a limit OCPP can carry exactly"
+                ))
             })?;
-        tracing::info!(station = %identity, %by, answered = %word, "remote start");
-        Ok(word)
+        folded
+            .record(
+                by,
+                crate::journal::Event::Admitted {
+                    station: identity.to_owned(),
+                    feeder: feeder.id().to_owned(),
+                    limit_kw,
+                    delay_seconds,
+                    at: now,
+                },
+            )
+            .map_err(|error| refuse(format!("the admission could not be recorded: {error}")))?;
+        Ok(Some(profile))
     }
 
     /// Ask `identity` to stop `transaction`; the station's word.
@@ -283,7 +459,7 @@ async fn start_route<J: Journal>(
 ) -> Response {
     let by = Actor::partner(&body.partner);
     match csmsd.remote_start(&by, &identity, &body.uid).await {
-        Ok(status) => Json(Said { status }).into_response(),
+        Ok(answered) => Json(answered).into_response(),
         Err(refusal) => refused(&refusal),
     }
 }

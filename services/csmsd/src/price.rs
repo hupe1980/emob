@@ -27,7 +27,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use emob_core::{EvseId, TimeZone};
 use emob_service::journal::Journal;
-use emob_service::ui::{self, Lang, Shell, escape};
+use emob_service::ui::{self, Lang, Shell, Status, escape};
 use emob_tariff::{Dimension, Tariff, TariffHistory};
 use rust_decimal::Decimal;
 
@@ -266,9 +266,8 @@ fn render(
     if let Some(until) = &point.held_until {
         let _ = write!(
             body,
-            "<p class=\"why tone-warn\"><strong>{} {}</strong> — {}</p>",
-            lang.pick("Reserviert bis", "Reserved until"),
-            escape(until),
+            "<p class=\"why\">{} — {}</p>",
+            ui::status(Status::Info, &format!("{} {until}", lang.pick("Reserviert bis", "Reserved until"))),
             lang.pick(
                 "bis dahin lädt hier nur, wer reserviert hat. Danach ist der Ladepunkt wieder frei.",
                 "until then only the driver who reserved it can charge here. Then it is free again.",
@@ -695,7 +694,7 @@ mod tests {
             datetime!(2026-12-01 10:00 +1),
             Lang::De,
         );
-        assert!(html.contains("Reserviert bis 14:30</strong>"), "{html}");
+        assert!(html.contains("Reserviert bis 14:30</span>"), "{html}");
         assert!(!html.contains("Karte") && !html.contains("operator:"));
     }
 

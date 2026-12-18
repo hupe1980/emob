@@ -28,7 +28,7 @@ use core::fmt::Write as _;
 
 use emob_core::TimeZone;
 use emob_core::obligation::{self, Scope};
-use emob_service::ui::{self, Lang, escape};
+use emob_service::ui::{self, Lang, Status, escape};
 use emob_session::success::{Cause, Rate};
 
 use crate::fetch::{Source, Why};
@@ -97,33 +97,8 @@ impl Cursors {
 /// One row of the queue.
 struct Row {
     id: String,
-    tone: Tone,
+    tone: Status,
     body: String,
-}
-
-#[derive(Clone, Copy)]
-enum Tone {
-    Bad,
-    Warn,
-    Info,
-}
-
-impl Tone {
-    const fn edge(self) -> &'static str {
-        match self {
-            Self::Bad => "edge-bad",
-            Self::Warn => "edge-warn",
-            Self::Info => "edge-info",
-        }
-    }
-
-    const fn class(self) -> &'static str {
-        match self {
-            Self::Bad => "tone-bad",
-            Self::Warn => "tone-warn",
-            Self::Info => "tone-info",
-        }
-    }
 }
 
 /// A group of rows, or the daemon that should have supplied them.
@@ -218,7 +193,8 @@ pub fn render(snapshot: &Snapshot, lang: Lang) -> String {
     if waiting == 0 && all_up && snapshot.csmsd.up().is_some_and(|s| s.station_count > 0) {
         let _ = write!(
             body,
-            "<p class=\"calm tone-good\"><span aria-hidden=\"true\">✓</span> {}</p>",
+            "<p class=\"calm status\" data-status=\"done\">{}{}</p>",
+            ui::icon(Status::Done.icon()),
             lang.pick(
                 "Heute braucht nichts deine Aufmerksamkeit — jeder Vorgang ist abgerechnet, jede Station meldet sich.",
                 "Nothing needs you today — every session billed, every station is talking.",
@@ -323,12 +299,14 @@ fn publication(snapshot: &Snapshot, lang: Lang) -> String {
                     lang.pick("Empfangsbestätigung steht aus.", "Awaiting receiver acknowledgement.")
                 };
                 let elapsed = if age.is_negative() { String::new() } else { format!(" ({} s)", age.whole_seconds()) };
-                let _ = write!(out, "<p class=\"tone-warn\">{} {}{elapsed}. {next}</p>",
+                let _ = write!(out, "<p class=\"status\" data-status=\"{}\">{}{} {}{elapsed}. {next}</p>",
+                    if age > time::Duration::minutes(1) { Status::Critical.name() } else { Status::Info.name() },
+                    ui::icon(if age > time::Duration::minutes(1) { Status::Critical.icon() } else { Status::Info.icon() }),
                     lang.pick("Älteste offene Änderung", "Oldest unacknowledged change"),
                     stamp(Some(pending), unknown_time));
             }
             if let Some(problem) = &state.problem {
-                let _ = write!(out, "<p class=\"tone-warn\"><strong>{}</strong> {}</p>",
+                let _ = write!(out, "<p class=\"status\" data-status=\"critical\">{}<strong>{}</strong> {}</p>", ui::icon(Status::Critical.icon()),
                     lang.pick("Quelle und Übertragung prüfen.", "Check the source and delivery."), escape(problem));
             } else if state.accepted_at.is_none() {
                 out.push_str(lang.pick("<p>Registrierung des Angebots und erste Übertragung prüfen.</p>", "<p>Check offer registration and the first delivery.</p>"));
@@ -409,9 +387,9 @@ fn render_group(id: &str, title: &str, group: &Group, lang: Lang, snapshot: &Sna
             for row in rows {
                 let _ = write!(
                     out,
-                    "<li id=\"{id}\" class=\"{edge}\">{body}</li>",
+                    "<li id=\"{id}\" data-status=\"{status}\">{body}</li>",
                     id = escape(&row.id),
-                    edge = row.tone.edge(),
+                    status = row.tone.name(),
                     body = row.body,
                 );
             }
@@ -505,8 +483,9 @@ fn down(
     };
     let local = zone.local(since);
     format!(
-        "<p class=\"down tone-warn\" role=\"status\"><span aria-hidden=\"true\">⚠</span> \
+        "<p class=\"status\" data-status=\"critical\" role=\"status\">{icon}\
          <strong>{daemon}</strong> {verb} {since_word} <time datetime=\"{iso}\">{at}</time> ({class}).</p>",
+        icon = ui::icon(Status::Critical.icon()),
         daemon = escape(daemon),
         verb = lang.pick("antwortet nicht —", "is not answering —"),
         since_word = lang.pick("seit", "since"),
@@ -641,12 +620,17 @@ fn window(lang: Lang, id: &str, title: &str, window: &Window, none: &str) -> Str
             }
             let _ = write!(
                 out,
-                "<li><span class=\"badge {tone}\">{name} <span class=\"num\">{count}</span></span></li>",
-                tone = match cause {
-                    Cause::Cancelled => "tone-info",
-                    _ => "tone-bad",
-                },
-                name = cause_name(lang, cause),
+                "<li>{}</li>",
+                ui::status_markup(
+                    match cause {
+                        Cause::Cancelled => Status::Info,
+                        _ => Status::Critical,
+                    },
+                    &format!(
+                        "{} <span class=\"num\">{count}</span>",
+                        cause_name(lang, cause)
+                    ),
+                ),
             );
         }
         out.push_str("</ul>");
@@ -726,12 +710,8 @@ impl Links {
     }
 }
 
-fn badge(tone: Tone, icon: &str, word: &str) -> String {
-    format!(
-        "<span class=\"badge {class}\"><span aria-hidden=\"true\">{icon}</span> {word}</span>",
-        class = tone.class(),
-        word = escape(word),
-    )
+fn badge(tone: Status, word: &str) -> String {
+    ui::status(tone, word)
 }
 
 fn bounded(rows: impl Iterator<Item = Row>, total: usize) -> Group {
@@ -776,7 +756,10 @@ fn refused(snapshot: &Snapshot, lang: Lang, link: Links) -> Group {
                 "<div><p class=\"what\">{badge} <strong>{identity}</strong> · <a href=\"/sessions/{position}?lang={tag}\">{tx_word} {transaction}</a></p>\
                  <p class=\"why\">{headline}{cite}</p></div>{action}{details}{omitted}",
                 omitted = why::omitted(lang, refusal.omitted_findings, refusal.omitted_reasons),
-                badge = badge(Tone::Bad, "✕", lang.pick("Nicht abgerechnet", "Not billed")),
+                badge = badge(
+                    Status::Critical,
+                    lang.pick("Nicht abgerechnet", "Not billed")
+                ),
                 identity = escape(&refusal.identity),
                 tx_word = lang.pick("Vorgang", "Session"),
                 tag = lang.tag(),
@@ -786,7 +769,7 @@ fn refused(snapshot: &Snapshot, lang: Lang, link: Links) -> Group {
                 details = why::details(lang, &refusal.findings, &refusal.reasons),
             ),
             id,
-            tone: Tone::Bad,
+            tone: Status::Critical,
         }
     })
 }
@@ -822,11 +805,13 @@ fn silent(snapshot: &Snapshot, lang: Lang, link: Links) -> Group {
                     .reserved_until
                     .as_deref()
                     .map_or_else(String::new, |until| format!(
-                        "<p class=\"why tone-warn\">{} {}</p>",
-                        lang.pick("Reserviert bis", "Held until"),
-                        escape(until)
+                        "<p class=\"why\">{}</p>",
+                        ui::status(
+                            Status::Info,
+                            &format!("{} {until}", lang.pick("Reserviert bis", "Held until"))
+                        )
                     )),
-                badge = badge(Tone::Warn, "◌", lang.pick("Still", "Silent")),
+                badge = badge(Status::Critical, lang.pick("Still", "Silent")),
                 identity = escape(&station.identity),
                 href = escape(
                     &crate::stations::FleetView::default()
@@ -856,7 +841,7 @@ fn silent(snapshot: &Snapshot, lang: Lang, link: Links) -> Group {
                 action = link.to(&id),
             ),
             id,
-            tone: Tone::Warn,
+            tone: Status::Critical,
         }
     });
     if let Group::Rows { lead, .. } = &mut group {
@@ -897,7 +882,7 @@ fn by_network(networks: &[crate::model::NetworkShare], lang: Lang) -> String {
     }
     let outage = networks.len() == 1 && networks[0].silent >= 3;
     format!(
-        "<p class=\"lead\"><span aria-hidden=\"true\">📶</span> {by}: {list}{hint}</p>",
+        "<p class=\"lead\">{by}: {list}{hint}</p>",
         by = lang.pick("Nach Mobilfunknetz", "By mobile network"),
         list = shared.join(" · "),
         hint = if outage {
@@ -930,10 +915,10 @@ fn consignments(snapshot: &Snapshot, lang: Lang, link: Links) -> Group {
     let rows = open.into_iter().map(|consignment| {
         let id = format!("c-{}", slug(&consignment.key));
         let refused = consignment.delivery == "refused";
-        let (tone, icon, word) = if refused {
-            (Tone::Bad, "✕", lang.pick("Abgelehnt", "Refused"))
+        let (tone, word) = if refused {
+            (Status::Critical, lang.pick("Abgelehnt", "Refused"))
         } else {
-            (Tone::Warn, "◷", lang.pick("Ausstehend", "Pending"))
+            (Status::Info, lang.pick("Ausstehend", "Pending"))
         };
         let said = consignment.reason.as_deref().map_or_else(
             || {
@@ -951,7 +936,7 @@ fn consignments(snapshot: &Snapshot, lang: Lang, link: Links) -> Group {
             body: format!(
                 "<div><p class=\"what\">{badge} <strong>{key}</strong> → {recipient}</p>\
                  <p class=\"why\">{said}</p></div>{action}",
-                badge = badge(tone, icon, word),
+                badge = badge(tone, word),
                 key = escape(&consignment.key),
                 recipient = escape(&consignment.recipient),
                 said = escape(&said),
@@ -988,13 +973,13 @@ fn invoices(snapshot: &Snapshot, lang: Lang, link: Links) -> Group {
         let id = format!("i-{}", slug(&document.number));
         let (tone, badge_html, said) = match &document.submission {
             Submission::Rejected { reason } => (
-                Tone::Bad,
-                badge(Tone::Bad, "✕", lang.pick("Zurückgewiesen", "Rejected")),
+                Status::Critical,
+                badge(Status::Critical, lang.pick("Zurückgewiesen", "Rejected")),
                 reason.clone(),
             ),
             _ => (
-                Tone::Warn,
-                badge(Tone::Warn, "◷", lang.pick("Wartet", "Waiting")),
+                Status::Info,
+                badge(Status::Info, lang.pick("Wartet", "Waiting")),
                 lang.pick(
                     "Ausgestellt, vom Empfänger noch nicht angenommen.",
                     "Issued, not yet accepted by its recipient.",
@@ -1033,9 +1018,8 @@ fn duties(today: time::Date, lang: Lang, link: Links) -> Group {
         let id = format!("d-{}", slug(&duty.id.to_string()));
         let days = (duty.applies_from - today).whole_days();
         let tone = match days {
-            ..=14 => Tone::Bad,
-            15..=45 => Tone::Warn,
-            _ => Tone::Info,
+            ..=45 => Status::Soon,
+            _ => Status::Info,
         };
         let when = match (days, lang) {
             (0, _) => lang.pick("heute", "today").to_owned(),
@@ -1046,11 +1030,12 @@ fn duties(today: time::Date, lang: Lang, link: Links) -> Group {
         let exact = lang.date(duty.applies_from);
         Row {
             body: format!(
-                "<div><p class=\"what\"><time class=\"badge due {class}\" datetime=\"{iso}\" \
-                 tabindex=\"0\" title=\"{exact}\" data-exact=\"{exact}\">{when}</time> \
+                "<div><p class=\"what\"><time class=\"status due\" data-status=\"{class}\" datetime=\"{iso}\" \
+                 tabindex=\"0\" title=\"{exact}\" data-exact=\"{exact}\">{icon}{when}</time> \
                  <strong>{title}</strong> <span class=\"cite\">{cite}</span></p>\
                  <p class=\"why muted\">{scope}</p></div>{action}",
-                class = tone.class(),
+                class = tone.name(),
+                icon = ui::icon(tone.icon()),
                 iso = duty.applies_from,
                 exact = escape(&exact),
                 when = escape(&when),
@@ -1115,15 +1100,14 @@ fn journals(snapshot: &Snapshot, lang: Lang) -> String {
         let line = match &seen.alarm {
             None => format!(
                 "{} <b>{name}</b> {} {} · {at} · {key}",
-                badge(Tone::Info, "✓", lang.pick("bezeugt", "witnessed")),
+                badge(Status::Done, lang.pick("bezeugt", "witnessed")),
                 lang.pick("bei", "at"),
                 seen.position,
             ),
             Some(Verdict::Regressed { witnessed }) => format!(
                 "{} <b>{name}</b> — {}",
                 badge(
-                    Tone::Bad,
-                    "✕",
+                    Status::Critical,
                     lang.pick("zurückgegangen", "went backwards")
                 ),
                 say(
@@ -1139,7 +1123,7 @@ fn journals(snapshot: &Snapshot, lang: Lang) -> String {
             ),
             Some(Verdict::Forked) => format!(
                 "{} <b>{name}</b> — {}",
-                badge(Tone::Bad, "✕", lang.pick("verzweigt", "forked")),
+                badge(Status::Critical, lang.pick("verzweigt", "forked")),
                 say(
                     format!(
                         "bei {} ein anderer Eintrag als bezeugt: die Geschichte wurde umgeschrieben",
@@ -1154,8 +1138,7 @@ fn journals(snapshot: &Snapshot, lang: Lang) -> String {
             Some(_) => format!(
                 "{} <b>{name}</b> — {}",
                 badge(
-                    Tone::Bad,
-                    "✕",
+                    Status::Critical,
                     lang.pick("anderer Schlüssel", "another key")
                 ),
                 lang.pick(
@@ -1173,14 +1156,11 @@ fn journals(snapshot: &Snapshot, lang: Lang) -> String {
 fn footer(snapshot: &Snapshot, lang: Lang) -> String {
     let state = |up: bool| {
         if up {
-            format!(
-                "<span class=\"badge tone-good\"><span aria-hidden=\"true\">✓</span> {}</span>",
-                lang.pick("antwortet", "answering")
-            )
+            ui::status(Status::Done, lang.pick("antwortet", "answering"))
         } else {
-            format!(
-                "<span class=\"badge tone-warn\"><span aria-hidden=\"true\">⚠</span> {}</span>",
-                lang.pick("antwortet nicht", "not answering")
+            ui::status(
+                Status::Critical,
+                lang.pick("antwortet nicht", "not answering"),
             )
         }
     };

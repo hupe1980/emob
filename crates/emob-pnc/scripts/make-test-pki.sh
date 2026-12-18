@@ -77,7 +77,7 @@ openssl req -new -x509 -key other-root.key -subj "/O=another scheme/DC=V2G/CN=Ot
 mk_key mo1; ext_ca mo1 1; sign mo1 "/O=emob test/CN=MO Sub CA 1" root mo1 "$TO"
 mk_key mo2; ext_ca mo2 0; sign mo2 "/O=emob test/CN=MO Sub CA 2" mo1 mo2 "$TO"
 mk_key contract
-ext_leaf contract "digitalSignature,nonRepudiation"
+ext_leaf contract "digitalSignature,nonRepudiation,keyAgreement"
 sign contract "/O=emob test/CN=DE8AACA2B3C4D5L" mo2 contract "$TO"
 
 # A second contract, from the *other* ecosystem, whose chain is impeccable and
@@ -85,14 +85,14 @@ sign contract "/O=emob test/CN=DE8AACA2B3C4D5L" mo2 contract "$TO"
 mk_key other-mo1; ext_ca other-mo1 1
 sign other-mo1 "/O=another scheme/CN=Other MO Sub CA 1" other-root other-mo1 "$TO"
 mk_key foreign
-ext_leaf foreign "digitalSignature,nonRepudiation"
+ext_leaf foreign "digitalSignature,nonRepudiation,keyAgreement"
 sign foreign "/O=another scheme/CN=DE8BBCA2B3C4D5M" other-mo1 foreign "$TO"
 
 # ── The OEM's chain, and a vehicle under it ─────────────────────────────────
 mk_key oem1; ext_ca oem1 1; sign oem1 "/O=emob test/CN=OEM Sub CA 1" root oem1 "$TO"
 mk_key oem2; ext_ca oem2 0; sign oem2 "/O=emob test/CN=OEM Sub CA 2" oem1 oem2 "$TO"
 mk_key vehicle
-ext_leaf vehicle "digitalSignature"
+ext_leaf vehicle "digitalSignature,keyAgreement"
 sign vehicle "/O=emob test/CN=WVW00000000000001" oem2 vehicle "$TO"
 
 emit() { # stem, constant name, what it is

@@ -252,6 +252,7 @@ pub fn router_limited<J: Journal>(
         .route("/i/{token}/cii.xml", get(cii::<J>))
         .with_state(shared)
         .merge(ui::assets())
+        .merge(ui::gallery())
 }
 
 #[derive(serde::Deserialize)]
@@ -513,7 +514,7 @@ fn render(found: &Found, lang: Lang) -> String {
     let amount = money(invoice.payable_total().amount(), currency, lang);
     let _ = write!(
         b,
-        "<section class=\"verdict tone-info bill\" aria-labelledby=\"v\"><div>\
+        "<section class=\"verdict bill\" aria-labelledby=\"v\"><div>\
          <h1 class=\"eyebrow\">{title} <span class=\"num\">{}</span></h1>\
          <p class=\"value num\" id=\"v\">{amount}</p>",
         escape(&invoice.number),
@@ -548,8 +549,9 @@ fn render(found: &Found, lang: Lang) -> String {
     if let Some(by) = &found.cancelled_by {
         let _ = write!(
             b,
-            "<p class=\"verdict tone-warn\"><span aria-hidden=\"true\" class=\"icon\">!</span>\
+            "<p class=\"verdict\">{}\
              <span><strong>{}</strong> {} <span class=\"num\">{}</span>. {}</span></p>",
+            ui::icon("blocked"),
             lang.pick("Storniert", "Cancelled"),
             lang.pick("durch", "by"),
             escape(by),

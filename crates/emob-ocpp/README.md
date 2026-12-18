@@ -137,6 +137,15 @@ Three facts have no OCPP field and are reported through the `Crossing`: the site
 ceiling (OCPP addresses EVSEs), the headroom (curtailed vs. nobody plugged in),
 and whether full power is granted or the grid operator has gone silent.
 
+## Outbound: a start that does not herd
+
+`StartProfile::of` carries an `emob_smart::Admission` onto the `TxProfile` a
+remote start sends. It has no `transactionId`, a relative schedule, and the
+limit in exact watts. The delay is a leading 0 W period on 1.6 and 2.0.1, and
+`randomizedDelay` on 2.1. A figure that does not fit the wire exactly gives
+`None`, not a rounded limit. A station that cannot take the profile answers
+`Rejected` `[OCPP 2.0.1 F01.FR.26]`.
+
 ## API at a glance
 
 | Item | Purpose |
@@ -147,6 +156,7 @@ and whether full power is granted or the grid operator has gone silent.
 | `record_of` | Extract the OCMF record from a signed value |
 | `to_ocpp`, `cost_updated` | Tariff and running cost onto OCPP 2.1 |
 | `to_charging_profiles`, `Setpoint` | § 14a allocation onto charging profiles |
+| `StartProfile` | a feeder's admission onto a remote start's `TxProfile`, per version |
 | `SignedMeterValue` | Re-exported from `ocpp-kit` |
 
 ## Feature flags

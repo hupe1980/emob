@@ -58,6 +58,18 @@ emobtest conformance mcp emob mcp
 The estate tools — `demo`, `check`, `witness` and the rest — run the daemons
 and live in the workspace as [`cargo xtask`](../../xtask/README.md).
 
+## `emob security-txt`
+
+For an operator: drafts the deployment's `security.txt` from the estate's
+`[security]` section, with a `Canonical` line for every public URL the
+internet reaches it on (`[portal]`, `[receipts]`, `[billing]`). Read it, sign it, and name the signed file in
+`[security] file`:
+
+```console
+emob security-txt estate.toml > draft.txt
+gpg --clearsign --output security.txt draft.txt
+```
+
 ## License
 
 MIT OR Apache-2.0. Part of [emob](../../README.md); see

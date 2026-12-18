@@ -129,6 +129,48 @@ in the crossing's notes rather than dropped: the site ceiling (OCPP addresses
 EVSEs, not sites), the headroom (*"we held you down"* versus *"nobody was
 plugged in"*), and which full-power state the site is in.
 
+## A feeder that does not herd
+
+A price signal tells every car the same thing at the same second. Under
+spot-price charging, 42 % of customers' transformers overload against 6.9 %
+under a power tariff ([arXiv 2611.35944](https://arxiv.org/abs/2611.35944)).
+`csmsd` prevents the herd itself, at the start, with no forecast. A feeder in the
+estate is a rating over a set of stations:
+
+```toml
+[[feeders]]
+id = "F1"
+rating_kw = "380"        # the transformer's or the cable's
+margin_percent = 10      # kept free; at most 50
+delay_seconds = 600      # each start waits a random 0–600 s; at most 1800
+stations = ["CP-1", "CP-2"]
+```
+
+Every remote start on a feeder is **admitted** first (`emob_smart::Feeder::admit`):
+
+- **The limit.** The start gets what is free, up to the EVSE's rating. If less than
+  the 6 A floor is free (4.14 kW on three phases), it is refused with HTTP 409:
+  `feeder F1 is full: 2 kW free, 4.14 kW needed`, and the station is not asked.
+- **The delay.** It gets a delay drawn from the feeder, the station and the
+  start, so a replay draws the same one. The start's `TxProfile` holds 0 W
+  until the delay, then the limit: a leading period on OCPP 1.6 and 2.0.1, and
+  `randomizedDelay` on 2.1 `[OCPP 2.1 K01.FR.96]`. The 600 s default and the
+  1800 s ceiling follow the UK's smart charge point rules
+  `[SI 2021/1467 reg. 11]`; German law prescribes no delay.
+- **The record.** The admission is journalled before the station is asked, so a
+  restart still counts it. A station that answers `Rejected`, for example
+  because it cannot take the profile `[OCPP 2.0.1 F01.FR.26]`, releases it at
+  once. The answer passes on its `reasonCode`:
+  `{"status": "Rejected", "reason_code": "InvalidProfile"}`.
+
+A feeder lists only stations that take a charging profile with a start
+`[OCPP 2.0.1 F01.FR.12]`. The
+[simulation](https://github.com/hupe1980/emob/blob/main/crates/emob-smart/tests/a_feeder_does_not_herd.rs)
+charges 100 cars at 11 kW on a 400 kVA feeder. Started by price alone they peak
+at 1,100 kW within one second. Admitted, they stay under the feeder's usable
+rating, and their starts spread over ten minutes, at most two in any second.
+Every car still gets its energy before it leaves.
+
 ## The evidence § 14a asks for
 
 `[LPC §4.1.5]` makes the **pair** the operator's evidence: what the grid operator

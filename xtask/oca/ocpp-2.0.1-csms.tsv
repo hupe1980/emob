@@ -1,0 +1,254 @@
+# Open Charge Alliance, "OCPP 2.0.1 Part 6 - Test Cases", Edition 4, 2025-12-03, chapter 3
+# (Test Cases Charging Station Management System). CC BY-ND 4.0: IDs and titles copied unchanged.
+# https://openchargealliance.org/new-editions-of-the-ocpp-2-1-and-2-0-1-now-available/
+TC_A_01_CSMS	Basic Authentication - Valid username/password combination
+TC_A_02_CSMS	Basic Authentication - Username does not equal ChargingStationId
+TC_A_03_CSMS	Basic Authentication - Invalid password
+TC_A_04_CSMS	TLS - server-side certificate - Valid certificate
+TC_A_06_CSMS	TLS - server-side certificate - TLS version too low
+TC_A_07_CSMS	TLS - Client-side certificate - valid certificate
+TC_A_08_CSMS	TLS - Client-side certificate - Invalid certificate
+TC_A_09_CSMS	Update Charging Station Password for HTTP Basic Authentication - Accepted
+TC_A_10_CSMS	Update Charging Station Password for HTTP Basic Authentication - Rejected
+TC_A_11_CSMS	Update Charging Station Certificate by request of CSMS - Success - Charging Station Certificate
+TC_A_12_CSMS	Update Charging Station Certificate by request of CSMS - Success - V2G Certificate
+TC_A_14_CSMS	Update Charging Station Certificate by request of CSMS - Invalid certificate
+TC_A_19_CSMS	Upgrade Charging Station Security Profile - Accepted
+TC_B_01_CSMS	Cold Boot Charging Station - Accepted
+TC_B_02_CSMS	Cold Boot Charging Station - Pending
+TC_B_06_CSMS	Get Variables - single value
+TC_B_07_CSMS	Get Variables - multiple values
+TC_B_08_CSMS	Get Variables - limit to maximum number of values
+TC_B_09_CSMS	Set Variables - single value
+TC_B_10_CSMS	Set Variables - multiple values
+TC_B_12_CSMS	Get Base Report - ConfigurationInventory
+TC_B_13_CSMS	Get Base Report - FullInventory
+TC_B_14_CSMS	Get Base Report - SummaryInventory
+TC_B_18_CSMS	Get Custom Report - with componentCriteria and component/variables
+TC_B_20_CSMS	Reset Charging Station - Without ongoing transaction - OnIdle
+TC_B_21_CSMS	Reset Charging Station - With Ongoing Transaction - OnIdle
+TC_B_22_CSMS	Reset Charging Station - With Ongoing Transaction - Immediate
+TC_B_25_CSMS	Reset EVSE - Without ongoing transaction
+TC_B_26_CSMS	Reset EVSE - With Ongoing Transaction - OnIdle
+TC_B_27_CSMS	Reset EVSE - With Ongoing Transaction - Immediate
+TC_B_30_CSMS	Cold Boot Charging Station - Pending/Rejected - SecurityError
+TC_B_31_CSMS	Cold Boot Charging Station - Pending/Rejected - TriggerMessage
+TC_B_42_CSMS	Set new NetworkConnectionProfile - Accepted
+TC_B_44_CSMS	Set new NetworkConnectionProfile - Failed
+TC_B_58_CSMS	WebSocket Subprotocol negotiation
+TC_C_02_CSMS	Local start transaction - Authorization Invalid/Unknown
+TC_C_06_CSMS	Local start transaction - Authorization Blocked
+TC_C_07_CSMS	Local start transaction - Authorization Expired
+TC_C_08_CSMS	Authorization through authorization cache - Accepted
+TC_C_20_CSMS	Authorization through authorization cache - Invalid
+TC_C_37_CSMS	Clear Authorization Data in Authorization Cache - Accepted
+TC_C_38_CSMS	Clear Authorization Data in Authorization Cache - Rejected
+TC_C_39_CSMS	Authorization by GroupId - Success
+TC_C_40_CSMS	Authorization by GroupId - Success with Local Authorization List
+TC_C_43_CSMS	Authorization by GroupId - Invalid status with Local Authorization List
+TC_C_47_CSMS	Stop Transaction with a Master Pass - With UI - All transactions
+TC_C_48_CSMS	Stop Transaction with a Master Pass - With UI - With UI - Specific transactions
+TC_C_49_CSMS	Stop Transaction with a Master Pass - Without UI
+TC_C_50_CSMS	Authorization using Contract Certificates 15118 - Online - Local contract certificate validation - Accepted
+TC_C_51_CSMS	Authorization using Contract Certificates 15118 - Online - Local contract certificate validation - Rejected
+TC_C_52_CSMS	Authorization using Contract Certificates 15118 - Online - Central contract certificate validation - Accepted
+TC_D_01_CSMS	Send Local Authorization List - Full
+TC_D_02_CSMS	Send Local Authorization List - Differential Update
+TC_D_03_CSMS	Send Local Authorization List - Differential Remove
+TC_D_04_CSMS	Send Local Authorization List - Full with empy list
+TC_D_08_CSMS	Get Local List Version - Success
+TC_D_09_CSMS	Get Local List Version - No list available
+TC_E_01_CSMS	Start transaction options - PowerPathClosed
+TC_E_02_CSMS	Start transaction options - EnergyTransfer
+TC_E_03_CSMS	Local start transaction - Cable plugin first - Success
+TC_E_04_CSMS	Local start transaction - Authorization first - Success
+TC_E_07_CSMS	Stop transaction options - PowerPathClosed - Local stop
+TC_E_08_CSMS	Stop transaction options - EnergyTransfer stopped - StopAuthorized
+TC_E_09_CSMS	Start transaction options - EVConnected
+TC_E_10_CSMS	Start transaction options - Authorized - Local
+TC_E_11_CSMS	Start transaction options - DataSigned
+TC_E_12_CSMS	Start transaction options - ParkingBayOccupied
+TC_E_14_CSMS	Stop transaction options - EVDisconnected - Charging Station side
+TC_E_15_CSMS	Stop transaction options - StopAuthorized - Local
+TC_E_16_CSMS	Stop transaction options - Deauthorized - Invalid idToken
+TC_E_17_CSMS	Stop transaction options - Deauthorized - EV side disconnect
+TC_E_19_CSMS	Stop transaction options - ParkingBayUnoccupied
+TC_E_20_CSMS	Stop transaction options - EVDisconnected - EV side (able to charge IEC 61851-1 EV)
+TC_E_21_CSMS	Stop transaction options - StopAuthorized - Remote
+TC_E_22_CSMS	Stop transaction options - EnergyTransfer stopped - SuspendedEV
+TC_E_26_CSMS	Disconnect cable on EV-side - Suspend transaction
+TC_E_29_CSMS	Check Transaction status - Transaction with id ongoing - with message in queue
+TC_E_30_CSMS	Check Transaction status - Transaction with id ongoing - without message in queue
+TC_E_31_CSMS	Check Transaction status - Transaction with id ended - with message in queue
+TC_E_33_CSMS	Check Transaction status - Without transactionId - with message in queue
+TC_E_34_CSMS	Check Transaction status - Without transactionId - without message in queue
+TC_E_38_CSMS	Local start transaction - EV not ready
+TC_E_39_CSMS	Stop transaction options - Deauthorized - timeout
+TC_E_53_CSMS	Reset Sequence Number - CSMS accepting seqNo = 0 at start of transaction
+TC_F_01_CSMS	Remote start transaction - Cable plugin first
+TC_F_02_CSMS	Remote start transaction - Remote start first - AuthorizeRemoteStart is true
+TC_F_03_CSMS	Remote start transaction - Remote start first - AuthorizeRemoteStart is false
+TC_F_04_CSMS	Remote start transaction - Remote start first - Cable plugin timeout
+TC_F_06_CSMS	Remote unlock Connector - Without ongoing transaction - Accepted
+TC_F_11_CSMS	Trigger message - MeterValues - Specific EVSE
+TC_F_12_CSMS	Trigger message - MeterValues - All EVSE
+TC_F_13_CSMS	Trigger message - TransactionEvent - Specific EVSE
+TC_F_14_CSMS	Trigger message - TransactionEvent - All EVSE
+TC_F_15_CSMS	Trigger message - LogStatusNotification - Idle
+TC_F_18_CSMS	Trigger message - FirmwareStatusNotification - Idle
+TC_F_20_CSMS	Trigger message - Heartbeat
+TC_F_23_CSMS	Trigger message - StatusNotification - Specific EVSE - Available
+TC_F_24_CSMS	Trigger message - StatusNotification - Specific EVSE - Occupied
+TC_F_27_CSMS	Trigger message - NotImplemented
+TC_G_03_CSMS	Change Availability EVSE - Operative to inoperative
+TC_G_04_CSMS	Change Availability EVSE - Inoperative to operative
+TC_G_05_CSMS	Change Availability Charging Station - Operative to inoperative
+TC_G_06_CSMS	Change Availability Charging Station - Inoperative to operative
+TC_G_07_CSMS	Change Availability Connector - Operative to inoperative
+TC_G_08_CSMS	Change Availability Connector - Inoperative to operative
+TC_G_11_CSMS	Change Availability EVSE - With ongoing transaction
+TC_G_14_CSMS	Change Availability Charging Station - With ongoing transaction
+TC_G_17_CSMS	Change Availability Connector - With ongoing transaction
+TC_G_20_CSMS	Connector status Notification - Lock Failure
+TC_H_01_CSMS	Reserve a specific EVSE - Accepted - Valid idToken
+TC_H_07_CSMS	Reserve a specific EVSE - Reservation Ended / not used
+TC_H_08_CSMS	Reserve an unspecified EVSE - Accepted
+TC_H_14_CSMS	Reserve an unspecified EVSE - Amount of EVSEs available equals the amount of reservations
+TC_H_15_CSMS	Reserve a connector with a specific type - Success
+TC_H_17_CSMS	Cancel reservation of an EVSE - Success
+TC_H_19_CSMS	Reserve a specific EVSE - Use a reserved EVSE with GroupId
+TC_H_20_CSMS	Charging Station cancels reservation when Faulted
+TC_H_22_CSMS	Reserve a specific EVSE - Configured to Reject
+TC_I_01_CSMS	Show EV Driver running total cost during charging - costUpdatedRequest
+TC_I_02_CSMS	Show EV Driver Final Total Cost After Charging
+TC_J_01_CSMS	Clock-aligned Meter Values - No transaction ongoing
+TC_J_02_CSMS	Clock-aligned Meter Values - Transaction ongoing
+TC_J_03_CSMS	Clock-aligned Meter Values - EventType Ended
+TC_J_04_CSMS	Clock-aligned Meter Values - Signed
+TC_J_07_CSMS	Sampled Meter Values - EventType Started - EVSE known
+TC_J_08_CSMS	Sampled Meter Values - Context Transaction.Begin - EVSE not known
+TC_J_09_CSMS	Sampled Meter Values - EventType Updated
+TC_J_10_CSMS	Sampled Meter Values - EventType Ended
+TC_J_11_CSMS	Sampled Meter Values - Signed
+TC_K_01_CSMS	Set Charging Profile - TxDefaultProfile - Specific EVSE
+TC_K_02_CSMS	Set Charging Profile - TxProfile without ongoing transaction on the specified EVSE
+TC_K_03_CSMS	Set Charging Profile - ChargingStationMaxProfile
+TC_K_04_CSMS	Replace charging profile - With chargingProfileId
+TC_K_05_CSMS	Clear Charging Profile - With chargingProfileId
+TC_K_06_CSMS	Clear Charging Profile - With stackLevel/purpose combination for one profile
+TC_K_08_CSMS	Clear Charging Profile - Without previous charging profile
+TC_K_10_CSMS	Set Charging Profile - TxDefaultProfile - All EVSE
+TC_K_15_CSMS	Set Charging Profile - Not Supported
+TC_K_19_CSMS	Set Charging Profile - ChargingProfileKind is Recurring
+TC_K_29_CSMS	Get Charging Profile - EvseId 0
+TC_K_30_CSMS	Get Charging Profile - EvseId > 0
+TC_K_31_CSMS	Get Charging Profile - No EvseId
+TC_K_32_CSMS	Get Charging Profile - chargingProfileId
+TC_K_33_CSMS	Get Charging Profile - EvseId > 0 + stackLevel
+TC_K_34_CSMS	Get Charging Profile - EvseId > 0 + chargingLimitSource
+TC_K_35_CSMS	Get Charging Profile - EvseId > 0 + chargingProfilePurpose
+TC_K_36_CSMS	Get Charging Profile - EvseId > 0 + chargingProfilePurpose + stackLevel
+TC_K_37_CSMS	Remote start transaction with charging profile - Success
+TC_K_43_CSMS	Get Composite Schedule - Specific EVSE
+TC_K_44_CSMS	Get Composite Schedule - Charging Station
+TC_K_48_CSMS	EMS Control - Set / Update External Charging Limit (not on a transaction)
+TC_K_50_CSMS	EMS Control - Reset / release external charging limit - Without ongoing transaction
+TC_K_51_CSMS	EMS Control - Reset / release external charging limit - With ongoing transaction
+TC_K_52_CSMS	EMS Control - Set / Update External Charging Limit (not on a transaction) - ChargingStationExternalConstraints in report
+TC_K_53_CSMS	Charging with load leveling based on High Level Communication - Success
+TC_K_55_CSMS	Charging with load leveling based on High Level Communication - EV charging profile exceeds limits
+TC_K_57_CSMS	Renegotiating a Charging Schedule - Initiated by EV
+TC_K_58_CSMS	Renegotiating a Charging Schedule - Initiated by CSMS
+TC_K_59_CSMS	Renegotiating a Charging Schedule - Initiated by CSMS - Send NotifyEVChargingNeeds
+TC_K_60_CSMS	Set Charging Profile - TxProfile with ongoing transaction on the specified EVSE
+TC_K_70_CSMS	Set Charging Profile - Multiple Profiles
+TC_L_01_CSMS	Secure Firmware Update - Installation successful
+TC_L_02_CSMS	Secure Firmware Update - InstallScheduled
+TC_L_03_CSMS	Secure Firmware Update - DownloadScheduled
+TC_L_04_CSMS	Secure Firmware Update - RevokedCertificate
+TC_L_05_CSMS	Secure Firmware Update - InvalidCertificate
+TC_L_06_CSMS	Secure Firmware Update - InvalidSignature
+TC_L_07_CSMS	Secure Firmware Update - DownloadFailed
+TC_L_08_CSMS	Secure Firmware Update - InstallVerificationFailed
+TC_L_09_CSMS	Secure Firmware Update - InstallationFailed
+TC_L_10_CSMS	Secure Firmware Update - AcceptedCanceled
+TC_L_11_CSMS	Secure Firmware Update - Unable to cancel
+TC_L_13_CSMS	Secure Firmware Update - Unable to download/install firmware with ongoing transaction - AllowNewSessionsPendingFirmwareUpdate is false
+TC_L_17_CSMS	Publish Firmware - Published
+TC_L_19_CSMS	Publish Firmware - Invalid Checksum
+TC_L_20_CSMS	Publish Firmware - PublishFailed
+TC_L_21_CSMS	Unpublish Firmware - Unpublished
+TC_L_22_CSMS	Unpublish Firmware - NoFirmware
+TC_L_23_CSMS	Unpublish Firmware - Download Ongoing
+TC_L_24_CSMS	Publish Firmware - Download failed
+TC_M_01_CSMS	Install CA certificate - CSMSRootCertificate
+TC_M_02_CSMS	Install CA certificate - ManufacturerRootCertificate
+TC_M_03_CSMS	Install CA certificate - V2GRootCertificate
+TC_M_04_CSMS	Install CA certificate - MORootCertificate
+TC_M_05_CSMS	Install CA certificate - Failed
+TC_M_12_CSMS	Retrieve certificates from Charging Station - CSMSRootCertificate
+TC_M_13_CSMS	Retrieve certificates from Charging Station - ManufacturerRootCertificate
+TC_M_14_CSMS	Retrieve certificates from Charging Station - V2GRootCertificate
+TC_M_15_CSMS	Retrieve certificates from Charging Station - V2GCertificateChain
+TC_M_16_CSMS	Retrieve certificates from Charging Station - MORootCertificate
+TC_M_17_CSMS	Retrieve certificates from Charging Station - CSMSRootCertificate & ManufacturerRootCertificate
+TC_M_18_CSMS	Retrieve certificates from Charging Station - All certificateTypes
+TC_M_19_CSMS	Retrieve certificates from Charging Station - No matching certificate found
+TC_M_20_CSMS	Delete a certificate from a Charging Station - Success
+TC_M_21_CSMS	Delete a certificate from a Charging Station - Failed
+TC_M_24_CSMS	Get Charging Station Certificate status - Success
+TC_M_26_CSMS	Certificate Installation EV - Success
+TC_M_28_CSMS	Certificate Update EV - Success
+TC_N_01_CSMS	Get Monitoring Report - with monitoringCriteria
+TC_N_02_CSMS	Get Monitoring Report - with component/variable
+TC_N_03_CSMS	Get Monitoring Report - with component criteria and component/variable
+TC_N_05_CSMS	Set Monitoring Base - success
+TC_N_08_CSMS	Set Variable Monitoring - One SetMonitoringData element
+TC_N_09_CSMS	Set Variable Monitoring - Multiple elements on different component and variable
+TC_N_16_CSMS	Set Monitoring Level - Success
+TC_N_17_CSMS	Set Monitoring Level - Out of range
+TC_N_18_CSMS	Clear Monitoring - Too many elements
+TC_N_21_CSMS	Alert Event - HardWiredMonitor
+TC_N_24_CSMS	Set Variable Monitoring - Periodic event
+TC_N_25_CSMS	Retrieve Log Information - Diagnostics Log - Success
+TC_N_27_CSMS	Get Customer Information - Accepted + data
+TC_N_28_CSMS	Get Customer Information - Accepted + no data
+TC_N_29_CSMS	Get Customer Information - Not Accepted
+TC_N_30_CSMS	Clear Customer Information - Clear and report + data
+TC_N_31_CSMS	Clear Customer Information - Clear and report + no data
+TC_N_32_CSMS	Clear Customer Information - Clear and no report
+TC_N_34_CSMS	Retrieve Log Information - Rejected
+TC_N_35_CSMS	Retrieve Log Information - Security Log - Success
+TC_N_36_CSMS	Retrieve Log Information - Second Request
+TC_N_44_CSMS	Clear Monitoring - Rejected
+TC_N_46_CSMS	Clear Customer Information - Update Local Authorization List
+TC_N_47_CSMS	Get Monitoring report - Report all
+TC_N_48_CSMS	Alert Event - Variable monitoring on write only
+TC_N_49_CSMS	Alert Event - LowerThreshold/UpperThreshold cleared after reboot
+TC_N_50_CSMS	Alert Event - Periodic Triggered
+TC_N_60_CSMS	Get Monitoring Report - with component criteria and list of components/variables
+TC_N_62_CSMS	Clear Customer Information - Clear and report - customerIdentifier
+TC_N_63_CSMS	Clear Customer Information - Clear and report - customerCertificate
+TC_O_01_CSMS	Set Display Message - Success
+TC_O_02_CSMS	Get all Display Messages - Success
+TC_O_03_CSMS	Get all Display Messages - No DisplayMessages configured
+TC_O_04_CSMS	Clear Display Message - Success
+TC_O_05_CSMS	Clear Display Message - Unknown Key
+TC_O_06_CSMS	Set Display Message - Specific transaction - Success
+TC_O_07_CSMS	Get a Specific Display Message - Id
+TC_O_08_CSMS	Get a Specific Display Message - Priority
+TC_O_09_CSMS	Get a Specific Display Message - State
+TC_O_10_CSMS	Set Display Message - Specific transaction - UnknownTransaction
+TC_O_11_CSMS	Get a Specific Display Message - Unknown parameters
+TC_O_12_CSMS	Set Display Message - Replace DisplayMessage
+TC_O_13_CSMS	Set Display Message - Display message at StartTime
+TC_O_14_CSMS	Set Display Message - Remove message after EndTime
+TC_O_17_CSMS	Set Display Message - NotSupportedPriority
+TC_O_18_CSMS	Set Display Message - NotSupportedState
+TC_O_19_CSMS	Set Display Message - NotSupportedMessageFormat
+TC_O_25_CSMS	Set Display Message - Send Specific state
+TC_O_26_CSMS	Set Display Message - Rejected
+TC_O_27_CSMS	Set Display Message - Specific transaction - Display message at StartTime
+TC_O_28_CSMS	Set Display Message - Specific transaction - Remove message after EndTime
+TC_P_02_CSMS	Data Transfer to the CSMS - Rejected / Unknown VendorId / Unknown MessageId
+TC_P_03_CSMS	CustomData - Receive custom data

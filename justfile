@@ -69,6 +69,13 @@ test:
 test-crate crate:
     cargo test -p {{ crate }} --all-features
 
+# EMOB_FUZZ_SEED picks the seed: a fixed one by default, `random` for a fresh
+# one. A failure is written to target/hostile/.
+# 🧨 Hostile stations against csmsd and partners against roamd, `seconds` each
+fuzz seconds="60":
+    EMOB_FUZZ_SECONDS={{ seconds }} cargo test -p csmsd --test hostile_stations -- --nocapture
+    EMOB_FUZZ_SECONDS={{ seconds }} cargo test -p roamd --test hostile_partners -- --nocapture
+
 # 🛡️ Workspace guards: no floats, citations, publishable manifests, wire
 # spellings, unbroken sentences, self-consistent documents, public functions
 # something calls, documented APIs the code still has, constructors the wire
@@ -343,9 +350,10 @@ screenshots:
 # a visible focus on every Tab stop, text contrast, 24×24 targets and no
 # sideways scroll. Without Node or Chrome it says so and skips — except in CI,
 # where a skipped gate would be a passed one (011-the-last-mile/SR-135).
+# `just ui-check` passes it axe and the screenshot directory.
 #
 # ♿ Check the pages' accessibility
-a11y:
+a11y *flags:
     #!/usr/bin/env bash
     set -euo pipefail
     chrome="${CHROME:-}"
@@ -369,7 +377,28 @@ a11y:
         kill -0 "$demo" 2>/dev/null || { echo "❌ the demo stopped — run just demo to see why" >&2; exit 1; }
         sleep 0.25
     done
-    CHROME="$chrome" node xtask/screenshots.mjs "$links" --a11y
+    CHROME="$chrome" node xtask/screenshots.mjs "$links" --a11y {{ flags }}
+
+# The stack design in a browser: everything `just a11y` checks, plus axe-core
+# (WCAG 2.2 A and AA, zero violations) on every page and on each daemon's
+# /ui/gallery in light, dark and more contrast, and Heute at 1440×900 in light
+# and dark in target/ui-screenshots/. axe-core is fetched from the npm registry
+# at a pinned version and checked against its digest; no npm is needed.
+#
+# 🎨 Check every page against the stack design, with axe
+ui-check:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    axe=target/axe/4.14.1/axe.min.js
+    if [ ! -f "$axe" ]; then
+        mkdir -p "$(dirname "$axe")"
+        tgz="$(dirname "$axe")/axe-core.tgz"
+        curl -sfL -o "$tgz" https://registry.npmjs.org/axe-core/-/axe-core-4.14.1.tgz
+        echo "e6b0ce02b84d892e2e33e403485e7f3d6c29e2be6df65daf44d89ba564139745  $tgz" | shasum -a 256 -c - >/dev/null \
+            || { echo "❌ axe-core 4.14.1 does not match its digest" >&2; rm -f "$tgz"; exit 1; }
+        tar -xzf "$tgz" -C "$(dirname "$axe")" --strip-components=1 package/axe.min.js
+    fi
+    just a11y --axe="$axe" --ui-shots=target/ui-screenshots
 
 # deskd alone, against the example estate: it reads csmsd, billd and roamd at
 # the addresses `[desk]` and `[services]` name, so start those (or `just demo`,

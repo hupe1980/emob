@@ -346,9 +346,14 @@ document.
    - `NEVER`: only the issuer decides; no answer is `Invalid`;
    - a card no partner holds, or two partners hold: `Invalid`.
 
-   A card a `START_SESSION` named is let start at that EVSE for five minutes.
-   The record routes to the card's issuer by its contract id, and `billd`
-   invoices it.
+   A card a `START_SESSION` named is let start at that EVSE for five minutes,
+   but only once the station has said `Accepted`. The partner's result says what
+   the station said: `REJECTED` with the station's reason
+   (`the station answered Rejected (InvalidProfile)`), or `FAILED` if `csmsd`
+   answered without the station's word. Either way the card is not let start.
+   A reservation id or authorisation reference another partner's live command
+   holds is `REJECTED`, because OCPI makes it unique only per eMSP. The record
+   routes to the card's issuer by its contract id, and `billd` invoices it.
 3. **What the operator sees.** The desk's **Roaming partners** page lists each
    partner's roles, how many of its cards are held and when they were read,
    the last push to it and any failure, and what was left out of the
@@ -482,6 +487,20 @@ Differences from OCPI:
 - The tariff reads identically to the partner, the driver at the charge point and
   the national access point — see
   [Tariffs](@/docs/pricing.md#one-tariff-three-audiences-ocpp-ocpi-datex-ii).
+- **A push agrees with its URL.** A session PUT whose body is another session,
+  and a patch to a card or a session that renames it or moves it to another
+  party, are answered `2001` and change nothing.
+- **Parties stay apart.** One estate runs with two partners, each an eMSP and a
+  CPO, a hub that declares only the first, two stations, two customers and an
+  agent delegated over the first party. Every credential that is not the second
+  party's — a partner's or hub's token, a Token A, a station's password, a
+  customer session, a receipt or invoice link, an operator or service token
+  used as a partner's, the agent — tries the second party's cards, sessions,
+  records, commands, reservations and registration, and is refused. A record
+  of another party gets the same answer as one that does not exist. Afterwards
+  the second party's objects are unchanged. The test fails when a credential
+  kind, a resource family or a capability is added without a row or a stated
+  reason it cannot be reached (`services/csmsd/tests/parties_stay_apart.rs`).
 
 **Related:** [Sessions and settlement](@/docs/settlement.md) ·
 [Tariffs](@/docs/pricing.md) · [Eichrecht](@/docs/eichrecht.md) ·

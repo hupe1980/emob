@@ -23,7 +23,7 @@ use emob_pnc::{
     Contract, ContractBook, Generation, Pcid, PncError, Pool, PoolId, PoolRegistry, RevocationList,
     Standing, TrustAnchor, Withdrawals, verify_contract, verify_provisioning,
 };
-use iso15118::pnc::pki::Certificate;
+use iso15118::pnc::pki::{Certificate, ChainError, Profile};
 use time::macros::datetime;
 
 /// Inside every fixture's window: the roots run to 2060 and the leaves to 2050.
@@ -437,13 +437,19 @@ fn one_vehicle_holds_several_contracts_and_retiring_it_takes_all_of_them() {
 
 /// The leg CI cannot repeat, run where the working copy has the archive.
 ///
+/// Hubject's provisioning leaves carry `digitalSignature, keyEncipherment` and no
+/// `keyAgreement`, which `[V2G2-822]` requires of the key that does the envelope's ECDH.
+/// So the chain is genuine — it validates against Hubject's own root under no profile —
+/// and it is still not an OEM provisioning certificate, and the refusal names the bit.
+/// The fixture is Hubject's and stays as published; the check is not relaxed to admit it.
+///
 /// `concepts/reference/` is gitignored — it holds third-party publications, indexed with
 /// retrieval URLs so it can be rebuilt — so this skips **by name** rather than
 /// silently, which is the same discipline `check-concepts` keeps about
 /// `concepts/` (D228). A test that quietly passes when its input is missing
 /// reads exactly like one that ran.
 #[test]
-fn hubjects_own_published_vehicle_certificate_validates_against_its_own_root() {
+fn hubjects_own_published_vehicle_certificate_is_genuine_and_refused_for_its_key_usage() {
     let archive = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../concepts/reference/roaming/openplugncharge-master.zip"
@@ -505,7 +511,28 @@ fn hubjects_own_published_vehicle_certificate_validates_against_its_own_root() {
     }
 
     let chain = vec![leaf, oem2, oem1];
-    let vehicle = verify_provisioning(
+
+    // Genuine: every signature on the path verifies up to Hubject's own root.
+    let genuine = platform
+        .validate_in(
+            &pool,
+            &refs(&chain),
+            Profile::Unchecked,
+            Generation::Iso2,
+            at,
+            &status,
+        )
+        .expect("Hubject's own chain, against Hubject's own root");
+    let pcid: Pcid = genuine
+        .subject_common_name()
+        .expect("a Common Name")
+        .parse()
+        .expect("the PCID the ecosystem's documentation describes");
+    assert_eq!(pcid.as_str(), "HUBJECTOPENPNC0008");
+    assert_eq!(pcid.wmi(), "HUB");
+
+    // …and not a provisioning certificate: the profile refuses it by name.
+    let refused = verify_provisioning(
         &platform,
         &pool,
         Generation::Iso2,
@@ -513,13 +540,17 @@ fn hubjects_own_published_vehicle_certificate_validates_against_its_own_root() {
         &status,
         at,
     )
-    .expect("Hubject's own chain, against Hubject's own root");
-    assert_eq!(vehicle.pcid.as_str(), "HUBJECTOPENPNC0008");
-    assert_eq!(vehicle.pcid.wmi(), "HUB");
-    assert_eq!(vehicle.anchor, "V2G Root");
-
-    // …and the PCID out of a real certificate is the one the ecosystem's own
-    // documentation describes: 18 alphanumeric characters, WMI first.
-    let parsed: Pcid = "hubjectopenpnc0008".parse().expect("the same identifier");
-    assert_eq!(vehicle.pcid, parsed);
+    .expect_err("no keyAgreement on the leaf");
+    assert!(
+        matches!(
+            &refused,
+            PncError::Chain {
+                refusal: ChainError::Profile {
+                    wanted: "the KeyUsage bits its profile requires"
+                },
+                ..
+            }
+        ),
+        "{refused:?}"
+    );
 }

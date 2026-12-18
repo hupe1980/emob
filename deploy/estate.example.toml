@@ -15,6 +15,17 @@ tenant = "musterstadt"
 operator = "DE*ABC"   # the CPO: stations, CDRs and invoices are issued under it
 provider = "DE*MSP"   # the e-mobility provider empd runs
 
+# The deployment's security.txt (RFC 9116). It names whoever runs the deployment,
+# so the operator writes and signs it: `emob security-txt` drafts it from the
+# fields below, `gpg --clearsign` signs it, and `file` names the signed result,
+# which csmsd, billd and portald serve as written. Without `file` they answer 404.
+[security]
+contact = ["mailto:security@example.org"]
+expires = "2027-06-30T00:00:00Z"   # the operator's date: under a year ahead
+policy = "https://example.org/security"
+preferred_languages = ["de", "en"]
+# file = "security.txt"           # relative to this file
+
 [[stations]]
 publicly_accessible = true
 # Set to true or false when the origin of supply has been established.

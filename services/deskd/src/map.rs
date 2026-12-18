@@ -14,7 +14,7 @@
 
 use core::fmt::Write as _;
 
-use emob_service::ui::{Lang, escape};
+use emob_service::ui::{self, Lang, Status, escape};
 use rust_decimal::Decimal;
 
 use crate::europe::RINGS;
@@ -269,13 +269,14 @@ pub fn fleet(
     for dot in ordered {
         let _ = write!(
             svg,
-            "<a href=\"{href}\" tabindex=\"-1\" aria-label=\"{id}\"><circle class=\"dot {presence}\" cx=\"{x}\" cy=\"{y}\" r=\"9\"><title>{id}</title></circle></a>",
+            "<a href=\"{href}\" tabindex=\"-1\" aria-label=\"{id}\"><circle class=\"dot\"{presence} cx=\"{x}\" cy=\"{y}\" r=\"9\"><title>{id}</title></circle></a>",
             href = escape(&search.href(&crate::station::href(&dot.identity), lang)),
             id = escape(&dot.identity),
             presence = match dot.presence.as_str() {
-                "online" => "online",
-                "offline" => "offline",
-                _ => "unknown",
+                "online" => " data-status=\"done\"",
+                "offline" => " data-status=\"critical\"",
+                // Never heard is no state of the four: grey.
+                _ => "",
             },
             x = view.x(dot.lon),
             y = view.y(dot.lat),
@@ -285,9 +286,9 @@ pub fn fleet(
     svg.push_str("</svg>");
     let legend = if cells.is_empty() {
         format!(
-            "<span class=\"legend online\">● {on}</span> <span class=\"legend offline\">◌ {off}</span> <span class=\"legend unknown\">○ {never}</span>",
-            on = lang.pick("online", "online"),
-            off = lang.pick("still", "silent"),
+            "{on} {off} <span>{never}</span>",
+            on = ui::status(Status::Done, lang.pick("online", "online")),
+            off = ui::status(Status::Critical, lang.pick("still", "silent")),
             never = lang.pick("nie gehört", "never heard"),
         )
     } else {

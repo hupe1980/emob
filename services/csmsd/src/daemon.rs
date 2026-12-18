@@ -287,6 +287,7 @@ pub async fn run(options: Options) -> Result<Running> {
         .context("folding csmsd's journal")?
         .with_clock(clock)
         .pricing(crate::estate::tariffs(&estate)?)
+        .on_feeders(crate::estate::feeders(&estate)?)
         .with_public_plans(&estate.public_plans)
         .with_external_points(&estate.external_points)
         .delivering_to(issued_to)
@@ -485,6 +486,10 @@ pub async fn run(options: Options) -> Result<Running> {
         .with_context(|| format!("binding {ops}"))?;
     let ops = ops_listener.local_addr()?;
     let shell = Server::new(identity, readiness.clone(), shutdown.clone())
+        .disclosing(
+            estate.security.as_ref(),
+            Some(estate.receipts.public_url.clone()),
+        )
         .with(recovery)
         .with(emob_service::serve::operator_only(
             head::router("csmsd", latest),
