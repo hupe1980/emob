@@ -493,7 +493,8 @@ pub async fn run_with_clock(options: Options, clock: emob_service::Clock) -> Res
         std::time::Duration::from_secs(estate.services.retry_secs.max(1)),
     ));
     let server = Server::new(identity, readiness, shutdown.clone())
-        .disclosing(estate.security.as_ref(), estate.billing.public_url.clone())
+        .public(estate.billing.public_url.clone())
+        .disclosing(estate.security.as_ref())
         .with(routes)
         .draining_for(std::time::Duration::from_secs(3));
     tasks.push(tokio::spawn(async move {

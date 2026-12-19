@@ -293,6 +293,14 @@ const fn lease_seconds() -> u64 {
 pub struct Portal {
     /// External HTTPS origin, or an HTTP loopback origin for a local deployment.
     pub public_url: String,
+    /// The operator's imprint, which every portal page links [DDG § 5]: an
+    /// HTTPS URL. Without it `/readyz` says so.
+    #[serde(default)]
+    pub imprint_url: Option<String>,
+    /// The operator's privacy notice, which every portal page links: an HTTPS
+    /// URL. Without it `/readyz` says so.
+    #[serde(default)]
+    pub privacy_url: Option<String>,
 }
 
 /// `[mobilithek]` configures the separate static and dynamic offers that

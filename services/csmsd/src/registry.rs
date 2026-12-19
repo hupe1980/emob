@@ -19,6 +19,19 @@ use serde::Serialize;
 
 use crate::provisioning::ChargePoint;
 
+/// The field a stale `If-Match` is refused under: the handler answers it `412`.
+pub const STALE: &str = "If-Match";
+
+/// A record's version: the strong entity tag of its registration `[RFC 9110
+/// § 8.8.3]`, 128 bits of the SHA-256 of the record as it is journalled. Any
+/// change to the record changes it; the station's live state does not.
+#[must_use]
+pub fn version(station: &Station) -> String {
+    use sha2::{Digest as _, Sha256};
+    let record = serde_json::to_vec(station).unwrap_or_default();
+    hex::encode(&Sha256::digest(&record)[..16])
+}
+
 /// Why a record cannot be registered — one field, one sentence.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, thiserror::Error)]
 #[error("{field}: {reason}")]

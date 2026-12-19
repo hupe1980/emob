@@ -115,6 +115,12 @@ await send("Accessibility.enable");
 await send("Emulation.setFocusEmulationEnabled", { enabled: true });
 await send("Emulation.setTimezoneOverride", { timezoneId: "Europe/Berlin" });
 await send("Emulation.setLocaleOverride", { locale: "de-DE" });
+// 061-every-answer-hardened SC-002: a script the policy blocks, or HTML written
+// past Trusted Types, is a finding on the page that did it.
+await send("Page.addScriptToEvaluateOnNewDocument", { source: `window.__violations = [];
+  document.addEventListener("securitypolicyviolation", (e) =>
+    window.__violations.push(e.effectiveDirective + " blocked " + (e.blockedURI || "inline") +
+      (e.sample ? " (" + e.sample.slice(0, 60) + ")" : "")));` });
 
 const problems = [];
 const basic = { Authorization: `Basic ${Buffer.from(`demo:${links.token}`).toString("base64")}` };
@@ -140,6 +146,9 @@ async function open(url, metrics, scheme = "light", headers = {}, contrast = "no
   if (navigation.loaderId) await within(loaded, "document load");
   await within(js("document.fonts.ready.then(() => true)"), "document fonts");
   await sleep(300);
+  // The site is served here from 127.0.0.1, so its absolute links to its real
+  // origin are cross-origin only in this check.
+  for (const v of (await js("window.__violations ?? []")) ?? []) if (!v.includes("https://hupe1980.github.io/emob/")) problems.push(`${new URL(url).pathname.split("/").slice(0, 2).join("/") || "/"}: CSP ${v}`);
 }
 
 // What scrollWidth cannot see: content a stylesheet clips (`overflow-x: clip`

@@ -363,11 +363,21 @@ async fn a_billed_session_reads_verdict_first_and_checks_on_the_device() {
         "no JS, no button"
     );
 
-    // SR-066: the policy, and nothing from another origin.
+    // SR-066: the policy, and nothing from another origin; the answer's nonce
+    // is the one script tag's (061-every-answer-hardened/SR-113).
+    let policy = page.headers[header::CONTENT_SECURITY_POLICY]
+        .to_str()
+        .unwrap();
+    let nonce = policy
+        .split("'nonce-")
+        .nth(1)
+        .and_then(|rest| rest.split('\'').next())
+        .expect("a nonce");
     assert_eq!(
-        page.headers[header::CONTENT_SECURITY_POLICY],
+        policy.replace(&format!("'nonce-{nonce}' 'strict-dynamic' "), ""),
         emob_service::ui::CSP_WITH_WASM
     );
+    assert!(html.contains(&format!("nonce=\"{nonce}\" src=\"/r/verify.js\"")));
     assert_eq!(page.headers["x-robots-tag"], "noindex, nofollow");
     assert_eq!(page.headers[header::CACHE_CONTROL], "no-store");
     assert_eq!(page.headers[header::REFERRER_POLICY], "no-referrer");

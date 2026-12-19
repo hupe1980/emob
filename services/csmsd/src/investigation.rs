@@ -89,7 +89,12 @@ impl Investigations {
                     .find(|e| e.kind == EventKind::Ended)
                     .map(|e| e.at),
                 observed_frames: events.len(),
-                missing_frames: open.map_or(0, |s| s.missing_messages.len()),
+                missing_frames: open.map_or(0, |s| {
+                    s.missing_messages
+                        .iter()
+                        .map(|[from, to]| usize::try_from(to - from).map_or(0, |n| n + 1))
+                        .sum()
+                }),
                 card_reference: open.and_then(|s| s.transaction.authorization.token_ref.clone()),
                 has_receipt,
                 evse: open.map(|s| s.transaction.evse_id.clone()),
@@ -315,7 +320,7 @@ mod tests {
                 transaction: key.1.clone(),
                 evse: point.clone(),
                 event: TransactionEvent::started(at, vec![]),
-                missing: vec![1],
+                missing: vec![[1, 1]],
             },
         );
         let receipt = |signature: &str| Event::Receipted {

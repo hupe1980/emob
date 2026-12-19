@@ -305,6 +305,8 @@ secret_env = "EMOB_PORTAL_MIKA"
 
 [portal]
 public_url = "http://{portald}"
+imprint_url = "https://stadtwerke-musterstadt.example/impressum"
+privacy_url = "https://stadtwerke-musterstadt.example/datenschutz"
 
 [receipts]
 public_url = "http://{csmsd}"

@@ -283,6 +283,11 @@ fn private(response: Response) -> Response {
         "x-robots-tag",
         HeaderValue::from_static("noindex, nofollow"),
     );
+    // The URL is the credential: no referrer at all, not even the origin.
+    response.headers_mut().insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
     response
 }
 

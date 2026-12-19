@@ -16,6 +16,9 @@ pub(crate) struct Owners {
     pub(crate) origin: String,
     receipt_origin: Option<String>,
     pub(crate) secure: bool,
+    /// The operator's imprint and privacy notice, linked from every page.
+    pub(crate) imprint: Option<String>,
+    pub(crate) privacy: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -188,6 +191,8 @@ impl Owners {
                 .as_ref()
                 .map(|r| r.public_url.trim_end_matches('/').to_owned()),
             secure,
+            imprint: estate.portal.imprint_url.clone(),
+            privacy: estate.portal.privacy_url.clone(),
         })
     }
 

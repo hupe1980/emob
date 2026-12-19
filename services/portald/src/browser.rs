@@ -40,6 +40,7 @@ pub(crate) fn routes(owners: Owners) -> Router {
         .route("/customer/logout", post(logout))
         .route("/customer/document", post(document))
         .route("/customer/balance", post(balance))
+        .route(views::ACCESSIBILITY_PATH, get(accessibility))
         .layer(DefaultBodyLimit::max(2048))
         .layer(middleware::map_response(private))
         .with_state(Arc::new(owners));
@@ -48,11 +49,6 @@ pub(crate) fn routes(owners: Owners) -> Router {
 
 async fn private(response: Response) -> Response {
     let mut response = ui::hardened(response, ui::CSP);
-    // Native same-origin form submissions retain their Origin in browsers.
-    response.headers_mut().insert(
-        header::REFERRER_POLICY,
-        HeaderValue::from_static("same-origin"),
-    );
     response.headers_mut().insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static("private, no-store"),
@@ -71,9 +67,12 @@ fn same_origin(app: &Owners, headers: &HeaderMap) -> bool {
             .is_none_or(|site| site.as_bytes() == b"same-origin")
 }
 
+/// A `__Host-` cookie over HTTPS: the browser takes it only with `Secure`,
+/// `Path=/` and no `Domain`, so no sibling host or path can plant one of the
+/// same name. A loopback estate has no TLS and keeps a plain name.
 fn cookie_name(app: &Owners) -> &'static str {
     if app.secure {
-        "__Secure-emob_customer"
+        "__Host-emob_customer"
     } else {
         "emob_customer_local"
     }
@@ -95,7 +94,7 @@ fn set_cookie(app: &Owners, value: Option<&str>, response: &mut Response) {
     let secure = if app.secure { "; Secure" } else { "" };
     let expiry = if value.is_none() { "; Max-Age=0" } else { "" };
     let cookie = format!(
-        "{}={}; Path=/customer/; HttpOnly; SameSite=Strict{secure}{expiry}",
+        "{}={}; Path=/; HttpOnly; SameSite=Strict{secure}{expiry}",
         cookie_name(app),
         value.unwrap_or("")
     );
@@ -109,12 +108,17 @@ fn home(lang: Lang) -> Response {
     Redirect::to(&format!("/customer/?lang={}", lang.tag())).into_response()
 }
 
+async fn accessibility(State(app): App, Query(q): Query<Params>, headers: HeaderMap) -> Response {
+    views::accessibility(&app, q.lang(&headers))
+}
+
 async fn root(Query(q): Query<Params>, headers: HeaderMap) -> Response {
     home(q.lang(&headers))
 }
 
 fn expired(app: &Owners, lang: Lang) -> Response {
     let mut r = views::sign_in(
+        app,
         lang,
         Some(lang.pick("Bitte melden Sie sich erneut an.", "Please sign in again.")),
     );
@@ -126,12 +130,12 @@ fn expired(app: &Owners, lang: Lang) -> Response {
 async fn overview(State(app): App, Query(q): Query<Params>, headers: HeaderMap) -> Response {
     let lang = q.lang(&headers);
     let Some(token) = session(&app, &headers) else {
-        return views::sign_in(lang, None);
+        return views::sign_in(&app, lang, None);
     };
     let customer = match app.customer(token).await {
         Ok(me) => me,
         Err(StatusCode::UNAUTHORIZED) => return expired(&app, lang),
-        Err(status) => return views::problem(lang, status, true),
+        Err(status) => return views::problem(&app, lang, status, true),
     };
     match app.history(token, q.page).await {
         Ok(history) => views::overview(lang, &customer, Some(&history), q.page, &app),
@@ -148,10 +152,10 @@ async fn login(
 ) -> Response {
     let lang = q.lang(&headers);
     if !same_origin(&app, &headers) {
-        return views::problem(lang, StatusCode::FORBIDDEN, false);
+        return views::problem(&app, lang, StatusCode::FORBIDDEN, false);
     }
     let Ok(Form(input)) = data else {
-        return views::problem(lang, StatusCode::BAD_REQUEST, false);
+        return views::problem(&app, lang, StatusCode::BAD_REQUEST, false);
     };
     match app.login(&input).await {
         Ok(token) => {
@@ -171,27 +175,32 @@ async fn login(
                     "Incorrect user ID or access key.",
                 )
             };
-            let mut r = views::sign_in(lang, Some(hint));
+            let mut r = views::sign_in(&app, lang, Some(hint));
             *r.status_mut() = status;
             r
         }
-        Err(status) => views::problem(lang, status, false),
+        Err(status) => views::problem(&app, lang, status, false),
     }
 }
 
 async fn logout(State(app): App, Query(q): Query<Params>, headers: HeaderMap) -> Response {
     let lang = q.lang(&headers);
     if !same_origin(&app, &headers) {
-        return views::problem(lang, StatusCode::FORBIDDEN, true);
+        return views::problem(&app, lang, StatusCode::FORBIDDEN, true);
     }
     if let Some(token) = session(&app, &headers) {
         match app.logout(token).await {
             Ok(()) | Err(StatusCode::UNAUTHORIZED) => {}
-            Err(status) => return views::problem(lang, status, true),
+            Err(status) => return views::problem(&app, lang, status, true),
         }
     }
     let mut r = home(lang);
     set_cookie(&app, None, &mut r);
+    // What the browser kept of the session goes with it.
+    r.headers_mut().insert(
+        "clear-site-data",
+        HeaderValue::from_static(r#""cache", "cookies", "storage""#),
+    );
     r
 }
 
@@ -227,7 +236,7 @@ async fn document(
     let (token, number) = match document_request(&app, &headers, data) {
         Ok(input) => input,
         Err(StatusCode::UNAUTHORIZED) => return expired(&app, lang),
-        Err(status) => return views::problem(lang, status, true),
+        Err(status) => return views::problem(&app, lang, status, true),
     };
     match app.document(token, &number).await {
         Ok(body) => (
@@ -242,7 +251,7 @@ async fn document(
         )
             .into_response(),
         Err(StatusCode::UNAUTHORIZED) => expired(&app, lang),
-        Err(status) => views::problem(lang, status, true),
+        Err(status) => views::problem(&app, lang, status, true),
     }
 }
 
@@ -258,8 +267,8 @@ async fn balance(
         Err(status) => Err(status),
     };
     match result {
-        Ok(balance) => views::balance(&balance, lang, q.page),
+        Ok(balance) => views::balance(&app, &balance, lang, q.page),
         Err(StatusCode::UNAUTHORIZED) => expired(&app, lang),
-        Err(status) => views::problem(lang, status, true),
+        Err(status) => views::problem(&app, lang, status, true),
     }
 }

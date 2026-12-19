@@ -69,7 +69,32 @@ impl Estate {
         if let Some(receipts) = &self.receipts {
             origin(&receipts.public_url).context("receipts.public_url")?;
         }
+        for (key, url) in [
+            ("portal.imprint_url", &self.portal.imprint_url),
+            ("portal.privacy_url", &self.portal.privacy_url),
+        ] {
+            if let Some(url) = url {
+                let parsed = Url::parse(url).with_context(|| format!("{key}: {url}"))?;
+                ensure!(
+                    parsed.scheme() == "https",
+                    "{key} must be an https:// page the operator publishes, not {url}"
+                );
+            }
+        }
         Ok(())
+    }
+
+    /// What `/readyz` says about the legal information a consumer page needs
+    /// [DDG § 5]: one note per link the operator has not given.
+    fn legal_notes(&self) -> Vec<&'static str> {
+        let mut notes = Vec::new();
+        if self.portal.imprint_url.is_none() {
+            notes.push("portal.imprint_url is not set: the portal shows no imprint (DDG § 5)");
+        }
+        if self.portal.privacy_url.is_none() {
+            notes.push("portal.privacy_url is not set: the portal shows no privacy notice");
+        }
+        notes
     }
 }
 
@@ -123,12 +148,13 @@ pub async fn run(opts: Options) -> Result<Running> {
     let owners = client::Owners::new(&opts.estate)?;
     let ready = Readiness::new().expecting("portal");
     ready.up("portal");
-    let service = Server::new(opts.identity, ready, opts.shutdown)
-        .disclosing(
-            opts.estate.security.as_ref(),
-            Some(opts.estate.portal.public_url.clone()),
-        )
-        .with(browser::routes(owners));
+    let service = opts.estate.legal_notes().into_iter().fold(
+        Server::new(opts.identity, ready, opts.shutdown)
+            .public(Some(opts.estate.portal.public_url.clone()))
+            .disclosing(opts.estate.security.as_ref()),
+        Server::noting,
+    );
+    let service = service.with(browser::routes(owners));
     let serve::Listeners {
         public: listener,
         public_addr: http,

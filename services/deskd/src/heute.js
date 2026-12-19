@@ -3,6 +3,10 @@
    fetched again from its own URL. Leave the DOM alone while someone reads
    an open disclosure or has focused a control. */
 const calm = matchMedia("(prefers-reduced-motion: reduce)");
+/* The page enforces Trusted Types, and this policy is the only one it admits:
+   what it passes is this same page as the server rendered it, from its own URL. */
+const policy = globalThis.trustedTypes?.createPolicy("emob-heute", { createHTML: (page) => page });
+const html = (page) => (policy ? policy.createHTML(page) : page);
 function reading() {
   return document.querySelector("details[open]") || document.activeElement?.closest("main a, main summary, main button, main [tabindex]");
 }
@@ -16,7 +20,7 @@ async function refresh() {
   } catch {
     return;
   }
-  const next = new DOMParser().parseFromString(text, "text/html").querySelector("main");
+  const next = new DOMParser().parseFromString(html(text), "text/html").querySelector("main");
   const main = document.querySelector("main");
   if (!next || !main || reading()) return;
   main.replaceChildren(...next.childNodes);

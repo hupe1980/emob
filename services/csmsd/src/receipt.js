@@ -33,9 +33,9 @@ if (box && run && "WebAssembly" in self) {
       const [status, name] = STATUS[code] ?? STATUS[1];
       out.className = "check status";
       out.dataset.status = status;
-      // A constant from STATUS, never text from the record.
-      out.innerHTML = `<svg class="icon" aria-hidden="true" focusable="false"><use href="/ui/icons.svg#${name}"/></svg>`;
-      out.append(box.dataset["w" + code]);
+      // The server's icon for a constant from STATUS: no markup is written.
+      const icon = box.querySelector(`template[data-icon="${name}"]`).content.cloneNode(true);
+      out.replaceChildren(icon, box.dataset["w" + code]);
       all &&= code === 0;
     }
     summary.textContent = all ? box.dataset.all : box.dataset.some;

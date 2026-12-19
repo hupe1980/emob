@@ -653,13 +653,24 @@ pub struct Change {
 }
 
 /// `PUT /v1/csmsd/stations/{identity}` — change a station, keeping its
-/// credential unless `new_password` asks for one.
+/// credential unless `new_password` asks for one. `If-Match` names the version
+/// the change was made on: without it `428`, and `412` when the record has
+/// changed since.
 async fn update_station<J: Journal>(
     Extract((csmsd, _)): Extract<Shared<J>>,
     axum::Extension(by): axum::Extension<emob_service::Actor>,
     axum::extract::Path(identity): axum::extract::Path<String>,
+    headers: axum::http::HeaderMap,
     body: Result<Json<Change>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
+    let Some(expected) = precondition(&headers) else {
+        return problem(
+            axum::http::StatusCode::PRECONDITION_REQUIRED,
+            "Precondition Required",
+            "send If-Match with the ETag of the station as you read it, so a change made \
+             since is not overwritten [RFC 6585 § 3]",
+        );
+    };
     let change = match body {
         Ok(Json(change)) => change,
         Err(error) => return malformed(&error),
@@ -671,8 +682,28 @@ async fn update_station<J: Journal>(
                 .to_owned(),
         });
     }
-    match csmsd.update(&by, change.station, &change.reason, change.new_password) {
-        Ok(password) => Json(Registered { identity, password }).into_response(),
+    match csmsd.update(
+        &by,
+        change.station,
+        &change.reason,
+        change.new_password,
+        expected.as_deref(),
+    ) {
+        Ok(password) => {
+            let tag = csmsd
+                .registered(&identity)
+                .map(|now| entity_tag(&crate::registry::version(&now)));
+            let mut answer = Json(Registered { identity, password }).into_response();
+            if let Some(tag) = tag.and_then(|t| axum::http::HeaderValue::from_str(&t).ok()) {
+                answer.headers_mut().insert(axum::http::header::ETAG, tag);
+            }
+            answer
+        }
+        Err(refusal) if refusal.field == crate::registry::STALE => problem(
+            axum::http::StatusCode::PRECONDITION_FAILED,
+            "Precondition Failed",
+            &refusal.reason,
+        ),
         Err(refusal) => refused_write(&refusal),
     }
 }
@@ -692,8 +723,15 @@ async fn new_password<J: Journal>(
     let Some(station) = csmsd.registered(&identity) else {
         return axum::http::StatusCode::NOT_FOUND.into_response();
     };
-    match csmsd.update(&by, station, &why.reason, true) {
+    // The record is written back whole: only if no one changed it meanwhile.
+    let read = crate::registry::version(&station);
+    match csmsd.update(&by, station, &why.reason, true, Some(&read)) {
         Ok(password) => Json(Registered { identity, password }).into_response(),
+        Err(refusal) if refusal.field == crate::registry::STALE => problem(
+            axum::http::StatusCode::CONFLICT,
+            "Conflict",
+            "the station changed while its password was minted; mint it again",
+        ),
         Err(refusal) => refused_write(&refusal),
     }
 }
@@ -1262,13 +1300,58 @@ async fn station<J: Journal>(
     let Some(entry) = csmsd.registered(&identity) else {
         return axum::http::StatusCode::NOT_FOUND.into_response();
     };
-    Json(StationPage::of(&csmsd, &entry)).into_response()
+    let page = StationPage::of(&csmsd, &entry);
+    let tag = entity_tag(&page.version);
+    ([(axum::http::header::ETAG, tag)], Json(page)).into_response()
+}
+
+/// A version as a strong entity tag.
+fn entity_tag(version: &str) -> String {
+    format!("\"{version}\"")
+}
+
+/// What `If-Match` asks of a write `[RFC 9110 § 13.1.1]`: nothing without
+/// the header; `Some(None)` for `*`, which any current record matches, or the
+/// one version it names. A list, or a weak tag, which never matches strongly,
+/// is the tag as written so it is refused as stale.
+fn precondition(headers: &axum::http::HeaderMap) -> Option<Option<String>> {
+    let value = headers.get(axum::http::header::IF_MATCH)?;
+    let value = value.to_str().unwrap_or_default().trim();
+    if value == "*" {
+        return Some(None);
+    }
+    Some(Some(
+        value
+            .strip_prefix('"')
+            .and_then(|v| v.strip_suffix('"'))
+            .filter(|v| !v.contains('"'))
+            .unwrap_or(value)
+            .to_owned(),
+    ))
+}
+
+/// An RFC 9457 problem.
+fn problem(status: axum::http::StatusCode, title: &str, detail: &str) -> Response {
+    (
+        status,
+        [(axum::http::header::CONTENT_TYPE, "application/problem+json")],
+        Json(serde_json::json!({
+            "type": "about:blank",
+            "title": title,
+            "status": status.as_u16(),
+            "detail": detail,
+        })),
+    )
+        .into_response()
 }
 
 /// One station: what the estate says, what the station says, what its meter
 /// signs, and what happened there.
 #[derive(Debug, Serialize)]
 pub struct StationPage {
+    /// The registration's version, also its `ETag`: a change sends it back as
+    /// `If-Match`.
+    pub version: String,
     /// Whether station tariff presentation is enabled.
     pub show_price: bool,
     /// Whether the operator has opted this station in for public disclosure.
@@ -1490,6 +1573,7 @@ impl StationPage {
         });
         let week_ago = now - time::Duration::days(7);
         Self {
+            version: crate::registry::version(entry),
             afir: known.afir,
             station_tariff: known.station_tariff.clone(),
             publicly_accessible: entry.publicly_accessible,

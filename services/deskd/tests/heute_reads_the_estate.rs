@@ -265,7 +265,10 @@ async fn investigate(page: &str, refusal: &serde_json::Value, heute: &str) {
         .unwrap();
     assert_eq!(response.status(), 200);
     assert_eq!(response.headers()["cache-control"], "no-store");
-    assert_eq!(response.headers()["referrer-policy"], "no-referrer");
+    assert_eq!(
+        response.headers()["referrer-policy"],
+        "strict-origin-when-cross-origin"
+    );
     let body = response.text().await.unwrap();
     assert!(
         body.contains("<h1>Session evidence</h1>")
@@ -702,7 +705,10 @@ async fn desk_post(page: &str, path: &str, token: &str, site: &str, body: &str) 
         .await
         .unwrap();
     assert_eq!(response.headers()["cache-control"], "no-store");
-    assert_eq!(response.headers()["referrer-policy"], "no-referrer");
+    assert_eq!(
+        response.headers()["referrer-policy"],
+        "strict-origin-when-cross-origin"
+    );
     (response.status().as_u16(), response.text().await.unwrap())
 }
 
@@ -1015,24 +1021,47 @@ async fn edit_publication_settings(page: &str, csmsd: SocketAddr) {
         .unwrap();
     let fields = "identity=CP-1&ocpp=1.6&security_profile=1&evse=DE%2AABC%2AE00001&rated_power_kw=150&tariff=ad-hoc&connector=iec62196_t2_combo&location_id=LOC-1&location_name=Depot+Mitte&street=Invalidenstrasse&house_number=1&postal_code=10115&city=Berlin&country=DE&latitude=52.5318&longitude=13.3849&time_zone=Europe%2FBerlin&reason=Verify+electricity+declaration";
     let url = format!("{page}station/CP-1/edit");
-    let send = |choices| {
+    // 062-http-as-the-rfcs-mean-it/SR-117: the form carries the version it
+    // was opened on.
+    let form = client
+        .get(&url)
+        .header("authorization", basic(OPERATOR))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let opened = form
+        .split("name=\"version\" value=\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .unwrap()
+        .to_owned();
+    assert_eq!(opened.len(), 32, "{form}");
+    let send = |choices: &str, version: &str| {
         client
             .post(&url)
             .header("authorization", basic(OPERATOR))
             .header("sec-fetch-site", "same-origin")
             .header("content-type", "application/x-www-form-urlencoded")
-            .body(format!("{fields}&{choices}"))
+            .body(format!("{fields}&version={version}&{choices}"))
             .send()
     };
-    let missing_choice = send("show_price=false&fully_renewable=false")
+    let missing_choice = send("show_price=false&fully_renewable=false", &opened)
         .await
         .unwrap();
     assert_eq!(missing_choice.status().as_u16(), 422);
-    let updated = send("publicly_accessible=true&show_price=false&fully_renewable=false")
-        .await
-        .unwrap();
+    let choices = "publicly_accessible=true&show_price=false&fully_renewable=false";
+    let updated = send(choices, &opened).await.unwrap();
     let status = updated.status().as_u16();
     assert_eq!(status, 303, "{}", updated.text().await.unwrap());
+    // A second operator who opened the form before that change saves nothing.
+    let late = send(choices, &opened).await.unwrap();
+    assert_eq!(late.status().as_u16(), 409);
+    let late = late.text().await.unwrap();
+    assert!(late.contains("Nichts wurde gespeichert"), "{late}");
+    assert!(late.contains("role=\"alert\""), "{late}");
     let (_, view) = get(
         &format!("http://{csmsd}/v1/csmsd/stations/CP-1"),
         Some(&format!("Bearer {OPERATOR}")),

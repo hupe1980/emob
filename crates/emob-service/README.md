@@ -16,7 +16,7 @@ Use it to build a service that runs beside emob's daemons and looks the same to 
 
 ```toml
 [dependencies]
-emob-service = "0.17"
+emob-service = "0.18"
 ```
 
 The [service guide](https://hupe1980.github.io/emob/docs/service-sdk/) walks through the [heartbeat example](https://docs.rs/crate/emob-service/latest/source/examples/heartbeat.rs). It records a fact per start in its journal, serves its count and answers the probes. From an emob checkout:
@@ -81,6 +81,14 @@ Server::new(me, readiness, shutdown)
   See below.
 - **Every fact and every request names who caused it** — the authenticated
   caller, never what the request says about itself.
+- **Every answer carries the stack's headers.** One layer sets `nosniff`,
+  `Referrer-Policy`, `Cross-Origin-Opener-Policy`, `Permissions-Policy`, a
+  closed CSP on JSON, HSTS when `Server::public` is https, `no-store` on a
+  request with credentials and `Retry-After` on 429 and 503. A page's scripts
+  run only with the answer's nonce, under Trusted Types. A write whose
+  `Sec-Fetch-Site` or `Origin` names another site is refused with 403 before
+  its handler runs. `/.well-known/api-catalog` names the daemon's README and
+  the OpenAPI document at the tag of the release it runs [RFC 9727].
 
 ## How it works
 
@@ -272,7 +280,8 @@ decorative icon, and `ui::gallery` serves `/ui/gallery`, every shared part in
 light and dark. The rest: `ui::page` and `ui::escape`,
 `Lang::negotiate` (German first, `?lang=en`), `Lang::date` and `Lang::decimal`
 for the reader's conventions, `ui::hardened` for the security headers,
-`ui::script` for a page's same-origin script, and `ui::operator_page` — HTTP
+`ui::script` for a page's script, nonced per answer, `ui::page_with` for a
+page with a footer, and `ui::operator_page` — HTTP
 Basic over `Operators` with a hardened `401` challenge, so a browser can sign
 in.
 
@@ -402,6 +411,8 @@ holds a process's lines so a test (and `cargo xtask demo --check`) can search th
 
 | Item | Purpose |
 |---|---|
+| `serve::API_CATALOG` | the RFC 9727 catalog every daemon answers |
+| `Server::public`, `Server::noting`, `Server::disclosing` | the public URL (HSTS, the Origin check), a degraded note in `/readyz`, `security.txt` |
 | `Server`, `serve::bind_address`, `serve::bind_socket`, `serve::ops_address`, `serve::Listeners` | HTTP shell (`/about`; `/livez`, `/readyz`, `/metrics` on the operations listener) and bind addresses |
 | `metrics` | the process's OpenMetrics registry: request counts and durations, journal appends, owed deliveries |
 | `Readiness`, `Probe`, `Identity`, `identity!` | declared dependencies; the daemon's name and version |
@@ -421,7 +432,7 @@ holds a process's lines so a test (and `cargo xtask demo --check`) can search th
 | `vault::DataKey`, `vault::Digest`, `vault::Sealed` | data keys, keyed digests, sealed values |
 | `Operators`, `serve::operator_only`, `serve::operator_write`, `serve::read_bounded`, `Server::serve_on` | operator read models, bounded bodies, a caller-bound listener |
 | `webhook::receive`, `webhook::Refusal` | a signed, fresh inter-daemon delivery, or why not |
-| `ui::page`, `ui::operator_page`, `ui::script`, `ui::hardened`, `Lang` | server-rendered pages |
+| `ui::page`, `ui::page_with`, `ui::operator_page`, `ui::script`, `ui::hardened`, `ui::nonce`, `Lang` | server-rendered pages |
 | `policy::Gate`, `policy::Policies` | Cedar policies (feature `policy`) |
 
 ## Feature flags

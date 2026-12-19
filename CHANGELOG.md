@@ -7,6 +7,36 @@ breaking one. Every publishable crate carries the one workspace version.
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-19
+
+### Added
+
+- Every answer carries the stack's baseline headers (all-platforms requirements 62–65) from one layer in `emob_service::serve`: `nosniff`, `Referrer-Policy`, `Cross-Origin-Opener-Policy`, a deny-all `Permissions-Policy`, HSTS on an https public URL `[RFC 6797]`, `no-store` on credentialed requests, `Retry-After` on 429 and 503.
+- Pages run scripts only with a per-answer nonce, `'strict-dynamic'` and Trusted Types.
+- A cross-site write (`Sec-Fetch-Site`, `Origin`) is refused with 403 problem+json before its handler runs.
+- `portald` ends every page in a legal footer (`[portal] imprint_url`, `privacy_url`) `[DDG § 5]` and serves `/accessibility` `[BFSG § 14]`.
+- Every daemon answers `/.well-known/api-catalog` (RFC 9727), linking its README and OpenAPI document at the release it runs.
+- A station's `GET` answers a strong `ETag`; Heute's form sends it, and a save after a colleague's is `409` with the form as typed.
+- Hostile stations come from `ocpp-kit`'s generator (umbrella requirement 12): every non-session call is generated, every field break is the kit's, and `csmsd` must refuse a broken frame with exactly the kit's error code. Every station action of 1.6, 2.0.1 and 2.1 is also sent alone, valid and broken.
+
+### Changed
+
+- **Breaking** (`csmsd`): `PUT /v1/csmsd/stations/{identity}` needs `If-Match` with the station's `ETag`: `428` without it, `412` when stale, nothing recorded `[RFC 6585 § 3]`. `Csmsd::update` takes the expected version.
+- **Breaking** (`csmsd`): a settled record's `gap` is a list of inclusive `seqNo` ranges (`[[3, 5]]`), in the outcome and the journal.
+- **Breaking** (`portald`): the session cookie is `__Host-emob_customer`; signing out answers `Clear-Site-Data`.
+- **Breaking** (`emob-service`): `Server::disclosing` takes the `[security]` section alone; `Server::public` names the public URL.
+- Dependencies: ocpp-kit 0.13, ocpi-kit 0.11, cloudevents-kit 0.3. `roamd` drops its Commands path rewrite; hostile partners also push generated OCPI objects.
+- `just ui-check` fails on any CSP or Trusted Types violation.
+- Heute's station form is English on the English page.
+
+### Fixed
+
+- **Security** (`csmsd`): a `TransactionEvent` with `seqNo` near `i32::MAX` held a handler for minutes and could allocate gigabytes. Found by the generated hostile stations; fixed in ocpp-kit 0.13.
+- `csmsd` counted a lost `seqNo` again with every later event, and kept a gap a retry had filled.
+- `POST …/password` no longer writes back a station record changed meanwhile (`409`).
+- The site underlines links in running text (WCAG 1.4.1).
+- `cargo xtask` tests could share a scratch directory and fail with "File exists".
+
 ## [0.17.0] - 2026-12-18
 
 ### Added

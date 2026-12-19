@@ -9,8 +9,8 @@ use crate::client::{
     Agreement, Customer, DocumentKind, History, Invoice, Owners, Receipt, WithdrawalStatus,
 };
 
-fn shell(lang: Lang, title: &str, body: &str) -> Response {
-    ui::html(ui::page(
+fn shell(owners: &Owners, lang: Lang, title: &str, body: &str) -> Response {
+    ui::html(ui::page_with(
         &Shell {
             title,
             lang,
@@ -19,7 +19,89 @@ fn shell(lang: Lang, title: &str, body: &str) -> Response {
             script: None,
         },
         body,
+        "",
+        &footer(owners, lang),
     ))
+}
+
+/// Who runs the portal and how it is accessible, on every page: the
+/// operator's imprint [DDG § 5] and privacy notice, and emob's accessibility
+/// information [BFSG § 14].
+fn footer(owners: &Owners, lang: Lang) -> String {
+    let mut links = Vec::new();
+    if let Some(url) = &owners.imprint {
+        links.push(format!(
+            r#"<a href="{}">{}</a>"#,
+            escape(url),
+            lang.pick("Impressum", "Imprint")
+        ));
+    }
+    if let Some(url) = &owners.privacy {
+        links.push(format!(
+            r#"<a href="{}">{}</a>"#,
+            escape(url),
+            lang.pick("Datenschutz", "Privacy")
+        ));
+    }
+    links.push(format!(
+        r#"<a href="{ACCESSIBILITY_PATH}?lang={}">{}</a>"#,
+        lang.tag(),
+        lang.pick("Barrierefreiheit", "Accessibility")
+    ));
+    format!(
+        r#"<footer class="foot"><nav aria-label="{}"><p>{}</p></nav></footer>"#,
+        lang.pick("Rechtliches", "Legal"),
+        links.join(" · ")
+    )
+}
+
+/// Where the accessibility information is.
+pub(crate) const ACCESSIBILITY_PATH: &str = "/accessibility";
+
+/// The accessibility information a consumer service publishes [BFSG § 14]:
+/// what the service is, how it is used, how it meets the requirements, and
+/// the market-surveillance authority (Anlage 3 Nr. 1).
+pub(crate) fn accessibility(owners: &Owners, lang: Lang) -> Response {
+    let title = lang.pick("Barrierefreiheit", "Accessibility");
+    let item = |de: &'static str, en: &'static str| format!("<li>{}</li>", lang.pick(de, en));
+    let body = format!(
+        r#"<h1>{title}</h1>
+<h2>{service}</h2><p>{service_text}</p>
+<h2>{use_}</h2><p>{use_text}</p>
+<h2>{meets}</h2><p>{meets_text}</p><ul>{a}{b}{c}{d}{e}{f}</ul>
+<h2>{authority}</h2><p>{authority_text}</p>
+<p><a href="https://www.mlbf-barrierefrei.de/">Marktüberwachungsstelle der Länder für die Barrierefreiheit von Produkten und Dienstleistungen (MLBF)</a>, Magdeburg</p>
+<p class="back"><a href="/customer/?lang={tag}">{back}</a></p>"#,
+        service = lang.pick("Der Dienst", "The service"),
+        service_text = lang.pick(
+            "Im Kundenportal sehen Sie Ihre Ladevorgänge mit ihren signierten Messwerten, Ihre Belege und Rechnungen, Ihre Verträge und Ihren Saldo, und laden Ihre Rechnungen herunter.",
+            "In the customer portal you see your charging sessions with their signed meter values, your receipts and invoices, your agreements and your balance, and download your invoices."
+        ),
+        use_ = lang.pick("So nutzen Sie ihn", "How to use it"),
+        use_text = lang.pick(
+            "Sie melden sich mit Ihrer Benutzerkennung und Ihrem Zugangsschlüssel an. Jede Seite hat dieselbe Gliederung: eine Kopfzeile, einen Link „Zum Inhalt“ und den Inhalt. Mit „Abmelden“ beenden Sie die Sitzung.",
+            "You sign in with your user ID and access key. Every page has the same structure: a header, a “Skip to content” link and the content. “Sign out” ends the session."
+        ),
+        meets = lang.pick("Wie er die Anforderungen erfüllt", "How it meets the requirements"),
+        meets_text = lang.pick(
+            "Das Portal folgt den Erfolgskriterien der WCAG 2.2 auf Stufe AA, die die harmonisierte Norm EN 301 549 aufnimmt:",
+            "The portal follows the success criteria of WCAG 2.2 at level AA, which the harmonised standard EN 301 549 takes up:"
+        ),
+        a = item("Jede Seite funktioniert ohne JavaScript und vollständig mit der Tastatur.", "Every page works without JavaScript and entirely by keyboard."),
+        b = item("Überschriften, Landmarken und beschriftete Formularfelder führen Screenreader.", "Headings, landmarks and labelled form fields guide screen readers."),
+        c = item("Ein Status steht als Wort, Symbol und Farbe, nie als Farbe allein.", "A status shows as word, icon and colour, never as colour alone."),
+        d = item("Die Seiten passen sich an 320 Pixel Breite und an 200 % Textgröße an.", "Pages reflow to 320 pixels wide and to 200 % text size."),
+        e = item("Helles und dunkles Erscheinungsbild und erhöhter Kontrast folgen Ihren Systemeinstellungen.", "Light and dark appearance and increased contrast follow your system settings."),
+        f = item("Jede Seite wird bei jeder Änderung automatisch mit axe-core geprüft.", "Every page is checked automatically with axe-core on every change."),
+        authority = lang.pick("Marktüberwachung", "Market surveillance"),
+        authority_text = lang.pick(
+            "Finden Sie eine Hürde, sagen Sie es uns über die Kontaktangaben im Impressum. Zuständig für die Marktüberwachung ist:",
+            "If you find a barrier, tell us through the contact details in the imprint. The market-surveillance authority is:"
+        ),
+        tag = lang.tag(),
+        back = lang.pick("Zum Kundenportal", "Return to customer portal"),
+    );
+    shell(owners, lang, title, &body)
 }
 
 fn language(lang: Lang, page: u32) -> String {
@@ -40,7 +122,7 @@ fn logout(lang: Lang) -> String {
     )
 }
 
-pub(crate) fn sign_in(lang: Lang, message: Option<&str>) -> Response {
+pub(crate) fn sign_in(owners: &Owners, lang: Lang, message: Option<&str>) -> Response {
     let title = lang.pick("Anmelden", "Sign in");
     let alert = message
         .map(|s| format!(r#"<p role="alert">{}</p>"#, escape(s)))
@@ -56,10 +138,15 @@ pub(crate) fn sign_in(lang: Lang, message: Option<&str>) -> Response {
         lang.pick("Benutzerkennung", "User ID"),
         lang.pick("Zugangsschlüssel", "Access key")
     );
-    shell(lang, title, &body)
+    shell(owners, lang, title, &body)
 }
 
-pub(crate) fn problem(lang: Lang, status: StatusCode, signed_in: bool) -> Response {
+pub(crate) fn problem(
+    owners: &Owners,
+    lang: Lang,
+    status: StatusCode,
+    signed_in: bool,
+) -> Response {
     let (title, hint) = match status {
         StatusCode::FORBIDDEN => (
             lang.pick("Anfrage abgelehnt", "Request refused"),
@@ -105,7 +192,7 @@ pub(crate) fn problem(lang: Lang, status: StatusCode, signed_in: bool) -> Respon
     if signed_in {
         body.push_str(&logout(lang));
     }
-    let mut response = shell(lang, title, &body);
+    let mut response = shell(owners, lang, title, &body);
     *response.status_mut() = status;
     response
 }
@@ -214,7 +301,12 @@ fn invoice(body: &mut String, item: &Invoice, lang: Lang, balances: bool, page: 
     body.push_str("</article>");
 }
 
-pub(crate) fn balance(b: &crate::client::Balance, lang: Lang, page: u32) -> Response {
+pub(crate) fn balance(
+    owners: &Owners,
+    b: &crate::client::Balance,
+    lang: Lang,
+    page: u32,
+) -> Response {
     let title = lang.pick("Rechnungssaldo", "Invoice balance");
     let mut body = format!(
         r#"<div class="head"><h1>{title}</h1></div><section class="card"><h2>{}</h2><dl class="kv">"#,
@@ -278,7 +370,7 @@ pub(crate) fn balance(b: &crate::client::Balance, lang: Lang, page: u32) -> Resp
         lang.tag(),
         lang.pick("Zur Übersicht", "Back to overview")
     );
-    shell(lang, title, &body)
+    shell(owners, lang, title, &body)
 }
 
 fn render_receipt(body: &mut String, receipt: &Receipt, lang: Lang, owners: &Owners) {
@@ -436,7 +528,7 @@ pub(crate) fn overview(
             lang.tag(),
             lang.pick("Erneut laden", "Try again")
         );
-        let mut response = shell(lang, title, &body);
+        let mut response = shell(owners, lang, title, &body);
         *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
         return response;
     };
@@ -481,5 +573,5 @@ pub(crate) fn overview(
         ));
     }
     pagination(&mut body, p, history.next_page, lang);
-    shell(lang, title, &body)
+    shell(owners, lang, title, &body)
 }

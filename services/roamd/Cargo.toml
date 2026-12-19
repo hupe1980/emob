@@ -32,8 +32,6 @@ anyhow       = { workspace = true }
 getrandom    = "0.4"
 hex          = { workspace = true }
 axum         = { workspace = true }
-# Taking the Commands path ocpi-kit 0.10 advertises before the kit routes it.
-tower        = { version = "0.5", default-features = false, features = ["util"] }
 serde        = { workspace = true }
 serde_json   = { workspace = true }
 # The HTTP types `ocpi-kit` takes in its signatures; only this crate names them.

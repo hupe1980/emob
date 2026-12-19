@@ -16,10 +16,14 @@
 - [Smart charging](https://hupe1980.github.io/emob/docs/smart-charging/): § 14a EnWG over EEBUS
 - [Compliance](https://hupe1980.github.io/emob/docs/compliance/): the obligation calendar
 - [Architecture](https://hupe1980.github.io/emob/docs/architecture/): crates, daemons, journal, sibling kits
+- [OCPP conformance](https://hupe1980.github.io/emob/docs/ocpp-conformance/): the OCA OCPP 1.6 and 2.0.1 CSMS test cases emob's tests exercise, and the hostile stations and partners run against the daemons
+- [Bidirectional charging](https://hupe1980.github.io/emob/docs/bidirectional/): MiSpeL levy netting on quarter-hour values
+- [Build a service](https://hupe1980.github.io/emob/docs/service-sdk/): a daemon on emob-service with the same probes, journal, signed events and estate file
+- [emobtest](https://hupe1980.github.io/emob/docs/emobtest/): the Python toolkit: OCPP stations and cars for any CSMS, OCMF signing, conformance suites
 - [Glossary](https://hupe1980.github.io/emob/docs/glossary/): CPO, eMSP, OCPP, OCPI, OCMF, Eichrecht, AFIR, CDR and more
 
 - [Replacement interfaces](https://hupe1980.github.io/emob/docs/interfaces/): authorization, tariff, signed delivery and recovery, local MCP and conformance.
-- [OpenAPI](https://hupe1980.github.io/emob/schemas/openapi.json): machine-readable HTTP and event contracts.
+- [OpenAPI](https://hupe1980.github.io/emob/schemas/openapi.json): machine-readable HTTP and event contracts; every daemon also links it from `/.well-known/api-catalog` (RFC 9727).
 
 ## Source
 

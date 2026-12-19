@@ -344,6 +344,11 @@ fn private(mut response: Response, csp: &'static str) -> Response {
         "x-robots-tag",
         HeaderValue::from_static("noindex, nofollow"),
     );
+    // The URL is the credential: no referrer at all, not even the origin.
+    response.headers_mut().insert(
+        axum::http::header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
     response
 }
 
@@ -1003,7 +1008,11 @@ fn render(
              <h2>{title}</h2><p>{explain}</p>\
              <p class=\"nojs muted\">{nojs}</p>\
              <p><button type=\"button\" class=\"btn\" id=\"self-check-run\" hidden>{button}</button></p>\
-             <p class=\"summary\" role=\"status\"></p></section>",
+             <p class=\"summary\" role=\"status\"></p>{icons}</section>",
+            // The verdicts' icons, for the script to clone: it writes no markup.
+            icons = ["check", "warn", "info"]
+                .map(|name| format!("<template data-icon=\"{name}\">{}</template>", ui::icon(name)))
+                .concat(),
             wasm = VERIFIER_PATH,
             key = hex::encode_upper(key.sec1_bytes()),
             w0 = lang.pick("signiert und unverändert", "signed and unchanged"),

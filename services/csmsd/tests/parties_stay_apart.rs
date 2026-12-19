@@ -1055,7 +1055,7 @@ async fn n72_no_credential_reaches_another_partys_stations_sessions_records_or_b
     let sessions_out = url("sessions", "SENDER");
     let cdrs_in = url("cdrs", "RECEIVER");
     let cdrs_out = url("cdrs", "SENDER");
-    // Where emob advertises it, which is not where ocpi-kit 0.10 mounts it.
+    // Where the version details advertise it.
     let commands = url("commands", "RECEIVER");
     let locations = url("locations", "SENDER");
     let tariffs = url("tariffs", "SENDER");

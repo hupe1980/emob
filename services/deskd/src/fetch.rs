@@ -230,14 +230,28 @@ impl Reader {
         operator: &str,
         body: &serde_json::Value,
     ) -> Result<(u16, serde_json::Value), Why> {
-        let response = self
-            .client
-            .request(method, url)
-            .bearer_auth(operator)
-            .json(body)
-            .send()
-            .await
-            .map_err(|_| Why::NoAnswer)?;
+        self.write_if(method, url, operator, body, None).await
+    }
+
+    /// [`Self::write`] on the version the operator read: `If-Match` with it,
+    /// so `csmsd` refuses the write when the record changed since.
+    ///
+    /// # Errors
+    ///
+    /// When `csmsd` does not answer.
+    pub async fn write_if(
+        &self,
+        method: reqwest::Method,
+        url: &str,
+        operator: &str,
+        body: &serde_json::Value,
+        version: Option<&str>,
+    ) -> Result<(u16, serde_json::Value), Why> {
+        let mut request = self.client.request(method, url).bearer_auth(operator);
+        if let Some(version) = version {
+            request = request.header(reqwest::header::IF_MATCH, format!("\"{version}\""));
+        }
+        let response = request.json(body).send().await.map_err(|_| Why::NoAnswer)?;
         let status = response.status().as_u16();
         let text = response.text().await.map_err(|_| Why::NoAnswer)?;
         Ok((

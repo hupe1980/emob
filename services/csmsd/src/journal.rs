@@ -99,9 +99,11 @@ pub enum Event {
         evse: EvseId,
         /// The event.
         event: TransactionEvent,
-        /// `seqNo`s the operational ledger said never arrived before it.
+        /// The `seqNo`s the operational ledger said had not arrived when it
+        /// came, as inclusive ranges. A later event's answer replaces it: a
+        /// gap a retry filled is no longer one.
         #[serde(default)]
-        missing: Vec<i32>,
+        missing: Vec<[i32; 2]>,
     },
     /// A message the station had already delivered arrived again.
     Retried {
@@ -573,8 +575,8 @@ pub struct Open {
     pub transaction: Transaction,
     /// Messages delivered twice.
     pub retried_messages: usize,
-    /// `seqNo`s that never arrived.
-    pub missing_messages: Vec<i32>,
+    /// The `seqNo`s that have not arrived, as inclusive ranges.
+    pub missing_messages: Vec<[i32; 2]>,
 }
 
 /// `csmsd`'s state: the fold of its journal.
@@ -1347,7 +1349,7 @@ pub fn apply(state: &mut State, event: Event) {
                 retried_messages: 0,
                 missing_messages: Vec::new(),
             });
-            open.missing_messages.extend(missing);
+            open.missing_messages = missing;
             open.transaction.events.push(event);
         }
         Event::Paid {
@@ -1592,6 +1594,35 @@ mod tests {
 
     fn at(seconds: i64) -> time::OffsetDateTime {
         AT + time::Duration::seconds(seconds)
+    }
+
+    // 063-hostile-stations-from-the-kit/SR-120
+    /// The ledger answers with every gap it knows of each time, so the latest
+    /// answer is the transaction's: a gap a retry filled is no longer one,
+    /// and one lost `seqNo` is not counted again with every later event.
+    #[test]
+    fn sr_120_a_transaction_keeps_the_ledgers_latest_gaps_as_ranges() {
+        let mut state = berlin();
+        let key = ("CP-1".to_owned(), "7".to_owned());
+        let observed = |missing: Vec<[i32; 2]>| Event::Observed {
+            station: key.0.clone(),
+            transaction: key.1.clone(),
+            evse: "DE*ABC*E00001".parse().unwrap(),
+            event: emob_ocpp::TransactionEvent::started(AT, vec![]),
+            missing,
+        };
+        let gaps = |state: &State| state.inflight[&key].missing_messages.clone();
+        apply(&mut state, observed(vec![]));
+        apply(&mut state, observed(vec![[1, 1], [3, 2_147_483_646]]));
+        assert_eq!(gaps(&state), vec![[1, 1], [3, 2_147_483_646]]);
+        apply(&mut state, observed(vec![[1, 1], [3, 2_147_483_646]]));
+        assert_eq!(
+            gaps(&state),
+            vec![[1, 1], [3, 2_147_483_646]],
+            "counted once"
+        );
+        apply(&mut state, observed(vec![]));
+        assert!(gaps(&state).is_empty(), "a retry filled them");
     }
 
     // 058-afir-evidence/SR-418

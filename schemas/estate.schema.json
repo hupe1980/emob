@@ -1523,6 +1523,22 @@
         "public_url": {
           "description": "External HTTPS origin, or an HTTP loopback origin for a local deployment.",
           "type": "string"
+        },
+        "imprint_url": {
+          "description": "The operator's imprint, which every portal page links [DDG § 5]: an\nHTTPS URL. Without it `/readyz` says so.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "privacy_url": {
+          "description": "The operator's privacy notice, which every portal page links: an HTTPS\nURL. Without it `/readyz` says so.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
         }
       },
       "additionalProperties": false,

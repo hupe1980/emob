@@ -276,13 +276,8 @@ const fn authtype(actor: &Actor) -> &'static str {
 
 /// Whether `value` is a W3C Trace Context `traceparent`, by the kit's rule: the
 /// one the receiver applies, so the emitter never writes one a receiver drops.
-/// The kit keeps its predicate private, so a probe event asks it
-/// (`FEEDBACK_CLOUDEVENTS_KIT.md`).
 fn is_traceparent(value: &str) -> bool {
-    cloudevents_kit::Event::builder("t", "/", "t")
-        .traceparent(value)
-        .build()
-        .is_ok_and(|probe| probe.traceparent().is_some())
+    cloudevents_kit::ext::is_traceparent(value)
 }
 
 impl<D> CloudEvent<D> {
@@ -666,7 +661,7 @@ mod tests {
         );
     }
 
-    /// SR-417: `dataregulation` is a list, read the way cloudevents-kit 0.2
+    /// SR-417: `dataregulation` is a list, read the way cloudevents-kit
     /// reads it; GDPR in any position is personal data.
     // 057-eichfrist-from-metering/SR-417
     #[test]

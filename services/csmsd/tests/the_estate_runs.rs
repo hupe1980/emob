@@ -786,6 +786,61 @@ async fn a_session_becomes_an_invoice_line_and_a_consignment_with_the_same_energ
         let full_point = hex::decode(key["sec1"].as_str().unwrap()).unwrap();
         assert_eq!(full_point, estate_key.key.sec1_bytes());
         assert_eq!(key["curve"], estate_key.key.curve().name());
+        // 062-http-as-the-rfcs-mean-it/SR-117: a change names the version it
+        // was made on; one made on an older version overwrites nothing.
+        let station_url = format!("http://{}/v1/csmsd/stations/CP-1", estate.csmsd_http);
+        let client = reqwest::Client::new();
+        let read = client
+            .get(&station_url)
+            .bearer_auth(OPERATOR)
+            .send()
+            .await
+            .unwrap();
+        let tag = read.headers()["etag"].to_str().unwrap().to_owned();
+        assert_eq!(
+            tag,
+            format!("\"{}\"", station_card["version"].as_str().unwrap())
+        );
+        let mut record = serde_json::to_value(csmsd.csmsd.registered("CP-1").unwrap()).unwrap();
+        record["location"]["name"] = "Depot Mitte, Halle 2".into();
+        let change = serde_json::json!({"station": record, "reason": "the hall was renamed"});
+        let put = |if_match: Option<&str>| {
+            let mut request = client.put(&station_url).bearer_auth(OPERATOR).json(&change);
+            if let Some(tag) = if_match {
+                request = request.header("if-match", tag);
+            }
+            request.send()
+        };
+        let unconditional = put(None).await.unwrap();
+        assert_eq!(unconditional.status().as_u16(), 428);
+        assert_eq!(
+            unconditional.headers()["content-type"],
+            "application/problem+json"
+        );
+        for stale in ["\"0000\"", "W/\"0000\""] {
+            assert_eq!(
+                put(Some(stale)).await.unwrap().status().as_u16(),
+                412,
+                "{stale}"
+            );
+        }
+        let changed = put(Some(&tag)).await.unwrap();
+        assert_eq!(changed.status().as_u16(), 200);
+        let fresh = changed.headers()["etag"].to_str().unwrap().to_owned();
+        assert_ne!(fresh, tag, "a change is a new version");
+        let lost = put(Some(&tag)).await.unwrap();
+        assert_eq!(
+            lost.status().as_u16(),
+            412,
+            "the second writer on the old version"
+        );
+        assert!(
+            lost.text()
+                .await
+                .unwrap()
+                .contains("was changed after version")
+        );
+        assert_eq!(put(Some("*")).await.unwrap().status().as_u16(), 200);
         let position = station_card["recent"][0]["position"].as_u64().unwrap();
         let (status, body) = get(
             &format!("http://{}/v1/csmsd/sessions/{position}", estate.csmsd_http),

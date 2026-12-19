@@ -17,6 +17,8 @@ use serde::Deserialize;
 /// `csmsd`'s station view, as this page reads it.
 #[derive(Debug, Clone, Deserialize)]
 pub struct StationPage {
+    /// The registration's version, sent back as `If-Match` by a change.
+    pub version: String,
     /// The OCPP identity.
     pub identity: String,
     /// The point.
@@ -1311,7 +1313,7 @@ mod tests {
 
     fn page() -> StationPage {
         serde_json::from_value(serde_json::json!({
-            "identity": "CP-1", "evse": "DE*ABC*E00001", "ocpp": "2.1", "security_profile": 2,
+            "version": "0123456789abcdef0123456789abcdef", "identity": "CP-1", "evse": "DE*ABC*E00001", "ocpp": "2.1", "security_profile": 2,
             "rated_power_kw": "150", "commissioned": "2024-05-02",
             "location": {"id": "L", "name": "Markt", "street": "Ring", "house_number": "7",
                 "postal_code": "52062", "city": "Aachen", "country": "DE",

@@ -18,6 +18,9 @@ emob-core      = { workspace = true }
 emob-eichrecht = { workspace = true }
 ocmf           = { workspace = true }
 emob-ocpp      = { workspace = true }
+# The hostile stations' chatter and field-level breaks, with the strict
+# decoder's verdict on each (`hostile`).
+ocpp-kit       = { workspace = true, features = ["testkit", "v1_6", "v2_0_1", "v2_1"] }
 emob-session   = { workspace = true }
 emob-tariff    = { workspace = true }
 hex            = { workspace = true }

@@ -193,6 +193,9 @@ fn context(peer: &str) -> RequestContext {
         },
         ids: RequestIds::generate(),
         routing: None,
+        endpoint: "https://cpo.example/ocpi/2.3.0/receiver/tokens"
+            .parse()
+            .unwrap(),
     }
 }
 

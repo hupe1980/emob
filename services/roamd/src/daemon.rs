@@ -415,6 +415,7 @@ pub async fn run(options: Options) -> Result<Running> {
     let bound = emob_service::serve::Listeners::bind(http, ops).await?;
     let (addr, ops) = (bound.public_addr, bound.ops_addr);
     let server = Server::new(identity, readiness, shutdown.clone())
+        .public(Some(estate.roaming.public_url.clone()))
         .with(routes)
         .draining_for(std::time::Duration::from_secs(3));
     tasks.push(tokio::spawn(async move {

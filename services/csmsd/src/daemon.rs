@@ -486,10 +486,8 @@ pub async fn run(options: Options) -> Result<Running> {
         .with_context(|| format!("binding {ops}"))?;
     let ops = ops_listener.local_addr()?;
     let shell = Server::new(identity, readiness.clone(), shutdown.clone())
-        .disclosing(
-            estate.security.as_ref(),
-            Some(estate.receipts.public_url.clone()),
-        )
+        .public(Some(estate.receipts.public_url.clone()))
+        .disclosing(estate.security.as_ref())
         .with(recovery)
         .with(emob_service::serve::operator_only(
             head::router("csmsd", latest),

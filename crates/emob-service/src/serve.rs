@@ -17,7 +17,8 @@ use std::net::SocketAddr;
 
 use axum::Router;
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::IntoResponse as _;
 use axum::routing::get;
 
 use crate::health::{Identity, Readiness};
@@ -152,6 +153,7 @@ impl Listeners {
 struct Infra {
     identity: Identity,
     readiness: Readiness,
+    notes: Vec<String>,
     #[cfg(feature = "serde")]
     security: Option<Disclosure>,
 }
@@ -243,6 +245,8 @@ pub struct Server {
     shutdown: Shutdown,
     routes: Router,
     drain: std::time::Duration,
+    public: Option<String>,
+    notes: Vec<String>,
     #[cfg(feature = "serde")]
     security: Option<Disclosure>,
 }
@@ -257,9 +261,29 @@ impl Server {
             shutdown,
             routes: Router::new(),
             drain: std::time::Duration::from_secs(5),
+            public: None,
+            notes: Vec::new(),
             #[cfg(feature = "serde")]
             security: None,
         }
+    }
+
+    /// The URL the internet reaches this daemon on, when it has one: the origin
+    /// a browser's `Origin` must name for a write, the reason to send HSTS when
+    /// it is HTTPS [RFC 6797 §7.2], and the origin security.txt is judged for.
+    #[must_use]
+    pub fn public(mut self, url: Option<String>) -> Self {
+        self.public = url.map(|url| url.trim_end_matches('/').to_owned());
+        self
+    }
+
+    /// A standing note for `/readyz`: something the operator must fix that is
+    /// no reason to take the daemon out of its load balancer, such as a
+    /// consumer page without its operator's imprint. Logged at start too.
+    #[must_use]
+    pub fn noting(mut self, note: impl Into<String>) -> Self {
+        self.notes.push(format!("degraded: {}", note.into()));
+        self
     }
 
     /// Mount a daemon's own routes.
@@ -290,18 +314,16 @@ impl Server {
     }
 
     /// [`security`](Self::security) with the file the estate's `[security]`
-    /// names ([`crate::estate::Security::path`]), read on every request: a
-    /// renewed file is served without a restart, and a missing one is a 404
-    /// that `/readyz` names, not a daemon that will not start.
+    /// names ([`crate::estate::Security::path`]), judged for the daemon's
+    /// [`public`](Self::public) URL and read on every request: a renewed file
+    /// is served without a restart, and a missing one is a 404 that `/readyz`
+    /// names, not a daemon that will not start.
     #[cfg(feature = "serde")]
     #[must_use]
-    pub fn disclosing(
-        mut self,
-        security: Option<&crate::estate::Security>,
-        own: Option<String>,
-    ) -> Self {
+    pub fn disclosing(mut self, security: Option<&crate::estate::Security>) -> Self {
         let beside = crate::estate::path();
         let beside = beside.parent().unwrap_or_else(|| std::path::Path::new("."));
+        let own = self.public.clone();
         self.security = security
             .and_then(|security| security.path(beside))
             .map(|path| Disclosure {
@@ -339,7 +361,17 @@ impl Server {
         // The infrastructure route carries its own state and is resolved to a
         // stateless router *before* the merge, so a daemon's routes keep whatever
         // state they were built with.
-        let shell: Router = Router::new().route("/about", get(about)).with_state(infra);
+        let catalog = Catalog {
+            daemon: self.identity,
+            public: self.public.clone(),
+        };
+        let shell: Router = Router::new()
+            .route("/about", get(about))
+            .route(
+                API_CATALOG,
+                get(move |headers: HeaderMap| std::future::ready(catalog.answer(&headers))),
+            )
+            .with_state(infra);
         #[cfg(feature = "serde")]
         let shell = match self.security.clone() {
             Some(security) => shell
@@ -358,9 +390,13 @@ impl Server {
             None => shell,
         };
         let daemon = self.identity.name;
+        let guard = std::sync::Arc::new(Guard::new(self.public.as_deref()));
         self.routes
             .clone()
             .merge(shell)
+            .layer(axum::middleware::from_fn(move |request, next| {
+                guarded(guard.clone(), request, next)
+            }))
             .layer(axum::middleware::from_fn(move |request, next| {
                 traced(daemon, request, next)
             }))
@@ -379,6 +415,7 @@ impl Server {
         Infra {
             identity: self.identity,
             readiness: self.readiness.clone(),
+            notes: self.notes.clone(),
             #[cfg(feature = "serde")]
             security: self.security.clone(),
         }
@@ -430,6 +467,9 @@ impl Server {
         // served is in the first lines an operator reads.
         #[cfg(feature = "serde")]
         if let Some(note) = self.security.as_ref().and_then(Disclosure::note) {
+            tracing::warn!(daemon = self.identity.name, "{note}");
+        }
+        for note in &self.notes {
             tracing::warn!(daemon = self.identity.name, "{note}");
         }
         let router = self.router();
@@ -522,6 +562,227 @@ async fn connections(
 pub const REQUEST_ID: &str = "x-request-id";
 
 /// An inbound request id, when it is one a log line can carry as it is: 1 to
+/// What every answer of a daemon's public router is held to (all-platforms
+/// requirement 63): its own origin, and whether it is reached over HTTPS.
+#[derive(Debug)]
+struct Guard {
+    origin: Option<String>,
+    https: bool,
+}
+
+impl Guard {
+    fn new(public: Option<&str>) -> Self {
+        let origin = public.and_then(|url| {
+            let (scheme, rest) = url.split_once("://")?;
+            let host = rest.split('/').next()?;
+            Some(format!(
+                "{}://{}",
+                scheme.to_ascii_lowercase(),
+                host.to_ascii_lowercase()
+            ))
+        });
+        let https = origin.as_deref().is_some_and(|o| o.starts_with("https://"));
+        Self { origin, https }
+    }
+
+    /// Why a state-changing request is refused as cross-site, if it is.
+    ///
+    /// A browser says where a request comes from in `Sec-Fetch-Site`; one that
+    /// does not still sends `Origin` on every write. A client that sends
+    /// neither is no browser, so it carries nobody's cookie or Basic
+    /// credential across sites, and its own credential is checked as before.
+    fn cross_site(&self, headers: &axum::http::HeaderMap) -> Option<String> {
+        if let Some(site) = headers.get("sec-fetch-site") {
+            return match site.as_bytes() {
+                b"same-origin" | b"none" => None,
+                other => Some(format!(
+                    "Sec-Fetch-Site: {}: a write comes from this site only",
+                    String::from_utf8_lossy(other)
+                )),
+            };
+        }
+        let origin = headers
+            .get(axum::http::header::ORIGIN)?
+            .to_str()
+            .unwrap_or("?");
+        let own = self.origin.clone().or_else(|| {
+            let host = headers.get(axum::http::header::HOST)?.to_str().ok()?;
+            let scheme = origin.split("://").next().unwrap_or("http");
+            Some(format!("{scheme}://{host}"))
+        });
+        (own.as_deref() != Some(&origin.to_ascii_lowercase()))
+            .then(|| format!("Origin: {origin}: a write comes from this site only"))
+    }
+}
+
+/// The headers the stack's probe checks on every answer, the nonce a page's
+/// policy names, and the refusal of a cross-site write before any handler
+/// runs. A route that set a header keeps its own value.
+async fn guarded(
+    guard: std::sync::Arc<Guard>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::http::{HeaderValue, Method, StatusCode, header};
+    use axum::response::IntoResponse as _;
+    let writes = !matches!(
+        *request.method(),
+        Method::GET | Method::HEAD | Method::OPTIONS | Method::TRACE
+    );
+    let refused = guard.cross_site(request.headers()).filter(|_| writes);
+    let mut response = if let Some(detail) = refused {
+        (
+            StatusCode::FORBIDDEN,
+            [
+                (header::CONTENT_TYPE, "application/problem+json"),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            format!(
+                r#"{{"type":"about:blank","title":"Forbidden","status":403,"detail":{}}}"#,
+                json_string(&detail)
+            ),
+        )
+            .into_response()
+    } else {
+        let credentials = request.headers().contains_key(header::AUTHORIZATION)
+            || request.headers().contains_key(header::COOKIE);
+        let mut response = crate::ui::with_nonce(crate::ui::fresh_nonce(), next.run(request)).await;
+        if credentials {
+            response
+                .headers_mut()
+                .entry(header::CACHE_CONTROL)
+                .or_insert(HeaderValue::from_static("no-store"));
+        }
+        response
+    };
+    let page = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .is_some_and(|kind| kind.as_bytes().starts_with(b"text/html"));
+    let status = response.status();
+    let headers = response.headers_mut();
+    let mut set = |name: header::HeaderName, value: &'static str| {
+        headers
+            .entry(name)
+            .or_insert(HeaderValue::from_static(value));
+    };
+    set(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
+    set(header::REFERRER_POLICY, "strict-origin-when-cross-origin");
+    set(
+        header::HeaderName::from_static("cross-origin-opener-policy"),
+        "same-origin",
+    );
+    set(
+        header::HeaderName::from_static("permissions-policy"),
+        PERMISSIONS_POLICY,
+    );
+    if !page {
+        set(
+            header::CONTENT_SECURITY_POLICY,
+            "default-src 'none'; frame-ancestors 'none'",
+        );
+    }
+    if guard.https {
+        // A year, as the stack asks; subdomains and preload are the operator's
+        // to add at the gateway [RFC 6797 §6.1].
+        set(header::STRICT_TRANSPORT_SECURITY, "max-age=31536000");
+    }
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        set(header::RETRY_AFTER, "60");
+    } else if status == StatusCode::SERVICE_UNAVAILABLE {
+        set(header::RETRY_AFTER, "5");
+    }
+    response
+}
+
+/// What no emob page uses, denied.
+const PERMISSIONS_POLICY: &str = "accelerometer=(), camera=(), geolocation=(), gyroscope=(), \
+                                  magnetometer=(), microphone=(), payment=(), usb=()";
+
+/// Where a daemon says which APIs it serves `[RFC 9727 § 3]`.
+pub const API_CATALOG: &str = "/.well-known/api-catalog";
+
+/// The daemons with operations in `schemas/openapi.json`: their catalog names
+/// it. A test keeps the list and the document in step.
+const DESCRIBED: [&str; 5] = ["billd", "csmsd", "empd", "roamd", "tariffd"];
+
+/// A daemon's API catalog: the API description and its README, at the tag of
+/// the release it runs, so what it links describes what answers.
+#[derive(Clone)]
+struct Catalog {
+    daemon: Identity,
+    public: Option<String>,
+}
+
+impl Catalog {
+    /// `application/linkset+json` with the RFC 9727 profile, and the `Link`
+    /// that names the catalog, on `GET` and `HEAD` alike.
+    fn answer(&self, headers: &HeaderMap) -> axum::response::Response {
+        let anchor = self.public.as_deref().map_or_else(
+            || {
+                let host = headers
+                    .get(header::HOST)
+                    .and_then(|h| h.to_str().ok())
+                    .unwrap_or("localhost");
+                format!("http://{host}/")
+            },
+            |public| format!("{}/", public.trim_end_matches('/')),
+        );
+        let repository = env!("CARGO_PKG_REPOSITORY");
+        let tag = format!("v{}", self.daemon.version);
+        let name = self.daemon.name;
+        let mut links = format!(
+            r#""service-doc":[{{"href":{},"type":"text/html"}}]"#,
+            json_string(&format!(
+                "{repository}/blob/{tag}/services/{name}/README.md"
+            ))
+        );
+        if DESCRIBED.contains(&name) {
+            let raw = repository.replacen("github.com", "raw.githubusercontent.com", 1);
+            let _ = std::fmt::Write::write_fmt(
+                &mut links,
+                format_args!(
+                    r#","service-desc":[{{"href":{},"type":"application/vnd.oai.openapi+json;version=3.1"}}]"#,
+                    json_string(&format!("{raw}/{tag}/schemas/openapi.json"))
+                ),
+            );
+        }
+        (
+            [
+                (
+                    header::CONTENT_TYPE,
+                    r#"application/linkset+json; profile="https://www.rfc-editor.org/info/rfc9727""#,
+                ),
+                (header::LINK, r#"</.well-known/api-catalog>; rel="api-catalog""#),
+            ],
+            format!(
+                r#"{{"linkset":[{{"anchor":{},{links}}}]}}"#,
+                json_string(&anchor)
+            ),
+        )
+            .into_response()
+    }
+}
+
+/// `text` as a JSON string literal.
+fn json_string(text: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if u32::from(c) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", u32::from(c));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 /// 64 of `[A-Za-z0-9._-]`. Anything else — a newline, a quote, a kilobyte — is
 /// replaced by a fresh id rather than written into somebody's incident
 /// timeline (SR-102).
@@ -687,9 +948,10 @@ async fn live() -> StatusCode {
 /// with a `200`: it is the operator's to fix, and no reason to take traffic away.
 async fn ready(State(infra): State<Infra>) -> (StatusCode, String) {
     #[cfg(feature = "serde")]
-    let notes: Vec<String> = infra.security.iter().filter_map(Disclosure::note).collect();
+    let mut notes: Vec<String> = infra.security.iter().filter_map(Disclosure::note).collect();
     #[cfg(not(feature = "serde"))]
-    let notes: Vec<String> = Vec::new();
+    let mut notes: Vec<String> = Vec::new();
+    notes.extend(infra.notes.iter().cloned());
     if infra.readiness.is_ready() {
         return (StatusCode::OK, notes.join("\n"));
     }
@@ -1043,6 +1305,342 @@ mod tests {
             call(&mut server.ops_router(), "/readyz").await,
             (StatusCode::OK, String::new())
         );
+    }
+
+    /// A daemon at `public` with a page that loads a script, a JSON route, a
+    /// write, a busy route and a route that chose its own caching.
+    fn hardened(public: &str) -> Router {
+        use axum::routing::post;
+        let page = || async {
+            crate::ui::html(crate::ui::page(
+                &crate::ui::Shell {
+                    title: "t",
+                    place: "p",
+                    lang: crate::ui::Lang::En,
+                    reading: false,
+                    script: Some("/x.js"),
+                },
+                "<p>page</p>",
+            ))
+        };
+        server(Readiness::new())
+            .public(Some(public.to_owned()))
+            .with(
+                Router::new()
+                    .route("/page", get(page))
+                    .route(
+                        "/json",
+                        get(|| async { axum::Json(serde_json::json!({"a": 1})) }),
+                    )
+                    .route("/write", post(|| async { "written" }))
+                    .route("/busy", get(|| async { StatusCode::TOO_MANY_REQUESTS }))
+                    .route(
+                        "/cached",
+                        get(|| async {
+                            (
+                                [(axum::http::header::CACHE_CONTROL, "max-age=60")],
+                                "public",
+                            )
+                        }),
+                    ),
+            )
+            .router()
+    }
+
+    async fn answer(router: &mut Router, request: Request<Body>) -> axum::response::Response {
+        router.call(request).await.expect("infallible")
+    }
+
+    fn header<'a>(response: &'a axum::response::Response, name: &str) -> &'a str {
+        response
+            .headers()
+            .get(name)
+            .map_or("", |value| value.to_str().unwrap())
+    }
+
+    // 061-every-answer-hardened/SR-113
+    #[tokio::test]
+    async fn sr_113_a_page_runs_only_its_own_nonced_scripts() {
+        let mut router = hardened("https://desk.example.org");
+        let mut nonces = Vec::new();
+        for _ in 0..2 {
+            let page = answer(
+                &mut router,
+                Request::get("/page").body(Body::empty()).unwrap(),
+            )
+            .await;
+            let policy = header(&page, "content-security-policy").to_owned();
+            for directive in [
+                "'strict-dynamic'",
+                "object-src 'none'",
+                "base-uri 'none'",
+                "frame-ancestors 'none'",
+                "form-action 'self'",
+                "require-trusted-types-for 'script'",
+                "trusted-types emob-heute",
+            ] {
+                assert!(policy.contains(directive), "{directive}: {policy}");
+            }
+            let nonce = policy
+                .split("'nonce-")
+                .nth(1)
+                .and_then(|rest| rest.split('\'').next())
+                .expect("a nonce")
+                .to_owned();
+            assert_eq!(nonce.len(), 24, "128 bits, base64");
+            let body = axum::body::to_bytes(page.into_body(), 64 * 1024)
+                .await
+                .unwrap();
+            let html = String::from_utf8_lossy(&body);
+            assert!(
+                html.contains(&format!(
+                    "<script type=\"module\" nonce=\"{nonce}\" src=\"/x.js\">"
+                )),
+                "{html}"
+            );
+            nonces.push(nonce);
+        }
+        assert_ne!(nonces[0], nonces[1], "fresh per answer");
+    }
+
+    // 061-every-answer-hardened/SR-114
+    #[tokio::test]
+    async fn sr_114_a_cross_site_write_is_refused_before_its_handler() {
+        let mut router = hardened("https://desk.example.org");
+        let write = |headers: &[(&str, &str)]| {
+            let mut request = Request::post("/write");
+            for (name, value) in headers {
+                request = request.header(*name, *value);
+            }
+            request.body(Body::empty()).unwrap()
+        };
+        for (headers, why) in [
+            (
+                vec![("sec-fetch-site", "cross-site")],
+                "Sec-Fetch-Site: cross-site",
+            ),
+            (
+                vec![("sec-fetch-site", "same-site")],
+                "Sec-Fetch-Site: same-site",
+            ),
+            (
+                vec![("origin", "https://evil.example")],
+                "Origin: https://evil.example",
+            ),
+            (vec![("origin", "null")], "Origin: null"),
+        ] {
+            let refused = answer(&mut router, write(&headers)).await;
+            assert_eq!(refused.status(), StatusCode::FORBIDDEN, "{why}");
+            assert_eq!(header(&refused, "content-type"), "application/problem+json");
+            let body = axum::body::to_bytes(refused.into_body(), 4096)
+                .await
+                .unwrap();
+            let problem: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert!(
+                problem["detail"].as_str().unwrap().contains(why),
+                "{problem}"
+            );
+        }
+        for (headers, who) in [
+            (
+                vec![("sec-fetch-site", "same-origin")],
+                "a form on this site",
+            ),
+            (
+                vec![("sec-fetch-site", "none")],
+                "the person typing the URL",
+            ),
+            (
+                vec![("origin", "https://desk.example.org")],
+                "this origin without Fetch Metadata",
+            ),
+            (vec![], "a station, a partner or a webhook sender"),
+        ] {
+            let passed = answer(&mut router, write(&headers)).await;
+            assert_eq!(passed.status(), StatusCode::OK, "{who}");
+        }
+        // A read is never refused for where it comes from.
+        let read = answer(
+            &mut router,
+            Request::get("/json")
+                .header("sec-fetch-site", "cross-site")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(read.status(), StatusCode::OK);
+        // Without a public URL the request's own host is the origin.
+        let mut local = server(Readiness::new())
+            .with(Router::new().route("/write", axum::routing::post(|| async { "ok" })))
+            .router();
+        let same = Request::post("/write")
+            .header("host", "127.0.0.1:8080")
+            .header("origin", "http://127.0.0.1:8080")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(answer(&mut local, same).await.status(), StatusCode::OK);
+        let other = Request::post("/write")
+            .header("host", "127.0.0.1:8080")
+            .header("origin", "http://127.0.0.1:9999")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            answer(&mut local, other).await.status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    // 061-every-answer-hardened/SR-115
+    /// 062-http-as-the-rfcs-mean-it/SR-118.
+    #[tokio::test]
+    async fn sr_118_the_api_catalog_names_the_document_of_this_release() {
+        let catalog = |name| {
+            Server::new(
+                Identity::new(name, "0.18.0"),
+                Readiness::new(),
+                Shutdown::new(),
+            )
+            .public(Some("https://cp.example/".to_owned()))
+            .router()
+        };
+        let mut csmsd = catalog("csmsd");
+        for method in ["GET", "HEAD"] {
+            let response = answer(
+                &mut csmsd,
+                Request::builder()
+                    .method(method)
+                    .uri(API_CATALOG)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK, "{method}");
+            assert_eq!(
+                header(&response, "content-type"),
+                r#"application/linkset+json; profile="https://www.rfc-editor.org/info/rfc9727""#
+            );
+            assert_eq!(
+                header(&response, "link"),
+                r#"</.well-known/api-catalog>; rel="api-catalog""#
+            );
+        }
+        let response = answer(
+            &mut csmsd,
+            Request::get(API_CATALOG).body(Body::empty()).unwrap(),
+        )
+        .await;
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let linkset: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let entry = &linkset["linkset"][0];
+        assert_eq!(entry["anchor"], "https://cp.example/");
+        assert_eq!(
+            entry["service-desc"][0]["href"],
+            "https://raw.githubusercontent.com/hupe1980/emob/v0.18.0/schemas/openapi.json"
+        );
+        assert_eq!(
+            entry["service-doc"][0]["href"],
+            "https://github.com/hupe1980/emob/blob/v0.18.0/services/csmsd/README.md"
+        );
+        // A daemon with no operation in the document links only its README.
+        let response = answer(
+            &mut catalog("portald"),
+            Request::get(API_CATALOG).body(Body::empty()).unwrap(),
+        )
+        .await;
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let linkset: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(linkset["linkset"][0].get("service-desc").is_none());
+        // The list of described daemons is the document's.
+        let document: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../schemas/openapi.json"
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut named = std::collections::BTreeSet::new();
+        let mut walk = vec![&document];
+        while let Some(value) = walk.pop() {
+            match value {
+                serde_json::Value::Object(map) => {
+                    if let Some(serde_json::Value::String(daemon)) = map.get("x-emob-service") {
+                        named.insert(daemon.as_str());
+                    }
+                    walk.extend(map.values());
+                }
+                serde_json::Value::Array(items) => walk.extend(items),
+                _ => {}
+            }
+        }
+        assert_eq!(named, DESCRIBED.into_iter().collect());
+    }
+
+    #[tokio::test]
+    async fn sr_115_every_answer_carries_the_stacks_headers() {
+        let mut router = hardened("https://receipts.example.org/");
+        let json = answer(
+            &mut router,
+            Request::get("/json")
+                .header("authorization", "Bearer t")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        for (name, value) in [
+            ("x-content-type-options", "nosniff"),
+            (
+                "content-security-policy",
+                "default-src 'none'; frame-ancestors 'none'",
+            ),
+            ("cache-control", "no-store"),
+            ("strict-transport-security", "max-age=31536000"),
+            ("referrer-policy", "strict-origin-when-cross-origin"),
+            ("cross-origin-opener-policy", "same-origin"),
+        ] {
+            assert_eq!(header(&json, name), value, "{name}");
+        }
+        assert!(header(&json, "permissions-policy").contains("camera=()"));
+        // Without credentials nothing forbids a cache; a route's own choice stands.
+        let open = answer(
+            &mut router,
+            Request::get("/json").body(Body::empty()).unwrap(),
+        )
+        .await;
+        assert_eq!(header(&open, "cache-control"), "");
+        let cached = answer(
+            &mut router,
+            Request::get("/cached")
+                .header("cookie", "a=b")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(header(&cached, "cache-control"), "max-age=60");
+        let busy = answer(
+            &mut router,
+            Request::get("/busy").body(Body::empty()).unwrap(),
+        )
+        .await;
+        assert_eq!(header(&busy, "retry-after"), "60");
+        // A page keeps its own policy; a loopback daemon sends no HSTS.
+        let page = answer(
+            &mut router,
+            Request::get("/page").body(Body::empty()).unwrap(),
+        )
+        .await;
+        assert!(header(&page, "content-security-policy").starts_with("default-src 'self'"));
+        let mut local = hardened("http://127.0.0.1:8080");
+        let plain = answer(
+            &mut local,
+            Request::get("/json").body(Body::empty()).unwrap(),
+        )
+        .await;
+        assert_eq!(header(&plain, "strict-transport-security"), "");
     }
 
     #[tokio::test]

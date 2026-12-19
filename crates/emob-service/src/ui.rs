@@ -53,17 +53,64 @@ pub const GALLERY_PATH: &str = "/ui/gallery";
 /// Where [`assets`] serves the stylesheet.
 pub const STYLESHEET_PATH: &str = "/ui/emob.css";
 
-/// The content security policy every page carries. Nothing loads from another
-/// origin, nothing frames the page, and a page that needs WebAssembly says so
-/// with [`CSP_WITH_WASM`].
+/// The content security policy every page carries.
+///
+/// Nothing loads from another origin, nothing frames the page, nothing writes
+/// HTML into the DOM except
+/// through the `emob-heute` Trusted Types policy, and a page that needs
+/// WebAssembly says so with [`CSP_WITH_WASM`]. Inside a daemon's server
+/// [`hardened`] adds the answer's nonce and `'strict-dynamic'`, so only the
+/// page's own script tags run; `'self'` stays for a browser without CSP 3.
 pub const CSP: &str = "default-src 'self'; img-src 'self' data:; style-src 'self'; \
-                       script-src 'self'; connect-src 'self'; frame-ancestors 'none'; \
-                       base-uri 'none'; form-action 'self'";
+                       script-src 'self'; connect-src 'self'; object-src 'none'; \
+                       frame-ancestors 'none'; base-uri 'none'; form-action 'self'; \
+                       require-trusted-types-for 'script'; trusted-types emob-heute";
 
 /// [`CSP`] plus the one permission WebAssembly compilation needs.
 pub const CSP_WITH_WASM: &str = "default-src 'self'; img-src 'self' data:; style-src 'self'; \
                                  script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'; \
-                                 frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
+                                 object-src 'none'; frame-ancestors 'none'; base-uri 'none'; \
+                                 form-action 'self'; require-trusted-types-for 'script'; \
+                                 trusted-types emob-heute";
+
+tokio::task_local! {
+    /// The answer's CSP nonce, set by the server for the request it serves.
+    static NONCE: String;
+}
+
+/// A fresh nonce: 128 random bits, base64.
+pub(crate) fn fresh_nonce() -> String {
+    use base64::Engine as _;
+    let mut bytes = [0u8; 16];
+    aws_lc_rs::rand::fill(&mut bytes).expect("the system RNG");
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+/// Run `future` with `nonce` as the answer's CSP nonce.
+pub(crate) async fn with_nonce<F: std::future::Future>(nonce: String, future: F) -> F::Output {
+    NONCE.scope(nonce, future).await
+}
+
+/// The nonce of the answer being rendered, inside a daemon's server.
+#[must_use]
+pub fn nonce() -> Option<String> {
+    NONCE.try_with(Clone::clone).ok()
+}
+
+/// `policy` with the answer's nonce and `'strict-dynamic'` in its `script-src`,
+/// when there is a nonce.
+fn with_answer_nonce(policy: &str) -> String {
+    nonce().map_or_else(
+        || policy.to_owned(),
+        |nonce| {
+            policy.replacen(
+                "script-src ",
+                &format!("script-src 'nonce-{nonce}' 'strict-dynamic' "),
+                1,
+            )
+        },
+    )
+}
 
 /// The language a page is rendered in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -259,8 +306,19 @@ pub fn page(shell: &Shell<'_>, body: &str) -> String {
 /// Render trusted navigation markup in the header, outside the skip-to-content target.
 #[must_use]
 pub fn page_with_navigation(shell: &Shell<'_>, body: &str, navigation: &str) -> String {
+    page_with(shell, body, navigation, "")
+}
+
+/// [`page_with_navigation`] with trusted footer markup after `main`: a
+/// consumer page's imprint, privacy and accessibility links.
+#[must_use]
+pub fn page_with(shell: &Shell<'_>, body: &str, navigation: &str, footer: &str) -> String {
     let script = shell.script.map_or_else(String::new, |src| {
-        format!("<script type=\"module\" src=\"{}\"></script>", escape(src))
+        let nonce = nonce().map_or_else(String::new, |nonce| format!(" nonce=\"{nonce}\""));
+        format!(
+            "<script type=\"module\"{nonce} src=\"{}\"></script>",
+            escape(src)
+        )
     });
     format!(
         "<!doctype html><html lang=\"{lang}\"><head><meta charset=\"utf-8\">\
@@ -270,7 +328,7 @@ pub fn page_with_navigation(shell: &Shell<'_>, body: &str, navigation: &str) -> 
          <title>{title} · emob</title><link rel=\"stylesheet\" href=\"{css}\">{script}</head>\
          <body><a class=\"skip\" href=\"#main\">{skip}</a>\
          <header class=\"bar\"><span class=\"brand\">emob</span><span class=\"where\">{place}</span>{navigation}</header>\
-         <main id=\"main\"{class}>{body}</main></body></html>",
+         <main id=\"main\"{class}>{body}</main>{footer}</body></html>",
         lang = shell.lang.tag(),
         title = escape(shell.title),
         css = STYLESHEET_PATH,
@@ -296,7 +354,8 @@ pub fn hardened(mut response: Response, csp: &'static str) -> Response {
     let headers = response.headers_mut();
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(csp),
+        HeaderValue::from_str(&with_answer_nonce(csp))
+            .unwrap_or_else(|_| HeaderValue::from_static(csp)),
     );
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
@@ -304,7 +363,7 @@ pub fn hardened(mut response: Response, csp: &'static str) -> Response {
     );
     headers.insert(
         header::REFERRER_POLICY,
-        HeaderValue::from_static("no-referrer"),
+        HeaderValue::from_static("strict-origin-when-cross-origin"),
     );
     headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));

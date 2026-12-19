@@ -202,6 +202,8 @@ Open the portal URL printed by `just demo`. Sign in as **mika** using the access
 
 For a persistent estate, set `[portal].public_url` to the browser origin. Use a dedicated HTTPS hostname outside loopback. Enable a `[[portal_users]]` entry and set its `secret_env` variable in the provider environment to 32 random bytes encoded as 64 hex characters. For the Compose example with an existing private `.env`, append the new key once with `printf 'EMOB_PORTAL_MIKA=%s\n' "$(openssl rand -hex 32)" >> .env`. Reload the provider and deliver the key privately to the customer.
 
+Set `[portal].imprint_url` and `privacy_url` to the operator's own pages: every portal page links them in its footer [DDG § 5], beside `/accessibility`, emob's accessibility information with the market-surveillance authority [BFSG § 14]. Without them the portal still serves, and `/readyz` names what is missing.
+
 In Heute, open **Customer access** with a named writer account. Enter the sign-in ID, select an agreement for charging receipts or a payer account for invoices, then review and confirm. A private customer may need both grants. Fleet drivers can each receive their own agreement while finance receives the account. Removing a grant applies to the next request, including downloads from an open browser tab. The provider expires sessions after 30 idle minutes or eight hours and ends them on restart.
 
 ## What runs: eleven daemons
@@ -283,7 +285,7 @@ complete keys, show what each means and flag a typo as you type.
 | `[[card_stock]]` | `empd` | unissued RFID inventory. Enrolling one creates the agreement and activates the card together. |
 | `[[public_plans]]` | `csmsd`, `empd` | the provider's offers per point, with dated price schedules |
 | `[[retail_accounts]]`, `[billing.retail_seller]` | `billd`, `empd`, `accountingd` | private and fleet payers; the provider as retail seller |
-| `[portal]`, `[[portal_users]]` | `portald`, `empd` | the portal's public URL; customer sign-in subjects and their secret variables |
+| `[portal]`, `[[portal_users]]` | `portald`, `empd` | the portal's public URL, the operator's `imprint_url` and `privacy_url` [DDG § 5]; customer sign-in subjects and their secret variables |
 | `[[subscribers]]`, `[[senders]]` | emitting daemons; `empd` | event recipients; platforms that send `erasure@1` or `order@1` |
 | `[mobilithek]` | `poid` | the national access point's offer URLs and client certificate |
 | `[[operators]]` | all | named accounts that may read the desk; `write = true` grants card and station actions, `finance = true` receivables and UBL downloads, `privacy = true` customer erasure. Every operator fact records the account name |
@@ -473,6 +475,23 @@ None of it makes a daemon unready: a security contact never takes a service
 out of its load balancer. `Expires` is the operator's date and is never moved:
 renewing it is the review it exists to force.
 
+### Headers every answer carries
+
+`emob-service` sets the headers itself, on every answer of every daemon, so a gateway sets none of them again:
+
+| Answer | Headers |
+|---|---|
+| every one | `X-Content-Type-Options: nosniff`, `Referrer-Policy: strict-origin-when-cross-origin`, `Cross-Origin-Opener-Policy: same-origin`, a `Permissions-Policy` denying camera, microphone, location, payment, USB and the motion sensors |
+| a page | a CSP with a fresh nonce on every answer and `'strict-dynamic'`, so only the page's own script tags run; `object-src 'none'`, `base-uri 'none'`, `frame-ancestors 'none'`, `form-action 'self'`; Trusted Types enforced, with `emob-heute` as the only policy |
+| anything else | `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'` |
+| a request with `Authorization` or a cookie | `Cache-Control: no-store`, unless the route chose its own |
+| a daemon whose public URL is HTTPS | `Strict-Transport-Security: max-age=31536000` [RFC 6797 §6.1]; add `includeSubDomains` or `preload` at the gateway if you want them |
+| `429`, `503` | `Retry-After`, when the route gave none |
+
+A `POST`, `PUT`, `PATCH` or `DELETE` from another site is refused `403` before any handler runs: one whose `Sec-Fetch-Site` is `cross-site` or `same-site`, or, without Fetch Metadata, whose `Origin` is not the daemon's public URL. A station, a roaming partner or a webhook sender sends neither header and authenticates as before.
+
+Every daemon answers `/.well-known/api-catalog` [RFC 9727]: a linkset naming its README and, for `csmsd`, `billd`, `roamd`, `empd` and `tariffd`, the [integration OpenAPI document](https://github.com/hupe1980/emob/blob/main/schemas/openapi.json), both at the release tag the daemon runs. No route is deprecated: a change that breaks one is a hard cut in the changelog, so no answer carries `Deprecation` or `Sunset`.
+
 ### Probes, metrics and traces
 
 | On the operations port | Answers |
@@ -622,7 +641,11 @@ curl -X POST -H "Authorization: Bearer $EMOB_OPERATOR_TOKEN" -H 'content-type: a
 
 `POST /v1/csmsd/stations/{identity}/password` and `…/retire` take
 `{"reason": "…"}`; `PUT /v1/csmsd/stations/{identity}` replaces a record
-(`{"station": …, "reason": …}`). A refusal is `422` naming the field.
+(`{"station": …, "reason": …}`). It needs `If-Match` with the `ETag` the
+station's `GET` answered (also its `version`): without one it is `428`, and
+when someone changed the station since, `412`, and nothing is recorded
+[RFC 6585 § 3]. Heute's change form does this for you, and says so when a
+colleague saved first. A refusal is `422` naming the field.
 `POST /v1/csmsd/stations/{identity}/notes` takes `{"text": "…"}` (1–500
 characters) and `…/notes/{number}/remove` takes it off again.
 `POST /v1/csmsd/stations/{identity}/reservations` takes `{"uid", "minutes",

@@ -175,6 +175,9 @@ pub struct Found {
 /// The onboarding form, as the browser sends it.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Form {
+    /// The version of the station the change was made on (a change only).
+    #[serde(default)]
+    pub version: String,
     /// OCPP identity.
     #[serde(default)]
     pub identity: String,
@@ -312,6 +315,7 @@ impl Form {
     pub fn of(page: &crate::station::StationPage) -> Self {
         let place = page.location.clone().unwrap_or_default();
         Self {
+            version: page.version.clone(),
             identity: page.identity.clone(),
             ocpp: page.ocpp.clone(),
             security_profile: page.security_profile.to_string(),
@@ -741,8 +745,10 @@ pub fn render_form(
             "CP-0042",
         ),
         Purpose::Change(identity) => format!(
-            "<input type=\"hidden\" name=\"identity\" value=\"{}\">",
-            escape(identity)
+            "<input type=\"hidden\" name=\"identity\" value=\"{}\">\
+             <input type=\"hidden\" name=\"version\" value=\"{}\">",
+            escape(identity),
+            escape(&form.version)
         ),
     };
     let reason = match purpose {
@@ -793,9 +799,21 @@ pub fn render_form(
             lang.pick("Sicherheitsprofil", "Security profile"),
             &form.security_profile,
             &[
-                ("1", "1 — Passwort, ohne TLS (nur intern)"),
-                ("2", "2 — Passwort über TLS"),
-                ("3", "3 — Client-Zertifikat"),
+                (
+                    "1",
+                    lang.pick(
+                        "1 — Passwort, ohne TLS (nur intern)",
+                        "1 — password, without TLS (internal only)"
+                    )
+                ),
+                (
+                    "2",
+                    lang.pick("2 — Passwort über TLS", "2 — password over TLS")
+                ),
+                (
+                    "3",
+                    lang.pick("3 — Client-Zertifikat", "3 — client certificate")
+                ),
             ],
         ),
         evse = field("evse", "EVSE-ID", &form.evse, "text", "DE*ABC*E00042"),
@@ -812,11 +830,11 @@ pub fn render_form(
             &form.connector,
             &[
                 ("iec62196_t2_combo", "CCS 2 (DC)"),
-                ("iec62196_t2", "Typ 2 (AC)"),
+                ("iec62196_t2", lang.pick("Typ 2 (AC)", "Type 2 (AC)")),
                 ("chademo", "CHAdeMO"),
                 ("iec62196_t1_combo", "CCS 1"),
-                ("iec62196_t1", "Typ 1"),
-                ("iec62196_t3_a", "Typ 3A"),
+                ("iec62196_t1", lang.pick("Typ 1", "Type 1")),
+                ("iec62196_t3_a", lang.pick("Typ 3A", "Type 3A")),
                 ("domestic_f", "Schuko"),
                 ("cee5", "CEE 16 A"),
             ],

@@ -338,6 +338,8 @@ struct Sequence {
 /// A seeded source of hostile partner sequences.
 struct Hostile {
     rng: Rng,
+    /// The kit's generator of valid objects.
+    generator: ocpi_kit::testkit::Generator,
     sessions: u64,
     /// Ids of sessions and records pushed before, for a re-push.
     past_sessions: Vec<String>,
@@ -350,6 +352,7 @@ impl Hostile {
     fn new(seed: u64) -> Self {
         Self {
             rng: Rng::stream(seed, "ocpi"),
+            generator: ocpi_kit::testkit::Generator::new(seed),
             sessions: 0,
             past_sessions: Vec::new(),
             past_cdrs: Vec::new(),
@@ -360,25 +363,46 @@ impl Hostile {
         usize::try_from(self.rng.below(len as u64)).unwrap_or(0)
     }
 
-    fn session_body(id: &str, owner: &str, status: &str) -> Value {
-        let mut session =
-            serde_json::to_value(ocpi_kit::testkit::sample::session(id).unwrap()).unwrap();
+    /// The kit's own sample, or with every other sequence an object of the
+    /// kit's seeded generator, given the ids and parties this flow uses.
+    fn drawn<T: ocpi_kit::testkit::Generate + serde::Serialize>(
+        &mut self,
+        sample: impl FnOnce() -> T,
+    ) -> Value {
+        if self.sessions.is_multiple_of(2) {
+            serde_json::to_value(self.generator.next::<T>()).unwrap()
+        } else {
+            serde_json::to_value(sample()).unwrap()
+        }
+    }
+
+    fn session_body(&mut self, id: &str, owner: &str, status: &str) -> Value {
+        let mut session = self.drawn::<ocpi_kit::v2_3_0::sessions::Session>(|| {
+            ocpi_kit::testkit::sample::session(id).unwrap()
+        });
         let (cc, pid) = owner.split_once('*').unwrap();
+        session["id"] = json!(id);
         session["country_code"] = json!(cc);
         session["party_id"] = json!(pid);
         session["status"] = json!(status);
         session
     }
 
-    fn cdr_body(id: &str, session: &str) -> Value {
-        let mut cdr = serde_json::to_value(ocpi_kit::testkit::sample::cdr(id).unwrap()).unwrap();
+    fn cdr_body(&mut self, id: &str, session: &str) -> Value {
+        let mut cdr = self
+            .drawn::<ocpi_kit::v2_3_0::cdrs::Cdr>(|| ocpi_kit::testkit::sample::cdr(id).unwrap());
+        cdr["id"] = json!(id);
+        cdr["country_code"] = json!("NL");
+        cdr["party_id"] = json!("TNM");
         cdr["session_id"] = json!(session);
         cdr
     }
 
-    fn token_body(uid: &str) -> Value {
-        let mut token =
-            serde_json::to_value(ocpi_kit::testkit::sample::token(uid).unwrap()).unwrap();
+    fn token_body(&mut self, uid: &str) -> Value {
+        let mut token = self.drawn::<ocpi_kit::v2_3_0::tokens::Token>(|| {
+            ocpi_kit::testkit::sample::token(uid).unwrap()
+        });
+        token["uid"] = json!(uid);
         token["country_code"] = json!("DE");
         token["party_id"] = json!("EMX");
         token
@@ -411,13 +435,13 @@ impl Hostile {
         let id = format!("HX-S-{:X}-{}", self.rng.below(1 << 20), self.sessions);
         let cdr_id = format!("HX-C-{:X}-{}", self.rng.below(1 << 20), self.sessions);
         let uid = format!("HX{:012X}", self.rng.below(1 << 48));
-        let kind = Self::token_body(&uid)["type"]
+        let kind = self.token_body(&uid)["type"]
             .as_str()
             .unwrap_or("RFID")
             .to_owned();
         let owner = "NL*TNM";
         let mut pushes = vec![
-            Self::put_session(owner, &id, &Self::session_body(&id, owner, "ACTIVE")),
+            Self::put_session(owner, &id, &self.session_body(&id, owner, "ACTIVE")),
             Self::patch_session(
                 owner,
                 &id,
@@ -434,7 +458,7 @@ impl Hostile {
                 module: "cdrs".into(),
                 role: "RECEIVER".into(),
                 path: String::new(),
-                body: Some(Self::cdr_body(&cdr_id, &id).to_string()),
+                body: Some(self.cdr_body(&cdr_id, &id).to_string()),
                 owner: Some(owner.into()),
             },
             Push {
@@ -443,7 +467,7 @@ impl Hostile {
                 module: "tokens".into(),
                 role: "RECEIVER".into(),
                 path: format!("/DE/EMX/{uid}?type={kind}"),
-                body: Some(Self::token_body(&uid).to_string()),
+                body: Some(self.token_body(&uid).to_string()),
                 owner: Some("DE*EMX".into()),
             },
             Push {
@@ -491,7 +515,7 @@ impl Hostile {
         let (kind, body) = [
             (
                 "START_SESSION",
-                json!({ "response_url": respond, "token": Self::token_body(uid),
+                json!({ "response_url": respond, "token": self.token_body(uid),
                         "location_id": "LOC-1", "evse_uid": "DE*ABC*E00001", "authorization_reference": "HX-AUTH-1" }),
             ),
             ("STOP_SESSION", json!({ "response_url": respond, "session_id": session })),
@@ -501,7 +525,7 @@ impl Hostile {
             ),
             (
                 "RESERVE_NOW",
-                json!({ "response_url": respond, "token": Self::token_body(uid), "expiry_date": "2026-12-18T12:00:00Z",
+                json!({ "response_url": respond, "token": self.token_body(uid), "expiry_date": "2026-12-18T12:00:00Z",
                         "reservation_id": "HX-R-1", "location_id": "LOC-1" }),
             ),
             ("CANCEL_RESERVATION", json!({ "response_url": respond, "reservation_id": "HX-R-1" })),
@@ -554,12 +578,12 @@ impl Hostile {
             0 => {
                 // The body names another session than its path.
                 let other = format!("{id}-ELSEWHERE");
-                pushes[0].body = Some(Self::session_body(&other, owner, "ACTIVE").to_string());
+                pushes[0].body = Some(self.session_body(&other, owner, "ACTIVE").to_string());
                 "body_path_mismatch".into()
             }
             1 => {
                 // …or another owner.
-                pushes[0].body = Some(Self::session_body(id, "BE*ALT", "ACTIVE").to_string());
+                pushes[0].body = Some(self.session_body(id, "BE*ALT", "ACTIVE").to_string());
                 "body_owner_mismatch".into()
             }
             2 => {
@@ -574,7 +598,7 @@ impl Hostile {
                     .first()
                     .cloned()
                     .unwrap_or_else(|| id.to_owned());
-                let mut cdr = Self::cdr_body(cdr_id, &session);
+                let mut cdr = self.cdr_body(cdr_id, &session);
                 cdr["total_energy"] = json!(99);
                 cdr["total_cost"] = json!({ "excl_vat": 999 });
                 let again = Push {
@@ -591,7 +615,7 @@ impl Hostile {
                     .cloned()
                     .unwrap_or_else(|| cdr_id.to_owned());
                 let again = Push {
-                    body: Some(Self::cdr_body(&old, id).to_string()),
+                    body: Some(self.cdr_body(&old, id).to_string()),
                     ..pushes[3].clone()
                 };
                 pushes.push(again);
@@ -611,7 +635,7 @@ impl Hostile {
             }
             6 => {
                 let to = STATUSES[self.pick(5)];
-                let body = Self::session_body(id, owner, to);
+                let body = self.session_body(id, owner, to);
                 pushes.insert(3, Self::put_session(owner, id, &body));
                 format!("status_put_{to}")
             }
@@ -645,7 +669,7 @@ impl Hostile {
             }
             9 => {
                 // A document of 2.2.1 where 2.3.0 is spoken.
-                let session = Self::session_body(id, owner, "ACTIVE");
+                let session = self.session_body(id, owner, "ACTIVE");
                 if let Ok(old) = ocpi_kit::convert::wire::ObjectKind::Session.bridge(
                     &VersionNumber::V2_3_0,
                     &VersionNumber::V2_2_1,

@@ -1722,6 +1722,11 @@ fn is_requirement_id(phrase: &str) -> bool {
 /// reports a citation as checked when nothing checked it.
 const CITATION_SOURCES: &[(&str, &str, &str)] = &[
     ("[RFC 9110 ", "HTTP Semantics", "rfc9110.txt"),
+    ("[RFC 6797", "HTTP Strict Transport Security", "rfc6797.txt"),
+    ("[RFC 6585", "Additional HTTP Status Codes", "rfc6585.txt"),
+    ("[RFC 9727", "api-catalog", "rfc9727.txt"),
+    ("[BFSG ", "Barrierefreiheitsstärkungsgesetz", "bfsg.pdf"),
+    ("[DDG ", "Digitale-Dienste-Gesetz", "ddg.pdf"),
     (
         "[RFC 9116",
         "A File Format to Aid in Security Vulnerability Disclosure",

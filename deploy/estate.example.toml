@@ -265,6 +265,9 @@ ocpp_url = "wss://127.0.0.1:9000/ocpp"   # printed on the installer sheet a new 
 
 [portal]
 public_url = "http://127.0.0.1:9589"
+# The operator\'s own pages, linked from every portal page (DDG § 5):
+# imprint_url = "https://operator.example/impressum"
+# privacy_url = "https://operator.example/datenschutz"
 
 # Enable a customer by provisioning this secret in the provider environment.
 # [[portal_users]]

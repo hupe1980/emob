@@ -179,6 +179,7 @@ webhook_secret_env = "UNUSED_WEBHOOK"
 service_token_env = "UNUSED_SERVICE"
 [portal]
 public_url = "{ORIGIN}"
+imprint_url = "https://operator.example/impressum"
 [receipts]
 public_url = "https://receipts.example"
 "#
@@ -265,8 +266,10 @@ public_url = "https://receipts.example"
         assert_eq!(r.status(), 303);
         assert_eq!(r.headers()[header::LOCATION], "/customer/?lang=en");
         let cookie = r.headers()[header::SET_COOKIE].to_str().unwrap();
-        for flag in ["HttpOnly", "SameSite=Strict", "Secure", "Path=/customer/"] {
-            assert!(cookie.contains(flag));
+        // 061-every-answer-hardened/SR-116: a host cookie.
+        assert!(cookie.starts_with("__Host-emob_customer="), "{cookie}");
+        for flag in ["HttpOnly", "SameSite=Strict", "Secure", "Path=/;"] {
+            assert!(cookie.contains(flag), "{flag}: {cookie}");
         }
         assert!(!cookie.contains("Domain="));
         cookie.split(';').next().unwrap().to_owned()
@@ -396,7 +399,10 @@ async fn customer_login_scope_download_and_logout_follow_the_owners() {
     let cookie = f.sign_in().await;
     let r = f.page(&cookie).await;
     assert_eq!(r.headers()[header::CACHE_CONTROL], "private, no-store");
-    assert_eq!(r.headers()[header::REFERRER_POLICY], "same-origin");
+    assert_eq!(
+        r.headers()[header::REFERRER_POLICY],
+        "strict-origin-when-cross-origin"
+    );
     let html = r.text().await.unwrap();
     for s in [
         "My overview",
@@ -433,6 +439,11 @@ async fn customer_login_scope_download_and_logout_follow_the_owners() {
             .to_str()
             .unwrap()
             .contains("Max-Age=0")
+    );
+    // 061-every-answer-hardened/SR-116: what the browser kept goes too.
+    assert_eq!(
+        signed_out.headers()["clear-site-data"],
+        r#""cache", "cookies", "storage""#
     );
     assert_eq!(f.page(&cookie).await.status(), 401);
     f.stop().await;
@@ -471,6 +482,64 @@ async fn cross_origin_forms_are_refused_and_outage_keeps_agreements_readable() {
     f.stop().await;
 }
 
+// 061-every-answer-hardened: who runs the portal and how it is accessible
+// [DDG § 5] [BFSG § 14].
+#[tokio::test]
+async fn every_page_says_who_runs_the_portal_and_how_it_is_accessible() {
+    let f = Fixture::new().await;
+    let sign_in = f
+        .client
+        .get(&f.base)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let footer = sign_in
+        .split("<footer")
+        .nth(1)
+        .expect("a footer after main");
+    assert!(
+        footer.contains(r#"<a href="https://operator.example/impressum">Impressum</a>"#),
+        "{footer}"
+    );
+    assert!(footer.contains(r#"<a href="/accessibility?lang=de">Barrierefreiheit</a>"#));
+    assert!(
+        !footer.contains("Datenschutz"),
+        "no privacy link the operator did not give"
+    );
+    let origin = f.base.trim_end_matches("/customer/");
+    let page = f
+        .client
+        .get(format!("{origin}/accessibility?lang=en"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(page.status(), 200);
+    let page = page.text().await.unwrap();
+    for part in [
+        "The service",
+        "How to use it",
+        "WCAG 2.2",
+        "EN 301 549",
+        "MLBF",
+    ] {
+        assert!(page.contains(part), "{part}");
+    }
+    let ready = f
+        .client
+        .get(format!("http://{}/readyz", f.running.ops))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ready.status(), 200, "a missing link is no reason to drain");
+    let notes = ready.text().await.unwrap();
+    assert!(notes.contains("portal.privacy_url is not set"), "{notes}");
+    assert!(!notes.contains("imprint_url"), "{notes}");
+    f.stop().await;
+}
+
 #[test]
 fn public_http_is_limited_to_loopback() {
     let estate = serde_json::json!({
@@ -488,4 +557,6 @@ fn public_http_is_limited_to_loopback() {
         config.portal.public_url = url.into();
         config.validate().unwrap();
     }
+    config.portal.imprint_url = Some("http://operator.example/impressum".into());
+    assert!(config.validate().is_err(), "an imprint over plain HTTP");
 }

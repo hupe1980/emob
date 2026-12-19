@@ -270,8 +270,12 @@ struct Scratch(PathBuf);
 
 impl Scratch {
     fn new() -> std::io::Result<Self> {
+        // Two threads can read the same instant; the counter tells them apart.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let nanos = time::OffsetDateTime::now_utc().unix_timestamp_nanos();
-        let dir = std::env::temp_dir().join(format!("emob-demo-{}-{nanos}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("emob-demo-{}-{nanos}-{n}", std::process::id()));
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
@@ -1155,6 +1159,9 @@ async fn demo(
                 ));
             }
         }
+        // all-platforms requirement 63: a page and a JSON answer carry the
+        // stack's headers, the page's policy a nonce its script tags carry.
+        failures.extend(headers_hold(ports.portald, ports.csmsd).await);
         if reqwest::get(format!("http://{}/.well-known/security.txt", ports.deskd))
             .await
             .map_or(true, |answer| {
@@ -1571,6 +1578,59 @@ fn write_private(path: &Path, text: &str) -> Result<()> {
         .with_context(|| format!("writing {}", path.display()))?;
     file.write_all(text.as_bytes())?;
     Ok(())
+}
+
+/// What the stack's probe reads of a page (`portald`'s sign-in) and of a JSON
+/// answer (`csmsd`'s `/about`), as failures.
+async fn headers_hold(portald: std::net::SocketAddr, csmsd: std::net::SocketAddr) -> Vec<String> {
+    let mut failures = Vec::new();
+    let mut check = |what: &str, answer: Option<&reqwest::Response>, name: &str, wanted: &str| {
+        let got = answer
+            .and_then(|answer| answer.headers().get(name))
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default();
+        if !got.contains(wanted) {
+            failures.push(format!("{what} carries {name}: {wanted} (it says {got:?})"));
+        }
+    };
+    let page = reqwest::get(format!("http://{portald}/customer/"))
+        .await
+        .ok();
+    for (name, wanted) in [
+        ("content-security-policy", "'strict-dynamic'"),
+        (
+            "content-security-policy",
+            "require-trusted-types-for 'script'",
+        ),
+        ("x-content-type-options", "nosniff"),
+        ("cross-origin-opener-policy", "same-origin"),
+        ("referrer-policy", "strict-origin-when-cross-origin"),
+    ] {
+        check("portald's page", page.as_ref(), name, wanted);
+    }
+    let json = reqwest::get(format!("http://{csmsd}/about")).await.ok();
+    for (name, wanted) in [
+        ("content-security-policy", "default-src 'none'"),
+        ("x-content-type-options", "nosniff"),
+    ] {
+        check("csmsd's answer", json.as_ref(), name, wanted);
+    }
+    let catalog = reqwest::get(format!("http://{csmsd}/.well-known/api-catalog"))
+        .await
+        .ok();
+    check(
+        "csmsd's api-catalog",
+        catalog.as_ref(),
+        "content-type",
+        "application/linkset+json",
+    );
+    check(
+        "csmsd's api-catalog",
+        catalog.as_ref(),
+        "link",
+        "rel=\"api-catalog\"",
+    );
+    failures
 }
 
 #[cfg(test)]

@@ -599,13 +599,30 @@ async fn edit_station(
         "station": form.to_json(),
         "reason": form.reason.trim(),
     });
+    let version = Some(form.version.as_str()).filter(|v| !v.is_empty());
     match desk
         .reader
-        .write(reqwest::Method::PUT, &url, &token, &body)
+        .write_if(reqwest::Method::PUT, &url, &token, &body, version)
         .await
     {
         Ok((200, _)) => axum::response::Redirect::to(&station::href(&identity)).into_response(),
         Ok((404, _)) => StatusCode::NOT_FOUND.into_response(),
+        // Someone saved this station after the form was opened: nothing is
+        // overwritten, and the operator's entries stay in the form.
+        Ok((412 | 428, _)) => {
+            let reason = lang.pick(
+                "Diese Station wurde geändert, nachdem Sie das Formular geöffnet haben. Nichts wurde gespeichert. Öffnen Sie es neu, um den aktuellen Stand zu sehen.",
+                "This station was changed after you opened the form. Nothing was saved. Open it again to see what it is now.",
+            );
+            let mut page = ui::html(stations::render_form(
+                &form,
+                stations::Purpose::Change(&identity),
+                Some(("version", reason)),
+                lang,
+            ));
+            *page.status_mut() = StatusCode::CONFLICT;
+            page
+        }
         Ok((422, body)) => {
             let field = body["field"].as_str().unwrap_or("body");
             let reason = body["reason"].as_str().unwrap_or("refused");
@@ -1046,7 +1063,9 @@ pub async fn run(options: Options) -> Result<Running> {
     // readiness is "not ready" by design (found by `just run`, spec 012).
     let readiness = Readiness::new().expecting(PAGE);
     readiness.up(PAGE);
-    let server = Server::new(identity, readiness, shutdown.clone()).with(router(desk, operators));
+    let server = Server::new(identity, readiness, shutdown.clone())
+        .public(estate.desk.public_url.clone())
+        .with(router(desk, operators));
     let listener = tokio::net::TcpListener::bind(http)
         .await
         .with_context(|| format!("binding {http}"))?;

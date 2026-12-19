@@ -59,7 +59,7 @@
 //! A pattern is a concrete type or a `*`-terminated prefix; [`fn@matches`] is
 //! the one matcher every subscription uses.
 
-#![cfg_attr(not(feature = "serde"), no_std)]
+#![cfg_attr(not(any(feature = "serde", test)), no_std)]
 #![forbid(unsafe_code)]
 #![warn(missing_docs, clippy::pedantic, clippy::nursery)]
 

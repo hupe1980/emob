@@ -99,7 +99,8 @@ pub enum Outcome {
         /// wants to know about, and the number is invisible once the duplicates
         /// are dropped.
         retries: usize,
-        /// `seqNo`s the station never delivered, when the link lost some.
+        /// `seqNo`s the station never delivered, when the link lost some, as
+        /// inclusive ranges.
         ///
         /// Empty on a complete transaction. The record still settles and its
         /// energy is still the signed register's — a gap that swallowed a
@@ -108,7 +109,7 @@ pub enum Outcome {
         /// occupancy `[AFIR Art. 5(4)]` prices per minute is read off that
         /// shape. An operator holding a disputed occupancy fee needs to know
         /// this record is one of these.
-        gap: Vec<i32>,
+        gap: Vec<[i32; 2]>,
     },
     /// The transaction reached no billable record, and why.
     ///
@@ -792,71 +793,96 @@ impl<J: Journal> Csmsd<J> {
     }
 
     /// Replace a registered station's record, keeping its credential unless
-    /// `remint` asks for a new password (returned once).
+    /// `remint` asks for a new password (returned once). With `expected`, the
+    /// record must still be that [`registry::version`]: the comparison, the
+    /// checks and the fact happen under one lock, so of two writers who read
+    /// the same version only the first is recorded `[RFC 9110 § 13.1.1]`.
     ///
     /// # Errors
     ///
-    /// The [`registry::Refusal`]; nothing is journalled.
+    /// The [`registry::Refusal`], under [`registry::STALE`] for a version that
+    /// is no longer the record's; nothing is journalled.
     pub fn update(
         &self,
         by: &Actor,
         mut station: emob_service::estate::Station,
         reason: &str,
         remint: bool,
+        expected: Option<&str>,
     ) -> Result<Option<String>, registry::Refusal> {
-        let Some(held) = self.registered(&station.identity) else {
-            return Err(registry::Refusal {
-                field: "identity".to_owned(),
-                reason: format!("{} is not registered", station.identity),
-            });
-        };
         if reason.trim().chars().count() < 10 {
             return Err(registry::Refusal {
                 field: "reason".to_owned(),
                 reason: "say why, in ten characters or more — it is what Verlauf shows".to_owned(),
             });
         }
-        let password = if remint
-            && !matches!(
-                station.security_profile,
-                emob_service::estate::SecurityProfile::TlsClientCertificate
-            ) {
-            let (password, hash) = registry::mint(&station)?;
-            station.password_hash = Some(hash);
-            Some(password)
+        let certificate = matches!(
+            station.security_profile,
+            emob_service::estate::SecurityProfile::TlsClientCertificate
+        );
+        // Minted before the lock: Argon2id takes long enough to stall stations.
+        let minted = if remint && !certificate {
+            Some(registry::mint(&station)?)
         } else {
-            station.password_hash = if matches!(
-                station.security_profile,
-                emob_service::estate::SecurityProfile::TlsClientCertificate
-            ) {
-                None
-            } else {
-                held.password_hash
-            };
             None
         };
+        let offers = self.snapshots_for(&station);
+        let mut folded = lock(&self.folded);
+        let Some(held) = folded.state().registry.get(&station.identity).cloned() else {
+            return Err(registry::Refusal {
+                field: "identity".to_owned(),
+                reason: format!("{} is not registered", station.identity),
+            });
+        };
+        if let Some(expected) = expected
+            && expected != registry::version(&held)
         {
-            let folded = lock(&self.folded);
-            registry::check(
-                &station,
-                &folded.state().registry,
-                &self.tariffs,
-                Some(held.identity.as_str()),
-            )?;
+            return Err(registry::Refusal {
+                field: registry::STALE.to_owned(),
+                reason: format!(
+                    "{} was changed after version {expected} was read; it is {} now",
+                    held.identity,
+                    registry::version(&held)
+                ),
+            });
         }
-        self.record(
-            by,
-            Event::StationUpdated {
-                offers: self.snapshots_for(&station),
-                station: Box::new(station),
-                reason: reason.trim().to_owned(),
-                at: self.now(),
-            },
-        )
-        .map_err(|_| registry::Refusal {
-            field: "journal".to_owned(),
-            reason: "the journal refused the fact; nothing changed".to_owned(),
-        })?;
+        let password = match minted {
+            Some((password, hash)) => {
+                station.password_hash = Some(hash);
+                Some(password)
+            }
+            None => {
+                station.password_hash = if certificate {
+                    None
+                } else {
+                    held.password_hash.clone()
+                };
+                None
+            }
+        };
+        registry::check(
+            &station,
+            &folded.state().registry,
+            &self.tariffs,
+            Some(held.identity.as_str()),
+        )?;
+        folded
+            .record(
+                by,
+                Event::StationUpdated {
+                    offers,
+                    station: Box::new(station),
+                    reason: reason.trim().to_owned(),
+                    at: self.now(),
+                },
+            )
+            .map_err(|error| {
+                tracing::error!(%error, "the journal refused a station update");
+                registry::Refusal {
+                    field: "journal".to_owned(),
+                    reason: "the journal refused the fact; nothing changed".to_owned(),
+                }
+            })?;
         Ok(password)
     }
 
@@ -1631,7 +1657,10 @@ impl<J: Journal> Csmsd<J> {
                     },
                 );
             }
-            Some(Ingested::AppliedWithGap { missing }) => missing,
+            Some(Ingested::AppliedWithGap { missing }) => missing
+                .into_iter()
+                .map(|gap| [*gap.start(), *gap.end()])
+                .collect(),
             // `Applied`, no ledger event, or a verdict a later `ocpp-kit` adds
             // (`#[non_exhaustive]`): a fresh delivery, with `CdrLedger`'s
             // idempotence as the backstop against a double settlement.
@@ -2146,7 +2175,7 @@ struct Accepted<'a> {
     key: &'a str,
     energy: &'a str,
     retries: usize,
-    gap: &'a [i32],
+    gap: &'a [[i32; 2]],
     identity: &'a str,
     transaction: &'a str,
 }
@@ -2887,14 +2916,18 @@ mod tests {
         let outcome = outcome_of(
             &Acceptance::Stored,
             Accepted {
-                gap: &[7, 8],
+                gap: &[[7, 8]],
                 ..record()
             },
         );
         let Outcome::Settled { gap, energy, .. } = &outcome else {
             panic!("a gap is not a refusal: the event in hand is real: {outcome:?}");
         };
-        assert_eq!(gap, &[7, 8], "the seqNos that never arrived travel with it");
+        assert_eq!(
+            gap,
+            &[[7, 8]],
+            "the seqNos that never arrived travel with it"
+        );
         assert_eq!(
             energy, "0.636 kWh",
             "and the energy is unchanged, because it was never the ledger's to begin with"

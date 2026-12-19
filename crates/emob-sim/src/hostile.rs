@@ -3,19 +3,19 @@
 //!
 //! The protocol kits fuzz their parsers. What they cannot reach is what a
 //! daemon does with a message that *parses*: a session state, a tariff, a
-//! tenant check. This module writes that traffic, in the three shapes
-//! `EVSEFuzz` names (arXiv 2610.32902):
+//! tenant check. This module writes that traffic for OCPP 1.6, 2.0.1 and 2.1:
 //!
-//! - **schema** — a required field dropped, an unknown one added, a value of
-//!   the wrong type, a key twice;
-//! - **datatype** — boundary integers, numbers no integer holds (`1e400`,
-//!   `-0`), strings one past their `CiString` limit, control characters and
-//!   unicode, dates that are not dates, nesting no schema has;
-//! - **sequence** — a state reached with compliant messages, then a
+//! - **sessions** — with cards the provider knows and readings a meter
+//!   signed, which no generator can make;
+//! - **chatter** — any other call a station sends, from `ocpp-kit`'s
+//!   `testkit::Gen`;
+//! - **field breaks** — one field changed by the kit's field-aware mutation,
+//!   with the error code its strict decoder answers, in [`Sequence::refused`];
+//! - **sequence breaks** — a state reached with compliant messages, then a
 //!   non-compliant one: a stop before its start, an end twice, an update
 //!   after the end, a register that runs backwards, a transaction nobody
 //!   started, a message id reused, an answer nobody asked for, an action of
-//!   another version.
+//!   another version (`EVSEFuzz`'s third shape, arXiv 2610.32902).
 //!
 //! Everything is a pure function of a seed. No clock: the instant a sequence
 //! is dated by is an argument. Every identity is synthetic.
@@ -24,10 +24,27 @@
 //! `StartTransaction`, so a 1.6 sequence refers to it by a placeholder that
 //! [`resolve`] fills in with what the CSMS answered.
 //!
-//! [`mutate`] works on any JSON document, so an OCPI partner's pushes are
-//! mutated by the same rules from seeds the OCPI kit writes.
+//! [`mutate`] is emob's own field mutation of any JSON document, kept for
+//! the OCPI partners' pushes, which no kit generator breaks.
 
+use std::collections::BTreeMap;
+
+use ocpp_kit::Version;
+use ocpp_kit::message::{MessageKind, Origin};
+use ocpp_kit::testkit::{Gen, Verdict};
+use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
+
+/// The actions a session is made of: `emob-sim` writes these itself, with
+/// cards the provider knows and readings a meter signed.
+pub const SESSION: [&str; 6] = [
+    "BootNotification",
+    "Authorize",
+    "StartTransaction",
+    "StopTransaction",
+    "TransactionEvent",
+    "MeterValues",
+];
 
 use crate::{Rng, SessionPlan, VirtualStation};
 
@@ -82,6 +99,9 @@ pub struct Sequence {
     pub mutations: Vec<String>,
     /// The WebSocket text frames, with 1.6 transaction placeholders.
     pub frames: Vec<String>,
+    /// The CALLERROR code `ocpp-kit`'s strict decoder answers, by message id,
+    /// for a frame a field-level break made invalid.
+    pub refused: BTreeMap<String, String>,
 }
 
 impl Sequence {
@@ -93,6 +113,7 @@ impl Sequence {
             "dialect": self.dialect.subprotocol(),
             "mutations": self.mutations,
             "frames": self.frames,
+            "refused": self.refused,
         })
     }
 
@@ -111,6 +132,14 @@ impl Sequence {
                 .iter()
                 .map(|f| f.as_str().map(ToOwned::to_owned))
                 .collect::<Option<Vec<_>>>()?,
+            refused: value["refused"]
+                .as_object()
+                .map(|map| {
+                    map.iter()
+                        .filter_map(|(id, code)| Some((id.clone(), code.as_str()?.to_owned())))
+                        .collect()
+                })
+                .unwrap_or_default(),
         })
     }
 }
@@ -199,6 +228,8 @@ pub struct Hostile {
     past_ids: Vec<String>,
     /// Signed records of earlier sequences, for one that replays a record.
     past_records: Vec<String>,
+    /// `ocpp-kit`'s generator: the chatter, and every field-level break.
+    kit: Gen,
 }
 
 /// How many earlier ids and records are kept for reuse.
@@ -214,6 +245,7 @@ impl Hostile {
             messages: 0,
             past_ids: Vec::new(),
             past_records: Vec::new(),
+            kit: Gen::new(seed ^ dialect as u64),
         }
     }
 
@@ -234,7 +266,7 @@ impl Hostile {
             calls.extend(self.session(at, cards, meter));
         } else {
             for _ in 0..self.rng.between(1, 5) {
-                let call = self.chatter(at);
+                let call = self.chatter();
                 calls.push(call);
             }
         }
@@ -248,6 +280,7 @@ impl Hostile {
             self.rng.between(1, 3)
         };
         let mut frame_level = Vec::new();
+        let mut field_level = 0;
         for _ in 0..count {
             match self.rng.below(3) {
                 0 if session => {
@@ -256,19 +289,28 @@ impl Hostile {
                     }
                 }
                 1 => frame_level.push(self.rng.below(FRAME_MUTATIONS.len() as u64)),
-                _ => {
-                    if calls.is_empty() {
-                        continue;
-                    }
-                    let index = self.pick(calls.len());
-                    let call = &mut calls[index];
-                    let name = mutate(&mut self.rng, &mut call.payload, &mut call.raws);
-                    mutations.push(format!("{}:{name}", call.action));
-                }
+                _ => field_level += 1,
+            }
+        }
+        // After the order is settled: a broken payload is text, not a document.
+        let mut verdicts: Vec<Option<String>> = vec![None; calls.len()];
+        for _ in 0..field_level {
+            let index = self.pick(calls.len());
+            if let Some((name, code)) = self.break_field(&mut calls[index]) {
+                mutations.push(name);
+                verdicts[index] = code;
             }
         }
 
-        let mut frames: Vec<String> = calls.iter().map(|call| self.render(call)).collect();
+        let mut refused = BTreeMap::new();
+        let mut frames = Vec::with_capacity(calls.len());
+        for (call, verdict) in calls.iter().zip(verdicts) {
+            let (id, frame) = self.render(call);
+            if let Some(code) = verdict {
+                refused.insert(id, code);
+            }
+            frames.push(frame);
+        }
         for choice in frame_level {
             let name = self.frame_mutation(&mut frames, choice, at);
             mutations.push(name.to_owned());
@@ -277,7 +319,37 @@ impl Hostile {
             dialect: self.dialect,
             mutations,
             frames,
+            refused,
         }
+    }
+
+    fn version(&self) -> Version {
+        match self.dialect {
+            Dialect::V1_6 => Version::V1_6,
+            Dialect::V2_0_1 => Version::V2_0_1,
+            Dialect::V2_1 => Version::V2_1,
+        }
+    }
+
+    /// One field of `call` broken by `ocpp-kit`'s field-aware mutation; its
+    /// name, and the error code the kit's strict decoder answers it with,
+    /// judged on the payload as it is sent.
+    fn break_field(&mut self, call: &mut Call) -> Option<(String, Option<String>)> {
+        let text = render_payload(&call.payload, &call.raws);
+        let (changed, mutation) = self.kit.mutate(&text)?;
+        let sent = RawValue::from_string(resolve(changed.get(), &[])).ok()?;
+        let version = self.version();
+        let verdict = ocpp_kit::testkit::verdict(version, &call.action, false, &sent)?;
+        let code = match verdict {
+            Verdict::Valid => None,
+            Verdict::Invalid(_) => Some(verdict.error_code()?.as_wire(version).to_owned()),
+        };
+        call.raws = vec![changed.get().to_owned()];
+        call.payload = Value::String("RAW⟦0⟧".to_owned());
+        Some((
+            format!("{}:{:?}@{}", call.action, mutation.kind, mutation.pointer),
+            code,
+        ))
     }
 
     fn pick(&mut self, len: usize) -> usize {
@@ -293,13 +365,14 @@ impl Hostile {
         format!("hx-{:x}-{}", self.rng.below(0xFFFF), self.messages)
     }
 
-    fn render(&mut self, call: &Call) -> String {
+    fn render(&mut self, call: &Call) -> (String, String) {
         let id = self.message_id();
-        frame(
+        let frame = frame(
             &id,
             &call.action,
             &render_payload(&call.payload, &call.raws),
-        )
+        );
+        (id, frame)
     }
 
     fn v16(&self) -> bool {
@@ -511,108 +584,40 @@ impl Hostile {
 
     /// Anything a station says outside a session.
     #[allow(clippy::too_many_lines)]
-    fn chatter(&mut self, at: time::OffsetDateTime) -> Call {
-        let t = rfc3339(at);
-        let csr = "-----BEGIN CERTIFICATE REQUEST-----\nMIIBHjCBxAIBADBiMQswCQYDVQQGEwJERTEPMA0GA1UECgwGSG9zdGlsZTEP\n-----END CERTIFICATE REQUEST-----";
-        if self.v16() {
-            let choices: [(&str, Value); 11] = [
-                ("Heartbeat", json!({})),
-                (
-                    "DataTransfer",
-                    json!({ "vendorId": "HostileWorks", "messageId": "probe", "data": "x" }),
-                ),
-                (
-                    "FirmwareStatusNotification",
-                    json!({ "status": "Installed" }),
-                ),
-                ("DiagnosticsStatusNotification", json!({ "status": "Idle" })),
-                (
-                    "SecurityEventNotification",
-                    json!({ "type": "StartupOfTheDevice", "timestamp": t }),
-                ),
-                ("LogStatusNotification", json!({ "status": "Idle" })),
-                ("SignCertificate", json!({ "csr": csr })),
-                (
-                    "SignedFirmwareStatusNotification",
-                    json!({ "status": "Installed" }),
-                ),
-                (
-                    "StatusNotification",
-                    json!({ "connectorId": 0, "errorCode": "OtherError", "status": "Faulted", "timestamp": t, "info": "hostile", "vendorErrorCode": "HX" }),
-                ),
-                (
-                    "StatusNotification",
-                    json!({ "connectorId": 2, "errorCode": "NoError", "status": "Available" }),
-                ),
-                (
-                    "MeterValues",
-                    json!({ "connectorId": 0, "meterValue": [{ "timestamp": t, "sampledValue": [{ "value": "1234", "measurand": "Energy.Active.Import.Register", "unit": "Wh" }] }] }),
-                ),
-            ];
-            let (action, payload) = self.choose(&choices).clone();
-            return Call::new(action, payload);
-        }
-        let mut choices: Vec<(&str, Value)> = vec![
-            ("Heartbeat", json!({})),
-            (
-                "DataTransfer",
-                json!({ "vendorId": "HostileWorks", "messageId": "probe", "data": "x" }),
-            ),
-            (
-                "FirmwareStatusNotification",
-                json!({ "status": "Installed" }),
-            ),
-            (
-                "SecurityEventNotification",
-                json!({ "type": "StartupOfTheDevice", "timestamp": t }),
-            ),
-            ("LogStatusNotification", json!({ "status": "Idle" })),
-            ("SignCertificate", json!({ "csr": csr })),
-            (
-                "Get15118EVCertificate",
-                json!({ "iso15118SchemaVersion": "urn:iso:15118:2:2013:MsgDef", "action": "Install", "exiRequest": "AAAA" }),
-            ),
-            (
-                "NotifyReport",
-                json!({ "requestId": 1, "generatedAt": t, "seqNo": 0, "reportData": [{ "component": { "name": "ChargingStation" }, "variable": { "name": "Model" }, "variableAttribute": [{ "value": "HX-1" }] }] }),
-            ),
-            (
-                "NotifyEvent",
-                json!({ "generatedAt": t, "seqNo": 0, "eventData": [{ "eventId": 1, "timestamp": t, "trigger": "Alerting", "actualValue": "x", "component": { "name": "Connector" }, "variable": { "name": "Problem" }, "eventNotificationType": "HardWiredNotification" }] }),
-            ),
-            (
-                "ReservationStatusUpdate",
-                json!({ "reservationId": 1, "reservationUpdateStatus": "Expired" }),
-            ),
-            (
-                "MeterValues",
-                json!({ "evseId": 1, "meterValue": [{ "timestamp": t, "sampledValue": [{ "value": 1234.5, "measurand": "Energy.Active.Import.Register" }] }] }),
-            ),
-            (
-                "StatusNotification",
-                json!({ "timestamp": t, "connectorStatus": "Faulted", "evseId": 2, "connectorId": 1 }),
-            ),
-            (
-                "GetCertificateStatus",
-                json!({ "ocspRequestData": { "hashAlgorithm": "SHA256", "issuerNameHash": "00", "issuerKeyHash": "00", "serialNumber": "01", "responderURL": "http://127.0.0.1:9/ocsp" } }),
-            ),
-            (
-                "NotifyEVChargingNeeds",
-                json!({ "evseId": 1, "chargingNeeds": { "requestedEnergyTransfer": "DC" } }),
-            ),
-            (
-                "NotifyCustomerInformation",
-                json!({ "data": "x", "seqNo": 0, "generatedAt": t, "requestId": 1 }),
-            ),
-        ];
-        if self.dialect == Dialect::V2_1 {
-            choices.push((
-                "NotifySettlement",
-                json!({ "pspRef": format!("HX-PSP-{}", self.rng.below(1000)), "status": "Settled", "settlementAmount": 12.34, "settlementTime": t }),
-            ));
-        }
-        let (action, payload) = self.choose(&choices).clone();
-        Call::new(action, payload)
+    /// A message no session needs: any CALL a station sends in this
+    /// version but the ones a session is made of, as `ocpp-kit` generates it.
+    fn chatter(&mut self) -> Call {
+        let version = self.version();
+        let names: Vec<&'static str> = match self.dialect {
+            Dialect::V1_6 => ocpp_kit::v1_6::Action::ALL
+                .iter()
+                .map(|a| a.as_str())
+                .collect(),
+            Dialect::V2_0_1 => ocpp_kit::v2_0_1::Action::ALL
+                .iter()
+                .map(|a| a.as_str())
+                .collect(),
+            Dialect::V2_1 => ocpp_kit::v2_1::Action::ALL
+                .iter()
+                .map(|a| a.as_str())
+                .collect(),
+        };
+        let chatter: Vec<&str> = names
+            .into_iter()
+            .filter(|action| {
+                ocpp_kit::actions::origin(version, action) != Some(Origin::Csms)
+                    && ocpp_kit::actions::kind(version, action) == Some(MessageKind::Call)
+                    && !SESSION.contains(action)
+            })
+            .collect();
+        let action = *self.choose(&chatter);
+        let payload = self
+            .kit
+            .request(version, action)
+            .map_or_else(|| "{}".to_owned(), |raw| raw.get().to_owned());
+        let mut call = Call::new(action, Value::String("RAW⟦0⟧".to_owned()));
+        call.raws = vec![payload];
+        call
     }
 
     /// Reach a state with compliant messages, then break it.

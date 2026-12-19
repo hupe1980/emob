@@ -778,7 +778,7 @@ mod tests {
         let mut station = estate.stations[0].clone();
         station.publicly_accessible = false;
         csmsd
-            .update(&Actor::Estate, station, "point withdrawn", false)
+            .update(&Actor::Estate, station, "point withdrawn", false, None)
             .unwrap();
         assert_eq!(read(&mut routes, &endpoint).await.0, StatusCode::NOT_FOUND);
         assert!(
@@ -823,7 +823,13 @@ mod tests {
         let mut station = estate.stations[0].clone();
         station.publicly_accessible = false;
         csmsd
-            .update(&Actor::Estate, station, "point no longer public", false)
+            .update(
+                &Actor::Estate,
+                station,
+                "point no longer public",
+                false,
+                None,
+            )
             .unwrap();
         assert_eq!(
             read(&mut routes, "/p/DE*ABC*E00001/providers/DE*ALT/standard")
