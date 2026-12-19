@@ -45,7 +45,9 @@ class Customer:
         page = self.read(path, {**form, "subject": self.subject, "secret": secret})
         assert self.subject in page and secret not in page
         (cookie,) = self.cookies
-        assert cookie.path == "/customer/" and cookie.has_nonstandard_attr("HttpOnly")
+        # `__Host-emob_customer` over HTTPS; on plain-HTTP loopback the prefix is not allowed.
+        assert cookie.name in ("__Host-emob_customer", "emob_customer_local")
+        assert cookie.path == "/" and cookie.has_nonstandard_attr("HttpOnly")
         return page
 
     def document(self, number, status=200):

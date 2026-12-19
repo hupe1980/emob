@@ -35,6 +35,7 @@ breaking one. Every publishable crate carries the one workspace version.
 - `csmsd` counted a lost `seqNo` again with every later event, and kept a gap a retry had filled.
 - `POST …/password` no longer writes back a station record changed meanwhile (`409`).
 - The site underlines links in running text (WCAG 1.4.1).
+- A map's legend icons were stretched to the width of the legend, so Heute's station map scrolled sideways at 320 px.
 - `cargo xtask` tests could share a scratch directory and fail with "File exists".
 
 ## [0.17.0] - 2026-12-18
