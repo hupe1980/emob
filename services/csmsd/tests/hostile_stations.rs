@@ -470,7 +470,7 @@ async fn run(wire: &mut Wire, sequence: &Sequence) -> Result<Ran, String> {
                     };
                     match (items.first().and_then(Value::as_i64), items.get(1)) {
                         (Some(3), Some(answered)) if answered.as_str() == Some(&id) => {
-                            if let Some(code) = sequence.refused.get(&id) {
+                            if let Some(code) = sequence.refused.get(raw) {
                                 return Err(format!(
                                     "{action} ({id}) was accepted; ocpp-kit's strict decoder \
                                      refuses it with {code}: {}",
@@ -490,7 +490,7 @@ async fn run(wire: &mut Wire, sequence: &Sequence) -> Result<Ran, String> {
                         }
                         (Some(4), Some(answered)) if answered.as_str() == Some(&id) => {
                             let code = items.get(2).and_then(Value::as_str).unwrap_or_default();
-                            if let Some(expected) = sequence.refused.get(&id)
+                            if let Some(expected) = sequence.refused.get(raw)
                                 && expected != code
                             {
                                 return Err(format!(

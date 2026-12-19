@@ -99,8 +99,10 @@ pub struct Sequence {
     pub mutations: Vec<String>,
     /// The WebSocket text frames, with 1.6 transaction placeholders.
     pub frames: Vec<String>,
-    /// The CALLERROR code `ocpp-kit`'s strict decoder answers, by message id,
-    /// for a frame a field-level break made invalid.
+    /// The CALLERROR code `ocpp-kit`'s strict decoder answers, by frame, for
+    /// a frame a field-level break made invalid. Keyed by the whole frame: a
+    /// frame a later mutation changed, or whose id another frame reuses, is
+    /// judged by no verdict but its own.
     pub refused: BTreeMap<String, String>,
 }
 
@@ -305,9 +307,9 @@ impl Hostile {
         let mut refused = BTreeMap::new();
         let mut frames = Vec::with_capacity(calls.len());
         for (call, verdict) in calls.iter().zip(verdicts) {
-            let (id, frame) = self.render(call);
+            let frame = self.render(call);
             if let Some(code) = verdict {
-                refused.insert(id, code);
+                refused.insert(frame.clone(), code);
             }
             frames.push(frame);
         }
@@ -365,14 +367,13 @@ impl Hostile {
         format!("hx-{:x}-{}", self.rng.below(0xFFFF), self.messages)
     }
 
-    fn render(&mut self, call: &Call) -> (String, String) {
+    fn render(&mut self, call: &Call) -> String {
         let id = self.message_id();
-        let frame = frame(
+        frame(
             &id,
             &call.action,
             &render_payload(&call.payload, &call.raws),
-        );
-        (id, frame)
+        )
     }
 
     fn v16(&self) -> bool {
