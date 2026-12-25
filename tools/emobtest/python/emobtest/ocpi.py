@@ -12,6 +12,8 @@ locations and tariffs, offers its own cards (list and real-time authorisation),
 takes the sessions, CDRs, location and tariff pushes while it waits, can start
 a charge by command, and unregisters. With `--probe` it only reads the
 versions and modules. Every step that fails names the OCPI clause it broke.
+Either side speaks the newest of 2.3.0 and 2.2.1 the other offers, or the one
+`version` names.
 
     from emobtest.ocpi import Cpo, Emsp
     with Cpo(party="NL*TNM") as cpo:
@@ -39,6 +41,15 @@ from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 SPOKEN = ("2.3.0", "2.2.1")
+
+
+def _speaking(version: str | None) -> tuple[str, ...]:
+    """The versions a platform speaks: `version` alone, or every one."""
+    if version is None:
+        return SPOKEN
+    if version not in SPOKEN:
+        raise ValueError(f"emobtest speaks OCPI {' and '.join(SPOKEN)}, not {version}")
+    return (version,)
 
 
 def _now() -> str:
@@ -140,16 +151,27 @@ def _endpoints(details: dict) -> dict[tuple[str, str], str]:
     }
 
 
+def _choose(speaks: tuple[str, ...], offered: list[dict]) -> dict | None:
+    """The newest version of `speaks` that is on offer."""
+    return next((v for ours in speaks for v in offered if v.get("version") == ours), None)
+
+
 class Cpo:
     """A CPO's OCPI platform on loopback: versions, details and credentials,
     enough for emob to reach back during a registration."""
 
-    def __init__(self, party: str = "NL*TNM", name: str = "emobtest CPO") -> None:
+    def __init__(
+        self,
+        party: str = "NL*TNM",
+        name: str = "emobtest CPO",
+        version: str | None = None,
+    ) -> None:
+        self.speaks = _speaking(version)
         self.country, self.party_id = party.split("*")
         self.name = name
         self.token_b = secrets.token_urlsafe(24)
         self.token_c: str | None = None
-        self.version = SPOKEN[0]
+        self.version = self.speaks[0]
         self.endpoints: dict[tuple[str, str], str] = {}
         self.cdrs: list[dict] = []
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), self._handler())
@@ -233,7 +255,7 @@ class Cpo:
         report = Report()
         status, answer = call("GET", versions, token_a)
         offered = answer.get("data") or []
-        chosen = next((v for spoken in SPOKEN for v in offered if v.get("version") == spoken), None)
+        chosen = _choose(self.speaks, offered)
         if chosen is not None:
             self.version = chosen["version"]
         if not report.check(
@@ -371,6 +393,8 @@ class Cpo:
             "before_taxes": net,
             "taxes": [{"name": "VAT", "percentage": vat, "amount": gross - net}],
         }
+        if self.version == "2.2.1":
+            price = {"excl_vat": net, "incl_vat": gross}
         token = authorized["token"]
         last = len(records) - 1
         cdr = {
@@ -417,7 +441,8 @@ class Emsp:
     sender) and a Sessions and CDRs receiver, for a partner CPO to register
     with and push to — emob itself not running.
 
-    `cards` maps a card UID to whether it may charge. A partner reaches this
+    `cards` maps a card UID to whether it may charge; a UID in `refuses` is a
+    valid card answered `NOT_ALLOWED` in real time. A partner reaches this
     platform at `public_url` when it is not on this machine: bind `listen` to
     an interface it can reach and put TLS in front, as OCPI requires.
     """
@@ -430,11 +455,14 @@ class Emsp:
         listen: tuple[str, int] = ("127.0.0.1", 0),
         public_url: str | None = None,
         whitelist: str = "ALLOWED",
+        version: str | None = None,
     ) -> None:
+        self.speaks = _speaking(version)
         self.country, self.party_id = party.split("*")
         self.name = name
         self.cards = dict(cards or {"EMOBTEST0001": True, "EMOBTEST0002": False})
         self.whitelist = whitelist
+        self.refuses: set[str] = set()
         self.authorised: list[str] = []
         self.locations: dict[str, dict] = {}
         self.statuses: list[dict] = []
@@ -443,7 +471,7 @@ class Emsp:
         self.credentials_url: str | None = None
         self.token_b = secrets.token_urlsafe(24)
         self.token_c: str | None = None
-        self.version = SPOKEN[0]
+        self.version = self.speaks[0]
         self.sessions: dict[str, dict] = {}
         self.cdrs: list[dict] = []
         self.refused: list[str] = []
@@ -565,6 +593,8 @@ class Emsp:
                         return
                     emsp.authorised.append(uid)
                     allowed = "ALLOWED" if emsp.cards[uid] else "BLOCKED"
+                    if uid in emsp.refuses:
+                        allowed = "NOT_ALLOWED"
                     reference = f"EMOBTEST-{secrets.token_hex(4).upper()}"
                     _answer(
                         self,
@@ -634,7 +664,7 @@ class Emsp:
         report = Report()
         status, answer = call("GET", versions, token_a)
         offered = answer.get("data") or []
-        chosen = next((v for spoken in SPOKEN for v in offered if v.get("version") == spoken), None)
+        chosen = _choose(self.speaks, offered)
         if not report.check(
             "versions (§ versions: GET with Token A, a version both speak)",
             status == 200 and chosen is not None,
@@ -890,7 +920,7 @@ def _judge_locations(report: Report, locations: list, tariffs: list | None) -> N
         )
 
 
-def probe_partner(versions: str, token_a: str) -> Report:
+def probe_partner(versions: str, token_a: str, version: str | None = None) -> Report:
     """Read a partner's versions and details; register nothing."""
     report = Report()
     status, answer = call("GET", versions, token_a)
@@ -901,9 +931,9 @@ def probe_partner(versions: str, token_a: str) -> Report:
         f"HTTP {status}, offers {[v.get('version') for v in offered]}",
     ):
         return report
-    best = next((v for spoken in SPOKEN for v in offered if v.get("version") == spoken), None)
+    best = _choose(_speaking(version), offered)
     if not report.check(
-        "a version emob speaks (2.3.0 or 2.2.1)",
+        "a version both speak",
         best is not None,
         f"offers {[v.get('version') for v in offered]}",
     ):

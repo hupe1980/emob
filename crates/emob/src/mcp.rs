@@ -38,14 +38,43 @@ struct SignatureCheck {
     explanation: &'static str,
 }
 
-/// `_meta["x-mcp"]` for the one tool: it reads, offline (umbrella AUT-1).
-fn level() -> MetaObject {
+/// Every tool and its level (umbrella AUT-1): the one tool reads, offline.
+const LEVELS: &[(&str, &str)] = &[("verify_meter_record", "read")];
+
+/// `_meta["x-mcp"]` for a tool. [`declared`] refuses the start for a tool that
+/// has no level.
+fn level(tool: &str) -> MetaObject {
     let mut meta = rmcp::model::JsonObject::new();
-    meta.insert(
-        "x-mcp".into(),
-        serde_json::json!({ "tool": "verify_meter_record", "level": "read" }),
-    );
+    if let Some((_, level)) = LEVELS.iter().find(|(name, _)| *name == tool) {
+        meta.insert(
+            "x-mcp".into(),
+            serde_json::json!({ "tool": tool, "level": level }),
+        );
+    }
     MetaObject::from(meta)
+}
+
+/// Whether every tool in `tools` has a level in `levels`.
+///
+/// # Errors
+///
+/// The tools without a level, by name.
+fn declared<'a>(
+    tools: impl IntoIterator<Item = &'a str>,
+    levels: &[(&str, &str)],
+) -> Result<(), String> {
+    let without: Vec<&str> = tools
+        .into_iter()
+        .filter(|tool| !levels.iter().any(|(name, _)| name == tool))
+        .collect();
+    if without.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "the MCP surface would serve {} without a declared level",
+            without.join(", ")
+        ))
+    }
 }
 
 struct Verifier {
@@ -62,7 +91,7 @@ impl Verifier {
             idempotent_hint = true,
             open_world_hint = false
         ),
-        meta = level()
+        meta = level("verify_meter_record")
     )]
     fn verify_meter_record(
         &self,
@@ -104,11 +133,10 @@ impl ServerHandler for Verifier {
 pub(super) async fn serve() -> anyhow::Result<()> {
     let (input, output) = stdio();
     let transport = AsyncRwTransport::new_server(input, output).with_max_line_length(FRAME_LIMIT);
-    let service = Verifier {
-        tool_router: Verifier::tool_router(),
-    }
-    .serve(transport)
-    .await?;
+    let tool_router = Verifier::tool_router();
+    let tools = tool_router.list_all();
+    declared(tools.iter().map(|tool| tool.name.as_ref()), LEVELS).map_err(anyhow::Error::msg)?;
+    let service = Verifier { tool_router }.serve(transport).await?;
     if let rmcp::service::QuitReason::JoinError(error) = service.waiting().await? {
         return Err(error.into());
     }
@@ -118,6 +146,20 @@ pub(super) async fn serve() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // 064-the-estate-among-others/SR-463
+    #[test]
+    fn sr_463_a_tool_without_a_level_refuses_the_start_and_is_named() {
+        let tools = Verifier::tool_router().list_all();
+        assert_eq!(
+            declared(tools.iter().map(|tool| tool.name.as_ref()), LEVELS),
+            Ok(())
+        );
+        let refused = declared(["verify_meter_record", "sign_record"], LEVELS).unwrap_err();
+        assert!(refused.contains("sign_record"), "{refused}");
+        assert!(!refused.contains("verify_meter_record"));
+        assert!(level("sign_record").get("x-mcp").is_none());
+    }
 
     // 046-agent-read-tools/SR-119
     /// SR-119: the one tool declares `read` and its annotations agree.

@@ -1,15 +1,13 @@
 //! Evidence for customer-invoice-access/SR-343 against the billing owner's HTTP boundary.
 use super::{
-    CustomerAccess, FINANCE, FLEET, Scratch, WRITER, call, cdr, env, fixture, json_call, june,
-    provider_with_customers, run, signed_delivery,
+    CustomerAccess, Scratch, WRITER, cdr, env, fixture, json_call, june, provider_with_customers,
+    run, signed_delivery,
 };
 use axum::http::StatusCode;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 
-const DELEGATE: &str = "fleet-billing-session";
-const DRIVER: &str = "vehicle-driver-session";
-const OTHER: &str = "unrelated-customer-session";
+const DRIVER: &str = "vehicle-driver";
 const RECEIPT: &str = "http://127.0.0.1:9001/r/AAAAAAAAAAAAAAAAAAAAAA";
 
 async fn customer(
@@ -56,127 +54,19 @@ async fn statement(
 }
 
 #[tokio::test]
-async fn each_archived_document_requires_a_current_account_grant() {
-    let (roster, offer) = fixture();
-    let access = CustomerAccess::default();
-    {
-        let mut users = access.lock().unwrap();
-        users.insert(DELEGATE.into(), grants("finance", &[FLEET], &[]));
-        users.insert(OTHER.into(), grants("private", &["PAYER-PRIVATE"], &[]));
-    }
-    let url = provider_with_customers(Arc::new(Mutex::new(roster)), Arc::clone(&access)).await;
-    let dir = Scratch::new("customer-archive");
-    let env = env();
-    let owner = run(&dir, &url, Arc::clone(&env)).await;
-    let original = issue(&owner).await;
-    statement(&owner, &offer, 1, RECEIPT).await;
-    let replacement = issue(&owner).await;
-    let pages = customer(&owner, "history", DELEGATE, &json!({}))
-        .await
-        .json::<Value>()
-        .await
-        .unwrap();
-    assert_eq!(pages["receipts"], json!([]));
-    let documents = pages["invoices"].as_array().unwrap();
-    assert_eq!(documents.len(), 3);
-    let expected = [
-        (
-            &replacement["number"],
-            "replacement",
-            &replacement["payable"],
-        ),
-        (&replacement["credit"], "credit", &original["payable"]),
-        (&original["number"], "invoice", &original["payable"]),
-    ];
-    for (row, (number, kind, payable)) in documents.iter().zip(expected) {
-        assert_eq!(
-            (
-                &row["number"],
-                row["kind"].as_str().unwrap(),
-                &row["payable"]
-            ),
-            (number, kind, payable)
-        );
-        let req = json!({"number":number});
-        let customer_xml = customer(&owner, "document", DELEGATE, &req)
-            .await
-            .bytes()
-            .await
-            .unwrap();
-        let mut staff = june();
-        staff["number"] = number.clone();
-        assert_eq!(
-            customer_xml,
-            call(&owner, "document", FINANCE, &staff)
-                .await
-                .bytes()
-                .await
-                .unwrap()
-        );
-        assert!(customer_xml.starts_with(b"<?xml") || customer_xml.starts_with(b"<"));
-        assert_eq!(
-            customer(&owner, "document", OTHER, &req).await.status(),
-            StatusCode::NOT_FOUND
-        );
-    }
-    assert_eq!(
-        customer(&owner, "document", OTHER, &json!({"number":"unknown"}))
-            .await
-            .status(),
-        StatusCode::NOT_FOUND
-    );
-    assert_eq!(
-        customer(&owner, "history", WRITER, &json!({}))
-            .await
-            .status(),
-        StatusCode::UNAUTHORIZED
-    );
-    assert_eq!(
-        customer(&owner, "history", "", &json!({})).await.status(),
-        StatusCode::UNAUTHORIZED
-    );
-    access
-        .lock()
-        .unwrap()
-        .insert(DELEGATE.into(), grants("finance", &[], &[]));
-    let req = json!({"number":original["number"]});
-    assert_eq!(
-        customer(&owner, "document", DELEGATE, &req).await.status(),
-        StatusCode::NOT_FOUND
-    );
-    access.lock().unwrap().insert(DELEGATE.into(), Value::Null);
-    assert_eq!(
-        customer(&owner, "document", DELEGATE, &req).await.status(),
-        StatusCode::SERVICE_UNAVAILABLE
-    );
-    owner.kill().await;
-    let restored = run(&dir, &url, env).await;
-    access
-        .lock()
-        .unwrap()
-        .insert(DELEGATE.into(), grants("finance", &[FLEET], &[]));
-    let history = customer(&restored, "history", DELEGATE, &json!({}))
-        .await
-        .json::<Value>()
-        .await
-        .unwrap();
-    assert_eq!(history, pages);
-    restored.kill().await;
-}
-
-#[tokio::test]
 async fn only_the_assigned_agreement_discovers_its_verified_receipts() {
     let (profile, offer) = fixture();
     let agreement = json!({"agreement":"a".repeat(64), "emaid":"driver-a","reference":offer.reference,"point":offer.terms.point});
-    let access = CustomerAccess::default();
-    access.lock().unwrap().insert(
-        DRIVER.into(),
+    let access = CustomerAccess::start().await;
+    access.grant(
+        DRIVER,
         grants("driver", &[], std::slice::from_ref(&agreement)),
     );
-    let url = provider_with_customers(Arc::new(Mutex::new(profile)), Arc::clone(&access)).await;
+    let driver = access.token(DRIVER);
+    let url = provider_with_customers(Arc::new(Mutex::new(profile)), access.clone()).await;
     let dir = Scratch::new("customer-receipt");
     let owner = run(&dir, &url, env()).await;
-    let original = issue(&owner).await;
+    issue(&owner).await;
     let key = statement(&owner, &offer, 1, RECEIPT).await;
     statement(
         &owner,
@@ -198,25 +88,69 @@ async fn only_the_assigned_agreement_discovers_its_verified_receipts() {
         .format(&time::format_description::well_known::Rfc3339)
         .unwrap();
     let expected = json!([{"agreement":agreement["agreement"],"source":key,"receipt":RECEIPT,"point":offer.terms.point,"kwh":"10","ended_at":end}]);
-    let list = customer(&owner, "history", DRIVER, &json!({}))
+    let list = customer(&owner, "history", &driver, &json!({}))
         .await
         .json::<Value>()
         .await
         .unwrap();
     assert_eq!(list["receipts"], expected);
-    assert_eq!(list["invoices"], json!([]));
-    assert_eq!(list["next_page"], Value::Null);
-    assert_eq!(
-        customer(
-            &owner,
-            "document",
-            DRIVER,
-            &json!({"number":original["number"]})
-        )
-        .await
-        .status(),
-        StatusCode::NOT_FOUND
+    assert!(
+        list.get("invoices").is_none(),
+        "the bill is the account system's"
     );
+    assert_eq!(list["next_page"], Value::Null);
+    // Neither a document nor a balance is served: both are the account system's.
+    for route in ["document", "balance-basis"] {
+        let gone = reqwest::Client::new()
+            .post(format!("http://{}/v1/billd/customer/{route}", owner.http))
+            .bearer_auth(&driver)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(gone.status(), StatusCode::NOT_FOUND, "{route}");
+    }
+    // Only this provider's access token for this audience reads a history (SR-434).
+    let claims = |change: &dyn Fn(&mut Value)| {
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        let mut claims = json!({
+            "iss": access.idp.issuer, "sub": DRIVER,
+            "aud": "https://emob.example/customer", "exp": now + 300,
+        });
+        change(&mut claims);
+        claims
+    };
+    let genuine = claims(&|_| {});
+    let taken = access.idp.sign("at+jwt", &genuine);
+    assert_eq!(
+        customer(&owner, "history", &taken, &json!({}))
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    for (name, bearer) in [
+        (
+            "another audience",
+            access
+                .idp
+                .sign("at+jwt", &claims(&|c| c["aud"] = json!("emob-portal"))),
+        ),
+        (
+            "expired",
+            access.idp.sign("at+jwt", &claims(&|c| c["exp"] = json!(0))),
+        ),
+        ("an unknown key", access.idp.forge("at+jwt", &genuine)),
+        ("an ID token", access.idp.sign("JWT", &genuine)),
+        ("a staff token", WRITER.to_owned()),
+    ] {
+        assert_eq!(
+            customer(&owner, "history", &bearer, &json!({}))
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED,
+            "{name}"
+        );
+    }
     for field in ["emaid", "reference", "agreement", "point"] {
         let mut wrong = agreement.clone();
         wrong[field] = if field == "point" {
@@ -224,11 +158,8 @@ async fn only_the_assigned_agreement_discovers_its_verified_receipts() {
         } else {
             json!("somebody-else")
         };
-        access
-            .lock()
-            .unwrap()
-            .insert(DRIVER.into(), grants("driver", &[], &[wrong]));
-        let history = customer(&owner, "history", DRIVER, &json!({}))
+        access.grant(DRIVER, grants("driver", &[], &[wrong]));
+        let history = customer(&owner, "history", &driver, &json!({}))
             .await
             .json::<Value>()
             .await
@@ -242,11 +173,9 @@ async fn only_the_assigned_agreement_discovers_its_verified_receipts() {
 async fn customer_pages_are_bounded_and_the_receipt_index_replays() {
     let (profile, offer) = fixture();
     let agreement = json!({"agreement":"a".repeat(64), "emaid":"driver-a","reference":offer.reference,"point":offer.terms.point});
-    let access = CustomerAccess::default();
-    access
-        .lock()
-        .unwrap()
-        .insert(DRIVER.into(), grants("driver", &[], &[agreement]));
+    let access = CustomerAccess::start().await;
+    access.grant(DRIVER, grants("driver", &[], &[agreement]));
+    let driver = access.token(DRIVER);
     let url = provider_with_customers(Arc::new(Mutex::new(profile)), access).await;
     let dir = Scratch::new("customer-receipt-pages");
     let env = env();
@@ -256,12 +185,12 @@ async fn customer_pages_are_bounded_and_the_receipt_index_replays() {
     }
     owner.kill().await;
     let owner = run(&dir, &url, env).await;
-    let first = customer(&owner, "history", DRIVER, &json!({}))
+    let first = customer(&owner, "history", &driver, &json!({}))
         .await
         .json::<Value>()
         .await
         .unwrap();
-    let second = customer(&owner, "history", DRIVER, &json!({"page":1}))
+    let second = customer(&owner, "history", &driver, &json!({"page":1}))
         .await
         .json::<Value>()
         .await

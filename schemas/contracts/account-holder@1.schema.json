@@ -1,0 +1,345 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:open-utility-stack:account-holder:1",
+  "title": "account-holder@1",
+  "description": "Who a bill goes to: the holder of the contracts, the address, how bills are delivered and in which language. A profile of TMF629 Customer and TMF632 Individual/Organization. The contract system that holds the contracts sends it to the account system (konto) before the first bill, for the account the request's path names; the document names no account. The account system sends it back the same way when the holder changes the delivery in its portal. It travels over REST with `Idempotency-Key` equal to `client_reference` (REF-3), never on the event bus (G7), and `erasure@1` erases it everywhere. The latest document for a `holder` replaces the earlier one from `valid_from`; the first one applies at once. An account follows the holder id stated first: a document for another holder id on the same account is answered `other_holder` and not used.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "profile",
+    "client_reference",
+    "producer",
+    "holder",
+    "party",
+    "contracts",
+    "postal_address",
+    "delivery",
+    "language",
+    "valid_from"
+  ],
+  "properties": {
+    "profile": {
+      "const": "account-holder@1"
+    },
+    "client_reference": {
+      "$ref": "urn:open-utility-stack:common:reference:1#/$defs/ClientReference",
+      "description": "The sender's reference for this statement of the holder; a repeat with the same content is answered with the original acknowledgement (REF-4)."
+    },
+    "producer": {
+      "description": "The system that sends it: the contract system that holds the contracts, or the account system for a change made in its portal.",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]*$",
+      "maxLength": 32
+    },
+    "holder": {
+      "description": "The holder's identity as `<producer>:holder/<id>`, stable across changes of name and address. The account system links it to its account.",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]*:holder/\\S+$",
+      "maxLength": 160
+    },
+    "party": {
+      "description": "A person (TMF632 Individual) or an organization (TMF632 Organization).",
+      "oneOf": [
+        {
+          "$ref": "#/$defs/Individual"
+        },
+        {
+          "$ref": "#/$defs/Organization"
+        }
+      ]
+    },
+    "contracts": {
+      "description": "The contracts whose bills go to this holder, as `<producer>:<kind>/<id>`, the form of `bill-section@1.contract`. An engine names only its own (a contract belongs to its producer).",
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "pattern": "^[a-z][a-z0-9-]*:[a-z][a-z0-9-]*/\\S+$",
+        "maxLength": 160
+      }
+    },
+    "postal_address": {
+      "description": "Where the holder lives or has its seat.",
+      "$ref": "#/$defs/Address"
+    },
+    "billing_address": {
+      "description": "Where paper bills go, when not to the postal address.",
+      "$ref": "#/$defs/Address"
+    },
+    "contact": {
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "properties": {
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 254
+        },
+        "phone": {
+          "description": "E.164, such as +4989123456.",
+          "type": "string",
+          "pattern": "^\\+[1-9][0-9]{6,14}$"
+        }
+      }
+    },
+    "delivery": {
+      "description": "How bills reach the holder. `email` needs `contact.email`; `peppol` needs `peppol_id`; `portal` means the account system's portal, with a notice by e-mail when `contact.email` is set. An account system without the channel uses another and names it in its answer; a business holder still receives an EN 16931 e-invoice.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "channel"
+      ],
+      "properties": {
+        "channel": {
+          "enum": [
+            "post",
+            "email",
+            "portal",
+            "peppol"
+          ]
+        },
+        "peppol_id": {
+          "description": "The holder's PEPPOL participant id as `<scheme>:<id>`, such as `0204:991-12345-67` for a German Leitweg-ID.",
+          "type": "string",
+          "pattern": "^[0-9]{4}:\\S{1,128}$"
+        },
+        "consented_on": {
+          "description": "The day the holder agreed to receive bills electronically (UStG § 14 Abs. 1), for `email` and `portal`. Absent, the account system records the day the document arrived.",
+          "type": "string",
+          "format": "date"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "channel": {
+                "const": "peppol"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "peppol_id"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "channel": {
+                "not": {
+                  "const": "peppol"
+                }
+              }
+            }
+          },
+          "then": {
+            "not": {
+              "required": [
+                "peppol_id"
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "channel": {
+                "enum": [
+                  "post",
+                  "peppol"
+                ]
+              }
+            }
+          },
+          "then": {
+            "not": {
+              "required": [
+                "consented_on"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "language": {
+      "description": "The language of bills and letters, as a BCP 47 tag: `de`, `de-DE`, `en`.",
+      "type": "string",
+      "pattern": "^[a-z]{2,3}(-[A-Z]{2})?$"
+    },
+    "valid_from": {
+      "description": "The day this statement applies from.",
+      "type": "string",
+      "format": "date"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "delivery": {
+            "properties": {
+              "channel": {
+                "const": "email"
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "contact"
+        ],
+        "properties": {
+          "contact": {
+            "required": [
+              "email"
+            ]
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "Individual": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind"
+      ],
+      "properties": {
+        "kind": {
+          "const": "individual"
+        },
+        "title": {
+          "description": "An academic title as written in the address, such as `Dr.`.",
+          "type": "string",
+          "pattern": "\\S",
+          "maxLength": 40
+        },
+        "given_name": {
+          "type": "string",
+          "pattern": "\\S",
+          "maxLength": 100
+        },
+        "family_name": {
+          "type": "string",
+          "pattern": "\\S",
+          "maxLength": 100
+        },
+        "full_name": {
+          "description": "The whole name as one string (TMF632 `fullName`), for a system that keeps no parts: then neither `given_name` nor `family_name` is sent. Never split by guessing.",
+          "type": "string",
+          "pattern": "\\S",
+          "maxLength": 200
+        }
+      },
+      "oneOf": [
+        {
+          "required": [
+            "family_name"
+          ],
+          "not": {
+            "required": [
+              "full_name"
+            ]
+          }
+        },
+        {
+          "required": [
+            "full_name"
+          ],
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "given_name"
+                ]
+              },
+              {
+                "required": [
+                  "family_name"
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "Organization": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "name"
+      ],
+      "properties": {
+        "kind": {
+          "const": "organization"
+        },
+        "name": {
+          "description": "The registered name, with its legal form.",
+          "type": "string",
+          "pattern": "\\S",
+          "maxLength": 200
+        },
+        "vat_id": {
+          "description": "The VAT identification number (EN 16931 BT-48), such as `DE123456789`.",
+          "type": "string",
+          "pattern": "^[A-Z]{2}[0-9A-Za-z+*.]{2,12}$"
+        },
+        "attention": {
+          "description": "A person or department the bill is addressed to.",
+          "type": "string",
+          "pattern": "\\S",
+          "maxLength": 100
+        }
+      }
+    },
+    "Address": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "street",
+        "postal_code",
+        "city",
+        "country"
+      ],
+      "properties": {
+        "street": {
+          "type": "string",
+          "pattern": "\\S",
+          "maxLength": 100
+        },
+        "house_number": {
+          "type": "string",
+          "pattern": "\\S",
+          "maxLength": 16
+        },
+        "addition": {
+          "description": "A second line: c/o, apartment, floor.",
+          "type": "string",
+          "pattern": "\\S",
+          "maxLength": 100
+        },
+        "postal_code": {
+          "type": "string",
+          "pattern": "^[0-9A-Za-z -]{3,10}$"
+        },
+        "city": {
+          "type": "string",
+          "pattern": "\\S",
+          "maxLength": 100
+        },
+        "country": {
+          "description": "ISO 3166-1 alpha-2.",
+          "type": "string",
+          "pattern": "^[A-Z]{2}$"
+        }
+      }
+    }
+  }
+}

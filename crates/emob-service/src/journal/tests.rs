@@ -486,3 +486,36 @@ fn sr_124_a_daemon_running_past_midnight_sweeps_before_the_days_first_append() {
     assert_eq!(folded.swept, today);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// A value kept for the journal's retention is spooled like one with its own
+// date: its record holds a reference, so an erasure and the sweep reach it.
+#[test]
+fn a_value_under_the_journals_retention_is_spooled_and_can_be_erased() {
+    let dir = scratch("retained-erase");
+    let retained = || {
+        Store::options()
+            .signed(key())
+            .sealed(data_key(), "testd/journal")
+            .retained(8)
+            .file(&dir)
+            .unwrap()
+    };
+    {
+        let mut folded = Folded::open(0_i64, retained(), apply).unwrap();
+        let card = Personal::new("DE-EMP-RETAINED", "RETAINEDUID".to_owned());
+        folded
+            .record(&Actor::Timer, Fact::Paid { amount: 1, card })
+            .unwrap();
+        let journal = folded.journal();
+        let records = journal.records().unwrap();
+        assert!(records[0].body.contains("RETAINEDUID"));
+        assert_eq!(journal.erase("DE-EMP-RETAINED", &Actor::Timer).unwrap(), 1);
+    }
+    let records = retained().records().unwrap();
+    assert!(
+        !records[0].body.contains("RETAINEDUID"),
+        "{}",
+        records[0].body
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

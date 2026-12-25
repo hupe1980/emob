@@ -2,7 +2,7 @@
 
 **A self-hosted EV charging platform in Rust for charge point operators (CPO) and mobility providers (eMSP): an OCPP 1.6/2.0.1/2.1 CSMS, OCPI and OICP roaming, Eichrecht-verified OCMF meter values, ISO 15118 Plug & Charge, AFIR price display and DATEX II feeds, CDRs and EN 16931 invoices.**
 
-Run the eleven services as they are, or build your own on [`emob-events`](crates/emob-events), [`emob-service`](https://hupe1980.github.io/emob/docs/service-sdk/) and the domain crates.
+Run the ten services as they are, or build your own on [`emob-events`](crates/emob-events), [`emob-service`](https://hupe1980.github.io/emob/docs/service-sdk/) and the domain crates.
 
 [![CI](https://github.com/hupe1980/emob/actions/workflows/ci.yml/badge.svg)](https://github.com/hupe1980/emob/actions/workflows/ci.yml)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
@@ -24,13 +24,13 @@ Run the eleven services as they are, or build your own on [`emob-events`](crates
 ```console
 just doctor      # what is missing, and the command that installs it
 just demo        # the estate on loopback: Heute, a receipt, the partner's inbox, the invoice
-just dev         # the eleven daemons from source, against the example estate
+just dev         # the ten daemons from source, against the example estate
 just up          # the estate in Docker Compose, one volume per journal
 just demo-down   # stop what `just up` started and forget its journals
 just test        # every test; just lint, just fmt, just ci for the rest
 ```
 
-The demo runs seven services, three simulated OCPP stations and a local OCPI peer. Open the printed links to inspect a refusal in Heute, verify a driver's receipt or sign in to the customer portal as `mika` with the key in the printed local file. Ctrl-C removes the disposable estate.
+The demo runs six services, three simulated OCPP stations, two OCPI partners and a stand-in for the account system. Open the printed links to inspect a refusal in Heute, verify a driver's receipt or sign in to the customer portal as Mika. Ctrl-C removes the disposable estate.
 
 No Rust toolchain? `just demo` runs the published
 `ghcr.io/hupe1980/emob-tools` image with Docker instead (host networking; on Docker
@@ -94,15 +94,15 @@ flowchart LR
 
 ## Running the estate
 
-Eleven daemons share one estate file. The workspace has **1668 tests**. Start
+Ten daemons share one estate file. The workspace has **1829 tests**. Start
 from the [example estate](deploy/estate.example.toml), validate it with
 `cargo xtask check`, and keep keys and journals out of version control.
 [Run the estate](https://hupe1980.github.io/emob/docs/run-the-estate/) covers
 configuration, Docker Compose, credentials, monitoring, recovery and the
 operator and payer walkthroughs: in Heute, **Stations** investigates a charge
-point, **Search** finds a session or card and **Retail invoices** reviews a
-billing month; in the customer portal a payer opens an invoice, checks its
-balance and downloads the UBL.
+point, **Search** finds a session or card and **Month close** hands a
+billing month to the account system; in the customer portal a driver signs in at
+your identity provider and opens agreements and receipts.
 
 ## The twenty-eight properties that decide quality
 
@@ -155,7 +155,7 @@ enforces it.
 | [`emob-tariff`](crates/emob-tariff) | Period-based rating with tiers and VAT, the driver display derived from it, AFIR and PAngV checks, versions and fingerprints |
 | [`emob-ocpp`](crates/emob-ocpp) | The OCPP seam: signed meter values in (never telemetry floats), tariffs and § 14a limits out over OCPP 2.1 |
 | [`emob-poi`](crates/emob-poi) | The charge point register and the DATEX II AFIR feed for the national access point |
-| [`emob-roam`](crates/emob-roam) | OCPI 2.3.0 / 2.2.1 in both directions and OICP 2.3 via Hubject, each crossing with an account of what it lost; routing from the eMAID |
+| [`emob-roam`](crates/emob-roam) | OCPI 2.3.0 in both directions and OICP 2.3 via Hubject, each crossing with an account of what it lost; `roamd` speaks each partner's OCPI version, 2.3.0, 2.2.1 or 2.1.1 |
 | [`emob-sim`](crates/emob-sim) | A deterministic fleet of virtual stations signing genuine OCMF, with seeded faults and an exact reconciliation |
 | [`emob-smart`](crates/emob-smart) | `[EnWG §14a]` as executable law: which points a grid operator may curtail, what the operator keeps, an allocation that cannot exceed the setpoint |
 | [`emob-eebus`](crates/emob-eebus) | The § 14a wire: EEBUS SPINE setpoints as exact decimals, and the five LPC states |
@@ -175,7 +175,7 @@ Two for services that run beside the daemons or receive their events; the estate
 | Crate | What it holds |
 |---|---|
 | [`emob-events`](crates/emob-events) | The `de.emob.*` CloudEvents catalogue, its payload types, and the envelope a sender builds and a receiver opens |
-| [`emob-service`](crates/emob-service) | The daemon shell: the estate file, health probes, OCPI-party authority, webhook signatures, Cedar policies, data keys, the sealed hash-chained journal with actors, signed heads and the witness, JSON logs, and the server-rendered pages — [service guide](https://hupe1980.github.io/emob/docs/service-sdk/) |
+| [`emob-service`](crates/emob-service) | The daemon shell: the estate file, health probes, OCPI-party authority, webhook signatures, Cedar policies, data keys, the sealed hash-chained journal with actors, signed heads and the witness, JSON logs, and the server-rendered driver pages — [service guide](https://hupe1980.github.io/emob/docs/service-sdk/) |
 | [`xtask`](xtask) | `cargo xtask demo`, `check`, `witness`, `subscribers test`, `check-feed`, `qr`, the recovery drill, and the workspace guards (unpublished) |
 
 And one Python package, on PyPI:
@@ -184,17 +184,16 @@ And one Python package, on PyPI:
 |---|---|
 | [`emobtest`](tools/emobtest) | The test and conformance toolkit for any charging platform, on these crates: stations and cars that charge on any CSMS over OCPP 1.6/2.0.1/2.1, an eMSP that answers it, a meter that signs OCMF, the verifier and the Eichrecht chain, the tariff rating and the Preisstand, event schemas and Standard Webhooks, a signed-event inbox, and authorization, tariff, receiver and MCP conformance probes, authenticated subscriber event recovery, and OCPI partnership rehearsals — `pip install emobtest` |
 
-Eleven daemons, one image each, all started from the one estate file.
+Ten daemons, one image each, all started from the one estate file.
 
 | Service | Responsibility |
 |---|---|
-| [`csmsd`](services/csmsd) | Connects OCPP 1.6J, 2.0.1 and 2.1 stations, verifies signed readings, settles sessions and serves driver receipts. |
-| [`empd`](services/empd) | Authorizes charging cards, records driver agreements and payer assignments, and manages customer sessions and access grants. |
-| [`billd`](services/billd) | Closes retail and partner billing periods, issues invoices and corrections, and retains the original UBL. |
+| [`csmsd`](services/csmsd) | Connects OCPP 1.6J, 2.0.1 and 2.1 stations, verifies signed readings, settles sessions, serves driver receipts, and holds the gate an [agent](https://hupe1980.github.io/emob/docs/agents/) acts on stations through. |
+| [`empd`](services/empd) | Authorizes charging cards, records driver agreements and payer assignments, and keeps what each customer may see. |
+| [`billd`](services/billd) | Invoices each partner month, closes each customer month and hands it to the [account system](https://hupe1980.github.io/emob/docs/settlement/#the-handover-to-the-account-system). |
 | [`roamd`](services/roamd) | Roams over OCPI both ways: as eMSP, its drivers' cards and sessions at partner stations; as CPO, partner drivers at emob's stations (locations, tariffs, their cards, sessions, commands); and the charge detail records between them. |
-| [`deskd`](services/deskd) | Runs Heute for operators to investigate sessions, manage stations and cards, grant customer access and review invoices. Witnesses signed journal heads. |
-| [`accountingd`](services/accountingd) | Reconciles issued retail invoices, booked payments, credits and named payment allocations. |
-| [`portald`](services/portald) | Shows customers their assigned agreements, receipts and payer invoices in German or English. |
+| [`deskd`](services/deskd) | Serves the operator desk ([React](web/desk), compiled in): Heute, investigate sessions, manage stations and cards, invite customers and close billing months. Witnesses signed journal heads. |
+| [`portald`](services/portald) | Signs customers in at [your OpenID Connect provider](https://hupe1980.github.io/emob/docs/sign-in/) and shows their agreements and receipts in German or English. |
 | [`tariffd`](services/tariffd) | Publishes the estate’s versioned charging tariffs and driver price documents. |
 | [`poid`](services/poid) | Publishes the public point register and static and dynamic DATEX II offers, and records receiver acknowledgements. |
 | [`sited`](services/sited) | Applies § 14a site setpoints and the configured failsafe when the grid operator goes silent. |

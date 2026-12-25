@@ -560,6 +560,7 @@ pub struct Empd {
     changes: lifecycle::Changes,
     withdrawals: withdrawal::Cases,
     grants: customer::Grants,
+    invitations: customer::invitation::Invitations,
     requests: customer::request::Requests,
     outbox: outbox::Outbox,
     /// What every delivery is settled for and may now be erased from the spool.
@@ -621,6 +622,7 @@ impl Empd {
             changes: lifecycle::Changes::default(),
             withdrawals: withdrawal::Cases::default(),
             grants: customer::Grants::default(),
+            invitations: customer::invitation::Invitations::default(),
             requests: customer::request::Requests::default(),
             outbox: outbox::Outbox::default(),
             forgettable: Vec::new(),

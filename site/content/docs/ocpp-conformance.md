@@ -78,10 +78,11 @@ beside it: a broken field is refused with exactly that error. Every action a
 station sends is also sent alone, once valid and twice broken, so none is left
 to chance.
 `hostile_partners.rs` pushes `ocpi-kit`'s sample and generated sessions,
-records, cards and commands to `roamd` as registered OCPI 2.3.0 partners,
+records, cards and commands to `roamd` as partners registered in OCPI 2.3.0, 2.2.1 and 2.1.1,
 mutated the same way and by OCPI's rules: a body whose id or owner disagrees with its path,
 a patch of nothing, a record pushed twice, a session status going back, an
-owner the partner never declared, another partner's token, a 2.2.1 document.
+owner the partner never declared, another partner's token, another version's
+document.
 
 After every sequence:
 

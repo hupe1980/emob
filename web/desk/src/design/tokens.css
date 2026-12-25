@@ -1,0 +1,8 @@
+/* The desk's own tokens, beside the stack's. */
+@layer theme {
+  :root {
+    --map-land: light-dark(oklch(from var(--text-2) l c h / 0.16), oklch(from var(--text-2) l c h / 0.22));
+    /* Nothing for the first moments, then a skeleton. */
+    --delay-skeleton: 300ms;
+  }
+}

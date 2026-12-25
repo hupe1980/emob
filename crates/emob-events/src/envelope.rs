@@ -267,9 +267,11 @@ impl<'a> Cause<'a> {
 const fn authtype(actor: &Actor) -> &'static str {
     match actor {
         Actor::Operator(_) => "user",
-        Actor::Partner(_) | Actor::Service(_) | Actor::Subscriber(_) | Actor::Station(_) => {
-            "service_account"
-        }
+        Actor::Partner(_)
+        | Actor::Service(_)
+        | Actor::Subscriber(_)
+        | Actor::Station(_)
+        | Actor::Agent(_) => "service_account",
         Actor::Timer | Actor::Estate => "system",
     }
 }
@@ -776,6 +778,26 @@ mod tests {
             ),
             Err(Envelope::Id(0))
         );
+    }
+
+    // 064-the-estate-among-others/SR-460
+    #[test]
+    fn sr_460_an_event_an_agent_caused_names_the_agent() {
+        let agent = Actor::agent("support").unwrap();
+        let event = emitter("csmsd")
+            .event(
+                "CDR-1",
+                &events::cdr::ISSUED,
+                "session/S-1",
+                &Cause::by(&agent),
+                at(),
+                (),
+            )
+            .unwrap();
+        assert_eq!(event.extensions["authtype"], "service_account");
+        assert_eq!(event.extensions["authid"], "agent:support");
+        assert_eq!("agent:support".parse::<Actor>().unwrap(), agent);
+        assert!(Actor::agent("a token\n").is_err());
     }
 
     // 048-stack-conformance/SR-136

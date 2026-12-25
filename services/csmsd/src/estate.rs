@@ -48,6 +48,9 @@ pub struct Estate {
     /// How the OCPP listener is exposed; loopback without TLS when absent.
     #[serde(default)]
     pub csms: Csms,
+    /// Agents that reach a station through the gate (spec 064).
+    #[serde(default)]
+    pub agents: Vec<emob_service::estate::Agent>,
     /// Where receipt links point (spec 003).
     pub receipts: ReceiptSection,
     /// The one key of the operator page's section `csmsd` reads.

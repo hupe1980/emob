@@ -1,17 +1,16 @@
-//! Private retail invoices. The books retain the customer invoice separately from partner settlement.
+//! Retail months. A clerk closes a month; the account system issues its bill.
 
 mod adjustment;
 mod calculation;
 mod customer;
-mod feed;
 mod http;
 mod withdrawal;
-pub use adjustment::LineCredit;
+pub use adjustment::Credit;
 pub(crate) use http::router;
-pub use withdrawal::WithdrawalCredit;
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use emob_billing::handover;
 use emob_billing::invoice::Invoice;
 use emob_core::{Currency, Money, PartyId};
 use emob_service::estate::{RetailAccount, RetailOffer};
@@ -49,23 +48,41 @@ struct Agreement {
     offer: RetailOffer,
 }
 
+/// One billed item of a month, at its agreed gross.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Line {
-    #[serde(default)]
-    document_lines: Vec<String>,
+    /// The handed-over line's reference, once the revision is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reference: Option<String>,
     kind: String,
     agreement: String,
+    /// The agreement's section key on the account.
+    section: String,
     source: String,
     offer: String,
+    description: String,
+    /// `sha256:<hex>` over what the line was rated from.
+    evidence: String,
     net: String,
     tax: String,
     gross: String,
     /// For a charge at a partner CPO's point: that CPO, and what its own
-    /// record says the charge came to, gross (spec 043).
+    /// record says the charge came to: gross where it states a tax (spec 043).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cpo: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    cpo_net: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     cpo_gross: Option<String>,
+}
+
+/// An agreement's section of the bill.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct Section {
+    pub(crate) key: String,
+    pub(crate) agreement: String,
+    /// The offer's name.
+    pub(crate) title: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -80,16 +97,20 @@ struct Summary {
     period: String,
     state: String,
     review: Option<String>,
-    number: Option<String>,
-    supersedes: Option<String>,
-    credit: Option<String>,
+    /// 1 for the first close, one more for each re-close.
+    revision: Option<u32>,
     currency: Currency,
+    /// The VAT rate as a fraction, `0.19`.
+    tax_rate: String,
     net: String,
     tax: String,
     gross: String,
     rounding: String,
     payable: String,
     lines: Vec<Line>,
+    /// The sections the lines are shown under.
+    #[serde(default)]
+    sections: Vec<Section>,
     withheld: Vec<Hold>,
     /// Partner records not billed this month, each with its reason. Unlike
     /// `withheld`, they do not stop the month: the partner's claim is not this
@@ -105,16 +126,16 @@ impl Summary {
             period: period.to_owned(),
             state: "held".into(),
             review: None,
-            number: None,
-            supersedes: None,
-            credit: None,
+            revision: None,
             currency: Currency::EUR,
+            tax_rate: String::new(),
             net: money(Decimal::ZERO),
             tax: money(Decimal::ZERO),
             gross: money(Decimal::ZERO),
             rounding: money(Decimal::ZERO),
             payable: money(Decimal::ZERO),
             lines: Vec::new(),
+            sections: Vec::new(),
             withheld: Vec::new(),
             set_aside: Vec::new(),
         }
@@ -132,6 +153,39 @@ impl Summary {
             reason: reason.to_owned(),
         });
     }
+
+    /// The month as the lines an account system bills, or nothing for a
+    /// summary this build did not write.
+    fn handed_over(&self, revision: u32) -> Option<Vec<handover::Line>> {
+        let period = Period::parse(&self.period)?;
+        let items = self
+            .lines
+            .iter()
+            .map(|line| {
+                Some(handover::Item {
+                    product: match (line.kind.as_str(), &line.cpo) {
+                        ("monthly", _) => handover::Product::Fee,
+                        (_, Some(_)) => handover::Product::Roaming,
+                        _ => handover::Product::Charging,
+                    },
+                    source: line.source.clone(),
+                    agreement: line.agreement.clone(),
+                    section: line.section.clone(),
+                    gross: line.gross.parse().ok()?,
+                    description: line.description.clone(),
+                    evidence: line.evidence.clone(),
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(handover::lines(&handover::Month {
+            account: &self.account,
+            period: &self.period,
+            revision,
+            service: (period.start, period.end()),
+            tax_rate: self.tax_rate.parse().ok()?,
+            items: &items,
+        }))
+    }
 }
 
 fn money(amount: Decimal) -> String {
@@ -143,73 +197,99 @@ fn money(amount: Decimal) -> String {
     )
 }
 
-/// An issued retail invoice and any credit reversing its predecessor, committed as one fact.
+/// A closed retail month: what the payer owes, as a clerk confirmed it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Issue {
+pub struct Closed {
     provider: PartyId,
-    /// The immutable original semantic document.
-    pub(crate) document: Invoice,
-    xml: String,
-    /// Original bytes and number of the credit note issued with a replacement.
-    reversal: Option<ArchivedCredit>,
+    pub(crate) revision: u32,
     summary: Summary,
     content: String,
     confirmation: String,
     confirmed_by: emob_service::Actor,
+    /// The close's instant: the `time` of every event handed over for it.
+    #[serde(with = "time::serde::rfc3339")]
+    pub(crate) at: OffsetDateTime,
 }
 
-impl Issue {
-    /// The bill-to account it was issued to: whom it names.
+impl Closed {
+    /// The bill-to account: whom the month names.
     pub(crate) fn account(&self) -> &str {
         &self.summary.account
     }
+
+    pub(crate) fn period(&self) -> &str {
+        &self.summary.period
+    }
+
+    /// What the payer owes for the month.
+    pub(crate) fn payable(&self) -> Decimal {
+        self.summary.payable.parse().unwrap_or_default()
+    }
+
+    /// The month's lines, as they were handed over.
+    pub(crate) fn lines(&self) -> Vec<handover::Line> {
+        self.summary.handed_over(self.revision).unwrap_or_default()
+    }
+
+    /// The sections its lines are shown under.
+    pub(crate) fn sections(&self) -> &[Section] {
+        &self.summary.sections
+    }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct ArchivedCredit {
-    number: String,
-    xml: String,
+/// An agreement's section key on its account, given once.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SectionKey {
+    pub(crate) account: String,
+    pub(crate) agreement: String,
+    pub(crate) key: String,
 }
 
 #[derive(Default, Debug)]
 pub(crate) struct Ledger {
-    issues: BTreeMap<String, Issue>,
-    latest: BTreeMap<(PartyId, String, String), String>,
-    account_documents: BTreeMap<(PartyId, String), Vec<String>>,
-    adjustments: adjustment::Adjustments,
-    withdrawals: BTreeMap<String, WithdrawalCredit>,
-    credited_invoices: BTreeMap<String, String>,
-    credit_issues: BTreeMap<String, String>,
+    /// Every close of a month in order; the last one stands.
+    months: BTreeMap<(String, String), Vec<Closed>>,
+    /// Closes per month, counted from facts an erasure leaves.
+    revisions: BTreeMap<(String, String), u32>,
+    /// Per account, its agreements' section keys in the order they were given.
+    sections: BTreeMap<String, Vec<(String, String)>>,
+    credits: adjustment::Credits,
+    pub(crate) handovers: crate::handover::Queue,
     agreement_receipts: BTreeMap<String, BTreeSet<(OffsetDateTime, String)>>,
     // A partner's records by the authorization reference emob gave it (spec 043).
     roamed_receipts: BTreeMap<String, BTreeSet<(OffsetDateTime, String)>>,
-    // In journal order, including a reversal immediately before its replacement.
-    document_numbers: Vec<String>,
 }
 
 impl Ledger {
-    pub(crate) fn apply(&mut self, issue: Issue) {
-        let documents = self
-            .account_documents
-            .entry((issue.provider.clone(), issue.summary.account.clone()))
-            .or_default();
-        if let Some(credit) = &issue.reversal {
-            self.document_numbers.push(credit.number.clone());
-            documents.push(credit.number.clone());
-            self.credit_issues
-                .insert(credit.number.clone(), issue.document.number.clone());
+    pub(crate) fn apply(&mut self, month: Option<Closed>, sections: Vec<SectionKey>) {
+        for SectionKey {
+            account,
+            agreement,
+            key,
+        } in sections
+        {
+            self.sections
+                .entry(account)
+                .or_default()
+                .push((agreement, key));
         }
-        self.document_numbers.push(issue.document.number.clone());
-        documents.push(issue.document.number.clone());
-        self.latest.insert(
-            (
-                issue.provider.clone(),
-                issue.summary.account.clone(),
-                issue.summary.period.clone(),
-            ),
-            issue.document.number.clone(),
-        );
-        self.issues.insert(issue.document.number.clone(), issue);
+        if let Some(month) = month {
+            self.months
+                .entry((month.account().to_owned(), month.period().to_owned()))
+                .or_default()
+                .push(month);
+        }
+    }
+
+    /// A handover became due; a month's counts as its close.
+    pub(crate) fn due(&mut self, due: crate::handover::Due) {
+        if let (Some(period), Some(revision)) = (&due.period, due.revision)
+            && due.kind == crate::handover::Kind::Month
+        {
+            self.revisions
+                .insert((due.account.clone(), period.clone()), revision);
+        }
+        self.handovers.due(due);
     }
 
     pub(crate) fn index_receipt(&mut self, binding: &Binding, end: OffsetDateTime, key: String) {
@@ -226,103 +306,77 @@ impl Ledger {
             .insert((end, key));
     }
 
-    fn archived(&self, number: &str) -> Option<(&Issue, &str)> {
-        if let Some(credit) = self.adjustments.get(number) {
-            return Some((self.issues.get(credit.original())?, &credit.xml));
-        }
-        if let Some(credit) = self.withdrawals.get(number) {
-            return Some((self.issues.get(&credit.original)?, &credit.xml));
-        }
-        if let Some(issue) = self.issues.get(number) {
-            return Some((issue, &issue.xml));
-        }
-        let issue = self.issues.get(self.credit_issues.get(number)?)?;
-        Some((issue, &issue.reversal.as_ref()?.xml))
+    /// The account's section keys, in the order they were given.
+    pub(crate) fn sections(&self, account: &str) -> &[(String, String)] {
+        self.sections.get(account).map_or(&[], Vec::as_slice)
     }
 
-    fn latest(&self, provider: &PartyId, account: &str, period: &str) -> Option<&Issue> {
-        self.latest
-            .get(&(provider.clone(), account.to_owned(), period.to_owned()))
-            .and_then(|number| self.issues.get(number))
+    /// How often the month was closed.
+    fn revision(&self, account: &str, period: &str) -> u32 {
+        self.revisions
+            .get(&(account.to_owned(), period.to_owned()))
+            .copied()
+            .unwrap_or(0)
     }
-    fn number(&self, provider: &PartyId, offset: u64) -> String {
-        format!(
-            "MSP-{}-{:08}",
-            provider,
-            self.document_numbers.len() as u64 + offset
-        )
+
+    /// One close of a month; the last one without `revision`.
+    pub(crate) fn month(
+        &self,
+        provider: &PartyId,
+        account: &str,
+        period: &str,
+        revision: Option<u32>,
+    ) -> Option<&Closed> {
+        let closes = self.months.get(&(account.to_owned(), period.to_owned()))?;
+        match revision {
+            Some(revision) => closes.iter().find(|month| month.revision == revision),
+            None => closes.last(),
+        }
+        .filter(|month| &month.provider == provider)
     }
-}
 
-#[derive(Serialize)]
-struct Document {
-    #[serde(skip)]
-    issuer: PartyId,
-    account: String,
-    period: String,
-    number: String,
-    currency: Currency,
-    payable: String,
-    kind: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    supersedes: Option<String>,
-}
+    /// The handed-over line `reference` names, in the close that stands.
+    fn line(
+        &self,
+        provider: &PartyId,
+        account: &str,
+        period: &str,
+        reference: &str,
+    ) -> Option<(&Closed, handover::Line)> {
+        let month = self.month(provider, account, period, None)?;
+        let line = month
+            .lines()
+            .into_iter()
+            .find(|line| line.reference == reference)?;
+        Some((month, line))
+    }
 
-impl Ledger {
-    fn document_row(&self, number: &str) -> Option<Document> {
-        let (issue, _) = self.archived(number)?;
-        let summary = &issue.summary;
-        if let Some(credit) = self.adjustments.get(number) {
-            return Some(Document {
-                issuer: issue.provider.clone(),
-                account: summary.account.clone(),
-                period: summary.period.clone(),
-                currency: summary.currency,
-                number: number.to_owned(),
-                payable: money(Decimal::new(credit.receipt.gross_minor, 2)),
-                kind: "line_credit",
-                supersedes: Some(issue.document.number.clone()),
-            });
-        }
-        if let Some(credit) = self.withdrawals.get(number) {
-            return Some(Document {
-                issuer: issue.provider.clone(),
-                account: summary.account.clone(),
-                period: summary.period.clone(),
-                number: credit.number.clone(),
-                currency: summary.currency,
-                payable: summary.payable.clone(),
-                kind: "credit",
-                supersedes: Some(credit.original.clone()),
-            });
-        }
-        let credit = issue.document.number != number;
-        let kind = if credit {
-            "credit"
-        } else if summary.supersedes.is_some() {
-            "replacement"
-        } else {
-            "invoice"
-        };
-        let payable = if credit {
-            &self
-                .issues
-                .get(summary.supersedes.as_ref()?)?
-                .summary
-                .payable
-        } else {
-            &summary.payable
-        };
-        Some(Document {
-            issuer: issue.provider.clone(),
-            account: summary.account.clone(),
-            period: summary.period.clone(),
-            number: number.to_owned(),
-            currency: summary.currency,
-            payable: payable.clone(),
-            kind,
-            supersedes: summary.supersedes.clone(),
-        })
+    /// The amount of the line or credit `reference` names, unsigned, if
+    /// emob handed it over.
+    pub(crate) fn handed_over(&self, provider: &PartyId, reference: &str) -> Option<Decimal> {
+        let mut parts = reference.rsplitn(3, '/');
+        let (_, period, account) = (parts.next()?, parts.next()?, parts.next()?);
+        self.months
+            .get(&(account.to_owned(), period.to_owned()))
+            .into_iter()
+            .flatten()
+            .filter(|month| &month.provider == provider)
+            .flat_map(Closed::lines)
+            .find(|line| line.reference == reference)
+            .map(|line| line.gross.abs())
+            .or_else(|| self.credits.amount(reference))
+    }
+
+    /// A month's lines with what stands on each after its credits.
+    pub(crate) fn standing(&self, month: &Closed) -> Vec<(handover::Line, Decimal)> {
+        month
+            .lines()
+            .into_iter()
+            .map(|line| {
+                let left = line.gross - self.credits.credited(&line.reference);
+                (line, left)
+            })
+            .collect()
     }
 }
 

@@ -360,6 +360,150 @@
           }
         }
       }
+    },
+    "/v1/csmsd/agent/calls": {
+      "servers": [
+        {
+          "url": "http://127.0.0.1:9001",
+          "x-emob-service": "csmsd",
+          "description": "csmsd"
+        }
+      ],
+      "post": {
+        "operationId": "callStationTool",
+        "summary": "Ask a station for one of the tools the agent's manifest grants",
+        "description": "The call is taken as sent, checked against the agent's manifest and the station's state, sent in the station's OCPP version and recorded as a run signed with the agent's key. Nothing a station wrote is returned.",
+        "x-mcp": [
+          {
+            "tool": "reset",
+            "level": "act"
+          },
+          {
+            "tool": "unlock_connector",
+            "level": "act"
+          },
+          {
+            "tool": "trigger_message",
+            "level": "act"
+          }
+        ],
+        "security": [
+          {
+            "agentBearer": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "description": "At most 4096 bytes. An object that names a key twice is refused.",
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "case",
+                  "tool",
+                  "station",
+                  "arguments"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "case": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64
+                  },
+                  "tool": {
+                    "type": "string",
+                    "enum": [
+                      "reset",
+                      "unlock_connector",
+                      "trigger_message"
+                    ]
+                  },
+                  "station": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64
+                  },
+                  "arguments": {
+                    "type": "object",
+                    "description": "reset: none. unlock_connector: connector, 1. trigger_message: message, one of StatusNotification, Heartbeat, MeterValues, BootNotification."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The call was decided.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "call",
+                    "outcome",
+                    "reason"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "call": {
+                      "type": "string"
+                    },
+                    "outcome": {
+                      "type": "string",
+                      "enum": [
+                        "accepted",
+                        "rejected",
+                        "scheduled",
+                        "not_supported",
+                        "unknown",
+                        "refused"
+                      ]
+                    },
+                    "reason": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "enum": [
+                        "malformed",
+                        "repeated_key",
+                        "no_case",
+                        "not_granted",
+                        "unknown_tool",
+                        "other_party",
+                        "unknown_station",
+                        "offline",
+                        "transaction_running",
+                        "unsettled",
+                        "limit",
+                        "message_not_allowed",
+                        "manifest_changed",
+                        "key_changed",
+                        null
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not an agent's token, or the estate lists no agent."
+          },
+          "413": {
+            "description": "The call is longer than 4096 bytes; its first 4096 are recorded as refused."
+          },
+          "429": {
+            "description": "The agent is past 120 calls in the hour, or the call before it still holds the gate. Nothing was recorded or sent."
+          },
+          "503": {
+            "description": "The call could not be recorded; nothing was sent."
+          }
+        }
+      }
     }
   },
   "webhooks": {
@@ -987,6 +1131,11 @@
         "in": "header",
         "name": "webhook-signature",
         "description": "Computed per request, never the secret itself. Sign the exact body and the two accompanying headers per Standard Webhooks."
+      },
+      "agentBearer": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Token configured by an [[agents]] entry's token_env. Good on this route only."
       }
     },
     "parameters": {

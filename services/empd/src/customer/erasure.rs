@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 use time::OffsetDateTime;
 
-use super::{Identity, Kind, Subject, subject_tag};
+use super::{Kind, Subject};
 use crate::{
     Book,
     http::{Shared, lock, payload},
@@ -32,6 +32,10 @@ pub(crate) struct Receipt {
     pub(crate) revision: u64,
     pub(crate) accounts: usize,
     pub(crate) agreements: usize,
+    /// The hashes of the open invitations to what the person held, withdrawn
+    /// with it. Kept here so a confirmation interrupted before the journal
+    /// witnessed it still withdraws them.
+    pub(crate) invitations: Vec<String>,
 }
 
 /// Whom an erasure is announced to, and as what.
@@ -92,16 +96,24 @@ struct Confirmation {
 }
 
 impl<J: Journal> Book<J> {
-    fn receipt_for_tag(&self, tag: &str) -> Result<Option<Receipt>, StatusCode> {
-        self.state()
-            .custody
-            .receipt(tag)
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+    /// The erasure that answers for `subject` now, and the tag a new one
+    /// would take. The last erasure answers until the person is granted
+    /// something again, and always while the journal has not witnessed it.
+    fn last_erasure(
+        &self,
+        subject: &str,
+    ) -> Result<(Option<(String, Receipt)>, String), StatusCode> {
+        let generations = self.generations(subject)?;
+        let grants = &self.state().grants;
+        let erased = generations.erased.filter(|(tag, _)| {
+            !grants.subjects.contains_key(subject) || !grants.witnessed.contains(tag)
+        });
+        Ok((erased, generations.current))
     }
 
-    fn erasure_counts(&self, subject: &str, configured: bool) -> Result<Counts, StatusCode> {
+    fn erasure_counts(&self, subject: &str) -> Result<Counts, StatusCode> {
         let current = self.state().grants.subjects.get(subject);
-        if current.is_none() && !configured {
+        if current.is_none() {
             return Err(StatusCode::NOT_FOUND);
         }
         let agreements = current.map_or(0, |a| {
@@ -121,15 +133,14 @@ impl<J: Journal> Book<J> {
     fn erasure_status(
         &mut self,
         subject: String,
-        configured: bool,
         reviewer: Option<&Actor>,
     ) -> Result<Report, StatusCode> {
         self.customer_ready()?;
-        let tag = subject_tag(&self.state().key, &subject);
-        let outcome = if let Some(receipt) = self.receipt_for_tag(&tag)? {
+        let (erased, tag) = self.last_erasure(&subject)?;
+        let outcome = if let Some((_, receipt)) = erased {
             Outcome::Erased { receipt }
         } else {
-            let counts = self.erasure_counts(&subject, configured)?;
+            let counts = self.erasure_counts(&subject)?;
             if let Some(actor) = reviewer {
                 let mut bytes = [0u8; 32];
                 aws_lc_rs::rand::fill(&mut bytes).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
@@ -155,7 +166,6 @@ impl<J: Journal> Book<J> {
         &mut self,
         actor: &Actor,
         input: Confirmation,
-        customers: &mut Identity,
         notify: &Notify,
         now: OffsetDateTime,
     ) -> Result<Report, StatusCode> {
@@ -163,14 +173,15 @@ impl<J: Journal> Book<J> {
         if !crate::enrol::handle_valid(&input.operation) {
             return Err(StatusCode::BAD_REQUEST);
         }
-        let tag = subject_tag(&self.state().key, &input.subject);
-        let receipt = if let Some(saved) = self.receipt_for_tag(&tag)? {
+        let (erased, current) = self.last_erasure(&input.subject)?;
+        let (tag, receipt) = if let Some((tag, saved)) = erased {
             if saved.actor != *actor || saved.operation != input.operation {
                 return Err(StatusCode::CONFLICT);
             }
-            saved
+            (tag, saved)
         } else {
-            let counts = self.erasure_counts(&input.subject, customers.contains(&input.subject))?;
+            let tag = current;
+            let counts = self.erasure_counts(&input.subject)?;
             let valid = self.erasure_reviews.get(actor).is_some_and(|pending| {
                 pending.tag == tag
                     && pending.operation == input.operation
@@ -180,7 +191,17 @@ impl<J: Journal> Book<J> {
             if !valid {
                 return Err(StatusCode::CONFLICT);
             }
+            let invitations = self
+                .state()
+                .grants
+                .subjects
+                .get(&input.subject)
+                .map_or_else(Vec::new, |held| {
+                    let targets = held.targets.keys().cloned().collect();
+                    self.state().invitations.to(&targets).collect()
+                });
             let receipt = Receipt {
+                invitations,
                 policy: counts.policy,
                 actor: actor.clone(),
                 operation: input.operation,
@@ -189,10 +210,12 @@ impl<J: Journal> Book<J> {
                 agreements: counts.agreements,
                 erased_at: now,
             };
-            self.state()
+            let receipt = self
+                .state()
                 .custody
                 .erase(&tag, &receipt)
-                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+            (tag, receipt)
         };
         let witnessed = self.state().grants.witnessed.contains(&tag);
         let settlement = if witnessed {
@@ -207,7 +230,6 @@ impl<J: Journal> Book<J> {
                 receipt.erased_at,
             )?)
         };
-        customers.forget(&input.subject);
         self.erasure_reviews.retain(|_, r| r.tag != tag);
         self.forget_customer_grants(&input.subject);
         if let Some(settlement) = settlement {
@@ -218,6 +240,7 @@ impl<J: Journal> Book<J> {
                     operation: receipt.operation.clone(),
                     owed: settlement.owed,
                     answered: settlement.answered,
+                    invitations: receipt.invitations.clone(),
                 },
             )
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
@@ -235,10 +258,7 @@ async fn status<J: Journal>(
     input: Result<Json<Subject>, JsonRejection>,
 ) -> Result<Json<Report>, StatusCode> {
     let subject = payload(input)?.subject;
-    let configured = lock(&shared.customers).contains(&subject);
-    lock(&shared.book)
-        .erasure_status(subject, configured, None)
-        .map(Json)
+    lock(&shared.book).erasure_status(subject, None).map(Json)
 }
 
 async fn review<J: Journal>(
@@ -247,9 +267,8 @@ async fn review<J: Journal>(
     input: Result<Json<Subject>, JsonRejection>,
 ) -> Result<Json<Report>, StatusCode> {
     let subject = payload(input)?.subject;
-    let configured = lock(&shared.customers).contains(&subject);
     lock(&shared.book)
-        .erasure_status(subject, configured, Some(&actor))
+        .erasure_status(subject, Some(&actor))
         .map(Json)
 }
 
@@ -260,14 +279,7 @@ async fn confirm<J: Journal>(
 ) -> Result<Json<Report>, StatusCode> {
     let input = payload(input)?;
     let mut book = lock(&shared.book);
-    let mut customers = lock(&shared.customers);
-    let report = book.erase_customer(
-        &actor,
-        input,
-        &mut customers,
-        &shared.notify,
-        (shared.clock)(),
-    );
+    let report = book.erase_customer(&actor, input, &shared.notify, (shared.clock)());
     shared.owed.notify_one();
     report.map(Json)
 }

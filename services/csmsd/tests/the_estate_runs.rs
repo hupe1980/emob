@@ -21,7 +21,6 @@ use emob_service::estate::{self, Env};
 use emob_service::journal::Journal as _;
 use emob_service::{Identity, Shutdown};
 use emob_sim::{Fault, Rng, SessionPlan, VirtualStation};
-use ocpi_kit::VersionNumber;
 use ocpi_kit::client::{ClientConfig, OcpiClient};
 use ocpi_kit::server::{InMemoryTokenStore, OcpiRouter};
 use ocpi_kit::testkit::MockPeer;
@@ -71,6 +70,11 @@ fn env() -> Env {
             "BILLD_DATA_KEY",
             "BAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ=",
         ),
+        (
+            "EMOB_KONTO_SIGNING_SECRET",
+            "whsec_a29udG8tc2lnbmluZy1zZWNyZXQtMDAwMQ==",
+        ),
+        ("EMOB_KONTO_PRODUCER_TOKEN", "konto-producer-token-0001"),
         ("EMOB_PARTNER_DE_MSP_TOKEN_A", TOKEN_A),
     ]
     .into_iter()
@@ -362,11 +366,7 @@ async fn partner() -> (MockPeer, SocketAddr) {
             )],
         ),
     );
-    let app = axum::Router::new().nest(
-        "/ocpi",
-        peer.mount(OcpiRouter::new(VersionNumber::V2_3_0, base, tokens))
-            .build(),
-    );
+    let app = axum::Router::new().nest("/ocpi", peer.mount(OcpiRouter::new(base, tokens)).build());
     tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
@@ -548,15 +548,7 @@ async fn a_session_becomes_an_invoice_line_and_a_consignment_with_the_same_energ
             .document(&cdr.key)
             .cloned()
             .expect("the document the partner was sent");
-        let roamd_energy = match &document {
-            emob_roam::ocpi::cdr::Outbound::V2_3_0(cdr) => {
-                kwh(&serde_json::to_string(&cdr.total_energy).unwrap())
-            }
-            emob_roam::ocpi::cdr::Outbound::V2_2_1(cdr) => {
-                kwh(&serde_json::to_string(&cdr.total_energy).unwrap())
-            }
-            other => panic!("a document in a version this test does not read: {other:?}"),
-        };
+        let roamd_energy = kwh(&serde_json::to_string(&document.value.total_energy).unwrap());
         let pushed = peer.cdrs.all();
         let peer_energy = kwh(&serde_json::to_string(&pushed[0].total_energy).unwrap());
         assert_eq!(roamd_energy, cdr.total_energy.kwh().normalize());

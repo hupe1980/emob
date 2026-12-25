@@ -1,7 +1,7 @@
 +++
 title = "Roaming with OCPI and OICP"
 weight = 8
-description = "EV roaming with OCPI 2.3.0, 2.2.1 and OICP 2.3 (Hubject) from one canonical CDR: lossy conversions reported, false ones refused, partner CDRs pre-flighted."
+description = "EV roaming with OCPI 2.3.0, 2.2.1, 2.1.1 and OICP 2.3 (Hubject) from one canonical CDR: lossy conversions reported, false ones refused, partner CDRs checked."
 
 [extra]
 state = "built"
@@ -12,8 +12,8 @@ nav = "Roaming"
 point operator (CPO) issues a CDR — a charge detail record — and the driver's
 e-mobility service provider (eMSP) pays it. The two companies must agree on a
 number neither can re-measure. `emob-roam` keeps one canonical `Cdr` and
-translates it to each wire — [OCPI](https://evroaming.org/) 2.3.0 and 2.2.1 in
-both directions (via `ocpi-kit` 0.9), OICP 2.3 to Hubject (via `oicp-kit` 0.2) —
+translates it to each wire — [OCPI](https://evroaming.org/) 2.3.0, 2.2.1 and
+2.1.1 in both directions (via `ocpi-kit` 0.12), OICP 2.3 to Hubject (via `oicp-kit` 0.2) —
 and every translation states what it lost.
 
 ## One canonical CDR, every roaming protocol native
@@ -30,7 +30,7 @@ flowchart LR
     end
 
     CDR --> X23["OCPI 2.3.0"]
-    CDR --> X22["OCPI 2.2.1"]
+    X23 --> X22["OCPI 2.2.1<br/>OCPI 2.1.1"]
     CDR --> SELF["self-roaming<br/>own EMP"]
     CDR --> OICP["OICP 2.3 · Hubject"]
 
@@ -55,9 +55,9 @@ translation returns a `Crossing`: the value plus notes on what reaching this
 partner cost, each with a JSON Pointer into the document the partner reads.
 
 ```rust
-use emob_roam::ocpi::cdr::for_partner;
+use emob_roam::ocpi::cdr::to_ocpi;
 
-let crossing = for_partner(&cdr, &partner, &context)?;   // 2.3.0 or 2.2.1, per partner
+let crossing = to_ocpi(&cdr, &partner, &context)?;   // the OCPI 2.3.0 document
 
 for reason in crossing.reasons() {
     eprintln!("{reason}");
@@ -69,10 +69,9 @@ for reason in crossing.reasons() {
 }
 ```
 
-- **`for_partner` writes the version the registry records.** A `Partner` carries
-  the OCPI version the peer speaks; `for_partner` applies every refusal, then
-  writes 2.3.0 or downgrades to 2.2.1, and returns a value naming which. (Use
-  `emob_roam::ocpi::cdr::to_ocpi` for 2.3.0 directly.)
+- **`roamd` writes the partner's version when it sends.** The document is kept in
+  2.3.0. A partner registered in 2.2.1 or 2.1.1 is sent a translation of it, and
+  what that lost joins the same notes.
 - **The rating's own notes cross too.** OCPI states a quantity and a cost per
   dimension with nothing between them, so `total_energy: 30` beside a cost for
   20 kWh (a free first tier, a night-only price, a `step_size`) does not multiply
@@ -210,11 +209,20 @@ authenticated credentials `GET` returns the caller's own token and the estate's
 versions URL; a registered peer rotates with `PUT`. A second `POST` after
 registration, or `PUT`/`DELETE` before it, returns HTTP 405.
 
-For inbound CDRs, a partner's estate entry lists the CPOs it may represent
-(`cdr_owners = ["NL*TNM", "BE*ALT"]`), checked against the roles exchanged in
-Credentials. Two CPOs may use the same local id; the returned `Location` reopens
+A partner's estate entry says what the party is (`roles = ["cpo"]`, `["emsp"]` or
+both; `["emsp"]` when left out) and which further CPOs its platform may represent
+(`cdr_owners = ["BE*ALT"]`), checked against the roles exchanged in Credentials. Two CPOs may use the same local id; the returned `Location` reopens
 the original. An exact retry returns the same receipt, and a removed role loses
 access on the next read. [OCPI specifications](https://evroaming.org/ocpi-downloads/)
+
+Each partner is served and called in the version it registered in. `/ocpi/versions`
+lists all three. OCPI 2.1.1 writes no role into its documents, so one connection
+is one CPO and one eMSP: a 2.1.1 CPO partner gets `/ocpi/emsp/versions` instead.
+A CDR is written in the partner's version when it is sent, and the journal keeps
+the body's SHA-256 and what the version could not carry. OCPI 2.1.1 has no field
+for signed meter values, so a 2.1.1 partner's CDR goes without them. Its
+sessions and CDRs carry the published Location, cut down to the EVSE and
+connector used.
 
 Registering is what makes a partner reachable: the handshake keeps the endpoints
 it reads from the peer, and the outbound client holds no separate peer list.
@@ -243,7 +251,7 @@ sessions and CDRs.
    ```toml
    [[partners]]
    party = "NL*TNM"
-   cdr_owners = ["NL*TNM"]                  # the CPOs it may speak for
+   roles = ["cpo"]                          # or ["emsp"], the default
    token_a_env = "PARTNER_NL_TNM_TOKEN_A"   # the Token A emob hands it
    register = { versions = "https://ocpi.partner.example/versions", token_env = "PARTNER_NL_TNM_THEIR_TOKEN_A" }
    ```
@@ -259,7 +267,7 @@ sessions and CDRs.
    asks `POST …/tokens/{uid}/authorize` for a card it does not know yet (20 a
    second per partner), and reports each session with `PUT` and `PATCH
    …/sessions/{cc}/{party}/{id}` — only for a CPO it declared. The operator sees
-   them on the desk under **More → Roaming partners**, with each registration's
+   them on the desk under **Roaming partners**, with each registration's
    last attempt, or at `GET /v1/roamd/sessions`, the card masked in both. The
    CDR follows on the CDRs receiver.
 
@@ -344,7 +352,9 @@ document.
    - `ALLOWED`, `ALLOWED_OFFLINE`: the issuer is asked in real time, and if it
      does not answer within 1.5 s the held list answers;
    - `NEVER`: only the issuer decides; no answer is `Invalid`;
-   - a card no partner holds, or two partners hold: `Invalid`.
+   - a card two partners hold: both are asked at once, and it charges only when
+     exactly one allows it;
+   - a card no partner holds: `Invalid`.
 
    A card a `START_SESSION` named is let start at that EVSE for five minutes,
    but only once the station has said `Accepted`. The partner's result says what
@@ -353,7 +363,7 @@ document.
    answered without the station's word. Either way the card is not let start.
    A reservation id or authorisation reference another partner's live command
    holds is `REJECTED`, because OCPI makes it unique only per eMSP. The record
-   routes to the card's issuer by its contract id, and `billd` invoices it.
+   routes to the card's issuer, and `billd` invoices it.
 3. **What the operator sees.** The desk's **Roaming partners** page lists each
    partner's roles, how many of its cards are held and when they were read,
    the last push to it and any failure, and what was left out of the
@@ -374,15 +384,13 @@ that starts from a string, not from a Rust value — otherwise a serialisation
 setting elsewhere in the workspace can break every inbound document while the
 suite stays green.
 
-## Routing by contract identifier
+## Routing by the card's issuer
 
-A contract identifier (eMAID) names its issuer in its first five characters —
-the party holding the driver and paying the bill. emob routes on that prefix. OCPI
-warns that a party id need not match a contract's issuer, so an explicit issuer
-list (`Partner::issuing`) overrides the prefix — useful after an acquisition.
-`PartnerRegistry::route` does the lookup.
-The check digit is verified at that edge: a mistyped identifier still parses and
-routes, and would bill somebody else's contract.
+A CDR goes to the party that issued the card, which is the one that allowed the
+charge. OCPI warns that a contract id's prefix need not name that party, so emob
+does not route on it. A partner that also issues under another party id says so
+(`Partner::issuing`), which is useful after an acquisition.
+`PartnerRegistry::reach` does the lookup.
 
 ## Pre-flighting an inbound OCPI CDR
 

@@ -32,8 +32,8 @@ a breaking change.
 ## Scope
 
 The workspace crates, the `emob` CLI, the Python toolkit `emobtest`, the operator
-and driver pages, and the eleven daemons: `csmsd`, `roamd`, `billd`, `empd`,
-`poid`, `tariffd`, `sited`, `deskd`, `portald`, `accountingd` and `agentd`. Known
+and driver pages, and the ten daemons: `csmsd`, `roamd`, `billd`, `empd`,
+`poid`, `tariffd`, `sited`, `deskd`, `portald` and `agentd`. Known
 threats and open risks are in [THREAT_MODEL.md](THREAT_MODEL.md).
 
 Defects in a protocol kit this workspace stands on (`ocpp-kit`, `ocpi-kit`,

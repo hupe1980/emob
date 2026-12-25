@@ -1,11 +1,10 @@
-//! Customer sign-in and explicit, journalled access to agreements or billing accounts.
+//! Who a customer is, by the identity provider's access token, and the
+//! journalled access of that person to agreements or billing accounts.
 pub(crate) mod erasure;
-mod identity;
+pub(crate) mod invitation;
 pub mod request;
-pub(crate) use identity::Identity;
 
 use std::collections::BTreeMap;
-use std::time::Instant;
 
 use axum::extract::{DefaultBodyLimit, State, rejection::JsonRejection};
 use axum::http::{HeaderMap, StatusCode, header};
@@ -22,20 +21,23 @@ use crate::{Book, Event};
 const PURPOSE: &str = "empd/customer-grant/v2";
 const MAX_GRANTS: usize = 256;
 
+/// What a grant opens.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-enum Kind {
+pub enum Kind {
+    /// One charging agreement.
     Agreement,
+    /// One billing account.
     Account,
 }
 
+/// A revocation: the desk takes a grant away; an invitation gives one.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Grant {
+struct Revoke {
     subject: String,
     kind: Kind,
     reference: String,
-    granted: bool,
     revision: u64,
 }
 
@@ -80,19 +82,7 @@ impl Grants {
         self.subjects.remove(subject);
     }
 
-    fn apply(&mut self, master: &DataKey, tag: &str, key: &DataKey, sealed: &Sealed) {
-        let change = key
-            .open(PURPOSE, sealed)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Change>(&bytes).ok());
-        let Some(change) = change else {
-            self.unreadable = true;
-            return;
-        };
-        if subject_tag(master, &change.subject) != tag {
-            self.unreadable = true;
-            return;
-        }
+    fn apply(&mut self, change: Change) {
         let assignment = self.subjects.entry(change.subject).or_default();
         let target = (change.kind, change.reference);
         if change.granted {
@@ -152,36 +142,106 @@ struct AgreementView {
     withdrawal_status: Option<crate::withdrawal::Stage>,
 }
 
-fn subject_tag(master: &DataKey, subject: &str) -> String {
+/// The blinded name of a subject's custody key. An erasure ends a generation:
+/// what the person is granted afterwards is sealed under the next one.
+fn tag_at(master: &DataKey, subject: &str, generation: u32) -> String {
     master
-        .digest("empd/customer-subject/v1", subject.as_bytes())
+        .digest(
+            "empd/customer-subject/v2",
+            format!("{generation}:{subject}").as_bytes(),
+        )
         .hex()
         .to_owned()
 }
 
+/// A subject's tags in custody.
+pub(crate) struct Generations {
+    /// The last erased generation, with its receipt.
+    pub(crate) erased: Option<(String, erasure::Receipt)>,
+    /// The generation grants are sealed under now.
+    pub(crate) current: String,
+}
+
 impl crate::Empd {
-    pub(crate) fn apply_customer_grant(&mut self, tag: &str, sealed: &Sealed) {
-        match self.custody.key(tag) {
-            Ok(Some(key)) => self.grants.apply(&self.key, tag, &key, sealed),
-            Ok(None) => {} // Current custody carries a durable erasure receipt.
-            Err(_) => self.grants.unreadable = true,
+    pub(crate) fn generations(&self, subject: &str) -> anyhow::Result<Generations> {
+        let mut erased = None;
+        let mut generation = 0;
+        loop {
+            let tag = tag_at(&self.key, subject, generation);
+            match self.custody.receipt(&tag)? {
+                Some(receipt) => erased = Some((tag, receipt)),
+                None => {
+                    return Ok(Generations {
+                        erased,
+                        current: tag,
+                    });
+                }
+            }
+            generation += 1;
         }
     }
 
-    pub(crate) fn apply_erasure_witness(&mut self, tag: String, operation: &str) {
+    fn apply_customer_grant(&mut self, tag: &str, sealed: &Sealed) {
+        let key = match self.custody.key(tag) {
+            Ok(Some(key)) => key,
+            Ok(None) => return, // Current custody carries a durable erasure receipt.
+            Err(_) => return self.grants.unreadable = true,
+        };
+        let change = key
+            .open(PURPOSE, sealed)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Change>(&bytes).ok())
+            .filter(|change| {
+                self.generations(&change.subject)
+                    .is_ok_and(|generations| generations.current == tag)
+            });
+        match change {
+            Some(change) => self.grants.apply(change),
+            None => self.grants.unreadable = true,
+        }
+    }
+
+    /// A grant changes; an invitation opens; a redemption spends it and applies its grant.
+    pub(crate) fn apply_customer_access(&mut self, event: Event) {
+        match event {
+            Event::CustomerGrant {
+                subject_tag,
+                change,
+            } => self.apply_customer_grant(&subject_tag, &change),
+            Event::Invited {
+                hash,
+                kind,
+                reference,
+                expires_at,
+            } => self.invitations.invited(hash, kind, reference, expires_at),
+            Event::InvitationRedeemed {
+                hash,
+                subject_tag,
+                change,
+                ..
+            } => {
+                self.invitations.redeemed(&hash);
+                self.apply_customer_grant(&subject_tag, &change);
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn apply_erasure_witness(
+        &mut self,
+        tag: String,
+        operation: &str,
+        invitations: &[String],
+    ) {
         match self.custody.receipt(&tag) {
             Ok(Some(receipt)) if receipt.operation == operation => {
                 self.grants.witnessed.insert(tag);
+                for hash in invitations {
+                    self.invitations.redeemed(hash);
+                }
             }
             _ => self.grants.reject_custody(),
         }
-    }
-
-    pub(crate) fn is_customer_erased(&self, subject: &str) -> anyhow::Result<bool> {
-        Ok(self
-            .custody
-            .receipt(&subject_tag(&self.key, subject))?
-            .is_some())
     }
 }
 
@@ -193,76 +253,59 @@ impl<J: Journal> Book<J> {
         Ok(())
     }
 
-    fn customer_active(&self, subject: &str, erased: StatusCode) -> Result<(), StatusCode> {
-        self.customer_ready()?;
-        if self
-            .state()
-            .is_customer_erased(subject)
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-        {
-            return Err(erased);
-        }
-        Ok(())
+    fn generations(&self, subject: &str) -> Result<Generations, StatusCode> {
+        self.state()
+            .generations(subject)
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
     }
 
-    fn assign(
-        &mut self,
-        catalog: &crate::enrol::Catalog,
-        actor: &Actor,
-        grant: Grant,
-    ) -> Result<Access, StatusCode> {
-        self.customer_active(&grant.subject, StatusCode::NOT_FOUND)?;
-        let grants = &self.state().grants;
-        let current = grants.subjects.get(&grant.subject);
-        let target = (grant.kind, grant.reference);
-        let existing = current.and_then(|a| a.targets.get(&target));
-        let profile = match (grant.granted, target.0) {
-            (true, Kind::Account) => Some(self.profile_digest(catalog.account(&target.1)?)?),
-            (true, Kind::Agreement) => {
-                self.receipt(&target.1)?.ok_or(StatusCode::NOT_FOUND)?;
-                None
-            }
-            (false, _) => None,
-        };
-        let rev = current.map_or(0, |a| a.revision);
-        if grant.revision > rev {
-            return Err(StatusCode::CONFLICT);
-        }
-        if (grant.granted && existing == Some(&profile)) || (!grant.granted && existing.is_none()) {
-            return Ok(grants.view(grant.subject));
-        }
-        if grant.revision != rev
-            || (grant.granted
-                && existing.is_none()
-                && current.is_some_and(|a| a.targets.len() >= MAX_GRANTS))
-        {
-            return Err(StatusCode::CONFLICT);
-        }
-        let change = Change {
-            subject: grant.subject.clone(),
-            kind: target.0,
-            reference: target.1,
-            granted: grant.granted,
-            profile,
-        };
-        let bytes = serde_json::to_vec(&change).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        let tag = subject_tag(&self.state().key, &grant.subject);
+    /// Seal one change of a subject's access and journal it with `event`.
+    fn seal_grant(&self, change: &Change) -> Result<(String, Sealed), StatusCode> {
+        let bytes = serde_json::to_vec(change).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let tag = self.generations(&change.subject)?.current;
         let key = self
             .state()
             .custody
             .ensure_key(&tag)
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         let sealed = key.seal(PURPOSE, &bytes);
+        Ok((tag, sealed))
+    }
+
+    fn revoke(&mut self, actor: &Actor, revoke: Revoke) -> Result<Access, StatusCode> {
+        self.customer_ready()?;
+        let grants = &self.state().grants;
+        let current = grants
+            .subjects
+            .get(&revoke.subject)
+            .ok_or(StatusCode::NOT_FOUND)?;
+        let target = (revoke.kind, revoke.reference);
+        if revoke.revision > current.revision {
+            return Err(StatusCode::CONFLICT);
+        }
+        if !current.targets.contains_key(&target) {
+            return Ok(grants.view(revoke.subject));
+        }
+        if revoke.revision != current.revision {
+            return Err(StatusCode::CONFLICT);
+        }
+        let (subject_tag, change) = self.seal_grant(&Change {
+            subject: revoke.subject.clone(),
+            kind: target.0,
+            reference: target.1,
+            granted: false,
+            profile: None,
+        })?;
         self.record_fact(
             actor,
             Event::CustomerGrant {
-                subject_tag: tag,
-                change: sealed,
+                subject_tag,
+                change,
             },
         )
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         self.customer_ready()?;
-        Ok(self.state().grants.view(grant.subject))
+        Ok(self.state().grants.view(revoke.subject))
     }
 
     fn customer_view(
@@ -270,7 +313,8 @@ impl<J: Journal> Book<J> {
         catalog: &crate::enrol::Catalog,
         subject: String,
     ) -> Result<CustomerView, StatusCode> {
-        self.customer_active(&subject, StatusCode::UNAUTHORIZED)?;
+        // An erased person still signs in, and sees nothing.
+        self.customer_ready()?;
         let mut view = CustomerView {
             subject,
             accounts: Vec::new(),
@@ -310,16 +354,6 @@ impl<J: Journal> Book<J> {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Login {
-    subject: String,
-    secret: String,
-}
-#[derive(Serialize)]
-struct Authenticated {
-    session: String,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Subject {
     subject: String,
 }
@@ -327,32 +361,37 @@ struct Subject {
 #[serde(deny_unknown_fields)]
 struct Empty {}
 
+/// The longest `Authorization` value read: an access token is a few hundred bytes.
+const MAX_BEARER: usize = 8 * 1024;
+
 fn bearer(headers: &HeaderMap) -> Result<&str, StatusCode> {
     headers
         .get(header::AUTHORIZATION)
+        .filter(|h| h.len() <= MAX_BEARER)
         .and_then(|h| h.to_str().ok())
         .and_then(|s| s.strip_prefix("Bearer "))
-        .filter(|s| crate::enrol::handle_valid(s))
         .ok_or(StatusCode::UNAUTHORIZED)
 }
 
-async fn login<J: Journal>(
-    State(shared): State<Shared<J>>,
-    input: Result<Json<Login>, JsonRejection>,
-) -> Result<Json<Authenticated>, StatusCode> {
-    let input = payload(input)?;
-    let book = lock(&shared.book);
-    book.customer_ready()?;
-    let mut customers = lock(&shared.customers);
-    if book
-        .state()
-        .is_customer_erased(&input.subject)
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+/// The person the request's access token names: type, signature, issuer,
+/// audience and expiry are checked on every request [RFC 9068 §4].
+pub(crate) async fn person<J: Journal>(
+    shared: &Shared<J>,
+    headers: &HeaderMap,
+) -> Result<String, StatusCode> {
+    let token = bearer(headers)?;
+    let provider = shared.provider.as_ref().ok_or(StatusCode::UNAUTHORIZED)?;
+    match provider
+        .access(token, (shared.clock)().unix_timestamp())
+        .await
     {
-        customers.forget(&input.subject);
+        Ok(person) => Ok(person.subject),
+        Err(emob_service::oidc::Refused::Token(_)) => Err(StatusCode::UNAUTHORIZED),
+        Err(refused) => {
+            tracing::warn!("customer access: {refused}");
+            Err(StatusCode::SERVICE_UNAVAILABLE)
+        }
     }
-    let session = customers.login(&input.subject, &input.secret, Instant::now())?;
-    Ok(Json(Authenticated { session }))
 }
 
 async fn me<J: Journal>(
@@ -361,18 +400,10 @@ async fn me<J: Journal>(
     input: Result<Json<Empty>, JsonRejection>,
 ) -> Result<Json<CustomerView>, StatusCode> {
     payload(input)?;
-    let subject = lock(&shared.customers).subject(bearer(&headers)?, Instant::now())?;
+    let subject = person(&shared, &headers).await?;
     lock(&shared.book)
         .customer_view(&shared.catalog, subject)
         .map(Json)
-}
-
-async fn logout<J: Journal>(
-    State(shared): State<Shared<J>>,
-    headers: HeaderMap,
-) -> Result<StatusCode, StatusCode> {
-    lock(&shared.customers).logout(bearer(&headers)?, Instant::now())?;
-    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn access<J: Journal>(
@@ -380,41 +411,57 @@ async fn access<J: Journal>(
     input: Result<Json<Subject>, JsonRejection>,
 ) -> Result<Json<Access>, StatusCode> {
     let input = payload(input)?;
-    let configured = lock(&shared.customers).contains(&input.subject);
     let book = lock(&shared.book);
-    book.customer_active(&input.subject, StatusCode::NOT_FOUND)?;
-    if !configured && !book.state().grants.subjects.contains_key(&input.subject) {
+    book.customer_ready()?;
+    if !book.state().grants.subjects.contains_key(&input.subject) {
         return Err(StatusCode::NOT_FOUND);
     }
     Ok(Json(book.state().grants.view(input.subject)))
 }
 
-async fn grant<J: Journal>(
+async fn revoke<J: Journal>(
     State(shared): State<Shared<J>>,
     Extension(actor): Extension<Actor>,
-    input: Result<Json<Grant>, JsonRejection>,
+    input: Result<Json<Revoke>, JsonRejection>,
 ) -> Result<Json<Access>, StatusCode> {
     let input = payload(input)?;
-    let configured = lock(&shared.customers).contains(&input.subject);
-    let mut book = lock(&shared.book);
-    if !configured && (input.granted || !book.state().grants.subjects.contains_key(&input.subject))
-    {
-        return Err(StatusCode::NOT_FOUND);
-    }
-    book.assign(&shared.catalog, &actor, input).map(Json)
+    lock(&shared.book).revoke(&actor, input).map(Json)
 }
 
 pub(crate) fn routes<J: Journal>(shared: Shared<J>, operators: Operators) -> Router {
     let staff = Router::new()
-        .route("/v1/empd/customer/grants", post(grant::<J>))
+        .route("/v1/empd/customer/grants", post(revoke::<J>))
         .route("/v1/empd/customer/access", post(access::<J>))
+        .route(
+            "/v1/empd/customer/invitations",
+            post(invitation::invite::<J>),
+        )
         .with_state(shared.clone());
     Router::new()
-        .route("/v1/empd/customer/login", post(login::<J>))
         .route("/v1/empd/customer/me", post(me::<J>))
-        .route("/v1/empd/customer/logout", post(logout::<J>))
+        .route(
+            "/v1/empd/customer/invitations/redeem",
+            post(invitation::redeem::<J>),
+        )
         .with_state(shared.clone())
         .merge(erasure::routes(shared, operators.clone()))
         .merge(emob_service::serve::operator_write(staff, operators))
         .layer(DefaultBodyLimit::max(2048))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_bearer_longer_than_eight_kibibytes_is_not_read() {
+        let with = |length: usize| {
+            let value = format!("Bearer {}", "A".repeat(length - "Bearer ".len()));
+            let mut headers = HeaderMap::new();
+            headers.insert(header::AUTHORIZATION, value.parse().unwrap());
+            headers
+        };
+        assert_eq!(bearer(&with(MAX_BEARER)).map(str::len), Ok(MAX_BEARER - 7));
+        assert_eq!(bearer(&with(MAX_BEARER + 1)), Err(StatusCode::UNAUTHORIZED));
+    }
 }

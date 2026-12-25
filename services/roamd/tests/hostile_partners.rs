@@ -8,8 +8,9 @@
 //! mutator and by the rules of OCPI: a body whose id disagrees with its path,
 //! a patch of nothing, a record pushed twice with another body, a session
 //! that goes from `COMPLETED` back to `ACTIVE`, an owner the partner never
-//! declared, another partner's token, a document of OCPI 2.2.1 where 2.3.0
-//! is spoken.
+//! declared, another partner's token, a document of another OCPI version.
+//! Every partner speaks one version, and the run goes through each version
+//! `roamd` serves.
 //!
 //! After every sequence the oracles hold, or the run stops with the seed and
 //! the sequence:
@@ -36,12 +37,15 @@ use std::time::{Duration, Instant};
 use emob_service::estate::{self, Env};
 use emob_service::{Identity, Shutdown};
 use emob_sim::Rng;
-use emob_sim::hostile::{mutate, render_payload};
+use emob_sim::hostile::{break_text, render_payload};
 use ocpi_kit::VersionNumber;
 use ocpi_kit::client::{ClientConfig, OcpiClient};
+use ocpi_kit::convert::{legacy::Parties, wire::ObjectKind};
 use ocpi_kit::server::InMemoryTokenStore;
 use ocpi_kit::transport::CredentialsToken;
-use ocpi_kit::types::Url as KitUrl;
+use ocpi_kit::types::{PartyRef, Url as KitUrl};
+use ocpi_kit::v2_3_0::credentials::PartyRole;
+use ocpi_kit::v2_3_0::types::Role;
 use serde_json::{Value, json};
 
 const DEMO: &str = include_str!("../../../deploy/estate.example.toml");
@@ -159,7 +163,7 @@ async fn card_authority() -> String {
 }
 
 /// A registrant's own platform, which the node reads back at registration.
-async fn peer_platform() -> SocketAddr {
+async fn peer_platform(version: &VersionNumber, us: PartyRole) -> SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let tokens = Arc::new(InMemoryTokenStore::new());
@@ -171,13 +175,18 @@ async fn peer_platform() -> SocketAddr {
                 ocpi_kit::testkit::test_cpo(),
                 ocpi_kit::v2_3_0::types::Role::Cpo,
             )],
-        ),
+        )
+        .with_version(version.clone()),
     );
-    let inner = ocpi_kit::server::OcpiRouter::new(
-        VersionNumber::V2_3_0,
+    let router = ocpi_kit::server::OcpiRouter::new(
         KitUrl::new_lenient(format!("http://{addr}/ocpi")),
         tokens,
-    )
+    );
+    let inner = if *version == VersionNumber::V2_1_1 {
+        router.versions([]).serve_2_1_1_as(us)
+    } else {
+        router.versions([version.clone()])
+    }
     .build();
     let app = axum::Router::new().nest("/ocpi", inner);
     tokio::spawn(async move {
@@ -192,19 +201,20 @@ struct Partner {
     name: &'static str,
     token: CredentialsToken,
     declared: BTreeSet<String>,
+    /// Module URL by identifier and role.
+    endpoints: BTreeMap<String, String>,
 }
 
 struct Node {
     http: SocketAddr,
     running: roamd::daemon::Running,
-    /// Module URL by identifier and role.
-    endpoints: BTreeMap<String, String>,
+    version: VersionNumber,
     partners: Vec<Partner>,
 }
 
-async fn start(name: &str) -> Node {
+async fn start(name: &str, version: &VersionNumber) -> Node {
     let dir = std::env::temp_dir().join(format!(
-        "emob-hostile-roamd-{name}-{}-{}",
+        "emob-hostile-roamd-{name}-{version}-{}-{}",
         std::process::id(),
         time::OffsetDateTime::now_utc().unix_timestamp_nanos()
     ));
@@ -214,8 +224,8 @@ async fn start(name: &str) -> Node {
         .replace("http://127.0.0.1:9583", &format!("http://{http}"))
         .replace("http://127.0.0.1:9585", &empd)
         .replace(
-            "cdr_owners = []\nparty = \"DE*MSP\"",
-            "cdr_owners = [\"NL*TNM\"]\nparty = \"DE*MSP\"",
+            "roles = [\"emsp\"]",
+            "roles = [\"emsp\"]\ncdr_owners = [\"NL*TNM\"]",
         )
         // The kit's sample record carries no signed values; the evidence
         // path is a test of its own.
@@ -236,14 +246,14 @@ async fn start(name: &str) -> Node {
     let mut node = Node {
         http,
         running,
-        endpoints: BTreeMap::new(),
+        version: version.clone(),
         partners: Vec::new(),
     };
     let role = ocpi_kit::v2_3_0::types::Role::Cpo;
-    let cpo = register(&mut node, "DE*MSP", TOKEN_A_CPO, role, "NL*TNM").await;
-    let other = register(&mut node, "DE*CPB", TOKEN_A_OTHER_CPO, role, "BE*ALT").await;
+    let cpo = register(&node, "DE*MSP", TOKEN_A_CPO, role, "NL*TNM").await;
+    let other = register(&node, "DE*CPB", TOKEN_A_OTHER_CPO, role, "BE*ALT").await;
     let emsp = register(
-        &mut node,
+        &node,
         "DE*EMX",
         TOKEN_A_EMSP,
         ocpi_kit::v2_3_0::types::Role::Emsp,
@@ -255,26 +265,35 @@ async fn start(name: &str) -> Node {
 }
 
 async fn register(
-    node: &mut Node,
+    node: &Node,
     name: &'static str,
     token_a: &str,
     role: ocpi_kit::v2_3_0::types::Role,
     party: &str,
 ) -> Partner {
-    let peer = peer_platform().await;
+    let (country, id) = party.split_once('*').unwrap();
+    let us = PartyRole::new(PartyRef::new(country, id).unwrap(), role);
+    let peer = peer_platform(&node.version, us).await;
+    // A 2.1.1 CPO reads emob's versions as an eMSP.
+    let root = if node.version == VersionNumber::V2_1_1 && role == Role::Cpo {
+        format!("http://{}/ocpi/{}", node.http, roamd::inbound::LEGACY_EMSP)
+    } else {
+        format!("http://{}/ocpi", node.http)
+    };
     let client = OcpiClient::with_config(ClientConfig::for_testing()).unwrap();
     let selected = ocpi_kit::client::Registration::new(
-        KitUrl::new_lenient(format!("http://{}/ocpi/versions", node.http)),
+        KitUrl::new_lenient(format!("{root}/versions")),
         CredentialsToken::new(token_a).unwrap(),
     )
     .discover(client.transport())
     .await
     .expect("versions")
-    .select_best(client.transport())
+    .select(client.transport(), &node.version)
     .await
     .expect("details");
+    let mut endpoints = BTreeMap::new();
     for endpoint in &selected.details().endpoints {
-        node.endpoints.insert(
+        endpoints.insert(
             format!("{}:{:?}", endpoint.identifier.as_str(), endpoint.role),
             endpoint.url.as_str().trim_end_matches('/').to_owned(),
         );
@@ -284,7 +303,6 @@ async fn register(
         &format!("http://{peer}/ocpi/versions"),
     )
     .unwrap();
-    let (country, id) = party.split_once('*').unwrap();
     theirs.roles[0].role = role;
     theirs.roles[0].country_code = country.into();
     theirs.roles[0].party_id = id.into();
@@ -296,18 +314,34 @@ async fn register(
         name,
         token: registered.token().clone(),
         declared: [party.to_owned()].into(),
+        endpoints,
     }
 }
 
 impl Node {
-    fn endpoint(&self, module: &str, role: &str) -> String {
-        self.endpoints
-            .iter()
+    fn header(&self, partner: &Partner) -> String {
+        if self.version == VersionNumber::V2_1_1 {
+            partner.token.to_header_value_unencoded()
+        } else {
+            partner.token.to_header_value()
+        }
+    }
+
+    /// Where `partner` was told the module is; a 2.1.1 endpoint has no role.
+    /// A partner that was not told of it tries the URL another one was.
+    fn endpoint(&self, partner: usize, module: &str, role: &str) -> String {
+        let legacy = self.version == VersionNumber::V2_1_1;
+        self.partners
+            .get(partner)
+            .into_iter()
+            .chain(&self.partners)
+            .flat_map(|partner| &partner.endpoints)
             .find(|(key, _)| {
-                key.starts_with(&format!("{module}:")) && key.to_uppercase().ends_with(role)
+                key.starts_with(&format!("{module}:"))
+                    && (legacy || key.to_uppercase().ends_with(role))
             })
             .map(|(_, url)| url.clone())
-            .unwrap_or_else(|| format!("http://{}/ocpi/2.3.0/{module}", self.http))
+            .unwrap_or_else(|| format!("http://{}/ocpi/{}/{module}", self.http, self.version))
     }
 }
 
@@ -337,6 +371,8 @@ struct Sequence {
 
 /// A seeded source of hostile partner sequences.
 struct Hostile {
+    /// The version the partners speak.
+    version: VersionNumber,
     rng: Rng,
     /// The kit's generator of valid objects.
     generator: ocpi_kit::testkit::Generator,
@@ -346,11 +382,18 @@ struct Hostile {
     past_cdrs: Vec<String>,
 }
 
+/// A connector as OCPI 2.1.1 writes it.
+fn connector() -> Value {
+    json!({ "id": "1", "standard": "IEC_62196_T2", "format": "SOCKET", "power_type": "AC_3_PHASE",
+            "voltage": 230, "amperage": 32, "last_updated": "2026-12-18T10:00:00Z" })
+}
+
 const STATUSES: [&str; 5] = ["RESERVATION", "PENDING", "ACTIVE", "COMPLETED", "INVALID"];
 
 impl Hostile {
-    fn new(seed: u64) -> Self {
+    fn new(seed: u64, version: VersionNumber) -> Self {
         Self {
+            version,
             rng: Rng::stream(seed, "ocpi"),
             generator: ocpi_kit::testkit::Generator::new(seed),
             sessions: 0,
@@ -361,6 +404,22 @@ impl Hostile {
 
     fn pick(&mut self, len: usize) -> usize {
         usize::try_from(self.rng.below(len as u64)).unwrap_or(0)
+    }
+
+    /// `body` as a partner in `version` writes it.
+    fn written(version: &VersionNumber, kind: ObjectKind, body: Value) -> Value {
+        // The eMSP partner writes tokens and commands, the CPO the rest.
+        let us = match kind {
+            ObjectKind::Token | ObjectKind::StartSession | ObjectKind::ReserveNow => {
+                Parties::emsp(PartyRef::new("DE", "EMX").unwrap())
+                    .with_peer(PartyRef::new("DE", "ABC").unwrap())
+            }
+            _ => Parties::cpo(PartyRef::new("NL", "TNM").unwrap())
+                .with_peer(PartyRef::new("DE", "MSP").unwrap()),
+        };
+        kind.bridge_with(&VersionNumber::V2_3_0, version, body, Some(&us))
+            .unwrap_or_else(|e| panic!("the kit's own {kind} crosses to {version}: {e}"))
+            .value
     }
 
     /// The kit's own sample, or with every other sequence an object of the
@@ -385,6 +444,11 @@ impl Hostile {
         session["country_code"] = json!(cc);
         session["party_id"] = json!(pid);
         session["status"] = json!(status);
+        let mut session = Self::written(&self.version, ObjectKind::Session, session);
+        // The kit writes the EVSE without its connector; a CPO embeds both.
+        if self.version == VersionNumber::V2_1_1 {
+            session["location"]["evses"][0]["connectors"] = json!([connector()]);
+        }
         session
     }
 
@@ -395,10 +459,10 @@ impl Hostile {
         cdr["country_code"] = json!("NL");
         cdr["party_id"] = json!("TNM");
         cdr["session_id"] = json!(session);
-        cdr
+        Self::written(&self.version, ObjectKind::Cdr, cdr)
     }
 
-    fn token_body(&mut self, uid: &str) -> Value {
+    fn token(&mut self, uid: &str) -> Value {
         let mut token = self.drawn::<ocpi_kit::v2_3_0::tokens::Token>(|| {
             ocpi_kit::testkit::sample::token(uid).unwrap()
         });
@@ -406,6 +470,11 @@ impl Hostile {
         token["country_code"] = json!("DE");
         token["party_id"] = json!("EMX");
         token
+    }
+
+    fn token_body(&mut self, uid: &str) -> Value {
+        let token = self.token(uid);
+        Self::written(&self.version, ObjectKind::Token, token)
     }
 
     fn put_session(owner: &str, id: &str, body: &Value) -> Push {
@@ -429,8 +498,9 @@ impl Hostile {
         }
     }
 
-    /// A compliant flow, then up to three mutations.
-    fn sequence(&mut self) -> Sequence {
+    /// A session, its record and a card, as compliant partners push them: the
+    /// pushes, and the ids they use.
+    fn flow(&mut self) -> (Vec<Push>, String, String, String) {
         self.sessions += 1;
         let id = format!("HX-S-{:X}-{}", self.rng.below(1 << 20), self.sessions);
         let cdr_id = format!("HX-C-{:X}-{}", self.rng.below(1 << 20), self.sessions);
@@ -440,7 +510,12 @@ impl Hostile {
             .unwrap_or("RFID")
             .to_owned();
         let owner = "NL*TNM";
-        let mut pushes = vec![
+        let ended = if self.version == VersionNumber::V2_1_1 {
+            "end_datetime"
+        } else {
+            "end_date_time"
+        };
+        let pushes = vec![
             Self::put_session(owner, &id, &self.session_body(&id, owner, "ACTIVE")),
             Self::patch_session(
                 owner,
@@ -450,7 +525,7 @@ impl Hostile {
             Self::patch_session(
                 owner,
                 &id,
-                &json!({ "status": "COMPLETED", "end_date_time": "2026-12-18T11:00:00Z", "last_updated": "2026-12-18T11:00:00Z" }),
+                &json!({ "status": "COMPLETED", ended: "2026-12-18T11:00:00Z", "last_updated": "2026-12-18T11:00:00Z" }),
             ),
             Push {
                 partner: 0,
@@ -482,12 +557,6 @@ impl Hostile {
                 owner: Some("DE*EMX".into()),
             },
         ];
-        if self.rng.one_in(3) {
-            pushes.push(self.read());
-        }
-        if self.rng.one_in(3) {
-            pushes.push(self.command(&uid, &id));
-        }
         self.past_sessions.push(id.clone());
         self.past_cdrs.push(cdr_id.clone());
         for memory in [&mut self.past_sessions, &mut self.past_cdrs] {
@@ -496,6 +565,26 @@ impl Hostile {
             }
         }
 
+        (pushes, id, cdr_id, uid)
+    }
+
+    /// A flow no rule is broken in.
+    fn compliant(&mut self) -> Sequence {
+        Sequence {
+            mutations: Vec::new(),
+            pushes: self.flow().0,
+        }
+    }
+
+    /// A compliant flow, then up to three mutations.
+    fn sequence(&mut self) -> Sequence {
+        let (mut pushes, id, cdr_id, uid) = self.flow();
+        if self.rng.one_in(3) {
+            pushes.push(self.read());
+        }
+        if self.rng.one_in(3) {
+            pushes.push(self.command(&uid, &id));
+        }
         let mut mutations = Vec::new();
         let count = if self.rng.one_in(8) {
             0
@@ -515,7 +604,7 @@ impl Hostile {
         let (kind, body) = [
             (
                 "START_SESSION",
-                json!({ "response_url": respond, "token": self.token_body(uid),
+                json!({ "response_url": respond, "token": self.token(uid),
                         "location_id": "LOC-1", "evse_uid": "DE*ABC*E00001", "authorization_reference": "HX-AUTH-1" }),
             ),
             ("STOP_SESSION", json!({ "response_url": respond, "session_id": session })),
@@ -525,12 +614,17 @@ impl Hostile {
             ),
             (
                 "RESERVE_NOW",
-                json!({ "response_url": respond, "token": self.token_body(uid), "expiry_date": "2026-12-18T12:00:00Z",
-                        "reservation_id": "HX-R-1", "location_id": "LOC-1" }),
+                json!({ "response_url": respond, "token": self.token(uid), "expiry_date": "2026-12-18T12:00:00Z",
+                        "reservation_id": "41", "location_id": "LOC-1" }),
             ),
-            ("CANCEL_RESERVATION", json!({ "response_url": respond, "reservation_id": "HX-R-1" })),
+            ("CANCEL_RESERVATION", json!({ "response_url": respond, "reservation_id": "41" })),
         ][self.pick(5)]
         .clone();
+        let body = match kind {
+            "START_SESSION" => Self::written(&self.version, ObjectKind::StartSession, body),
+            "RESERVE_NOW" => Self::written(&self.version, ObjectKind::ReserveNow, body),
+            _ => body,
+        };
         Push {
             partner: 2,
             method: "POST".into(),
@@ -657,7 +751,10 @@ impl Hostile {
                     if push.module == "sessions" {
                         push.path = format!("/{cc}/{pid}/{id}");
                     }
-                    push.owner = Some(undeclared.to_owned());
+                    // A 2.1.1 body names no owner: only its path can lie.
+                    if value.get("country_code").is_some() || push.module == "sessions" {
+                        push.owner = Some(undeclared.to_owned());
+                    }
                 }
                 format!("undeclared_owner_{undeclared}")
             }
@@ -668,16 +765,17 @@ impl Hostile {
                 "wrong_partner".into()
             }
             9 => {
-                // A document of 2.2.1 where 2.3.0 is spoken.
+                // A document of a version this partner does not speak.
+                let mine = self.version.clone();
+                let others = roamd::peering::versions()
+                    .into_iter()
+                    .filter(|v| *v != mine);
+                let other = others.collect::<Vec<_>>()[self.pick(2)].clone();
+                self.version = other.clone();
                 let session = self.session_body(id, owner, "ACTIVE");
-                if let Ok(old) = ocpi_kit::convert::wire::ObjectKind::Session.bridge(
-                    &VersionNumber::V2_3_0,
-                    &VersionNumber::V2_2_1,
-                    session,
-                ) {
-                    pushes[0].body = Some(old.value.to_string());
-                }
-                "v2_2_1_document".into()
+                self.version = mine;
+                pushes[0].body = Some(session.to_string());
+                format!("document_of_{other}")
             }
             10 => {
                 let index = self.pick(pushes.len());
@@ -714,7 +812,12 @@ impl Hostile {
                     .as_deref()
                     .and_then(|b| serde_json::from_str::<Value>(b).ok())
                     .unwrap_or_else(|| json!({}));
-                let name = mutate(&mut self.rng, &mut value, &mut raws);
+                let name = if self.rng.one_in(2) {
+                    let mutation = self.generator.mutate(&mut value);
+                    format!("{:?}@{}", mutation.kind, mutation.pointer)
+                } else {
+                    break_text(&mut self.rng, &mut value, &mut raws).to_owned()
+                };
                 push.body = Some(render_payload(&value, &raws));
                 format!("{}:{name}", push.module)
             }
@@ -725,14 +828,18 @@ impl Hostile {
 // ── running a sequence ──────────────────────────────────────────────────────
 
 async fn send(client: &reqwest::Client, node: &Node, push: &Push) -> Result<(u16, Value), String> {
-    let url = format!("{}{}", node.endpoint(&push.module, &push.role), push.path);
+    let url = format!(
+        "{}{}",
+        node.endpoint(push.partner, &push.module, &push.role),
+        push.path
+    );
     let method = http::Method::from_bytes(push.method.as_bytes()).unwrap();
     let mut request = client
         .request(method, &url)
         .header("X-Request-ID", "hostile")
         .header("X-Correlation-ID", "hostile");
     if let Some(partner) = node.partners.get(push.partner) {
-        request = request.header(http::header::AUTHORIZATION, partner.token.to_header_value());
+        request = request.header(http::header::AUTHORIZATION, node.header(partner));
     }
     if let Some(body) = &push.body {
         request = request
@@ -872,6 +979,7 @@ async fn run(
             && let Some(partner) = node.partners.get(push.partner)
             && !partner.declared.contains(owner)
             && push.module != "tokens"
+            && !(ownerless(node, push) && filed_as_its_own(node, partner, push))
         {
             return Err(format!(
                 "{} could {} a {} under {owner}, which it never declared",
@@ -882,14 +990,34 @@ async fn run(
     Ok(ran)
 }
 
+/// A 2.1.1 record names no owner, in its URL or its body.
+fn ownerless(node: &Node, push: &Push) -> bool {
+    node.version == VersionNumber::V2_1_1 && push.module == "cdrs"
+}
+
+/// Whether the record `partner` posted is held as one of its own.
+fn filed_as_its_own(node: &Node, partner: &Partner, push: &Push) -> bool {
+    let body: Value =
+        serde_json::from_str(push.body.as_deref().unwrap_or_default()).unwrap_or(Value::Null);
+    let Some(Ok(id)) = body["id"].as_str().map(str::parse::<emob_core::CdrId>) else {
+        return false;
+    };
+    let held = node.running.node.lock().unwrap();
+    partner.declared.iter().any(|party| {
+        held.state()
+            .document_received(&emob_cdr::CdrKey {
+                party: party.parse().unwrap(),
+                id: id.clone(),
+            })
+            .is_some()
+    })
+}
+
 /// The node still answers its versions to a registered partner.
 async fn still_answers(client: &reqwest::Client, node: &Node) -> Result<(), String> {
     let answer = client
         .get(format!("http://{}/ocpi/versions", node.http))
-        .header(
-            http::header::AUTHORIZATION,
-            node.partners[0].token.to_header_value(),
-        )
+        .header(http::header::AUTHORIZATION, node.header(&node.partners[0]))
         .send()
         .await
         .map_err(|e| format!("versions is not answered: {e}"))?;
@@ -938,17 +1066,34 @@ async fn feed(
     Ok(ran)
 }
 
-/// Hostile partners for `EMOB_FUZZ_SECONDS`, from `EMOB_FUZZ_SEED`.
+/// Hostile partners for `EMOB_FUZZ_SECONDS`, from `EMOB_FUZZ_SEED`, in every
+/// version at once.
+// 064-the-estate-among-others/SR-452
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn hostile_partners_break_no_session_or_record() {
+async fn sr_452_hostile_partners_break_no_session_or_record_in_any_version() {
     let _ = panics();
+    let [a, b, c] = roamd::peering::versions();
+    tokio::join!(attack(a), attack(b), attack(c));
+}
+
+async fn attack(version: VersionNumber) {
     let seed = seed();
     let budget = Duration::from_secs(seconds());
-    println!("hostile partners: seed {seed:#x}, {} s", budget.as_secs());
-    let node = start("fuzz").await;
+    println!(
+        "hostile partners in {version}: seed {seed:#x}, {} s",
+        budget.as_secs()
+    );
+    let node = start("fuzz", &version).await;
     let client = reqwest::Client::new();
     let mut watch = Watch::default();
-    let mut hostile = Hostile::new(seed);
+    let mut hostile = Hostile::new(seed, version.clone());
+    let compliant = hostile.compliant();
+    let ran = feed(&client, &node, &mut watch, &compliant).await.unwrap();
+    assert!(
+        ran.answers.keys().all(|answer| answer.ends_with(":1000")),
+        "{version}: a compliant partner is served: {:?}",
+        ran.answers
+    );
     let started = Instant::now();
     let (mut sequences, mut requests) = (0_usize, 0_usize);
     let mut answers: BTreeMap<String, usize> = BTreeMap::new();
@@ -968,13 +1113,13 @@ async fn hostile_partners_break_no_session_or_record() {
                 }
             }
             Err(why) => {
-                let report = json!({ "seed": seed, "failure": why, "sequences": history });
+                let report = json!({ "seed": seed, "version": version.as_str(), "failure": why, "sequences": history });
                 let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/hostile");
                 std::fs::create_dir_all(&dir).unwrap();
-                let file = dir.join(format!("roamd-{seed:x}-{sequences}.json"));
+                let file = dir.join(format!("roamd-{version}-{seed:x}-{sequences}.json"));
                 std::fs::write(&file, serde_json::to_string_pretty(&report).unwrap()).unwrap();
                 panic!(
-                    "sequence {sequences} from seed {seed:#x} broke roamd: {why}\nwritten to {}\n{}",
+                    "sequence {sequences} in {version} from seed {seed:#x} broke roamd: {why}\nwritten to {}\n{}",
                     file.display(),
                     serde_json::to_string_pretty(&sequence).unwrap()
                 );
@@ -986,12 +1131,12 @@ async fn hostile_partners_break_no_session_or_record() {
         .max(1);
     let per_second = |count: usize| u64::try_from(count).unwrap_or(u64::MAX) * 1000 / millis;
     println!(
-        "hostile partners: {sequences} sequences, {requests} requests in {millis} ms \
+        "hostile partners in {version}: {sequences} sequences, {requests} requests in {millis} ms \
          ({} sequences/s, {} requests/s)",
         per_second(sequences),
         per_second(requests),
     );
-    println!("hostile partners: answers {answers:?}");
+    println!("hostile partners in {version}: answers {answers:?}");
     assert!(sequences > 0, "the budget fed at least one sequence");
     node.running.kill().await;
 }
@@ -1011,13 +1156,15 @@ async fn every_committed_regression_still_holds() {
     for file in files {
         let report: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
         let sequences: Vec<Sequence> = serde_json::from_value(report["sequences"].clone()).unwrap();
-        let node = start("replay").await;
-        let mut watch = Watch::default();
-        for sequence in &sequences {
-            if let Err(why) = feed(&client, &node, &mut watch, sequence).await {
-                panic!("{} fails again: {why}", file.display());
+        for version in roamd::peering::versions() {
+            let node = start("replay", &version).await;
+            let mut watch = Watch::default();
+            for sequence in &sequences {
+                if let Err(why) = feed(&client, &node, &mut watch, sequence).await {
+                    panic!("{} fails again in {version}: {why}", file.display());
+                }
             }
+            node.running.kill().await;
         }
-        node.running.kill().await;
     }
 }

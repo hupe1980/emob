@@ -59,7 +59,7 @@ pub fn main(args: &[String], out: &mut impl Write, err: &mut impl Write) -> u8 {
     let env: Env = if secrets {
         estate::process_env()
     } else {
-        placeholders(&text)
+        placeholders()
     };
     match check(&text, &path, &env) {
         Ok(whole) => {
@@ -99,21 +99,9 @@ pub fn main(args: &[String], out: &mut impl Write, err: &mut impl Write) -> u8 {
 }
 
 /// Distinct placeholders exercise credential separation and webhook formatting.
-fn placeholders(text: &str) -> Env {
+fn placeholders() -> Env {
     use base64::Engine as _;
-    use sha2::{Digest as _, Sha256};
-    let customer_vars: std::collections::BTreeSet<String> = estate::from_str::<Estate>(text)
-        .map(|e| {
-            e.portal_users
-                .iter()
-                .map(|p| p.secret_env.variable().to_owned())
-                .collect()
-        })
-        .unwrap_or_default();
     Arc::new(move |name: &str| {
-        if customer_vars.contains(name) {
-            return Some(hex::encode(Sha256::digest(name.as_bytes())));
-        }
         Some(format!(
             "whsec_{}",
             base64::engine::general_purpose::STANDARD.encode(name)
@@ -135,6 +123,11 @@ pub fn check(text: &str, path: &str, env: &Env) -> Result<Estate, EstateError> {
 
     estate::check_public_plans(&whole)?;
     estate::validate_retail_accounts(&whole.retail_accounts)?;
+    estate::led_accounts(whole.account_system.as_ref(), &whole.retail_accounts)?;
+    estate::consents_are_past(
+        &whole.retail_accounts,
+        time::OffsetDateTime::now_utc().date(),
+    )?;
     if !whole.card_stock.is_empty() {
         let provider: empd::daemon::Estate = estate::from_str_at(text, path)?;
         empd::daemon::validate_enrolment(&provider).map_err(|error| EstateError::Invalid {
@@ -201,7 +194,6 @@ pub fn check(text: &str, path: &str, env: &Env) -> Result<Estate, EstateError> {
         .as_ref()
         .map(|services| estate::service_credential(services, env, &operators))
         .transpose()?;
-    estate::portal_credentials(&whole.portal_users, env, &operators, service.as_ref())?;
     for (index, partner) in whole.partners.iter().enumerate() {
         partner
             .token_a_env
@@ -210,19 +202,13 @@ pub fn check(text: &str, path: &str, env: &Env) -> Result<Estate, EstateError> {
     if let Some(delivery) = whole.billing.as_ref().and_then(|b| b.delivery.as_ref()) {
         delivery.signing_key(env, &subscribers, internal.as_ref())?;
     }
-    if whole
-        .services
-        .as_ref()
-        .and_then(|s| s.accountingd.as_ref())
-        .is_some()
-    {
-        let owner: accountingd::Estate = estate::from_str_at(text, path)?;
-        owner.validate().map_err(|error| EstateError::Invalid {
-            key: "services".into(),
-            reason: error.to_string(),
-        })?;
+    // billd: the account system's secrets are named, set, and its own.
+    if let Some(system) = &whole.account_system {
+        system.credentials(env, &subscribers, internal.as_ref())?;
     }
-    if whole.portal.is_some() {
+    if let Some(portal) = &whole.portal {
+        // portald and empd: the identity provider is named, its secret by variable.
+        portal.sign_in.client_secret(env)?;
         let portal: portald::Estate = estate::from_str_at(text, path)?;
         portal.validate().map_err(|error| EstateError::Invalid {
             key: "portal".into(),
@@ -232,6 +218,15 @@ pub fn check(text: &str, path: &str, env: &Env) -> Result<Estate, EstateError> {
     if let Some(desk) = &whole.desk {
         estate::desk_read_credential(desk, env, &operators)?;
     }
+    // csmsd: each agent's token, key and manifest, by the loader csmsd starts with.
+    csmsd::agent::configured(
+        &whole.agents,
+        whole.csms.as_ref(),
+        Path::new(path).parent().unwrap_or_else(|| Path::new("")),
+        env,
+        &operators,
+        service.as_ref(),
+    )?;
     Ok(whole)
 }
 
@@ -255,7 +250,7 @@ fn report(error: &EstateError, path: &str) -> String {
 #[must_use]
 pub fn passes(path: &Path) -> bool {
     std::fs::read_to_string(path)
-        .is_ok_and(|text| check(&text, &path.display().to_string(), &placeholders(&text)).is_ok())
+        .is_ok_and(|text| check(&text, &path.display().to_string(), &placeholders()).is_ok())
 }
 
 #[cfg(test)]
@@ -315,6 +310,79 @@ mod tests {
         let (status, _, diagnostic) = run(&privileged_desk, false);
         assert_eq!(status, 1);
         assert!(diagnostic.contains("desk.token_env"), "{diagnostic}");
+    }
+
+    #[test]
+    fn the_account_system_is_checked_with_the_accounts_it_bills() {
+        let text = example();
+        let (before, rest) = text.split_once("[account_system]").unwrap();
+        let (_, after) = rest.split_once("[[retail_accounts]]").unwrap();
+        let (status, _, error) = run(&format!("{before}[[retail_accounts]]{after}"), false);
+        assert_eq!(status, 1);
+        assert!(error.contains("account_system"), "{error}");
+
+        let shared = text.replace("EMOB_KONTO_SIGNING_SECRET", "EMOB_WEBHOOK_SECRET");
+        let (status, _, error) = run(&shared, false);
+        assert_eq!(status, 1);
+        assert!(
+            error.contains("account_system.signing_secret_env"),
+            "{error}"
+        );
+
+        let plain = text.replace("http://127.0.0.1:9591/v1", "http://konto.example/v1");
+        let (status, _, error) = run(&plain, false);
+        assert_eq!(status, 1);
+        assert!(error.contains("account_system.url"), "{error}");
+
+        let future = text.replacen(
+            "country = \"DE\"\n",
+            "country = \"DE\"\ndelivery = \"portal\"\nconsented_on = 9999-01-01\n",
+            1,
+        );
+        let (status, _, error) = run(&future, false);
+        assert_eq!(status, 1);
+        assert!(error.contains("consented_on"), "{error}");
+    }
+
+    /// The example estate with the agent `support`, its key and `manifest`
+    /// beside it; the check's exit code and what it printed.
+    fn with_an_agent(manifest: &str) -> (u8, String) {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("emob-check-agent-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let seed = [7u8; 32];
+        std::fs::write(dir.join("support.key"), hex::encode(seed)).unwrap();
+        std::fs::write(dir.join("support.yaml"), manifest).unwrap();
+        let text = example().replace("[csms]\n", "[csms]\nagent_store = \"agents.redb\"\n")
+            + &format!(
+                "\n[[agents]]\nname = \"support\"\nparty = \"DE*ABC\"\ntoken_env = \"EMOB_AGENT_SUPPORT_TOKEN\"\nkey_file = \"support.key\"\npublic_key = \"{}\"\nmanifest = \"support.yaml\"\n",
+                estate::agent_public_key(&seed).unwrap()
+            );
+        assert!(text.contains("agent_store"));
+        let path = dir.join("estate.toml");
+        std::fs::write(&path, text).unwrap();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = main(&[path.display().to_string()], &mut out, &mut err);
+        (code, String::from_utf8(err).unwrap())
+    }
+
+    // 064-the-estate-among-others/SR-462
+    #[test]
+    fn sr_462_a_manifest_that_grants_a_remote_start_is_refused_naming_the_tool() {
+        let manifest = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../deploy/agents/support.yaml"
+        ))
+        .unwrap();
+        let (code, err) = with_an_agent(&manifest);
+        assert_eq!(code, 0, "{err}");
+
+        let granting = manifest.replace("tool://csmsd/reset", "tool://csmsd/remote_start");
+        let (code, err) = with_an_agent(&granting);
+        assert_eq!(code, 1);
+        assert!(err.contains("tool://csmsd/remote_start"), "{err}");
+        assert!(err.contains("agents"), "{err}");
     }
 
     #[test]

@@ -22,7 +22,7 @@ follows emob's daemons, so pin the minor version.
 
 ```toml
 [dependencies]
-emob-service = "0.18"
+emob-service = "0.19"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -107,7 +107,7 @@ service stops reporting ready first, then drains.
 | Read emob's estate file | `estate` |
 | Validate a payload against emob's event schemas, or a contract you bundle | `dataschema`, feature `dataschema` |
 | A signed journal end for a witness; a standby on a shared store | `head`, `witness`, `journal` |
-| Server-rendered pages in the desk's style | `ui`, `page` |
+| Server-rendered pages in the stack's design | `ui`, `page` |
 | JSON logs and OTLP traces | `telemetry` |
 
 The [architecture page](@/docs/architecture.md#the-daemon-shell-emob-service)

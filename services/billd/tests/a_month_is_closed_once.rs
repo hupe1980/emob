@@ -1407,6 +1407,10 @@ mod signed {
             "EMOB_DESK_READ_TOKEN" => Some("reader-token".to_owned()),
             billd::daemon::DATA_KEY => Some(data.clone()),
             "BILLD_SIGNING_KEY" => Some(signing.clone()),
+            "EMOB_KONTO_SIGNING_SECRET" => {
+                Some("whsec_a29udG8tc2lnbmluZy1zZWNyZXQtMDAwMQ==".into())
+            }
+            "EMOB_KONTO_PRODUCER_TOKEN" => Some("konto-producer-token-0001".into()),
             _ => None,
         });
         let running = billd::daemon::run(billd::daemon::Options {
@@ -1859,6 +1863,10 @@ mod an_invoice_reaches_its_recipient {
             "EMOB_DESK_READ_TOKEN" => Some("test-reader-token".to_owned()),
             billd::daemon::DATA_KEY => Some(data_key.clone()),
             "BILLD_SIGNING_KEY" => Some(signing_key.clone()),
+            "EMOB_KONTO_SIGNING_SECRET" => {
+                Some("whsec_a29udG8tc2lnbmluZy1zZWNyZXQtMDAwMQ==".into())
+            }
+            "EMOB_KONTO_PRODUCER_TOKEN" => Some("konto-producer-token-0001".into()),
             _ => None,
         });
         let options = |estate| billd::daemon::Options {

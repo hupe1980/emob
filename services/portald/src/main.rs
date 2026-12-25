@@ -14,6 +14,7 @@ async fn main() -> Result<()> {
         http: serve::bind_address("portald", "127.0.0.1:9589")?,
         ops: serve::ops_address("portald", serve::bind_address("portald", "127.0.0.1:9589")?)?,
         estate: estate::load(&estate::path())?,
+        env: estate::process_env(),
         shutdown,
         identity,
     })

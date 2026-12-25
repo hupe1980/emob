@@ -43,7 +43,7 @@ async fn estate_with_prices() -> (empd::daemon::Estate, tokio::task::JoinHandle<
     estate.services.csmsd = format!("http://{}", listener.local_addr().unwrap());
     estate.operators.push(Operator {
         name: "second-writer".into(),
-        token_env: EnvRef::new("CUSTOMER_TEST_OTHER"),
+        token_env: EnvRef::new("SECOND_WRITER"),
         write: true,
         finance: false,
         privacy: false,
@@ -361,18 +361,15 @@ async fn a_decline_preserves_standing_and_withdrawal_keeps_an_earlier_term_end()
 // SR-363: the current agreement grant controls visibility at the data owner.
 #[tokio::test]
 async fn only_the_agreement_grantee_sees_the_case_stage_and_it_contains_no_case_evidence() {
-    use super::customer_access::{api, fixture, signin};
+    use super::customer_access::{api, fixture_on, grant};
 
     let (source, prices) = estate_with_prices().await;
-    let mut estate = fixture();
+    let clock: emob_service::Clock = Arc::new(|| time::macros::datetime!(2020-02-01 12:00 UTC));
+    let people = fixture_on(clock.clone()).await;
+    let mut estate = people.estate.clone();
     estate.services.csmsd = source.services.csmsd;
     let path = journal_path("withdrawal-customer");
-    let owner = start_with_clock(
-        &path,
-        estate,
-        Arc::new(|| time::macros::datetime!(2020-02-01 12:00 UTC)),
-    )
-    .await;
+    let owner = start_with_clock(&path, estate, clock).await;
     let addr = owner.http;
     let sale = issued(addr, "PAYER-PRIVATE", "STOCK-1004").await;
     let intake = json!({"agreement":sale["agreement"],"request_ref":"CUSTOMER-DECLARATION-01","received_at":sale["at"],"channel":"letter"});
@@ -389,31 +386,23 @@ async fn only_the_agreement_grantee_sees_the_case_stage_and_it_contains_no_case_
     .await;
     let driver = "driver-test-034";
     let payer = "other-test-034";
-    let grant = |subject: &str, kind: &str, id: &Value, granted: bool, revision: u64| json!({"subject":subject,"kind":kind,"reference":id,"granted":granted,"revision":revision});
-    assert_eq!(
-        api(
-            addr,
-            "grants",
-            WRITER,
-            grant(driver, "agreement", &sale["agreement"], true, 0)
-        )
-        .await
-        .0,
-        200
-    );
-    assert_eq!(
-        api(
-            addr,
-            "grants",
-            WRITER,
-            grant(payer, "account", &sale["account"], true, 0)
-        )
-        .await
-        .0,
-        200
-    );
-    let driver_session = signin(addr, driver).await;
-    let payer_session = signin(addr, payer).await;
+    let driver_session = people.token(driver);
+    let payer_session = people.token(payer);
+    let reference = |value: &Value| value.as_str().unwrap().to_owned();
+    grant(
+        addr,
+        &driver_session,
+        "agreement",
+        &reference(&sale["agreement"]),
+    )
+    .await;
+    grant(
+        addr,
+        &payer_session,
+        "account",
+        &reference(&sale["account"]),
+    )
+    .await;
     let (status, view) = api(addr, "me", Some(&driver_session), json!({})).await;
     assert_eq!(status, 200);
     assert_eq!(view["agreements"][0]["withdrawal_status"], "held");
@@ -444,7 +433,7 @@ async fn only_the_agreement_grantee_sees_the_case_stage_and_it_contains_no_case_
             addr,
             "grants",
             WRITER,
-            grant(driver, "agreement", &sale["agreement"], false, 1)
+            json!({"subject":people.subject(driver),"kind":"agreement","reference":sale["agreement"],"revision":1})
         )
         .await
         .0,

@@ -21,9 +21,9 @@ use ocpp_kit::transport::{
 use ocpp_kit::{RawValue, Version, v1_6, v2_0_1, v2_1};
 use serde_json::{Value, json};
 
-/// A station that answers one thing the CSMS asks of it — its display — and
-/// keeps what it was asked to show (spec 011). Everything else is not
-/// supported: the demo only sends.
+/// A station that answers two things the CSMS asks of it: its display, keeping
+/// what it was asked to show (spec 011), and a reset, which it accepts
+/// (spec 064). Everything else is not supported: the demo only sends.
 #[derive(Clone, Default)]
 struct Quiet(Arc<Mutex<Vec<String>>>);
 
@@ -34,7 +34,7 @@ impl Handler for Quiet {
         request: ocpp_kit::engine::IncomingRequest,
     ) -> ocpp_kit::transport::BoxFuture<'_, Result<Box<RawValue>, ocpp_kit::rpc::CallError>> {
         Box::pin(async move {
-            if request.action != "SetDisplayMessage" {
+            if request.action != "SetDisplayMessage" && request.action != "Reset" {
                 return Err(ocpp_kit::rpc::CallError::not_supported(&request.action));
             }
             let shown: Value = serde_json::from_str(request.payload.get()).unwrap_or_default();
@@ -195,6 +195,30 @@ impl Wire {
             }
         }
         Ok(())
+    }
+
+    /// A card held to the reader and nothing plugged in: what the CSMS says
+    /// of it.
+    ///
+    /// # Errors
+    ///
+    /// The CSMS did not answer.
+    pub async fn tap(&self, card: &str) -> Result<String> {
+        let token = json!({ "idToken": { "idToken": card, "type": "ISO14443" } });
+        Ok(match self.version {
+            Version::V1_6 => {
+                let request: v1_6::AuthorizeRequest = typed(json!({ "idTag": card }))?;
+                wire(&self.handle.call(request).await?.id_tag_info.status)
+            }
+            Version::V2_0_1 => {
+                let request: v2_0_1::AuthorizeRequest = typed(token)?;
+                wire(&self.handle.call(request).await?.id_token_info.status)
+            }
+            _ => {
+                let request: v2_1::AuthorizeRequest = typed(token)?;
+                wire(&self.handle.call(request).await?.id_token_info.status)
+            }
+        })
     }
 
     /// Play one transaction event. `card` goes with the opening event;

@@ -125,9 +125,10 @@ roaming = "0.30"
 monthly = "0"
 
 [[partners]]
-# For inbound OCPI CDRs, list only the CPOs this platform may represent.
-cdr_owners = []
 party = "DE*MSP"
+# What the party is: ["emsp"] (the default), ["cpo"] or both. A platform that
+# sends records of further CPOs lists them in `cdr_owners`.
+roles = ["emsp"]
 token_a_env = "EMOB_PARTNER_DE_MSP_TOKEN_A"
 signed_data = true
 settles_within_days = 30
@@ -179,7 +180,18 @@ retail_seller = { name = "MSP Mobility GmbH", street = "Ring 9", post_code = "10
 # secret_env = "EMOB_WAREHOUSE_SECRET"   # unique per recipient; also authenticates event recovery
 # types = ["de.emob.*"]
 
-# Payers for private and fleet agreements.
+# The account system that issues the customers' bills (konto). `billd` hands
+# closed retail months to it; both secrets are named, never written here.
+[account_system]
+url = "http://127.0.0.1:9591/v1"
+signing_secret_env = "EMOB_KONTO_SIGNING_SECRET"   # whsec_<base64>, konto's alone
+producer_token_env = "EMOB_KONTO_PRODUCER_TOKEN"
+portal_url = "http://127.0.0.1:9591/"
+
+# Payers for private and fleet agreements. The account system addresses their
+# bills: in `language` (default "de"), by `delivery` = "post" (default), "email",
+# "portal" or "peppol" (with `peppol_id`); `consented_on` is the day the payer
+# agreed to e-mail or the portal [UStG §14(1)].
 [[retail_accounts]]
 id = "PAYER-PRIVATE"
 kind = "private"
@@ -199,6 +211,9 @@ city = "Berlin"
 country = "DE"
 vat_id = "DE111333555"
 electronic_address = "fleet@example.invalid"
+language = "de"
+delivery = "email"
+consented_on = "2026-01-15"
 
 [[card_stock]]
 code = "STOCK-1004"
@@ -269,10 +284,16 @@ public_url = "http://127.0.0.1:9589"
 # imprint_url = "https://operator.example/impressum"
 # privacy_url = "https://operator.example/datenschutz"
 
-# Enable a customer by provisioning this secret in the provider environment.
-# [[portal_users]]
-# subject = "mika"
-# secret_env = "EMOB_PORTAL_MIKA"
+# The OpenID Connect provider customers sign in at. Name yours: until it
+# answers, the portal says the sign-in service is unreachable.
+[portal.sign_in]
+issuer            = "https://id.example/realms/kunden"
+client_id         = "emob-portal"
+client_secret_env = "EMOB_PORTAL_CLIENT_SECRET"
+audience          = "https://emob.example/customer"   # an absolute URI, not the client id
+# scopes         = ["openid"]                         # add "offline_access" where the provider wants it
+# idle_minutes   = 30
+# absolute_hours = 8
 
 [receipts]
 # Where a driver's phone reaches csmsd's shell: every receipt link
@@ -281,7 +302,6 @@ public_url = "http://127.0.0.1:9589"
 public_url = "http://127.0.0.1:9001"
 
 [services]
-accountingd = "http://127.0.0.1:9591"
 billd = "http://127.0.0.1:9584"
 roamd = "http://127.0.0.1:9583"
 empd = "http://127.0.0.1:9585"
@@ -317,3 +337,17 @@ keys = {}   # e.g. { csmsd = "emob/csmsd+1a2b3c4d+AXJ…" }
 # url = "https://konto.example.com/events"
 # secret_env = "KONTO_EVENTS_SECRET"
 # types = ["de.emob.erasure.answered", "de.emob.customer.erased"]
+
+# An agent that may ask a station for a reset, an unlock or a message, through
+# csmsd's gate and nowhere else. Its manifest grants the tools; csmsd signs each
+# call with the agent's Ed25519 key (key_file: a 32-byte seed in hex, for csmsd alone)
+# and keeps the signed records in [csms] agent_store, which is then required
+# (agent_store = "agents.redb"). At most [csms] agent_actions_per_hour (4) of their
+# commands reach one station in an hour.
+# [[agents]]
+# name = "support"
+# party = "DE*ABC"
+# token_env = "EMOB_AGENT_SUPPORT_TOKEN"
+# key_file = "support.key"
+# public_key = "<the key's public half, in hex>"
+# manifest = "agents/support.yaml"

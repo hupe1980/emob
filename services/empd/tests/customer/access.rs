@@ -1,14 +1,15 @@
-//! Customer sessions and sealed, revocable grants through the actual HTTP owner.
-use super::{call, demo, get, journal_path, post_to, raw_call, start_with};
-use emob_service::estate::{EnvRef, PortalUser};
+//! Customers named by the identity provider's access token, and their sealed,
+//! revocable grants, through the actual HTTP owner.
+use super::{demo, journal_path, post_to, raw_call, start_with};
+use portald::idp::{self, Idp};
 use serde_json::{Value, json};
 use std::net::SocketAddr;
 
-const SUBJECT: &str = "driver-test-034";
-const OTHER: &str = "other-test-034";
-const WRITER: &str = "operator-token";
+pub(super) const SUBJECT: &str = "driver-test-034";
+pub(super) const OTHER: &str = "other-test-034";
+pub(super) const WRITER: &str = "operator-token";
 const READER: &str = "reader-token";
-const ACCOUNT: &str = "PAYER-PRIVATE";
+pub(super) const ACCOUNT: &str = "PAYER-PRIVATE";
 
 pub(super) async fn api(
     addr: SocketAddr,
@@ -38,37 +39,69 @@ pub(super) async fn api(
     (status, serde_json::from_str(text).unwrap_or(Value::Null))
 }
 
-pub(super) async fn signin(addr: SocketAddr, subject: &str) -> String {
-    let key = if subject == SUBJECT { "9a" } else { "b3" }.repeat(32);
-    let (status, login) = api(addr, "login", None, json!({"subject":subject,"secret":key})).await;
-    assert_eq!(status, 200);
-    let token = login["session"].as_str().unwrap();
-    assert_ne!(token, key);
-    assert_eq!(token.len(), 64);
-    token.into()
+/// The estate beside a local identity provider that signs its customers' tokens.
+pub(super) struct People {
+    pub(super) idp: Idp,
+    pub(super) estate: empd::daemon::Estate,
 }
 
-pub(super) fn fixture() -> empd::daemon::Estate {
+impl People {
+    /// An access token for `sub`, as the portal would present it.
+    pub(super) fn token(&self, sub: &str) -> String {
+        self.idp.access_token(sub)
+    }
+
+    /// How `empd` names `sub`: the hash of issuer and `sub`.
+    pub(super) fn subject(&self, sub: &str) -> String {
+        emob_service::oidc::subject(&self.idp.issuer, sub)
+    }
+}
+
+pub(super) async fn fixture_on(clock: emob_service::Clock) -> People {
+    let idp = idp::start(idp::Options::local(clock)).await.unwrap();
     let mut estate = demo();
-    estate.portal_users = vec![
-        PortalUser {
-            subject: SUBJECT.into(),
-            secret_env: EnvRef::new("CUSTOMER_TEST_KEY"),
-        },
-        PortalUser {
-            subject: OTHER.into(),
-            secret_env: EnvRef::new("CUSTOMER_TEST_OTHER"),
-        },
-    ];
-    estate
+    let portal = format!(
+        "public_url = \"http://localhost:9589\"\n{}",
+        idp.section().replace("[portal.sign_in]", "[sign_in]")
+    );
+    estate.portal = Some(emob_service::estate::from_str(&portal).unwrap());
+    People { idp, estate }
 }
 
-fn change(granted: bool, revision: u64) -> Value {
-    json!({"subject":SUBJECT,"kind":"account","reference":ACCOUNT,"granted":granted,"revision":revision})
+pub(super) async fn fixture() -> People {
+    fixture_on(emob_service::system_clock()).await
 }
 
-async fn scopes(addr: SocketAddr, session: &str, expected: Value) {
-    let (status, me) = api(addr, "me", Some(session), json!({})).await;
+/// The desk invites, the person redeems: the only way to a grant.
+pub(super) async fn invite(addr: SocketAddr, kind: &str, reference: &str) -> String {
+    let (status, invited) = api(
+        addr,
+        "invitations",
+        Some(WRITER),
+        json!({"kind":kind,"reference":reference}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    invited["code"].as_str().unwrap().to_owned()
+}
+
+pub(super) async fn grant(addr: SocketAddr, token: &str, kind: &str, reference: &str) {
+    let code = invite(addr, kind, reference).await;
+    assert_eq!(
+        api(
+            addr,
+            "invitations/redeem",
+            Some(token),
+            json!({"code":code})
+        )
+        .await
+        .0,
+        204
+    );
+}
+
+pub(super) async fn scopes(addr: SocketAddr, token: &str, expected: Value) {
+    let (status, me) = api(addr, "me", Some(token), json!({})).await;
     assert_eq!(status, 200);
     assert_eq!(me["accounts"], expected);
     assert_eq!(me["agreements"], json!([]));
@@ -76,129 +109,101 @@ async fn scopes(addr: SocketAddr, session: &str, expected: Value) {
 
 // customer-invoice-access/SR-342
 #[tokio::test]
-async fn a_revoked_grant_is_effective_in_the_same_session_and_after_owner_restart() {
+async fn a_revoked_grant_is_effective_at_once_and_after_owner_restart() {
     let path = journal_path("customer-access");
-    let first = start_with(&path, fixture()).await;
+    let people = fixture().await;
+    let first = start_with(&path, people.estate.clone()).await;
     let addr = first.http;
-    let token = signin(addr, SUBJECT).await;
-    let other = signin(addr, OTHER).await;
+    let (token, other) = (people.token(SUBJECT), people.token(OTHER));
+    let hash = people.subject(SUBJECT);
     scopes(addr, &token, json!([])).await;
-    let subject = json!({"subject":SUBJECT});
+    let subject = json!({"subject":hash});
+    let revoke = |revision: u64| json!({"subject":hash,"kind":"account","reference":ACCOUNT,"revision":revision});
     for denied in [None, Some(READER), Some(token.as_str())] {
         assert!(matches!(
             api(addr, "access", denied, subject.clone()).await.0,
             401 | 403
         ));
         assert!(matches!(
-            api(addr, "grants", denied, change(true, 0)).await.0,
+            api(addr, "grants", denied, revoke(0)).await.0,
+            401 | 403
+        ));
+        assert!(matches!(
+            api(
+                addr,
+                "invitations",
+                denied,
+                json!({"kind":"account","reference":ACCOUNT})
+            )
+            .await
+            .0,
             401 | 403
         ));
     }
+    // Nobody the desk can name before a redemption, and nothing the desk can grant by hand.
     assert_eq!(
-        api(addr, "access", Some(WRITER), subject.clone()).await.1["revision"],
-        0
+        api(addr, "access", Some(WRITER), subject.clone()).await.0,
+        404
     );
-    let (status, assigned) = api(addr, "grants", Some(WRITER), change(true, 0)).await;
-    assert_eq!(status, 200);
-    assert_eq!(assigned["revision"], 1);
-    assert_eq!(
-        api(addr, "grants", Some(WRITER), change(true, 0)).await.1,
-        assigned
-    );
+    assert_eq!(api(addr, "grants", Some(WRITER), revoke(0)).await.0, 404);
+    let by_hand =
+        json!({"subject":hash,"kind":"account","reference":ACCOUNT,"revision":0,"granted":true});
+    assert_eq!(api(addr, "grants", Some(WRITER), by_hand).await.0, 400);
+
+    grant(addr, &token, "account", ACCOUNT).await;
     scopes(addr, &token, json!([ACCOUNT])).await;
     scopes(addr, &other, json!([])).await;
+    let (status, held) = api(addr, "access", Some(WRITER), subject.clone()).await;
     assert_eq!(
-        api(addr, "grants", Some(WRITER), change(false, 1)).await.1["revision"],
+        (status, &held["revision"], &held["accounts"]),
+        (200, &json!(1), &json!([ACCOUNT]))
+    );
+    assert_eq!(api(addr, "grants", Some(WRITER), revoke(2)).await.0, 409);
+    assert_eq!(
+        api(addr, "grants", Some(WRITER), revoke(1)).await.1["revision"],
         2
     );
+    // Revoking what is not held changes nothing.
     assert_eq!(
-        api(addr, "grants", Some(WRITER), change(true, 0)).await.0,
-        409
+        api(addr, "grants", Some(WRITER), revoke(2)).await.1["revision"],
+        2
     );
     scopes(addr, &token, json!([])).await;
-    assert_eq!(api(addr, "logout", Some(&other), json!({})).await.0, 204);
-    assert_eq!(api(addr, "me", Some(&other), json!({})).await.0, 401);
-    assert_eq!(api(addr, "me", Some(WRITER), json!({})).await.0, 401);
     first.kill().await;
+
+    // The journal holds no token and names nobody: the grant is sealed under the person's key.
     let raw = std::fs::read_to_string(path.join("journal.jsonl")).unwrap();
-    for secret in [&token, SUBJECT, ACCOUNT, &"9a".repeat(32)] {
-        assert!(!raw.contains(secret));
+    for secret in [
+        token.as_str(),
+        SUBJECT,
+        hash.as_str(),
+        people.idp.issuer.as_str(),
+    ] {
+        assert!(!raw.contains(secret), "{secret}");
     }
-    assert!(raw.contains("customer_grant"));
-    let restarted = start_with(&path, fixture()).await;
-    assert_eq!(
-        api(restarted.http, "me", Some(&token), json!({})).await.0,
-        401
-    );
+    assert!(raw.contains("customer_grant") && raw.contains("invitation_redeemed"));
+
+    let restarted = start_with(&path, people.estate.clone()).await;
     let (status, readback) = api(restarted.http, "access", Some(WRITER), subject).await;
-    assert_eq!(status, 200);
-    assert_eq!(readback["revision"], 2);
-    let token = signin(restarted.http, SUBJECT).await;
+    assert_eq!((status, &readback["revision"]), (200, &json!(2)));
     scopes(restarted.http, &token, json!([])).await;
     restarted.kill().await;
     std::fs::remove_dir_all(super::fixture_root(&path)).unwrap();
 }
 
-// customer-invoice-access/SR-341
-#[tokio::test]
-async fn invalid_secrets_and_subject_overrides_return_no_customer_data() {
-    let path = journal_path("customer-identity");
-    let owner = start_with(&path, fixture()).await;
-    for input in [
-        json!({"subject":SUBJECT,"secret":WRITER}),
-        json!({"subject":"absent","secret":"9a".repeat(32)}),
-    ] {
-        assert_eq!(api(owner.http, "login", None, input).await.0, 401);
-    }
-    assert_eq!(
-        api(
-            owner.http,
-            "login",
-            None,
-            json!({"subject":SUBJECT,"secret":"9a".repeat(32),"accounts":[ACCOUNT]})
-        )
-        .await
-        .0,
-        400
-    );
-    let token = signin(owner.http, SUBJECT).await;
-    assert_eq!(
-        api(owner.http, "me", Some(&token), json!({"subject":OTHER}))
-            .await
-            .0,
-        400
-    );
-    let (status, _) = call(
-        owner.http,
-        &get(owner.http, "/v1/empd/contracts/options", Some(&token)),
-    )
-    .await;
-    assert_eq!(status, 401);
-    owner.kill().await;
-    std::fs::remove_dir_all(super::fixture_root(&path)).unwrap();
-}
-
 // customer-invoice-access/SR-342
 #[tokio::test]
-async fn a_replayed_account_grant_requires_the_same_recipient_profile() {
+async fn an_account_grant_holds_for_the_recipient_profile_it_was_made_for() {
     let path = journal_path("customer-profile");
-    let initial = start_with(&path, fixture()).await;
-    assert_eq!(
-        api(initial.http, "grants", Some(WRITER), change(true, 0))
-            .await
-            .0,
-        200
-    );
+    let people = fixture().await;
+    let token = people.token(SUBJECT);
+    let initial = start_with(&path, people.estate.clone()).await;
+    grant(initial.http, &token, "account", ACCOUNT).await;
     initial.kill().await;
-    let restored = start_with(&path, fixture()).await;
-    scopes(
-        restored.http,
-        &signin(restored.http, SUBJECT).await,
-        json!([ACCOUNT]),
-    )
-    .await;
+    let restored = start_with(&path, people.estate.clone()).await;
+    scopes(restored.http, &token, json!([ACCOUNT])).await;
     restored.kill().await;
-    let mut changed = fixture();
+    let mut changed = people.estate.clone();
     changed
         .retail_accounts
         .iter_mut()
@@ -207,44 +212,7 @@ async fn a_replayed_account_grant_requires_the_same_recipient_profile() {
         .name
         .push_str(" renamed");
     let restored = start_with(&path, changed).await;
-    scopes(
-        restored.http,
-        &signin(restored.http, SUBJECT).await,
-        json!([]),
-    )
-    .await;
-    restored.kill().await;
-    let mut disabled = fixture();
-    disabled.portal_users.retain(|u| u.subject != SUBJECT);
-    let disabled = start_with(&path, disabled).await;
-    let (_, access) = api(
-        disabled.http,
-        "access",
-        Some(WRITER),
-        json!({"subject":SUBJECT}),
-    )
-    .await;
-    assert_eq!(access["revision"], 1);
-    assert_eq!(
-        api(disabled.http, "grants", Some(WRITER), change(true, 1))
-            .await
-            .0,
-        404
-    );
-    assert_eq!(
-        api(disabled.http, "grants", Some(WRITER), change(false, 1))
-            .await
-            .1["revision"],
-        2
-    );
-    disabled.kill().await;
-    let restored = start_with(&path, fixture()).await;
-    scopes(
-        restored.http,
-        &signin(restored.http, SUBJECT).await,
-        json!([]),
-    )
-    .await;
+    scopes(restored.http, &token, json!([])).await;
     restored.kill().await;
     std::fs::remove_dir_all(super::fixture_root(&path)).unwrap();
 }

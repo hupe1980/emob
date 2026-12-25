@@ -26,7 +26,7 @@ just demo        # the estate on loopback: Heute, a receipt and the partner's in
 ```
 
 It starts station management, provider authorization, billing, roaming,
-receivables, the operator desk and the customer portal; three simulated
+the operator desk and the customer portal; three simulated
 stations and a local test peer generate the sessions, receipts and invoices.
 Within a minute it prints the links: **Heute**, the operator page, signed in;
 a driver's **receipt**; the roaming partner's **inbox**; after the simulated
@@ -43,24 +43,24 @@ Things to try:
 - Open **Driver contracts**, choose the standard offer and enter `STOCK-1004`
   to issue the demonstration card to a private or fleet billing account. Staff
   can [review a withdrawal](@/docs/run-the-estate.md#review-a-withdrawal) there.
-- Under **Receivables**, allocate a payment or
-  [credit an invoice line](@/docs/run-the-estate.md#credit-one-invoice-line)
+- Open **Handovers** to see the closed months the account system took, then
+  [credit a billed line](@/docs/run-the-estate.md#credit-one-billed-line)
   on the demo fleet account.
-- Sign in to the customer portal as `mika` with the key from the private file
-  the demo names, then try
+- Sign in to the customer portal as Mika at the demo's identity provider, then try
   [customer erasure](@/docs/run-the-estate.md#erase-customer-portal-access).
 
-The operator bar offers **Today**, **Stations**, **Search**, **Driver
-contracts** and **Retail invoices**; **More** lists the other tools your role
-can use (on a phone, contracts and invoices too). **Open tasks** on Today jumps
-to the shift queue. **Station map** shows search results geographically, and
-**Map area** opens the same clusters by keyboard. **Back to station results**
-restores your search after a note or reservation change.
+The desk lists the workspaces your role can use on the left, and behind the menu
+button on a phone. `Ctrl`/`⌘ K` opens commands and search, `/` goes to the search
+and `?` shows the shortcuts.
 
 <div class="shot-pair">
 <figure class="shot phone">
 <picture><source media="(prefers-color-scheme: dark)" srcset="../../img/heute-mobile-dark.webp"><img src="../../img/heute-mobile-light.webp" width="390" height="844" loading="lazy" alt="Heute on a phone: the charging success rate, its causes and the sessions that need attention"></picture>
 <figcaption>Heute at phone width.</figcaption>
+</figure>
+<figure class="shot phone">
+<img src="../../img/operator-workspaces-mobile.webp" width="390" height="844" loading="lazy" alt="The desk's workspaces on a phone: operations, customers, billing and network, with appearance, language and shortcuts below">
+<figcaption>The workspaces on a phone.</figcaption>
 </figure>
 <figure class="shot phone">
 <picture><source media="(prefers-color-scheme: dark)" srcset="../../img/receipt-dark.webp"><img src="../../img/receipt-light.webp" width="390" height="844" loading="lazy" alt="A billed driver receipt: measured, signed, verified, with energy, duration, price and the charging site"></picture>
@@ -70,7 +70,7 @@ restores your search after a note or reservation change.
 
 `cargo xtask demo --check` plays the same morning at full speed and asserts
 every outcome; CI runs it on every push, and `just ui-check` beside it. For a
-persistent estate with all eleven services, the estate file and running the
+persistent estate with all ten services, the estate file and running the
 daemons yourself, see [Run the estate](@/docs/run-the-estate.md).
 
 ## Install the crates

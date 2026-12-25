@@ -48,12 +48,18 @@ thiserror      = { workspace = true }
 time           = { workspace = true }
 tokio          = { workspace = true, features = ["rt-multi-thread", "macros", "signal", "time", "net"] }
 tracing        = { workspace = true }
+# The agent gate: the manifest decides, the run is the signed record.
+agentplane     = { workspace = true, features = ["signing"] }
 
 [dev-dependencies]
+# The local identity provider signs the customers' tokens in tests.
+portald        = { path = "../portald", features = ["local-idp"] }
 emob-service = { workspace = true, features = ["dataschema"] }
 # The published event schemas, held to what is sent.
 jsonschema     = { workspace = true }
 tower-service      = "0.3"
+# The agents' manifests and keys of a test estate.
+tempfile           = "3"
 tracing-subscriber = { workspace = true }
 # The estate, started in-process: the three daemons a settled session reaches.
 billd          = { path = "../billd" }

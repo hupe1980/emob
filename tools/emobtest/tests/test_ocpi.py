@@ -262,3 +262,16 @@ def test_a_cdr_carries_its_amounts_as_the_decimals_they_are():
 def test_a_cpo_that_has_not_registered_pushes_nothing():
     with ocpi.Cpo(party="DE*PRT") as cpo, pytest.raises(RuntimeError, match="rehearse first"):
         cpo.authorize("04A1B2", location="L1", evse_uid="E1")
+
+
+def test_a_platform_speaks_only_the_version_it_is_told():
+    partner = Partner()
+    try:
+        with ocpi.Emsp(version="2.2.1") as emsp:
+            report = emsp.rehearse(f"{partner.base}/versions", partner.token_a)
+        assert not report.passed and "offers ['2.3.0']" in str(report)
+        assert not partner.registered
+    finally:
+        partner.close()
+    with pytest.raises(ValueError, match=r"2\.3\.0 and 2\.2\.1, not 2\.0"):
+        ocpi.Cpo(version="2.0")

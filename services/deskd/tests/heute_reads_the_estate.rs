@@ -23,6 +23,7 @@ use ocpp_kit::testkit::MockStation;
 use ocpp_kit::types::DateTime;
 use ocpp_kit::v1_6;
 use rust_decimal::Decimal;
+use serde_json::{Value, json};
 
 const DEMO: &str = include_str!("../../../deploy/estate.example.toml");
 const GOOD_CARD: &str = "04A1B2C3D4E5F6";
@@ -32,29 +33,27 @@ const READER: &str = "reader-token";
 const FINANCE: &str = "finance-fixture";
 const FINANCE_WRITER: &str = "line-review-fixture";
 const PRIVACY: &str = "privacy-fixture";
+/// The desk's own origin, as a browser states it.
+const SITE: &str = "same-origin";
+/// Typed in, and never answered.
+const MARKER: &str = "PRIVATE-MARKER";
 const SECRET: &str = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw";
 
 fn env() -> Env {
     let values: BTreeMap<&str, &str> = [
-        (
-            "ACCOUNTINGD_DATA_KEY",
-            "BQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQU=",
-        ),
-        (
-            "ACCOUNTINGD_SIGNING_KEY",
-            "VVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVU=",
-        ),
         ("EMOB_WEBHOOK_SECRET", SECRET),
+        (
+            "EMOB_KONTO_SIGNING_SECRET",
+            "whsec_a29udG8tc2lnbmluZy1zZWNyZXQtMDAwMQ==",
+        ),
+        ("EMOB_KONTO_PRODUCER_TOKEN", "konto-producer-token-0001"),
         ("EMOB_SERVICE_TOKEN", "service-token"),
         ("EMOB_OPERATOR_TOKEN", OPERATOR),
         ("EMOB_DESK_READ_TOKEN", READER),
         ("EMOB_FINANCE_TEST", FINANCE),
         ("EMOB_LINE_REVIEW_TEST", FINANCE_WRITER),
         ("EMOB_PRIVACY_TEST", PRIVACY),
-        (
-            "EMOB_PORTAL_TEST",
-            "078b2d6f021bb6fc3afeaa69ca8c93ed8cd633ad6851ab8a39e93eb5dd7bd095",
-        ),
+        ("EMOB_PORTAL_CLIENT_SECRET", "local-idp-secret"),
         ("EMPD_TOKEN_KEY", "a key nobody outside empd holds"),
         (
             "EMPD_DATA_KEY",
@@ -132,8 +131,7 @@ impl Estate {
             .replace(r#"client_ca = "../target/dev-tls/ca.pem""#, "")
             + "\n[[operators]]\nname=\"Line reviewer\"\ntoken_env=\"EMOB_LINE_REVIEW_TEST\"\nfinance=true\nwrite=true\n"
             + "\n[[operators]]\nname=\"Cash desk\"\ntoken_env=\"EMOB_FINANCE_TEST\"\nfinance=true\n"
-            + "\n[[operators]]\nname=\"Privacy desk\"\ntoken_env=\"EMOB_PRIVACY_TEST\"\nprivacy=true\n"
-            + "\n[[portal_users]]\nsubject=\"private-fixture\"\nsecret_env=\"EMOB_PORTAL_TEST\"\n";
+            + "\n[[operators]]\nname=\"Privacy desk\"\ntoken_env=\"EMOB_PRIVACY_TEST\"\nprivacy=true\n";
         Self {
             dir,
             empd,
@@ -170,7 +168,7 @@ fn at(instant: time::OffsetDateTime) -> DateTime {
 }
 
 fn sampled(record: &str, context: v1_6::ReadingContext) -> v1_6::SampledValue {
-    let document = serde_json::json!({
+    let document = json!({
         "signedMeterData": record,
         "signingMethod": "",
         "encodingMethod": "OCMF",
@@ -248,307 +246,323 @@ async fn get(url: &str, authorization: Option<&str>) -> (u16, String) {
     (response.status().as_u16(), response.text().await.unwrap())
 }
 
-/// Exercise the browser's form encoding and the real replacement route. An older
-/// or tampered form must not silently turn off a public station.
-async fn investigate(page: &str, refusal: &serde_json::Value, heute: &str) {
-    let position = refusal["position"].as_u64().unwrap();
-    let path = format!("sessions/{position}?lang=en");
-    assert!(heute.contains(&format!("href=\"/sessions/{position}?lang=de\"")));
-    let url = format!("{page}{path}");
-    assert_eq!(get(&url, None).await.0, 401);
-    let client = reqwest::Client::new();
-    let response = client
-        .get(&url)
-        .header("authorization", basic(OPERATOR))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 200);
-    assert_eq!(response.headers()["cache-control"], "no-store");
-    assert_eq!(
-        response.headers()["referrer-policy"],
-        "strict-origin-when-cross-origin"
-    );
-    let body = response.text().await.unwrap();
-    assert!(
-        body.contains("<h1>Session evidence</h1>")
-            && body.contains("Billing decision")
-            && body.contains("<time datetime=")
-    );
-    assert!(body.contains("href=\"/station/CP-1?lang=en\""));
-    assert!(!body.contains(GOOD_CARD) && !body.contains(BLOCKED_CARD));
-    assert!(body.len() < 150_000);
-    let search = format!("{page}lookup?lang=en");
-    let input = format!(
-        "kind=transaction&value={}",
-        refusal["transaction"].as_str().unwrap()
-    );
-    let post = |site: &str| {
-        client
-            .post(&search)
-            .header("authorization", basic(OPERATOR))
-            .header("sec-fetch-site", site)
-            .header("content-type", "application/x-www-form-urlencoded")
-            .body(input.clone())
-    };
-    assert_eq!(post("cross-site").send().await.unwrap().status(), 403);
-    let response = post("same-origin").send().await.unwrap();
-    assert_eq!(response.status(), 200);
-    assert_eq!(response.headers()["cache-control"], "no-store");
-    assert!(
-        response
-            .text()
-            .await
-            .unwrap()
-            .contains(&format!("href=\"/{path}\""))
-    );
+/// A read of the desk's API: the status and the view or the refusal.
+async fn read(page: &str, path: &str, token: &str) -> (u16, Value) {
+    ask(page, reqwest::Method::GET, path, token, SITE, &Value::Null).await
 }
 
-async fn line_credit_forms_require_a_finance_writer_and_same_origin(page: &str) {
-    let path = format!("{page}line-credits?lang=en");
-    for (token, status) in [
-        (READER, 403),
-        (OPERATOR, 403),
-        (PRIVACY, 403),
-        (FINANCE, 403),
-        (FINANCE_WRITER, 200),
-    ] {
-        let (code, body) = get(&path, Some(&basic(token))).await;
-        assert_eq!(code, status);
-        assert_eq!(body.contains("name=\"agreement\""), status == 200);
+/// A call as the desk's own script makes it.
+async fn send(page: &str, path: &str, token: &str, body: &Value) -> (u16, Value) {
+    ask(page, reqwest::Method::POST, path, token, SITE, body).await
+}
+
+async fn ask(
+    page: &str,
+    method: reqwest::Method,
+    path: &str,
+    token: &str,
+    site: &str,
+    body: &Value,
+) -> (u16, Value) {
+    let mut request = reqwest::Client::new()
+        .request(method.clone(), format!("{page}api/{path}"))
+        .header("authorization", basic(token));
+    if method != reqwest::Method::GET {
+        request = request.header("sec-fetch-site", site).json(body);
     }
-    for action in ["lookup", "review", "confirm"] {
-        assert_eq!(
-            desk_post(
-                page,
-                &format!("line-credits/{action}"),
-                FINANCE_WRITER,
-                "cross-site",
-                ""
-            )
-            .await
-            .0,
-            403
+    let response = request.send().await.unwrap();
+    let headers = response.headers();
+    assert_eq!(headers["cache-control"], "no-store", "{path}");
+    assert_eq!(headers["x-content-type-options"], "nosniff", "{path}");
+    let policy = headers["content-security-policy"].to_str().unwrap();
+    assert!(policy.starts_with("default-src 'none'"), "{path}: {policy}");
+    assert!(!policy.contains("script-src"), "{path}: {policy}");
+    let status = response.status().as_u16();
+    let text = response.text().await.unwrap();
+    // A refusal carries the desk's code, or the server's before it, and never
+    // what was typed (SR-053, SR-468).
+    if status >= 400 {
+        let problem: Value = serde_json::from_str(&text).unwrap();
+        assert!(
+            problem["code"].is_string() || problem["title"].is_string(),
+            "{path}: {text}"
         );
+        assert!(!text.contains(MARKER), "{path}: {text}");
     }
-    let input = format!("number=UNKNOWN-INVOICE&agreement={}", "a".repeat(64));
-    let (code, body) = desk_post(
+    (status, serde_json::from_str(&text).unwrap_or(Value::Null))
+}
+
+/// Nobody but `may` reaches `path`, and nobody at all from another site.
+async fn only(page: &str, path: &str, may: &[&str], body: &Value) {
+    let cross = ask(
         page,
-        "line-credits/lookup",
-        FINANCE_WRITER,
-        "same-origin",
-        &input,
+        reqwest::Method::POST,
+        path,
+        may[0],
+        "cross-site",
+        body,
     )
     .await;
-    assert_eq!(code, 404);
-    assert!(body.contains("No matching invoice line"));
-}
-
-/// Privacy-only staff can review a subject and reopen the same owner receipt.
-async fn erasure_is_reviewed_by_a_named_privacy_operator(page: &str) {
-    let path = "customer-erasure";
-    let subject = "subject=private-fixture";
-    let home = format!("{page}?lang=en");
-    let (code, nav) = get(&home, Some(&basic(PRIVACY))).await;
-    assert_eq!(code, 200);
-    assert!(nav.contains("href=\"/customer-erasure?lang=en\""));
-    assert!(!nav.contains("href=\"/customer-access?lang=en\""));
-    // fleet-navigation/SR-032. Every deep workspace uses the current operator grants.
-    let support = format!("{page}lookup?lang=en&finance=true");
-    for (role, portal_access, receivables, erasure) in [
-        (READER, false, false, false),
-        (OPERATOR, true, false, false),
-        (FINANCE, false, true, false),
-        (PRIVACY, false, false, true),
-    ] {
-        let (status, html) = get(&support, Some(&basic(role))).await;
-        assert_eq!(status, 200);
-        let header = html.split_once("</header>").unwrap().0;
-        assert!(header.contains(r#"href="/lookup?lang=en" aria-current="page""#));
-        for (path, allowed) in [
-            ("customer-access", portal_access),
-            ("receivables", receivables),
-            ("customer-erasure", erasure),
-        ] {
+    assert_eq!(cross.0, 403, "{path}");
+    for token in [READER, OPERATOR, FINANCE, FINANCE_WRITER, PRIVACY] {
+        if !may.contains(&token) {
+            let (status, refused) = send(page, path, token, body).await;
             assert_eq!(
-                header.contains(&format!(r#"href="/{path}?lang=en""#)),
-                allowed,
+                (status, &refused["code"]),
+                (403, &json!("read_only")),
                 "{path}"
             );
         }
     }
-    // 045-classified-events-erasure/SR-114: the page that lists requested erasures is the privacy operator's.
-    for role in [READER, OPERATOR, FINANCE] {
-        assert!(
-            !get(&home, Some(&basic(role)))
-                .await
-                .1
-                .contains("href=\"/customer-erasure?lang=en\"")
-        );
-        assert_eq!(
-            get(&format!("{page}{path}"), Some(&basic(role))).await.0,
-            403
-        );
-        assert_eq!(
-            desk_post(
-                page,
-                "customer-erasure/status",
-                role,
-                "same-origin",
-                subject
-            )
-            .await
-            .0,
-            403
-        );
-    }
-    for action in ["review", "status", "confirm"] {
-        let (status, page) = desk_post(
-            page,
-            &format!("{path}/{action}"),
-            PRIVACY,
-            "cross-site",
-            "subject=PRIVATE-MARKER",
-        )
-        .await;
-        assert_eq!(status, 403);
-        assert!(!page.contains("PRIVATE-MARKER"));
-    }
-    let (code, german) = get(&format!("{page}{path}?lang=de"), Some(&basic(PRIVACY))).await;
-    assert_eq!(code, 200);
-    assert!(german.contains("Portal-Kennung"));
-    let (code, current) = desk_post(
-        page,
-        "customer-erasure/status",
-        PRIVACY,
-        "same-origin",
-        subject,
-    )
-    .await;
-    assert_eq!(code, 200);
-    assert!(current.contains("Active customer"));
-    let (code, review) = desk_post(
-        page,
-        "customer-erasure/review",
-        PRIVACY,
-        "same-origin",
-        subject,
-    )
-    .await;
-    assert_eq!(code, 200);
-    assert!(
-        review.contains("GDPR Article 17")
-            && review.contains("German VAT Act")
-            && review.contains("Permanently erase portal access")
-    );
-    let form = format!("{subject}&operation={}", hidden(&review, "operation"));
-    let (code, receipt) = desk_post(
-        page,
-        "customer-erasure/confirm",
-        PRIVACY,
-        "same-origin",
-        &form,
-    )
-    .await;
-    assert_eq!(code, 200);
-    assert!(receipt.contains("Erasure receipt") && receipt.contains("Privacy desk"));
-    assert!(!receipt.contains("action=\"/customer-erasure/confirm"));
-    assert_eq!(
-        desk_post(
-            page,
-            "customer-erasure/confirm",
-            PRIVACY,
-            "same-origin",
-            &form
-        )
-        .await
-        .1,
-        receipt
-    );
-    assert_eq!(
-        desk_post(
-            page,
-            "customer-erasure/status",
-            PRIVACY,
-            "same-origin",
-            subject
-        )
-        .await
-        .1,
-        receipt
-    );
 }
 
-// receivables-allocation/SR-354. Exercise the browser file picker at the HTTP boundary.
-async fn finance_file_import(page: &str) {
+fn text<'a>(view: &'a Value, field: &str) -> &'a str {
+    view[field]
+        .as_str()
+        .unwrap_or_else(|| panic!("{field}: {view}"))
+}
+
+/// Every address opens the same document, which holds no data (SR-467, SR-470).
+async fn the_desk_is_one_document(page: &str) {
     let client = reqwest::Client::new();
-    let upload = |token: &'static str, site: &'static str, file: &str| {
-        client.post(format!("{page}receivables/upload?lang=en"))
-            .basic_auth("desk", Some(token))
-            .header("sec-fetch-site", site)
-            .header("content-type", "multipart/form-data; boundary=fixture")
-            .body(format!("--fixture\r\nContent-Disposition: form-data; name=\"file\"; filename=\"statement.json\"\r\nContent-Type: application/json\r\n\r\n{file}\r\n--fixture--\r\n"))
-    };
-    let statement = serde_json::json!({"version":1,"source":"BANK-1","account":"PAYER-PRIVATE","currency":"EUR","entries":[
-        {"reference":"ENTRY-1","amount_minor":500,"status":"booked","direction":"credit"}]}).to_string();
-    for (token, site) in [(OPERATOR, "same-origin"), (FINANCE, "cross-site")] {
-        assert_eq!(
-            upload(token, site, &statement)
-                .send()
-                .await
-                .unwrap()
-                .status(),
-            403
-        );
+    let mut shells = std::collections::BTreeSet::new();
+    for (path, status) in [("", 200), ("station/CP-1?tab=x", 200), ("nowhere", 404)] {
+        assert_eq!(get(&format!("{page}{path}"), None).await.0, 401, "{path}");
+        let response = client
+            .get(format!("{page}{path}"))
+            .header("authorization", basic(READER))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), status, "{path}");
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        let policy = response.headers()["content-security-policy"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        for rule in [
+            "default-src 'none'",
+            "connect-src 'self'",
+            "form-action 'none'",
+            "frame-ancestors 'none'",
+            "require-trusted-types-for 'script'",
+            "trusted-types 'none'",
+            "'strict-dynamic'",
+        ] {
+            assert!(policy.contains(rule), "{rule}: {policy}");
+        }
+        assert!(!policy.contains("unsafe"), "{policy}");
+        let nonce = policy
+            .split("'nonce-")
+            .nth(1)
+            .and_then(|rest| rest.split('\'').next())
+            .unwrap_or_else(|| panic!("a nonce: {policy}"))
+            .to_owned();
+        let html = response.text().await.unwrap();
+        assert!(html.contains(&format!("nonce=\"{nonce}\"")), "{html}");
+        shells.insert(html.replace(&nonce, ""));
     }
-    assert_eq!(
-        upload(FINANCE, "same-origin", &"x".repeat(65_537))
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        413
-    );
-    let ambiguous = statement.replace(
-        r#""amount_minor":500"#,
-        r#""amount_minor":700,"amount_minor":500"#,
-    );
-    assert_eq!(
-        upload(FINANCE, "same-origin", &ambiguous)
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        400
-    );
-    let (status, bad) = desk_post(
-        page,
-        "receivables/confirm",
-        FINANCE,
-        "same-origin",
-        "amount_minor=PRIVATE-FIELD",
-    )
-    .await;
-    assert_eq!(status, 400);
-    assert!(!bad.contains("PRIVATE-FIELD"));
-    let r = upload(FINANCE, "same-origin", &statement)
+    assert_eq!(shells.len(), 1, "{shells:?}");
+    let file = format!("{page}desk/desk.js");
+    let first = client.get(&file).send().await.unwrap();
+    let tag = first.headers()["etag"].clone();
+    let again = client
+        .get(&file)
+        .header("if-none-match", tag)
         .send()
         .await
         .unwrap();
-    assert_eq!(r.status(), 200);
-    assert_eq!(r.headers()["cache-control"], "no-store");
-    assert!(r.text().await.unwrap().contains("Newly booked</dt><dd>1"));
-    let (status, balance) = desk_post(
+    assert_eq!(again.status().as_u16(), 304);
+    // A form cannot reach the API, and an unknown path under it is refused there.
+    let form = client
+        .post(format!("{page}api/handovers/resend"))
+        .header("authorization", basic(FINANCE_WRITER))
+        .header("sec-fetch-site", SITE)
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body("reference=x")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(form.status().as_u16(), 415);
+    assert_eq!(read(page, "nowhere", OPERATOR).await.0, 404);
+}
+
+/// fleet-navigation/SR-032: every view is offered by the current operator's grants.
+async fn the_session_says_what_the_operator_may_do(page: &str) {
+    for (token, write, finance, privacy) in [
+        (READER, false, false, false),
+        (OPERATOR, true, false, false),
+        (FINANCE, false, true, false),
+        (FINANCE_WRITER, true, true, false),
+        (PRIVACY, false, false, true),
+    ] {
+        assert_eq!(
+            read(page, "session", token).await,
+            (
+                200,
+                json!({"write": write, "finance": finance, "privacy": privacy,
+                       "zone": "Europe/Berlin"})
+            )
+        );
+    }
+}
+
+/// From a refusal on Heute to what it stands on, and back by its transaction.
+async fn investigate(page: &str, refusal: &Value) {
+    let position = &refusal["position"];
+    let (status, session) = read(page, &format!("sessions/{position}"), OPERATOR).await;
+    assert_eq!(status, 200, "{session}");
+    assert_eq!(session["identity"], "CP-1");
+    assert_eq!(session["station_registered"], true);
+    assert_eq!(session["billed"], false);
+    assert_eq!(session["why"]["cite"], "[MessEG §33]");
+    let body = session.to_string();
+    assert!(!body.contains(GOOD_CARD) && !body.contains(BLOCKED_CARD));
+    let search = json!({"kind": "transaction", "value": refusal["transaction"]});
+    let site = ask(
         page,
-        "receivables/balance",
-        FINANCE,
-        "same-origin",
-        "account=PAYER-PRIVATE&currency=EUR",
+        reqwest::Method::POST,
+        "lookup",
+        READER,
+        "cross-site",
+        &search,
     )
     .await;
+    assert_eq!(site.0, 403);
+    let (status, found) = send(page, "lookup", READER, &search).await;
     assert_eq!(status, 200);
-    assert!(balance.contains("ENTRY-1") && balance.contains("5.00 EUR"));
-    assert!(!balance.contains("action=\"/receivables/review"));
+    assert_eq!(found["items"][0]["position"], *position, "{found}");
+}
+
+async fn line_credits_need_a_finance_writer(page: &str) {
+    let month = json!({"account": "PAYER-PRIVATE", "period": "2026-01", "page": 0});
+    only(page, "credits/lines", &[FINANCE_WRITER], &month).await;
+    let credit = json!({"reason": "goodwill", "account": "PAYER-PRIVATE", "period": "2026-01",
+                        "line": "L/1", "amount": "1.00", "review": "0".repeat(64)});
+    for path in ["credits/review", "credits/confirm"] {
+        only(page, path, &[FINANCE_WRITER], &credit).await;
+    }
+    // A month nobody closed has no line to credit.
+    let (status, problem) = send(page, "credits/lines", FINANCE_WRITER, &month).await;
+    assert_eq!((status, &problem["code"]), (404, &json!("not_found")));
+    let typo = json!({"account": MARKER, "period": "2026-13", "page": 0});
+    assert_eq!(
+        send(page, "credits/lines", FINANCE_WRITER, &typo).await.0,
+        400
+    );
+}
+
+/// SR-442: a writer invites, the desk shows the code once, the signed-in
+/// person redeems it, and the desk lists what that person holds.
+async fn a_writer_invites_and_the_code_is_shown_once(
+    page: &str,
+    empd: SocketAddr,
+    idp: &portald::idp::Idp,
+) -> String {
+    let path = "customer-access/invite";
+    let invite = json!({"kind": "account", "reference": "PAYER-PRIVATE"});
+    only(page, path, &[OPERATOR, FINANCE_WRITER], &invite).await;
+    for (wrong, status) in [
+        (json!({"kind": "account", "reference": "NO-SUCH"}), 404),
+        (
+            json!({"kind": "agreement", "reference": "PAYER-PRIVATE"}),
+            400,
+        ),
+        (json!({"kind": "card", "reference": "PAYER-PRIVATE"}), 422),
+    ] {
+        assert_eq!(
+            send(page, path, OPERATOR, &wrong).await.0,
+            status,
+            "{wrong}"
+        );
+    }
+    let (status, made) = send(page, path, OPERATOR, &invite).await;
+    assert_eq!(status, 200, "{made}");
+    let code = text(&made, "code");
+    assert_eq!(code.len(), 39);
+    // Asked again, it is another code: the desk keeps none.
+    assert_ne!(send(page, path, OPERATOR, &invite).await.1["code"], code);
+
+    let subject = emob_service::oidc::subject(&idp.issuer, "private-fixture");
+    let open = json!({"subject": subject});
+    // Nobody the desk can open before the code is redeemed.
+    assert_eq!(
+        send(page, "customer-access/open", OPERATOR, &open).await.0,
+        404
+    );
+    let redeemed = reqwest::Client::new()
+        .post(format!("http://{empd}/v1/empd/customer/invitations/redeem"))
+        .bearer_auth(idp.access_token("private-fixture"))
+        .json(&json!({"code": code}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(redeemed.status().as_u16(), 204);
+    let (status, held) = send(page, "customer-access/open", OPERATOR, &open).await;
+    assert_eq!(status, 200, "{held}");
+    assert_eq!(held["accounts"], json!(["PAYER-PRIVATE"]));
+    subject
+}
+
+/// Privacy-only staff can review a subject and reopen the same owner receipt.
+// 045-classified-events-erasure/SR-114
+async fn erasure_is_reviewed_by_a_named_privacy_operator(page: &str, subject: &str) {
+    for role in [READER, OPERATOR, FINANCE] {
+        assert_eq!(read(page, "customer-erasure", role).await.0, 403);
+    }
+    let (status, requests) = read(page, "customer-erasure", PRIVACY).await;
+    assert_eq!((status, &requests["items"]), (200, &json!([])));
+    let person = json!({"subject": subject});
+    for action in ["review", "status", "confirm"] {
+        let body = json!({"subject": MARKER, "operation": MARKER});
+        only(
+            page,
+            &format!("customer-erasure/{action}"),
+            &[PRIVACY],
+            &body,
+        )
+        .await;
+    }
+    let (status, current) = send(page, "customer-erasure/status", PRIVACY, &person).await;
+    assert_eq!((status, &current["state"]), (200, &json!("active")));
+    let (status, review) = send(page, "customer-erasure/review", PRIVACY, &person).await;
+    assert_eq!((status, &review["state"]), (200, &json!("ready")));
+    assert_eq!(review["accounts"], 1);
+    let confirm = json!({"subject": subject, "operation": review["operation"]});
+    let path = "customer-erasure/confirm";
+    let (status, receipt) = send(page, path, PRIVACY, &confirm).await;
+    assert_eq!((status, &receipt["state"]), (200, &json!("erased")));
+    assert!(text(&receipt, "actor").contains("Privacy desk"));
+    assert!(receipt["erased_at"].is_string());
+    assert_eq!(send(page, path, PRIVACY, &confirm).await.1, receipt);
+    let (_, later) = send(page, "customer-erasure/status", PRIVACY, &person).await;
+    assert_eq!(later, receipt);
+}
+
+/// SR-428: finance reads the handovers billd keeps; sending one again takes a
+/// finance writer, from this page.
+async fn handovers_are_read_by_finance_and_resent_by_a_writer(page: &str) {
+    for (token, status) in [
+        (READER, 403),
+        (OPERATOR, 403),
+        (PRIVACY, 403),
+        (FINANCE, 200),
+        (FINANCE_WRITER, 200),
+    ] {
+        assert_eq!(read(page, "handovers", token).await.0, status);
+    }
+    assert_eq!(
+        read(page, "handovers?state=%3Cscript%3E", FINANCE).await.0,
+        400
+    );
+    let gone = json!({"reference": "month/PAYER-PRIVATE/2026-01/1"});
+    only(page, "handovers/resend", &[FINANCE_WRITER], &gone).await;
+    assert_eq!(
+        send(page, "handovers/resend", FINANCE_WRITER, &gone)
+            .await
+            .0,
+        404
+    );
 }
 
 /// One MCP call to the desk, as an assistant makes it: bearer, JSON-RPC.
@@ -557,13 +571,13 @@ async fn mcp(
     token: Option<&str>,
     host: Option<&str>,
     method: &str,
-    params: serde_json::Value,
-) -> (u16, serde_json::Value) {
+    params: Value,
+) -> (u16, Value) {
     let mut request = reqwest::Client::new()
         .post(format!("{page}mcp"))
         .header("accept", "application/json, text/event-stream")
         .header("mcp-protocol-version", "2025-06-18")
-        .json(&serde_json::json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}));
+        .json(&json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}));
     if let Some(token) = token {
         request = request.bearer_auth(token);
     }
@@ -573,19 +587,16 @@ async fn mcp(
     let response = request.send().await.unwrap();
     let status = response.status().as_u16();
     let text = response.text().await.unwrap();
-    (
-        status,
-        serde_json::from_str(&text).unwrap_or(serde_json::Value::Null),
-    )
+    (status, serde_json::from_str(&text).unwrap_or(Value::Null))
 }
 
-async fn call(page: &str, tool: &str, arguments: serde_json::Value) -> serde_json::Value {
+async fn call(page: &str, tool: &str, arguments: Value) -> Value {
     let (status, answer) = mcp(
         page,
         Some(READER),
         None,
         "tools/call",
-        serde_json::json!({"name":tool,"arguments":arguments}),
+        json!({"name":tool,"arguments":arguments}),
     )
     .await;
     assert_eq!(status, 200, "{tool}: {answer}");
@@ -599,22 +610,11 @@ async fn call(page: &str, tool: &str, arguments: serde_json::Value) -> serde_jso
 // 046-agent-read-tools/SR-116 046-agent-read-tools/SR-117 046-agent-read-tools/SR-118 046-agent-read-tools/SR-119
 async fn an_assistant_reads_sessions_faults_and_disputes(page: &str) {
     // SR-116: no bearer, an unknown one: refused before any tool.
+    assert_eq!(mcp(page, None, None, "tools/list", json!({})).await.0, 401);
     assert_eq!(
-        mcp(page, None, None, "tools/list", serde_json::json!({}))
+        mcp(page, Some("not-the-token"), None, "tools/list", json!({}))
             .await
             .0,
-        401
-    );
-    assert_eq!(
-        mcp(
-            page,
-            Some("not-the-token"),
-            None,
-            "tools/list",
-            serde_json::json!({})
-        )
-        .await
-        .0,
         401
     );
     // SR-117: a rebound host is refused.
@@ -624,21 +624,14 @@ async fn an_assistant_reads_sessions_faults_and_disputes(page: &str) {
             Some(READER),
             Some("attacker.example"),
             "tools/list",
-            serde_json::json!({})
+            json!({})
         )
         .await
         .0,
         200
     );
     // SR-119: every tool is read, and says so.
-    let (status, listed) = mcp(
-        page,
-        Some(READER),
-        None,
-        "tools/list",
-        serde_json::json!({}),
-    )
-    .await;
+    let (status, listed) = mcp(page, Some(READER), None, "tools/list", json!({})).await;
     assert_eq!(status, 200, "{listed}");
     let tools = listed["result"]["tools"]
         .as_array()
@@ -650,7 +643,7 @@ async fn an_assistant_reads_sessions_faults_and_disputes(page: &str) {
         assert_eq!(tool["annotations"]["readOnlyHint"], true, "{tool}");
     }
     // US1: why did a session fail, from faults to the evidence.
-    let faults = call(page, "faults", serde_json::json!({"limit": 5})).await;
+    let faults = call(page, "faults", json!({"limit": 5})).await;
     let refused = &faults["refused"]["sessions"][0];
     assert!(
         refused["why"]["what"]
@@ -663,19 +656,14 @@ async fn an_assistant_reads_sessions_faults_and_disputes(page: &str) {
     let found = call(
         page,
         "find_sessions",
-        serde_json::json!({"transaction": refused["transaction"]}),
+        json!({"transaction": refused["transaction"]}),
     )
     .await;
     assert_eq!(
         found["sessions"][0]["position"], refused["position"],
         "{found}"
     );
-    let session = call(
-        page,
-        "session",
-        serde_json::json!({"position": refused["position"]}),
-    )
-    .await;
+    let session = call(page, "session", json!({"position": refused["position"]})).await;
     assert_eq!(session["billed"], false);
     assert!(session["why"]["fix"].is_string(), "{session}");
     // SR-118: nothing that identifies a card, and no bearer link.
@@ -690,213 +678,151 @@ async fn an_assistant_reads_sessions_faults_and_disputes(page: &str) {
         );
     }
     // US2: what partners have not accepted.
-    let disputes = call(page, "disputes", serde_json::json!({})).await;
+    let disputes = call(page, "disputes", json!({})).await;
     assert!(disputes["records"].is_array(), "{disputes}");
 }
 
-async fn desk_post(page: &str, path: &str, token: &str, site: &str, body: &str) -> (u16, String) {
-    let response = reqwest::Client::new()
-        .post(format!("{page}{path}?lang=en"))
-        .header("authorization", basic(token))
-        .header("sec-fetch-site", site)
-        .header("content-type", "application/x-www-form-urlencoded")
-        .body(body.to_owned())
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.headers()["cache-control"], "no-store");
-    assert_eq!(
-        response.headers()["referrer-policy"],
-        "strict-origin-when-cross-origin"
-    );
-    (response.status().as_u16(), response.text().await.unwrap())
-}
-
-fn hidden<'a>(html: &'a str, field: &str) -> &'a str {
-    let prefix = format!("type=\"hidden\" name=\"{field}\" value=\"");
-    html.split_once(&prefix)
-        .unwrap()
-        .1
-        .split_once('"')
-        .unwrap()
-        .0
+/// SR-458: Heute reads `csmsd`'s holds at their own cursor, and the desk's
+/// decision goes to `csmsd` under a writer's token from this origin only.
+/// The hold itself is raised in `csmsd`'s `an_agent_acts_through_the_gate`.
+async fn agent_holds_are_read_and_settled_through_the_desk(page: &str) {
+    let (status, heute) = read(page, "today?agent=0", OPERATOR).await;
+    assert_eq!(status, 200);
+    assert_eq!(heute["csmsd"]["state"], "up", "csmsd takes the cursor");
+    assert_eq!(heute["csmsd"]["view"]["agent_holds"]["items"], json!([]));
+    let settle = "stations/CP-1/agent-holds/reset/settle";
+    only(page, settle, &[OPERATOR, FINANCE_WRITER], &json!({})).await;
+    let other = "stations/CP-1/agent-holds/remote_start/settle";
+    assert_eq!(send(page, other, OPERATOR, &json!({})).await.0, 404);
+    // Nothing is held: `csmsd` says so.
+    let (status, _) = send(page, settle, OPERATOR, &json!({})).await;
+    assert!(status == 204 || status == 404, "{status}");
 }
 
 /// heute-acts/SR-030, heute-acts/SR-032, heute-acts/SR-034: a reader can inspect both owners' evidence. Only a writer
 /// can review and confirm on the same origin; the result names that writer.
-async fn control_card(page: &str) -> String {
-    let site = "same-origin";
-    let (code, results) =
-        desk_post(page, "lookup", READER, site, "kind=visual&value=MOB-1001").await;
-    assert_eq!(code, 200);
-    assert!(results.contains("Open card EM-"));
-    let reference = hidden(&results, "value");
-    let lookup = format!("kind=reference&value={reference}");
-    let (_, card) = desk_post(page, "lookup", READER, site, &lookup).await;
-    assert!(card.contains("read-only access") && card.contains("No operator changes recorded"));
-    assert!(!card.contains("/cards/preview") && !card.contains(GOOD_CARD));
-    let (_, card) = desk_post(page, "lookup", OPERATOR, site, &lookup).await;
-    assert!(card.contains("Review block"));
+async fn control_card(page: &str) -> Value {
+    let by_visual = json!({"kind": "visual", "value": "MOB-1001"});
+    let (status, found) = send(page, "lookup", READER, &by_visual).await;
+    assert_eq!((status, &found["found"]), (200, &json!("cards")), "{found}");
+    let reference = text(&found["items"][0], "reference").to_owned();
+    let lookup = json!({"kind": "reference", "value": reference});
+    let (_, card) = send(page, "lookup", READER, &lookup).await;
+    assert_eq!(card["card"]["blocked"], false, "{card}");
+    assert_eq!(card["card"]["history"], json!([]));
 
-    let preview = format!("reference={reference}&blocked=true&reason=lost");
-    for (who, origin) in [(READER, site), (OPERATOR, "cross-site")] {
-        assert_eq!(
-            desk_post(page, "cards/preview", who, origin, &preview)
-                .await
-                .0,
-            403
-        );
-    }
-    let (code, review) = desk_post(page, "cards/preview", OPERATOR, site, &preview).await;
-    assert_eq!(code, 200, "{review}");
-    assert!(
-        review.contains("Confirm block")
-            && review.contains("offline station")
-            && review.contains("Reported lost")
+    let writers = [OPERATOR, FINANCE_WRITER];
+    let block = json!({"reference": reference, "blocked": true, "reason": "lost"});
+    only(page, "cards/preview", &writers, &block).await;
+    let (status, review) = send(page, "cards/preview", OPERATOR, &block).await;
+    assert_eq!(status, 200, "{review}");
+    assert_eq!(review["effect"], "refuse_online");
+    assert_eq!(review["offline_cache"], "unchanged");
+    let operation = text(&review, "operation");
+    let confirm = json!({"operation": operation, "reference": reference});
+    only(page, "cards/confirm", &writers, &confirm).await;
+    let (status, applied) = send(page, "cards/confirm", OPERATOR, &confirm).await;
+    assert_eq!(status, 200, "{applied}");
+    let (_, card) = send(page, "lookup", READER, &lookup).await;
+    let change = &card["card"]["history"][0];
+    assert_eq!(card["card"]["blocked"], true);
+    assert_eq!(change["operation"], operation);
+    assert_eq!(change["actor"], "operator:demo operator");
+    assert!(!card.to_string().contains(GOOD_CARD) && !card.to_string().contains(OPERATOR));
+    let (status, stale) = send(page, "cards/confirm", OPERATOR, &confirm).await;
+    assert_eq!((status, &stale["code"]), (409, &json!("conflict")));
+
+    let unblock = json!({"reference": reference, "blocked": false, "reason": "recovered"});
+    let (status, review) = send(page, "cards/preview", OPERATOR, &unblock).await;
+    assert_eq!(
+        (status, &review["effect"]),
+        (200, &json!("evaluate_contract"))
     );
-    let operation = hidden(&review, "operation");
-    let confirm = format!("operation={operation}&reference={reference}");
-    for (who, origin) in [(READER, site), (OPERATOR, "cross-site")] {
-        assert_eq!(
-            desk_post(page, "cards/confirm", who, origin, &confirm)
-                .await
-                .0,
-            403
-        );
-    }
-    let (code, applied) = desk_post(page, "cards/confirm", OPERATOR, site, &confirm).await;
-    assert_eq!(code, 200, "{applied}");
-    let history = applied.split_once("id=\"card-history\"").unwrap().1;
-    assert!(applied.contains("Change confirmed") && applied.contains("Review unblock"));
-    assert!(
-        history.contains(operation)
-            && history.contains("operator:demo operator")
-            && history.contains("Card blocked")
-    );
-    assert!(!applied.contains(GOOD_CARD) && !applied.contains(OPERATOR));
-    let (code, stale) = desk_post(page, "cards/confirm", OPERATOR, site, &confirm).await;
-    assert_eq!(code, 409);
-    assert!(stale.contains(operation) && stale.contains("Check the current history"));
-    let preview = format!("reference={reference}&blocked=false&reason=recovered");
-    let (code, review) = desk_post(page, "cards/preview", OPERATOR, site, &preview).await;
-    assert_eq!(code, 200);
-    assert!(review.contains("Confirm unblock") && review.contains("contract and credit checks"));
-    let confirm = format!(
-        "operation={}&reference={reference}",
-        hidden(&review, "operation")
-    );
-    let (code, applied) = desk_post(page, "cards/confirm", OPERATOR, site, &confirm).await;
-    assert_eq!(code, 200);
-    assert!(applied.contains("Change confirmed") && applied.contains("Review block"));
-    let (_, card) = desk_post(page, "lookup", READER, site, &lookup).await;
-    let history = card.split_once("id=\"card-history\"").unwrap().1;
-    assert!(history.find("Card recovered").unwrap() < history.find("Reported lost").unwrap());
+    let confirm = json!({"operation": review["operation"], "reference": reference});
+    assert_eq!(send(page, "cards/confirm", OPERATOR, &confirm).await.0, 200);
+    let (_, card) = send(page, "lookup", READER, &lookup).await;
+    let reasons: Vec<_> = card["card"]["history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|change| text(change, "reason"))
+        .collect();
+    assert_eq!(reasons, ["recovered", "lost"], "newest first");
     confirm
 }
 
 /// native-driver-enrolment/SR-303 and native-driver-enrolment/SR-305.
 /// The signed-in writer reviews the owner's rates, confirms once, and a reader
 /// can reconcile the accepted agreement with the original point and fee version.
-async fn enrol_card(page: &str) -> String {
-    let url = format!("{page}contracts?lang=en");
-    let (code, catalogue) = get(&url, Some(&basic(OPERATOR))).await;
-    assert_eq!(code, 200, "{catalogue}");
-    assert!(
-        catalogue.contains("/contracts/preview") && catalogue.contains("DE*ABC*E00001|standard")
-    );
-    let (code, reader) = get(&url, Some(&basic(READER))).await;
-    assert_eq!(code, 200);
-    assert!(reader.contains("/contracts/lookup") && !reader.contains("/contracts/preview"));
+async fn enrol_card(page: &str) -> Value {
+    let (status, options) = read(page, "contracts", OPERATOR).await;
+    assert_eq!(status, 200, "{options}");
+    let offer = options["offers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|offer| offer["point"] == "DE*ABC*E00001" && offer["plan"] == "standard")
+        .unwrap_or_else(|| panic!("{options}"));
+    assert_eq!(read(page, "contracts", READER).await.0, 403);
 
-    let site = "same-origin";
-    let intake = "selection=DE*ABC*E00001%7Cstandard&stock=STOCK-1004&account=PAYER-FLEET";
-    for (who, origin) in [(READER, site), (OPERATOR, "cross-site")] {
-        assert_eq!(
-            desk_post(page, "contracts/preview", who, origin, intake)
-                .await
-                .0,
-            403
-        );
-    }
-    let (code, review) = desk_post(page, "contracts/preview", OPERATOR, site, intake).await;
-    assert_eq!(code, 200, "{review}");
-    for term in [
-        "Review driver contract",
-        "Confirm enrolment",
-        "MSP Standard",
-        "DE*ABC*E00001",
-        "0.60 EUR/kWh",
-        "Monthly subscription",
-        "Provider fee version",
-    ] {
-        assert!(review.contains(term), "review missing {term}");
-    }
-    let id = hidden(&review, "operation");
-    let confirm = format!("operation={id}");
-    let lookup = format!("agreement={id}");
+    let writers = [OPERATOR, FINANCE_WRITER];
+    let intake = json!({"point": offer["point"], "plan": offer["plan"], "stock": "STOCK-1004",
+                        "account": "PAYER-FLEET"});
+    only(page, "contracts/preview", &writers, &intake).await;
+    let (status, review) = send(page, "contracts/preview", OPERATOR, &intake).await;
+    assert_eq!(status, 200, "{review}");
+    let terms = &review["offer"];
+    assert_eq!(terms["name"], "MSP Standard");
+    assert_eq!(terms["point"], "DE*ABC*E00001");
     assert_eq!(
-        desk_post(page, "contracts/lookup", READER, site, &lookup)
-            .await
-            .0,
-        404
+        terms["prices"][0],
+        json!({"per": "energy", "amount": "0.60"})
     );
-    for (who, origin) in [(READER, site), (OPERATOR, "cross-site")] {
-        assert_eq!(
-            desk_post(page, "contracts/confirm", who, origin, &confirm)
-                .await
-                .0,
-            403
-        );
-    }
-    let (code, issued) = desk_post(page, "contracts/confirm", OPERATOR, site, &confirm).await;
-    assert_eq!(code, 200, "{issued}");
-    assert!(
-        issued.contains("Agreement issued")
-            && issued.contains("operator:demo operator")
-            && issued.contains(id)
-    );
+    assert!(terms["monthly"].is_string() && terms["version"].is_string());
+    let id = text(&review, "operation");
+    let confirm = json!({"operation": id});
+    let lookup = json!({"agreement": id});
+    assert_eq!(send(page, "contracts/lookup", READER, &lookup).await.0, 404);
+    only(page, "contracts/confirm", &writers, &confirm).await;
+    let (status, issued) = send(page, "contracts/confirm", OPERATOR, &confirm).await;
+    assert_eq!(status, 200, "{issued}");
+    assert_eq!(issued["reference"], id);
+    assert_eq!(issued["actor"], "operator:demo operator");
     assert_eq!(
-        desk_post(page, "contracts/confirm", OPERATOR, site, &confirm)
-            .await
-            .1,
+        send(page, "contracts/confirm", OPERATOR, &confirm).await.1,
         issued
     );
-    assert_eq!(
-        desk_post(page, "contracts/lookup", READER, "cross-site", &lookup)
-            .await
-            .0,
-        403
+    let site = ask(
+        page,
+        reqwest::Method::POST,
+        "contracts/lookup",
+        READER,
+        "cross-site",
+        &lookup,
     );
-    let (status, read_receipt) = desk_post(page, "contracts/lookup", READER, site, &lookup).await;
-    assert_eq!(status, 200);
-    assert!(read_receipt.contains("Agreement issued") && read_receipt.contains(id));
-    assert!(!read_receipt.contains("Manage agreement"));
-    assert!(issued.contains("Manage agreement"));
-    let change = format!("{lookup}&action=replace&stock=STOCK-1006");
-    for (who, origin) in [(READER, site), (OPERATOR, "cross-site")] {
-        assert_eq!(
-            desk_post(page, "contracts/change/preview", who, origin, &change)
-                .await
-                .0,
-            403
-        );
-        assert_eq!(
-            desk_post(page, "contracts/change/confirm", who, origin, &confirm)
-                .await
-                .0,
-            403
-        );
-    }
-    let (status, pending) =
-        desk_post(page, "contracts/change/preview", OPERATOR, site, &change).await;
-    assert_eq!(status, 200);
-    assert!(pending.contains("Confirm change") && pending.contains("PAYER-FLEET"));
-    assert!(!pending.contains("STOCK-1006") && !pending.contains("04AB0000000006"));
-    for html in [&review, &issued] {
-        for private in ["STOCK-1004", "04AB0000000004", OPERATOR, READER] {
-            assert!(!html.contains(private));
+    assert_eq!(site.await.0, 403);
+    assert_eq!(
+        send(page, "contracts/lookup", READER, &lookup).await,
+        (200, issued.clone())
+    );
+
+    let change = json!({"agreement": id, "action": "replace", "stock": "STOCK-1006"});
+    only(page, "contracts/change/preview", &writers, &change).await;
+    let changed = json!({"agreement": id, "operation": id});
+    only(page, "contracts/change/confirm", &writers, &changed).await;
+    let (status, pending) = send(page, "contracts/change/preview", OPERATOR, &change).await;
+    assert_eq!((status, &pending["account"]), (200, &json!("PAYER-FLEET")));
+    for view in [&review, &issued, &pending] {
+        let view = view.to_string();
+        for private in [
+            "STOCK-1004",
+            "STOCK-1006",
+            "04AB0000000004",
+            "04AB0000000006",
+            OPERATOR,
+        ] {
+            assert!(!view.contains(private), "{private}: {view}");
         }
-        assert!(!html.contains("<script") && html.len() < 150_000);
     }
     confirm
 }
@@ -904,164 +830,104 @@ async fn enrol_card(page: &str) -> String {
 /// A writer records a private request and confirms the exact review. A reader, a
 /// finance-only account and a cross-origin submission cannot enter the case.
 async fn review_private_withdrawal(page: &str) {
-    let site = "same-origin";
-    let path = "contracts/withdrawal";
-    let (status, landing) = get(&format!("{page}{path}?lang=en"), Some(&basic(OPERATOR))).await;
-    assert_eq!(status, 200);
-    assert!(landing.contains("Find a case"));
-    for account in [READER, FINANCE] {
-        assert_eq!(
-            get(&format!("{page}{path}?lang=en"), Some(&basic(account)))
-                .await
-                .0,
-            403
-        );
+    let writers = [OPERATOR, FINANCE_WRITER];
+    let private = json!({"private": MARKER});
+    for action in ["lookup", "intake", "review", "confirm"] {
+        only(
+            page,
+            &format!("contracts/withdrawal/{action}"),
+            &writers,
+            &private,
+        )
+        .await;
     }
-    for action in [
-        "lookup",
-        "intake",
-        "review",
-        "confirm",
-        "evidence",
-        "credit-review",
-        "credit-confirm",
-    ] {
-        for (caller, origin) in [(OPERATOR, "cross-site"), (READER, site), (FINANCE, site)] {
-            let (code, denied) = desk_post(
-                page,
-                &format!("{path}/{action}"),
-                caller,
-                origin,
-                "private=PRIVATE-MARKER",
-            )
-            .await;
-            assert_eq!(code, 403);
-            assert!(!denied.contains("PRIVATE-MARKER"));
-        }
-    }
-    let (code, enrolment) = desk_post(
+    let intake = json!({"point": "DE*ABC*E00001", "plan": "standard", "stock": "STOCK-1005",
+                        "account": "PAYER-PRIVATE"});
+    let (status, enrolment) = send(page, "contracts/preview", OPERATOR, &intake).await;
+    assert_eq!(status, 200, "{enrolment}");
+    let agreement = &enrolment["operation"];
+    let (status, _) = send(
         page,
-        "contracts/preview",
+        "contracts/confirm",
         OPERATOR,
-        site,
-        "selection=DE*ABC*E00001%7Cstandard&stock=STOCK-1005&account=PAYER-PRIVATE",
+        &json!({"operation": agreement}),
     )
     .await;
-    assert_eq!(code, 200, "{enrolment}");
-    let agreement = hidden(&enrolment, "operation");
-    assert_eq!(
-        desk_post(
-            page,
-            "contracts/confirm",
-            OPERATOR,
-            site,
-            &format!("operation={agreement}")
-        )
-        .await
-        .0,
-        200
-    );
-    let lookup = format!("agreement={agreement}");
-    let (code, fresh) = desk_post(page, &format!("{path}/lookup"), OPERATOR, site, &lookup).await;
-    assert_eq!(code, 200, "{fresh}");
-    assert!(fresh.contains("Record request"));
+    assert_eq!(status, 200);
+
+    let lookup = json!({"agreement": agreement});
+    let path = "contracts/withdrawal";
+    let (status, fresh) = send(page, &format!("{path}/lookup"), OPERATOR, &lookup).await;
+    assert_eq!((status, &fresh["case"]), (200, &Value::Null));
     let received = time::OffsetDateTime::now_utc()
         .format(&time::format_description::well_known::Rfc3339)
         .unwrap();
-    let request = format!("{lookup}&request_ref=MAIL-DESK-1&channel=email&received_at={received}");
-    let (code, saved) = desk_post(page, &format!("{path}/intake"), OPERATOR, site, &request).await;
-    assert_eq!(code, 200, "{saved}");
-    assert!(saved.contains("MAIL-DESK-1") && saved.contains("Review decision"));
-    let draft = format!("{lookup}&outcome=approve&evidence_ref=FILE-904&billing=review_required");
-    let (code, review) = desk_post(page, &format!("{path}/review"), OPERATOR, site, &draft).await;
-    assert_eq!(code, 200, "{review}");
-    assert!(
-        review.contains("refuse the next online charging authorization")
-            && review.contains("separate billing confirmation")
-    );
-    let confirm = format!("{lookup}&operation={}", hidden(&review, "operation"));
-    let (code, approved) =
-        desk_post(page, &format!("{path}/confirm"), OPERATOR, site, &confirm).await;
-    assert_eq!(code, 200, "{approved}");
-    assert!(approved.contains("Withdrawal approved") && approved.contains("FILE-904"));
-    assert!(!approved.contains("action=\"/contracts/withdrawal/review"));
+    let request = json!({"agreement": agreement, "request_ref": "MAIL-DESK-1", "channel": "email",
+                         "received_at": received});
+    let (status, saved) = send(page, &format!("{path}/intake"), OPERATOR, &request).await;
     assert_eq!(
-        desk_post(page, &format!("{path}/confirm"), OPERATOR, site, &confirm)
-            .await
-            .1,
-        approved
+        (status, &saved["stage"]),
+        (200, &json!("received")),
+        "{saved}"
     );
+    assert_eq!(saved["request_ref"], "MAIL-DESK-1");
+    let draft = json!({"agreement": agreement, "outcome": "approve", "evidence_ref": "FILE-904",
+                       "billing": "review_required"});
+    let (status, review) = send(page, &format!("{path}/review"), OPERATOR, &draft).await;
     assert_eq!(
-        desk_post(page, &format!("{path}/lookup"), OPERATOR, site, &lookup)
-            .await
-            .1,
-        approved
+        (status, &review["blocks_online"]),
+        (200, &json!(true)),
+        "{review}"
     );
-    let (code, agreement) = desk_post(page, "contracts/lookup", OPERATOR, site, &lookup).await;
-    assert_eq!(code, 200);
-    assert!(agreement.contains("Withdrawal approved") && !agreement.contains("Review replacement"));
+    let confirm = json!({"agreement": agreement, "operation": review["operation"]});
+    let (status, approved) = send(page, &format!("{path}/confirm"), OPERATOR, &confirm).await;
     assert_eq!(
-        desk_post(
-            page,
-            &format!("{path}/credit-review"),
-            OPERATOR,
-            site,
-            &format!("{lookup}&number=INV-1")
-        )
-        .await
-        .0,
-        403
+        (status, &approved["stage"]),
+        (200, &json!("approved")),
+        "{approved}"
     );
+    assert_eq!(approved["decision"]["evidence_ref"], "FILE-904");
+    let (_, again) = send(page, &format!("{path}/confirm"), OPERATOR, &confirm).await;
+    assert_eq!(again, approved);
+    let (_, file) = send(page, &format!("{path}/lookup"), OPERATOR, &lookup).await;
+    assert_eq!(file["case"], approved);
+    let (_, view) = send(page, "contracts/lookup", OPERATOR, &lookup).await;
+    assert_eq!(view["withdrawal"], "approved");
+    // Its lines are a finance writer's to credit.
+    let credit = json!({"agreement": agreement, "account": "PAYER-PRIVATE", "period": "2026-11",
+                        "line": "L/1", "amount": "1.00"});
+    assert_eq!(send(page, "credits/review", OPERATOR, &credit).await.0, 403);
 }
 
 async fn edit_publication_settings(page: &str, csmsd: SocketAddr) {
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .unwrap();
-    let fields = "identity=CP-1&ocpp=1.6&security_profile=1&evse=DE%2AABC%2AE00001&rated_power_kw=150&tariff=ad-hoc&connector=iec62196_t2_combo&location_id=LOC-1&location_name=Depot+Mitte&street=Invalidenstrasse&house_number=1&postal_code=10115&city=Berlin&country=DE&latitude=52.5318&longitude=13.3849&time_zone=Europe%2FBerlin&reason=Verify+electricity+declaration";
-    let url = format!("{page}station/CP-1/edit");
+    let path = "stations/CP-1";
+    let (status, mut form) = read(page, "stations/CP-1/form", OPERATOR).await;
+    assert_eq!(status, 200, "{form}");
+    assert_eq!(read(page, "stations/CP-1/form", READER).await.0, 403);
     // 062-http-as-the-rfcs-mean-it/SR-117: the form carries the version it
     // was opened on.
-    let form = client
-        .get(&url)
-        .header("authorization", basic(OPERATOR))
-        .send()
-        .await
-        .unwrap()
-        .text()
-        .await
-        .unwrap();
-    let opened = form
-        .split("name=\"version\" value=\"")
-        .nth(1)
-        .and_then(|rest| rest.split('"').next())
-        .unwrap()
-        .to_owned();
-    assert_eq!(opened.len(), 32, "{form}");
-    let send = |choices: &str, version: &str| {
-        client
-            .post(&url)
-            .header("authorization", basic(OPERATOR))
-            .header("sec-fetch-site", "same-origin")
-            .header("content-type", "application/x-www-form-urlencoded")
-            .body(format!("{fields}&version={version}&{choices}"))
-            .send()
+    assert_eq!(text(&form, "version").len(), 32);
+    assert_eq!(form["publicly_accessible"], true);
+    assert_eq!(form["fully_renewable"], Value::Null);
+    form["reason"] = json!("Verify electricity declaration");
+    form["fully_renewable"] = json!(false);
+    let put = |site: &'static str, token: &'static str, form: Value| async move {
+        ask(page, reqwest::Method::PUT, path, token, site, &form).await
     };
-    let missing_choice = send("show_price=false&fully_renewable=false", &opened)
-        .await
-        .unwrap();
-    assert_eq!(missing_choice.status().as_u16(), 422);
-    let choices = "publicly_accessible=true&show_price=false&fully_renewable=false";
-    let updated = send(choices, &opened).await.unwrap();
-    let status = updated.status().as_u16();
-    assert_eq!(status, 303, "{}", updated.text().await.unwrap());
+    // An older or tampered form must not silently turn off a public station.
+    let mut missing = form.clone();
+    missing
+        .as_object_mut()
+        .unwrap()
+        .remove("publicly_accessible");
+    assert_eq!(put(SITE, OPERATOR, missing).await.0, 422);
+    assert_eq!(put(SITE, READER, form.clone()).await.0, 403);
+    assert_eq!(put("cross-site", OPERATOR, form.clone()).await.0, 403);
+    let saved = put(SITE, OPERATOR, form.clone()).await;
+    assert_eq!(saved.0, 204, "{}", saved.1);
     // A second operator who opened the form before that change saves nothing.
-    let late = send(choices, &opened).await.unwrap();
-    assert_eq!(late.status().as_u16(), 409);
-    let late = late.text().await.unwrap();
-    assert!(late.contains("Nichts wurde gespeichert"), "{late}");
-    assert!(late.contains("role=\"alert\""), "{late}");
+    let late = put(SITE, OPERATOR, form).await;
+    assert_eq!((late.0, &late.1["code"]), (409, &json!("changed")));
     let (_, view) = get(
         &format!("http://{csmsd}/v1/csmsd/stations/CP-1"),
         Some(&format!("Bearer {OPERATOR}")),
@@ -1076,7 +942,16 @@ async fn edit_publication_settings(page: &str, csmsd: SocketAddr) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_rate_heute_shows_is_the_count_billd_received() {
     tokio::time::timeout(Duration::from_secs(30), async {
-        let estate = Estate::new();
+        let mut estate = Estate::new();
+        // Customers sign in at a local identity provider, which signs their tokens.
+        let idp = portald::idp::start(portald::idp::Options::local(
+            emob_service::system_clock(),
+        ))
+        .await
+        .unwrap();
+        estate.text = estate
+            .text
+            .replace("https://id.example/realms/kunden", &idp.issuer);
         let empd = empd::daemon::run(empd::daemon::Options {
             http: estate.empd,
             ops: "127.0.0.1:0".parse().unwrap(),
@@ -1100,15 +975,6 @@ async fn the_rate_heute_shows_is_the_count_billd_received() {
         })
         .await
         .expect("billd starts");
-        let accounting = accountingd::run(accountingd::Options {
-            http: "127.0.0.1:0".parse().unwrap(),
-            ops: "127.0.0.1:0".parse().unwrap(),
-            journal: estate.dir.join("journals/accountingd"),
-            estate: estate.sections(),
-            env: env(),
-            shutdown: Shutdown::new(),
-            identity: Identity::new("accountingd", "test"),
-        }).await.expect("accountingd starts");
         let roamd = roamd::daemon::run(roamd::daemon::Options {
             http: estate.roamd,
             ops: "127.0.0.1:0".parse().unwrap(),
@@ -1141,7 +1007,7 @@ async fn the_rate_heute_shows_is_the_count_billd_received() {
             "/v1/poid/dynamic",
             axum::routing::get(|headers: axum::http::HeaderMap| async move {
                 assert_eq!(headers["authorization"], format!("Bearer {READER}"));
-                axum::Json(serde_json::json!({
+                axum::Json(json!({
                     "accepted_at": "2026-11-25T09:10:33Z", "snapshot_at": "2026-11-25T09:00:00Z",
                     "static_attempts": 4, "static_last_attempt": "2026-11-25T08:51:00Z", "static_accepted_at": "2026-11-25T08:51:12Z",
                     "attempts": 13, "last_attempt": "2026-11-25T09:10:31Z",
@@ -1152,7 +1018,6 @@ async fn the_rate_heute_shows_is_the_count_billd_received() {
         let serving = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
         let mut desk_estate: deskd::Estate = estate.sections();
         desk_estate.desk.poid = Some(format!("http://{publisher}"));
-        desk_estate.services.accountingd = Some(format!("http://{}", accounting.http));
         let desk = deskd::run(deskd::Options {
             http: "127.0.0.1:0".parse().unwrap(),
             ops: "127.0.0.1:0".parse().unwrap(),
@@ -1166,13 +1031,14 @@ async fn the_rate_heute_shows_is_the_count_billd_received() {
         .await
         .expect("deskd starts");
         let page = format!("http://{}/", desk.http);
-        line_credit_forms_require_a_finance_writer_and_same_origin(&page).await;
-        finance_file_import(&page).await;
-        erasure_is_reviewed_by_a_named_privacy_operator(&page).await;
+        line_credits_need_a_finance_writer(&page).await;
+        handovers_are_read_by_finance_and_resent_by_a_writer(&page).await;
+        let person = a_writer_invites_and_the_code_is_shown_once(&page, estate.empd, &idp).await;
+        erasure_is_reviewed_by_a_named_privacy_operator(&page, &person).await;
 
         // SR-098: deskd witnesses every journalled daemon it reads.
         let rounds = desk.watch.round().await;
-        assert_eq!(rounds.len(), 5, "{rounds:?}");
+        assert_eq!(rounds.len(), 4, "{rounds:?}");
         assert!(
             rounds
                 .iter()
@@ -1180,28 +1046,25 @@ async fn the_rate_heute_shows_is_the_count_billd_received() {
             "{rounds:?}"
         );
 
-        // SR-050: no password, no page.
-        let (status, body) = get(&page, None).await;
-        assert_eq!(status, 401);
-        assert!(body.is_empty());
+        // SR-050: no password, no page and no data.
+        for path in ["", "api/session", "api/today"] {
+            let (status, body) = get(&format!("{page}{path}"), None).await;
+            assert_eq!(status, 401);
+            assert!(body.is_empty());
+        }
         let (status, _) = get(&page, Some(&basic("not-the-token"))).await;
         assert_eq!(status, 401);
-        // SR-056: nothing on this surface changes anything.
-        let posted = reqwest::Client::new()
-            .post(&page)
-            .header("authorization", basic(OPERATOR))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(posted.status().as_u16(), 405);
-        // SR-095: a cursor is a number or the page refuses, echoing nothing.
-        for query in ["refused=%22%3E%3Cscript%3E", "silent=-1", "invoices=1e3"] {
-            let (status, body) = get(&format!("{page}?{query}"), Some(&basic(OPERATOR))).await;
-            assert_eq!(status, 400, "{query}");
-            assert!(!body.contains('<') && !body.contains("script"), "{body}");
+        the_desk_is_one_document(&page).await;
+        the_session_says_what_the_operator_may_do(&page).await;
+        // SR-095: a cursor is a number or the desk refuses, echoing nothing.
+        for query in ["refused=PRIVATE-MARKER", "silent=-1", "invoices=1e3"] {
+            assert_eq!(read(&page, &format!("today?{query}"), OPERATOR).await.0, 400, "{query}");
         }
-        let (status, _) = get(&format!("{page}?refused=0"), Some(&basic(OPERATOR))).await;
-        assert_eq!(status, 200, "a cursor past the oldest is an empty page");
+        assert_eq!(
+            read(&page, "today?refused=0", OPERATOR).await.0,
+            200,
+            "a cursor past the oldest is an empty page"
+        );
 
         let station =
             MockStation::connect(&format!("ws://{}/ocpp", csmsd.ocpp), "CP-1").expect("a station");
@@ -1215,7 +1078,7 @@ async fn the_rate_heute_shows_is_the_count_billd_received() {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         let received = loop {
             let (_, body) = get(&billd_view, Some(&format!("Bearer {OPERATOR}"))).await;
-            let view: serde_json::Value = serde_json::from_str(&body).unwrap();
+            let view: Value = serde_json::from_str(&body).unwrap();
             let received = usize::try_from(view["received"].as_u64().unwrap()).unwrap();
             if received > 0 {
                 break received;
@@ -1234,7 +1097,7 @@ async fn the_rate_heute_shows_is_the_count_billd_received() {
             Some(&format!("Bearer {OPERATOR}")),
         )
         .await;
-        let csmsd_view: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let csmsd_view: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(
             csmsd_view["success"]["today"]["estate"],
             csmsd_view["success"]["week"]["estate"]
@@ -1245,65 +1108,49 @@ async fn the_rate_heute_shows_is_the_count_billd_received() {
         assert_eq!(estate_rate["failed"]["evidence"], 1);
         assert_eq!(estate_rate["failed"]["authorisation"], 1);
 
-        // …and on the page, as an operator reads it.
-        let (status, heute) = get(&page, Some(&basic(OPERATOR))).await;
+        // …and on Heute, as an operator reads it.
+        let (status, heute) = read(&page, "today", OPERATOR).await;
         assert_eq!(status, 200);
-        assert!(
-            heute.contains(&format!("{received} von 3 Ladevorgängen abgerechnet")),
-            "{heute}"
-        );
-        assert!(heute.contains("Nachweis <span class=\"num\">1</span>"));
-        assert!(heute.contains("Autorisierung <span class=\"num\">1</span>"));
-        // The tampered session leads the queue, with its reason and paragraph.
-        let first_row = heute
-            .find("<li id=\"s-")
-            .expect("a refused session row");
-        assert!(first_row < heute.find("id=\"duties\"").unwrap());
-        investigate(&page, &csmsd_view["refused"]["items"][0], &heute).await;
-        assert!(
-            heute.contains("2026-11-25T09:10:33Z") && heute.contains("Letzte Empfangsbestätigung")
-        );
-        let (status, asset) = get(
-            &format!("{page}station/CP-1?lang=en"),
-            Some(&basic(OPERATOR)),
-        )
-        .await;
-        assert_eq!(status, 200);
-        assert!(asset.contains("On-site visibility unverified"));
-        let (status, edit) = get(
-            &format!("{page}station/CP-1/edit?lang=en"),
-            Some(&basic(OPERATOR)),
-        )
-        .await;
-        assert_eq!(status, 200);
-        assert!(edit.contains("value=\"true\" selected>Public"));
-        assert!(edit.contains("value=\"unknown\" selected>Undeclared"));
-        let (status, station_read) = get(&format!("{page}station/CP-1?lang=en"), Some(&basic(READER))).await;
-        assert_eq!(status, 200);
-        assert!(station_read.contains("read-only access") && !station_read.contains("<form method=\"post\""));
-        let (status, index) = get(&format!("{page}stations?lang=en"), Some(&basic(READER))).await;
-        assert_eq!(status, 200);
-        assert!(index.contains("read-only access") && !index.contains("/stations/new"));
-        for path in ["station/CP-1/edit", "stations/new"] {
-            assert_eq!(get(&format!("{page}{path}?lang=en"), Some(&basic(READER))).await.0, 403);
+        let fleet = &heute["csmsd"]["view"];
+        assert_eq!(fleet["today"]["estate"]["billed"], received);
+        assert_eq!(fleet["today"]["estate"]["attempted"], 3);
+        let causes: Vec<_> = fleet["today"]["estate"]["failed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|failed| (text(&failed["cause"], "de"), failed["count"].clone()))
+            .collect();
+        assert!(causes.contains(&("Nachweis", json!(1))), "{causes:?}");
+        assert!(causes.contains(&("Autorisierung", json!(1))), "{causes:?}");
+        // The tampered session comes with its reason and paragraph.
+        let refusal = &fleet["refused"]["items"][0];
+        assert_eq!(refusal["position"], csmsd_view["refused"]["items"][0]["position"]);
+        assert!(text(&refusal["why"]["headline"], "de").contains("Eine Signatur passt nicht"));
+        assert_eq!(refusal["why"]["cite"], "[MessEG §33]");
+        investigate(&page, refusal).await;
+        let sent = &heute["publication"]["view"];
+        assert_eq!(sent["accepted_at"], "2026-11-25T09:10:33Z");
+        assert_eq!(sent["last_attempt"], "2026-11-25T09:10:31Z");
+        assert_eq!((&sent["static_attempts"], &sent["missed_deadlines"]), (&json!(4), &json!(1)));
+        // SR-057: no card, no contract on the page.
+        for absent in [GOOD_CARD, BLOCKED_CARD, "DE-MSP-C00000001", OPERATOR] {
+            assert!(!heute.to_string().contains(absent), "{absent} is on Heute");
         }
+        let (status, station_page) = read(&page, "stations/CP-1", READER).await;
+        assert_eq!(status, 200, "{station_page}");
+        assert_eq!(station_page["station"]["identity"], "CP-1");
+        let (status, index) = read(&page, "stations", READER).await;
+        assert_eq!(status, 200);
+        assert_eq!(index["items"][0]["identity"], "CP-1", "{index}");
+        let nothing = json!({"publicly_accessible": true, "fully_renewable": null, "show_price": false});
+        only(&page, "stations", &[OPERATOR, FINANCE_WRITER], &nothing).await;
+        agent_holds_are_read_and_settled_through_the_desk(&page).await;
         let confirmation = control_card(&page).await;
         let enrolment = enrol_card(&page).await;
         review_private_withdrawal(&page).await;
         edit_publication_settings(&page, estate.csmsd).await;
         an_assistant_reads_sessions_faults_and_disputes(&page).await;
         serving.abort();
-        assert!(
-            heute.contains("2026-11-25T09:10:31Z")
-                && heute.contains("Dynamische Übertragungsversuche einschließlich Wiederholungen")
-                && heute.contains("Statische Tabelle</dt><dd>Versuche 4")
-        );
-        assert!(heute.contains("Eine Signatur passt nicht"));
-        assert!(heute.contains("[MessEG §33]"));
-        // SR-057: no card, no contract on the page.
-        for absent in [GOOD_CARD, BLOCKED_CARD, "DE-MSP-C00000001", OPERATOR] {
-            assert!(!heute.contains(absent), "{absent} is on the page");
-        }
 
         // SR-054: a billd nobody answers for — a deskd reading it at a port
         // nothing listens on — is named; the rest still renders.
@@ -1315,7 +1162,6 @@ async fn the_rate_heute_shows_is_the_count_billd_received() {
         .unwrap();
         blind.services.empd = format!("http://{nobody}");
         blind.services.roamd = format!("http://{nobody}");
-        blind.services.accountingd = Some(format!("http://{}", accounting.http));
         let blind = deskd::run(deskd::Options {
             http: "127.0.0.1:0".parse().unwrap(),
             ops: "127.0.0.1:0".parse().unwrap(),
@@ -1329,37 +1175,26 @@ async fn the_rate_heute_shows_is_the_count_billd_received() {
         })
         .await
         .expect("a second deskd starts");
-        let (_, heute) = get(&format!("http://{}/", blind.http), Some(&basic(OPERATOR))).await;
-        assert!(
-            heute.contains("<strong>billd</strong> antwortet nicht"),
-            "{heute}"
-        );
-        assert!(heute.contains("Eine Signatur passt nicht"));
-        assert!(!heute.contains("class=\"calm"));
-        assert!(
-            heute.contains("Montag, 01.06.2026")
-                && heute.contains("datetime=\"2026-06-01T08:00:00Z\""),
-            "the page's today is its clock's: {heute}"
-        );
-        let (code, unknown) = desk_post(&format!("http://{}/", blind.http), "cards/confirm", OPERATOR, "same-origin", &confirmation).await;
-        assert_eq!(code, 502);
-        assert!(unknown.contains("may have taken effect") && unknown.contains("Check card history"));
-        assert!(unknown.contains(&format!("<code>{}</code>", hidden(&unknown, "operation"))));
-        assert!(unknown.contains("Retry this confirmation"));
-        let (code, unknown) = desk_post(&format!("http://{}/", blind.http), "contracts/confirm", OPERATOR, "same-origin", &enrolment).await;
-        assert_eq!(code,502);
-        assert!(unknown.contains("may already exist") && unknown.contains("Check agreement") && unknown.contains("Retry this confirmation"));
-        assert_eq!(hidden(&unknown,"operation"),hidden(&unknown,"agreement"));
-        // An owner that does not answer is named, never an empty answer.
         let blind_page = format!("http://{}/", blind.http);
-        let (_, down) = mcp(&blind_page, Some(READER), None, "tools/call", serde_json::json!({"name":"disputes","arguments":{}})).await;
+        let (_, heute) = read(&blind_page, "today", OPERATOR).await;
+        assert_eq!(heute["billd"]["state"], "down", "{heute}");
+        assert!(heute["billd"]["since"].is_string());
+        assert_eq!(heute["csmsd"]["state"], "up");
+        assert_eq!(heute["now"], "2026-06-01T08:00:00Z", "today is its clock's");
+        // A confirmation that got no answer may have taken effect.
+        for (path, body) in [("cards/confirm", &confirmation), ("contracts/confirm", &enrolment)] {
+            let (status, unknown) = send(&blind_page, path, OPERATOR, body).await;
+            assert_eq!((status, &unknown["code"]), (502, &json!("unconfirmed")), "{path}");
+            assert_eq!(unknown["owner"], "empd");
+        }
+        // An owner that does not answer is named, never an empty answer.
+        let (_, down) = mcp(&blind_page, Some(READER), None, "tools/call", json!({"name":"disputes","arguments":{}})).await;
         assert_eq!(down["result"]["isError"], true, "{down}");
         assert!(down.to_string().contains("roamd is unavailable"), "{down}");
         blind.kill().await;
         station.shutdown(Duration::from_secs(1)).await;
         empd.kill().await;
         desk.kill().await;
-        accounting.kill().await;
         billd.kill().await;
         csmsd.kill().await;
         roamd.kill().await;
@@ -1368,47 +1203,46 @@ async fn the_rate_heute_shows_is_the_count_billd_received() {
     .expect("the story ran in under thirty seconds");
 }
 
-// The desk renders the owner's decision and recovers a stale form without
-// submitting another movement. The accounting suite verifies the movement itself.
+/// SR-428: a handover's row. What the account system said is text, a month
+/// shows what was reported paid, and a refused one is sent again under the
+/// clerk's own credential.
 #[tokio::test]
-async fn a_finance_writer_can_review_recover_and_reopen_a_credit_offset_from_the_desk() {
-    use axum::extract::{Json, Request};
-    use axum::http::StatusCode;
-    use axum::response::IntoResponse as _;
-    use serde_json::{Value, json};
+async fn a_refused_handover_carries_its_reason_and_is_sent_again() {
+    use axum::extract::{Json, Path};
+    use axum::http::{HeaderMap, StatusCode};
 
-    let receipt = json!({"account":"FLEET-A","currency":"EUR","source_number":"INV-A","target_number":"INV-B",
-        "amount_minor":2000,"actor":"operator:Line reviewer","review":"a".repeat(64),
-        "source_before_minor":-3000,"source_after_minor":-1000,"target_before_minor":8000,"target_after_minor":6000});
-    let records = receipt.clone();
+    const REFERENCE: &str = "month/PAYER-PRIVATE/2026-10/1";
     let owner = axum::Router::new()
-        .route("/v1/accountingd/balance", axum::routing::post(async move || Json(json!({
-            "issuer":"DE*MSP","account":"FLEET-A","currency":"EUR","can_allocate":false,"can_offset":true,
-            "net_due_minor":5000,"credit_minor":1000,"unapplied_minor":0,
-            "documents":[{"number":"INV-A","kind":"invoice","amount_minor":10000,"predecessor":null,
-                       "open_minor":0,"due_minor":-1000,"incoming_minor":0,"outgoing_minor":2000}],
-            "payments":[],"held":[],"allocations":[],"offsets":[records],"next_page":1
-        }))))
-        .route("/v1/accountingd/withdrawal/evidence", axum::routing::post(async |Json(input): Json<Value>| Json(json!({
-            "number":input["number"],"currency":"EUR","account":"FLEET-A",
-            "due_minor":if input["number"]=="INV-A" {-1000} else {6000}
-        }))))
-        .route("/v1/accountingd/offsets/{action}", axum::routing::post(async move |req: Request| {
-            assert_eq!(req.headers()["authorization"],format!("Bearer {FINANCE_WRITER}"));
-            let confirm = req.uri().path().ends_with("/confirm");
-            let payload: Value = serde_json::from_slice(&axum::body::to_bytes(req.into_body(),2048).await.unwrap()).unwrap();
-            for key in ["source_number","target_number","currency","account","amount_minor"] {
-                assert_eq!(payload[key], receipt[key], "{key}");
-            }
-            if confirm && payload["review"]!=receipt["review"] {
-                return StatusCode::CONFLICT.into_response();
-            }
-            Json(receipt.clone()).into_response()
-        }));
+        .route(
+            "/v1/billd/handovers",
+            axum::routing::get(async |headers: HeaderMap| {
+                assert!(
+                    [FINANCE, FINANCE_WRITER]
+                        .iter()
+                        .any(|token| headers["authorization"] == format!("Bearer {token}"))
+                );
+                Json(json!({"items":[
+                    {"reference":REFERENCE,"account":"PAYER-PRIVATE","kind":"month","period":"2026-10",
+                     "state":"refused","status":422,"reason":"<script>alert(1)</script> unknown contract",
+                     "at":"2026-11-01T06:00:00Z","settled":"12.50"},
+                    {"reference":"holder/PAYER-PRIVATE/0011223344556677","account":"PAYER-PRIVATE","kind":"holder",
+                     "period":null,"state":"accepted","status":200,"reason":null,
+                     "at":"2026-11-01T05:59:00Z","settled":null}
+                ],"next":7}))
+            }),
+        )
+        .route(
+            "/v1/billd/handovers/{reference}/resend",
+            axum::routing::post(async |headers: HeaderMap, Path(reference): Path<String>| {
+                assert_eq!(headers["authorization"], format!("Bearer {FINANCE_WRITER}"));
+                assert_eq!(reference, REFERENCE, "the reference is one encoded segment");
+                StatusCode::ACCEPTED
+            }),
+        );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let estate = Estate::new();
     let mut config: deskd::Estate = estate.sections();
-    config.services.accountingd = Some(format!("http://{}", listener.local_addr().unwrap()));
+    config.services.billd = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, owner).await.unwrap() });
     let desk = deskd::run(deskd::Options {
         http: "127.0.0.1:0".parse().unwrap(),
@@ -1424,127 +1258,96 @@ async fn a_finance_writer_can_review_recover_and_reopen_a_credit_offset_from_the
     .unwrap();
     let page = format!("http://{}/", desk.http);
 
-    let scope = "account=FLEET-A&currency=EUR";
-    for (user, can_write) in [(FINANCE, false), (FINANCE_WRITER, true)] {
-        let (status, html) =
-            desk_post(&page, "receivables/balance", user, "same-origin", scope).await;
-        assert_eq!(status, 200);
-        assert!(html.contains("Posted credit offsets") && html.contains("operator:Line reviewer"));
-        assert_eq!(
-            html.contains("action=\"/receivables/offsets/review"),
-            can_write
-        );
-        if can_write {
-            assert!(html.contains(
-                "Invoice with available credit<br><input type=\"text\" name=\"source_number\""
-            ));
-            assert!(html.contains("Invoice to pay<br><input type=\"text\" name=\"target_number\""));
-            assert!(html.contains(r#"<option value="INV-A">10.00 EUR</option>"#));
-            assert!(html.contains(r#"<datalist id="offset-targets"></datalist>"#));
-        }
-    }
-    for path in ["receivables/offsets/review", "receivables/offsets/confirm"] {
-        for (user, origin) in [
-            (FINANCE, "same-origin"),
-            (OPERATOR, "same-origin"),
-            (FINANCE_WRITER, "cross-site"),
-        ] {
-            assert_eq!(desk_post(&page, path, user, origin, scope).await.0, 403);
-        }
-    }
-    let selected = format!("{scope}&source_number=INV-A&target_number=INV-B");
-    let (status, review) = desk_post(
-        &page,
-        "receivables/offsets/review",
-        FINANCE_WRITER,
-        "same-origin",
-        &format!("{selected}&amount=20%2C00"),
-    )
-    .await;
-    assert_eq!(status, 200);
-    for text in [
-        "Credit on invoice INV-A",
-        "Amount due on invoice INV-B",
-        "Before</dt><dd>30.00 EUR",
-        "After</dt><dd>10.00 EUR",
-        "Before</dt><dd>80.00 EUR",
-        "After</dt><dd>60.00 EUR",
-        "Confirm credit offset",
-    ] {
-        assert!(review.contains(text), "{text}");
-    }
-    let confirmation = format!(
-        "{selected}&amount_minor=2000&review={}",
-        hidden(&review, "review")
-    );
-    let (status, posted) = desk_post(
-        &page,
-        "receivables/offsets/confirm",
-        FINANCE_WRITER,
-        "same-origin",
-        &confirmation,
-    )
-    .await;
-    assert_eq!(status, 200);
-    for text in [
-        "Credit applied",
-        "Receipt reference",
-        "Confirmed by",
-        "operator:Line reviewer",
-    ] {
-        assert!(posted.contains(text), "{text}");
-    }
-    assert!(!posted.contains("action=\"/receivables/offsets/confirm"));
+    let (code, list) = read(&page, "handovers", FINANCE).await;
+    assert_eq!(code, 200, "{list}");
+    let refused = &list["items"][0];
     assert_eq!(
-        desk_post(
-            &page,
-            "receivables/offsets/confirm",
-            FINANCE_WRITER,
-            "same-origin",
-            &confirmation
-        )
-        .await
-        .1,
-        posted
+        refused["reason"],
+        "<script>alert(1)</script> unknown contract"
     );
-    let stale = format!("{selected}&amount_minor=2000&review={}", "e".repeat(64));
-    let (status, changed) = desk_post(
-        &page,
-        "receivables/offsets/confirm",
-        FINANCE_WRITER,
-        "same-origin",
-        &stale,
-    )
-    .await;
-    assert_eq!(status, 409);
-    for text in [
-        "Available credit · INV-A · <strong>10.00 EUR",
-        "Amount due · INV-B · <strong>60.00 EUR",
-        "value=\"INV-A\"",
-        "value=\"INV-B\"",
-        "value=\"20.00\"",
-    ] {
-        assert!(changed.contains(text), "{text}");
-    }
-    assert!(!changed.contains("action=\"/receivables/offsets/confirm"));
-    let de = reqwest::Client::new()
-        .post(format!("{page}receivables/offsets/review?lang=de"))
-        .header("authorization", basic(FINANCE_WRITER))
-        .header("sec-fetch-site", "same-origin")
-        .header("content-type", "application/x-www-form-urlencoded")
-        .body(format!("{selected}&amount=20,00"))
-        .send()
-        .await
-        .unwrap()
-        .text()
-        .await
-        .unwrap();
-    assert!(
-        de.contains("Guthaben auf Rechnung INV-A")
-            && de.contains("30,00 EUR")
-            && de.contains("Verrechnung bestätigen")
+    assert_eq!(
+        (&refused["settled"], &refused["status"]),
+        (&json!("12.50"), &json!(422))
+    );
+    assert_eq!(list["items"][1]["state"], "accepted");
+    assert_eq!(list["next"], 7);
+    let again = json!({"reference": REFERENCE});
+    assert_eq!(
+        send(&page, "handovers/resend", FINANCE, &again).await.0,
+        403
+    );
+    assert_eq!(
+        send(&page, "handovers/resend", FINANCE_WRITER, &again)
+            .await
+            .0,
+        204
     );
     desk.kill().await;
     server.abort();
-    std::fs::remove_dir_all(estate.dir).unwrap();
+}
+
+// 064-the-estate-among-others/SR-450
+/// A uid two partners hold, on Heute and on the roaming page: four characters
+/// of it, both holders, the last tap — and `roamd` is asked for its page of
+/// collisions by cursor.
+#[tokio::test]
+async fn sr_450_a_shared_card_shows_four_characters_and_both_holders() {
+    use axum::extract::{Json, Query};
+
+    let owner = axum::Router::new().route(
+        "/v1/roamd/today",
+        axum::routing::get(async |Query(asked): Query<BTreeMap<String, String>>| {
+            let older = (!asked.contains_key("collisions")).then_some(4);
+            Json(json!({
+                "limit": 50, "partners": [], "refused_deliveries": 0,
+                "consignments": { "total": 0, "items": [], "older": null },
+                "collisions": { "total": 2, "older": older, "items": [{
+                    "card": "ab".repeat(32), "last4": "AB12",
+                    "holders": ["DE*EMT", "NL*XYZ"],
+                    "since": "2026-12-01T08:00:00Z",
+                    "last": { "outcome": "accepted", "party": "NL*XYZ",
+                              "at": "2026-12-04T10:05:00Z" },
+                }]},
+            }))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let estate = Estate::new();
+    let mut config: deskd::Estate = estate.sections();
+    config.services.roamd = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, owner).await.unwrap() });
+    let desk = deskd::run(deskd::Options {
+        http: "127.0.0.1:0".parse().unwrap(),
+        ops: "127.0.0.1:0".parse().unwrap(),
+        estate: config,
+        env: env(),
+        shutdown: Shutdown::new(),
+        identity: Identity::new("deskd", "test"),
+        clock: deskd::system_clock(),
+        witness: estate.dir.join("witness"),
+    })
+    .await
+    .unwrap();
+    let page = format!("http://{}/", desk.http);
+
+    let (code, heute) = read(&page, "today", OPERATOR).await;
+    assert_eq!(code, 200, "{heute}");
+    let shared = &heute["roamd"]["view"]["collisions"];
+    let card = &shared["items"][0];
+    assert_eq!(card["last4"], "AB12");
+    assert_eq!(card["holders"], json!(["DE*EMT", "NL*XYZ"]));
+    assert_eq!(card["last"]["party"], "NL*XYZ");
+    assert_eq!(
+        shared["older"], 4,
+        "the older collisions are one cursor away"
+    );
+    let (_, older) = read(&page, "today?collisions=4", OPERATOR).await;
+    let older = &older["roamd"]["view"]["collisions"];
+    assert_eq!(older["older"], Value::Null, "the cursor reached roamd");
+    let (code, roaming) = read(&page, "roaming", OPERATOR).await;
+    assert_eq!(code, 200, "{roaming}");
+    assert_eq!(roaming["collisions"]["items"][0], *card);
+    assert_eq!(roaming["collisions"]["total"], 2);
+    desk.kill().await;
+    server.abort();
 }

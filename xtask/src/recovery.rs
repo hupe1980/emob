@@ -16,15 +16,14 @@ use emob_service::journal::{Journal, Memory};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-const SERVICES: [&str; 6] = ["csmsd", "billd", "roamd", "empd", "poid", "accountingd"];
-const CHECKS: [&str; 7] = [
+const SERVICES: [&str; 5] = ["csmsd", "billd", "roamd", "empd", "poid"];
+const CHECKS: [&str; 6] = [
     "settled",
     "refused",
     "invoice",
     "cards",
     "roaming",
     "publication",
-    "receivables",
 ];
 const GIB: u64 = 1024 * 1024 * 1024;
 const SMALL: u64 = 1024 * 1024;

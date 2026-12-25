@@ -25,7 +25,7 @@
 //! There is no bridge here into a bookkeeping engine. Posting into a journal
 //! needs a **journal** — accounts, a calendar, a policy, a database — none of
 //! which can live in a crate that promises to read no clock. `mako` declares
-//! `doubleentry` in one manifest, `services/accountingd`, and in no crate;
+//! `doubleentry` in the manifest of its bookkeeping service, and in no crate;
 //! `billd` is where it belongs here.
 //!
 //! Nor is it only layering: `doubleentry` salts a memo from the OS random

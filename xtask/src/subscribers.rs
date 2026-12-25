@@ -207,7 +207,7 @@ fn sample(emitter: &Emitter, entry: &'static events::EventType, id: &str) -> Str
             serde_json::json!({
                 "cdr": {"key": {"party": "DE*TST", "id": id}},
                 "token": {"issuer": "DE*TST", "contract_id": "DE-TST-C00000000"},
-                "partner": "DE*TST", "stated_gross": "0", "currency": "EUR",
+                "partner": "DE*TST", "stated_net": "0", "currency": "EUR",
             }),
             false,
         )

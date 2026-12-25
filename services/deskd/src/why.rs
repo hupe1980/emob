@@ -7,10 +7,12 @@
 //! German and English. The `match` is exhaustive, so a kind the domain adds is
 //! a build failure here rather than a refusal the page cannot explain.
 
-use core::fmt::Write as _;
-
 use emob_eichrecht::{Disqualifies, Finding, FindingKind};
-use emob_service::ui::{Lang, escape};
+use emob_service::ui::Lang;
+use schemars::JsonSchema;
+use serde::Serialize;
+
+use crate::api::Text;
 
 /// What a finding means, and what would have made the session billable.
 struct Words {
@@ -156,7 +158,7 @@ pub fn headline(
 ) -> (String, Option<&'static str>) {
     if let Some(first) = findings.first() {
         let w = words(first.kind);
-        return (escape(pick(lang, w.what)), Some(first.kind.citation()));
+        return (pick(lang, w.what).to_owned(), Some(first.kind.citation()));
     }
     let line = match reasons.first().map(String::as_str) {
         None => lang.pick("Abgelehnt, ohne genannten Grund.", "Refused, with no reason given."),
@@ -167,7 +169,7 @@ pub fn headline(
             Lang::De => "Die Abrechnung wurde abgelehnt. Die Originalmeldung steht unter „Warum?“.",
         },
     };
-    (escape(line), None)
+    (line.to_owned(), None)
 }
 
 /// Why a session was refused, in plain English and without markup, for an
@@ -188,59 +190,70 @@ pub fn plain(findings: &[Finding], reasons: &[String]) -> serde_json::Value {
     })
 }
 
-/// Counts of diagnostic entries the owner excluded from the bounded view.
-pub(crate) fn omitted(lang: Lang, findings: usize, reasons: usize) -> String {
-    if findings == 0 && reasons == 0 {
-        return String::new();
-    }
-    format!(
-        "<p class=\"muted\">{} · {} {findings} · {} {reasons}</p>",
-        lang.pick(
-            "Weitere Einträge im Protokoll",
-            "Additional entries in the record"
-        ),
-        lang.pick("Befunde", "Findings"),
-        lang.pick("Gründe", "Reasons")
-    )
+/// One finding, as the desk opens it under "Warum?".
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct Explained {
+    /// What it means.
+    pub what: Text,
+    /// The paragraph it rests on.
+    pub cite: String,
+    /// What it takes from the session.
+    pub takes: Text,
+    /// The chain's own sentence.
+    pub detail: String,
+    /// What would have made the session billable.
+    pub fix: Text,
 }
 
-/// The "Warum?" disclosure for one refused session, as markup.
+/// Why a session was refused.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct Explanation {
+    /// The one line that answers it.
+    pub headline: Text,
+    /// The paragraph, when the evidence names one.
+    pub cite: Option<String>,
+    /// Each finding.
+    pub findings: Vec<Explained>,
+    /// What `csmsd` said beyond the findings, in its own words.
+    pub diagnostics: Vec<String>,
+    /// Entries of the record the owner left out of this view.
+    pub omitted_findings: usize,
+    /// Reasons the owner left out of this view.
+    pub omitted_reasons: usize,
+}
+
+/// The explanation of one refused session.
 #[must_use]
-pub fn details(lang: Lang, findings: &[Finding], reasons: &[String]) -> String {
-    if findings.is_empty() && reasons.is_empty() {
-        return String::new();
+pub fn explain(
+    findings: &[Finding],
+    reasons: &[String],
+    omitted_findings: usize,
+    omitted_reasons: usize,
+) -> Explanation {
+    Explanation {
+        headline: Text::of(|lang| headline(lang, findings, reasons).0),
+        cite: headline(Lang::De, findings, reasons).1.map(str::to_owned),
+        findings: findings
+            .iter()
+            .map(|finding| {
+                let w = words(finding.kind);
+                Explained {
+                    what: Text::of(|lang| pick(lang, w.what)),
+                    cite: finding.kind.citation().to_owned(),
+                    takes: Text::of(|lang| takes(lang, finding.takes)),
+                    detail: finding.detail.clone(),
+                    fix: Text::of(|lang| pick(lang, w.fix)),
+                }
+            })
+            .collect(),
+        diagnostics: reasons
+            .iter()
+            .filter(|reason| !findings.iter().any(|finding| finding.detail == **reason))
+            .cloned()
+            .collect(),
+        omitted_findings,
+        omitted_reasons,
     }
-    let mut items = String::new();
-    for finding in findings {
-        let w = words(finding.kind);
-        let _ = write!(
-            items,
-            "<li><p>{what} <span class=\"cite\">{cite}</span></p>\
-             <p class=\"detail\">{takes} {detail}</p>\
-             <p class=\"fix\"><strong>{if_}</strong> {fix}</p></li>",
-            what = escape(pick(lang, w.what)),
-            cite = escape(finding.kind.citation()),
-            takes = escape(takes(lang, finding.takes)),
-            detail = escape(&finding.detail),
-            if_ = lang.pick("Abrechenbar, wenn", "Billable, if"),
-            fix = escape(pick(lang, w.fix)),
-        );
-    }
-    for reason in reasons {
-        if findings.iter().any(|finding| finding.detail == *reason) {
-            continue;
-        }
-        let _ = write!(
-            items,
-            "<li><p><strong>{}</strong></p><p class=\"detail\">{}</p></li>",
-            lang.pick("Originalmeldung von csmsd", "Original CSMS diagnostic"),
-            escape(reason)
-        );
-    }
-    format!(
-        "<details><summary>{summary}</summary><ol class=\"findings\">{items}</ol></details>",
-        summary = lang.pick("Warum?", "Why?"),
-    )
 }
 
 const fn pick(lang: Lang, pair: (&'static str, &'static str)) -> &'static str {
@@ -295,39 +308,34 @@ mod tests {
             takes: Disqualifies::Both,
             detail: "record 2: the signature does not verify".into(),
         }];
-        let (line, cite) = headline(Lang::De, &findings, &[]);
-        assert!(line.contains("Signatur"), "{line}");
-        assert_eq!(cite, Some("[MessEG §33]"));
-        let open = details(Lang::De, &findings, &[]);
-        assert!(open.contains("<summary>Warum?</summary>"));
-        assert!(open.contains("[MessEG §33]"));
-        assert!(open.contains("Abrechenbar, wenn"));
+        let why = explain(&findings, std::slice::from_ref(&findings[0].detail), 3, 0);
+        assert!(why.headline.de.contains("Signatur"), "{why:?}");
+        assert_eq!(why.cite.as_deref(), Some("[MessEG §33]"));
         assert!(
-            open.contains("record 2"),
+            why.findings[0]
+                .fix
+                .de
+                .contains("wie der Zähler ihn signiert hat")
+        );
+        assert!(
+            why.findings[0].detail.contains("record 2"),
             "the chain's own sentence is kept"
         );
-        assert!(details(Lang::En, &findings, &[]).contains("<summary>Why?</summary>"));
+        assert!(why.diagnostics.is_empty(), "and said once");
+        assert_eq!(why.omitted_findings, 3);
     }
 
     #[test]
-    fn a_refusal_from_outside_the_chain_is_its_own_sentence_escaped() {
+    fn a_refusal_from_outside_the_chain_is_its_own_sentence() {
         let reasons = vec!["tariff <b>unlawful</b> at 150 kW".to_owned()];
-        let (line, cite) = headline(Lang::En, &[], &reasons);
-        assert_eq!(cite, None);
-        assert!(line.contains("&lt;b&gt;"), "{line}");
-        assert!(details(Lang::En, &[], &reasons).contains("&lt;b&gt;unlawful"));
-        assert!(
-            headline(Lang::De, &[], &reasons)
-                .0
-                .contains("Abrechnung wurde abgelehnt")
-        );
-        assert!(details(Lang::De, &[], &reasons).contains("Originalmeldung von csmsd"));
+        let why = explain(&[], &reasons, 0, 0);
+        assert_eq!(why.cite, None);
+        assert_eq!(why.headline.en, reasons[0]);
+        assert!(why.headline.de.contains("Abrechnung wurde abgelehnt"));
+        assert_eq!(why.diagnostics, reasons);
         let reused = vec!["the station reused the ID of a closed refused transaction; a new charge needs a fresh transaction ID".to_owned()];
-        assert!(
-            headline(Lang::De, &[], &reused)
-                .0
-                .contains("erneut verwendet")
-        );
-        assert!(details(Lang::De, &[], &reused).contains("the station reused the ID"));
+        let why = explain(&[], &reused, 0, 0);
+        assert!(why.headline.de.contains("erneut verwendet"));
+        assert_eq!(why.diagnostics, reused);
     }
 }

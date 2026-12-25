@@ -1,9 +1,9 @@
-//! The bounded views Heute renders, as `deskd` reads them (spec 007).
+//! The bounded views Heute shows, as `deskd` reads them (spec 007).
 //!
 //! Mirrors rather than the daemons' own types: depending on `csmsd` to read
-//! its JSON would put `ocpp-kit` and `ocpi-kit` under a page renderer. Only the
+//! its JSON would put `ocpp-kit` and `ocpi-kit` under the desk. Only the
 //! fields the page shows are named, and unknown fields are ignored, so a daemon
-//! adding to its view does not break the page. The end-to-end test reads the
+//! adding to its view does not break the desk. The end-to-end test reads the
 //! real daemons, which is what holds the two in step.
 //!
 //! Where a value is a domain type — a rate, a finding — it **is** the domain
@@ -11,10 +11,12 @@
 
 use emob_eichrecht::Finding;
 use emob_session::success::Rate;
-use serde::Deserialize;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 
 /// One page of a list, newest first, and the cursor for the older ones.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[schemars(rename = "PageOf{T}")]
 pub struct Page<T> {
     /// The whole list's length.
     pub total: u64,
@@ -48,10 +50,28 @@ pub struct Csmsd {
     /// The mobile networks silent stations are on, the most silent first.
     #[serde(default)]
     pub networks: Vec<NetworkShare>,
+    /// Agents' commands no station has answered.
+    #[serde(default)]
+    pub agent_holds: Page<AgentHold>,
+}
+
+/// An agent's command a station has not answered: it holds the station.
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+pub struct AgentHold {
+    /// The station.
+    pub station: String,
+    /// `reset`, `unlock_connector` or `trigger_message`.
+    pub tool: String,
+    /// Who asked.
+    pub agent: String,
+    /// When it was sent.
+    #[serde(with = "time::serde::rfc3339")]
+    #[schemars(with = "String")]
+    pub at: time::OffsetDateTime,
 }
 
 /// One mobile network with a silent station (spec 022).
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 pub struct NetworkShare {
     /// MCC-MNC.
     pub network: String,
@@ -124,7 +144,7 @@ pub struct Refusal {
 }
 
 /// One silent station.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 pub struct Station {
     /// Its OCPP identity.
     pub identity: String,
@@ -134,6 +154,7 @@ pub struct Station {
     pub heartbeat_secs: i32,
     /// Since when it has been silent.
     #[serde(with = "time::serde::rfc3339")]
+    #[schemars(with = "String")]
     pub silent_since: time::OffsetDateTime,
     /// Its mobile network, MCC-MNC.
     #[serde(default)]
@@ -150,14 +171,34 @@ pub struct Station {
 }
 
 /// `GET /v1/billd/today`.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
 pub struct Billd {
     /// Documents their recipient has not accepted.
     pub invoices: Page<Document>,
+    /// Handovers the account system refused or has not taken for a day.
+    #[serde(default)]
+    pub handovers: Page<Handover>,
+}
+
+/// One handover to the account system.
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+pub struct Handover {
+    /// Its identity at the account system.
+    pub reference: String,
+    /// The contract account.
+    pub account: String,
+    /// `holder`, `month` or `credit`.
+    pub kind: String,
+    /// `YYYY-MM`, for a month and a credit.
+    pub period: Option<String>,
+    /// `refused`, `waiting` or `due`.
+    pub state: String,
+    /// What the account system said.
+    pub reason: Option<String>,
 }
 
 /// One document.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 pub struct Document {
     /// Its number.
     pub number: String,
@@ -168,7 +209,7 @@ pub struct Document {
 }
 
 /// `billd`'s `Submission`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Submission {
     /// Not yet accepted.
@@ -183,14 +224,46 @@ pub enum Submission {
 }
 
 /// `GET /v1/roamd/today`.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
 pub struct Roamd {
     /// Consignments a partner has not accepted.
     pub consignments: Page<Consignment>,
+    /// Card uids two partners hold (spec 064).
+    pub collisions: Page<Collision>,
+}
+
+/// One uid two or more partners hold. `roamd` never sends the uid.
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+pub struct Collision {
+    /// The uid's keyed digest.
+    pub card: String,
+    /// The uid's last four characters.
+    pub last4: String,
+    /// Every partner that holds it.
+    pub holders: Vec<String>,
+    /// When the second holder appeared.
+    #[serde(with = "time::serde::rfc3339")]
+    #[schemars(with = "String")]
+    pub since: time::OffsetDateTime,
+    /// The last tap.
+    pub last: Option<Tap>,
+}
+
+/// What came of a tap on a shared uid.
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+pub struct Tap {
+    /// `accepted` or `refused`.
+    pub outcome: String,
+    /// The partner whose card it was, when accepted.
+    pub party: Option<String>,
+    /// When.
+    #[serde(with = "time::serde::rfc3339")]
+    #[schemars(with = "String")]
+    pub at: time::OffsetDateTime,
 }
 
 /// One consignment.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 pub struct Consignment {
     /// The record.
     pub key: String,
@@ -203,35 +276,44 @@ pub struct Consignment {
 }
 
 /// Direct dynamic-offer receipt and cumulative delivery evidence from poid.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[schemars(rename = "Delivery")]
 pub struct Publication {
     /// Static table delivery attempts including retries, when counted.
     pub static_attempts: Option<u64>,
     /// Start of the latest static table attempt.
     #[serde(with = "time::serde::rfc3339::option", default)]
+    #[schemars(with = "Option<String>")]
     pub static_last_attempt: Option<time::OffsetDateTime>,
     /// Most recent direct static table acknowledgement.
     #[serde(with = "time::serde::rfc3339::option", default)]
+    #[schemars(with = "Option<String>")]
     pub static_accepted_at: Option<time::OffsetDateTime>,
     /// Last acknowledged complete snapshot.
     #[serde(default, with = "time::serde::rfc3339::option")]
+    #[schemars(with = "Option<String>")]
     pub snapshot_at: Option<time::OffsetDateTime>,
     /// Last acknowledged dynamic delivery, whether snapshot or delta.
     #[serde(default, with = "time::serde::rfc3339::option")]
+    #[schemars(with = "Option<String>")]
     pub accepted_at: Option<time::OffsetDateTime>,
     /// Oldest observed change still awaiting receiver acknowledgement.
     #[serde(default, with = "time::serde::rfc3339::option")]
+    #[schemars(with = "Option<String>")]
     pub pending_since: Option<time::OffsetDateTime>,
     /// Oldest changed source fact in the most recent measured delivery.
     #[serde(default, with = "time::serde::rfc3339::option")]
+    #[schemars(with = "Option<String>")]
     pub last_source_change: Option<time::OffsetDateTime>,
     /// Receiver acknowledgement paired with that source fact.
     #[serde(default, with = "time::serde::rfc3339::option")]
+    #[schemars(with = "Option<String>")]
     pub last_measured_at: Option<time::OffsetDateTime>,
     /// Dynamic delivery attempts including retries, when the publisher counts them.
     pub attempts: Option<u64>,
     /// Start of the last dynamic attempt, independent of its outcome.
     #[serde(with = "time::serde::rfc3339::option", default)]
+    #[schemars(with = "Option<String>")]
     pub last_attempt: Option<time::OffsetDateTime>,
     /// Delta messages acknowledged since the last complete snapshot.
     pub changes: usize,

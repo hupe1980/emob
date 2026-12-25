@@ -270,7 +270,7 @@ mod tests {
         serde_json::from_value(serde_json::json!({
             "operation":"a".repeat(64),"actor":Actor::operator("privacy").unwrap(),
             "policy":"portal_access_v1","erased_at":"2026-11-27T08:00:00Z",
-            "revision":3,"accounts":1,"agreements":1
+            "revision":3,"accounts":1,"agreements":1,"invitations":[]
         }))
         .unwrap()
     }

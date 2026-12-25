@@ -1,18 +1,24 @@
-//! A single fleet line is credited once and is still attributable after replay.
+//! A credit is a negative line on one handed-over line: never past what is
+//! left, and never sent before the month it corrects.
+use super::a_month_reaches_the_account_system::{close, until};
+use super::account_system::Konto;
 use super::{
-    CustomerAccess, DUAL, FINANCE, FLEET, READER, SECOND_FINANCE_WRITER, Scratch, WRITER, call,
-    deliver, env, fixture, json_call, june, provider_with_customers, run,
+    DUAL, FINANCE, FLEET, NOWHERE, READER, SECOND_FINANCE_WRITER, Scratch, WRITER, env, fixture,
+    journalled, provider, run_with,
 };
 use axum::http::StatusCode;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
+use time::macros::datetime;
 
-async fn post(
+const JULY: time::OffsetDateTime = datetime!(2026-07-01 00:00 UTC);
+
+pub(super) async fn post(
     owner: &billd::daemon::Running,
     route: &str,
     token: &str,
     data: &Value,
-) -> reqwest::Response {
+) -> (StatusCode, Value) {
     let reply = reqwest::Client::new()
         .post(format!("http://{}/v1/billd/{route}", owner.http))
         .bearer_auth(token)
@@ -21,232 +27,159 @@ async fn post(
         .await
         .unwrap();
     assert_eq!(reply.headers()["cache-control"], "private, no-store");
-    reply
+    (reply.status(), reply.json().await.unwrap_or(Value::Null))
 }
 
-async fn ok(owner: &billd::daemon::Running, route: &str, token: &str, data: &Value) -> Value {
-    let reply = post(owner, route, token, data).await;
-    assert_eq!(reply.status(), StatusCode::OK, "{route}");
-    reply.json().await.unwrap()
+fn credit(line: &Value, amount: &str) -> Value {
+    json!({"account": FLEET, "period": "2026-06", "line": line, "amount": amount, "reason": "goodwill"})
 }
 
+// 064-the-estate-among-others/SR-425
 #[tokio::test]
-async fn a_partial_fleet_credit_retries_once_and_preserves_the_other_line_and_cash_basis() {
-    let (roster, offer) = fixture();
-    let access = CustomerAccess::default();
-    let driver = "a".repeat(64);
-    let other = "b".repeat(64);
-    {
-        let mut users = access.lock().unwrap();
-        users.insert(
-            "payer".into(),
-            json!({"subject":"payer","accounts":[FLEET],"agreements":[]}),
-        );
-        users.insert(
-            "driver".into(),
-            json!({"subject":"driver","accounts":[],"agreements":[{"agreement":driver,"emaid":"driver-a","reference":offer.reference,"point":offer.terms.point}]}),
-        );
-    }
-    let url = provider_with_customers(Arc::new(Mutex::new(roster)), access.clone()).await;
-    let scratch = Scratch::new("partial-fleet-line");
+async fn sr_425_a_credit_never_passes_what_is_left_and_names_its_original() {
+    let (roster, _) = fixture();
+    let url = provider(Arc::new(Mutex::new(roster))).await;
+    let konto = Konto::start().await;
+    let dir = Scratch::new("line-credit");
     let keys = env();
-    let owner = run(&scratch, &url, keys.clone()).await;
-    let mut monthly = june();
-    monthly["review"] = json_call(&owner, "review", &monthly).await["review"].clone();
-    let issued = json_call(&owner, "close", &monthly).await;
-    let invoice = &issued["number"];
-    let original = json!({"number":invoice});
-    let xml = post(&owner, "customer/document", "payer", &original)
-        .await
-        .text()
-        .await
-        .unwrap();
-    let scope = json!({"number":invoice,"agreement":driver});
-    for wrong in [FINANCE, WRITER, READER] {
-        assert_eq!(
-            post(&owner, "adjustment/lookup", wrong, &scope)
-                .await
-                .status(),
-            StatusCode::FORBIDDEN
-        );
+    let owner = run_with(&dir, &url, Arc::clone(&keys), &konto.url, JULY).await;
+    close(&owner).await;
+    until(&owner, "month/", "accepted").await;
+
+    let scope = json!({"account": FLEET, "period": "2026-06"});
+    for token in [WRITER, READER, FINANCE] {
+        let (status, _) = post(&owner, "adjustment/lookup", token, &scope).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "finance and write, both");
     }
+    let (status, found) = post(&owner, "adjustment/lookup", DUAL, &scope).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(found["revision"], 1);
+    let line = found["lines"][0]["line"].clone();
+    assert_eq!(found["lines"][0]["left"], "11.90");
     assert_eq!(
-        post(&owner, "customer/balance-basis", "driver", &original)
-            .await
-            .status(),
-        StatusCode::NOT_FOUND
+        line,
+        konto.seen()[1].json()[2]["id"],
+        "the handed-over reference"
     );
-    let scoped = ok(&owner, "adjustment/lookup", DUAL, &scope).await;
-    assert_eq!(scoped["lines"].as_array().unwrap().len(), 1);
-    let id = &scoped["lines"][0]["line_id"];
-    let mut req = json!({"number":invoice,"agreement":driver,"line_id":id,"net_minor":250,"reason":"billing_error"});
-    for wrong in [WRITER, FINANCE] {
-        assert_eq!(
-            post(&owner, "adjustment/review", wrong, &req)
-                .await
-                .status(),
-            StatusCode::FORBIDDEN
-        );
+
+    // No request names an invoice number.
+    let mut numbered = credit(&line, "1.00");
+    numbered["number"] = json!("MSP-1");
+    assert_ne!(
+        post(&owner, "adjustment/review", DUAL, &numbered).await.0,
+        StatusCode::OK
+    );
+    for wrong in ["0", "-1.00", "1.005", "viel"] {
+        let (status, _) = post(&owner, "adjustment/review", DUAL, &credit(&line, wrong)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{wrong}");
     }
-    let mut forged = req.clone();
-    forged["net_minor"] = json!(1001);
+    let (status, _) = post(&owner, "adjustment/review", DUAL, &credit(&line, "11.91")).await;
+    assert_eq!(status, StatusCode::CONFLICT, "past what is left");
+    let unknown = json!("PAYER-FLEET/2026-06/0000000000000000");
+    let (status, _) = post(&owner, "adjustment/review", DUAL, &credit(&unknown, "1.00")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, ready) = post(&owner, "adjustment/review", DUAL, &credit(&line, "4.00")).await;
     assert_eq!(
-        post(&owner, "adjustment/review", DUAL, &forged)
-            .await
-            .status(),
-        StatusCode::CONFLICT
+        (status, &ready["state"], &ready["left"]),
+        (StatusCode::OK, &json!("ready"), &json!("7.90"))
     );
-    forged = req.clone();
-    forged["agreement"] = json!(other);
-    assert_eq!(
-        post(&owner, "adjustment/review", DUAL, &forged)
-            .await
-            .status(),
-        StatusCode::NOT_FOUND
-    );
-    let preview = ok(&owner, "adjustment/review", DUAL, &req).await;
-    assert_eq!(preview["gross_minor"], 298);
-    assert_eq!(preview["tax_minor"], 48);
-    assert_eq!(preview["remaining_minor"], 750);
-    let mut competing = req.clone();
-    competing["net_minor"] = json!(200);
-    competing["review"] = ok(&owner, "adjustment/review", DUAL, &competing).await["review"].clone();
-    req["review"] = preview["review"].clone();
-    assert_eq!(
-        post(&owner, "adjustment/confirm", SECOND_FINANCE_WRITER, &req)
-            .await
-            .status(),
-        StatusCode::CONFLICT
-    );
-    let (a, b) = tokio::join!(
-        ok(&owner, "adjustment/confirm", DUAL, &req),
-        ok(&owner, "adjustment/confirm", DUAL, &req)
-    );
-    assert_eq!(a, b);
-    assert_eq!(
-        post(&owner, "adjustment/confirm", SECOND_FINANCE_WRITER, &req)
-            .await
-            .status(),
-        StatusCode::CONFLICT
-    );
-    assert_eq!(a["state"], "issued");
-    assert_eq!(
-        post(&owner, "adjustment/confirm", DUAL, &competing)
-            .await
-            .status(),
-        StatusCode::CONFLICT
-    );
-    forged = req.clone();
-    forged["reason"] = json!("goodwill");
-    assert_eq!(
-        post(&owner, "adjustment/confirm", DUAL, &forged)
-            .await
-            .status(),
-        StatusCode::CONFLICT
-    );
-    let credit = json!({"number":a["credit"]});
-    let credit_xml = post(&owner, "customer/document", "payer", &credit)
-        .await
-        .text()
-        .await
-        .unwrap();
-    assert!(credit_xml.contains("<CreditNote ") && credit_xml.contains(invoice.as_str().unwrap()));
-    assert!(credit_xml.contains("2.98") && !credit_xml.contains("driver-b"));
-    let basis = ok(&owner, "customer/balance-basis", "payer", &original).await;
-    assert_eq!(basis["credited_minor"], 298);
-    assert_eq!(basis["amount_minor"], 2380);
-    assert_eq!(
-        post(&owner, "customer/balance-basis", "payer", &credit)
-            .await
-            .status(),
-        StatusCode::CONFLICT
-    );
-    assert_eq!(
-        post(&owner, "customer/balance-basis", "driver", &credit)
-            .await
-            .status(),
-        StatusCode::NOT_FOUND
-    );
-    let second = ok(
+    let mut confirm = credit(&line, "4.00");
+    confirm["review"] = ready["review"].clone();
+    // Another person's review token confirms nothing.
+    let (status, _) = post(
         &owner,
-        "adjustment/lookup",
+        "adjustment/confirm",
+        SECOND_FINANCE_WRITER,
+        &confirm,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, done) = post(&owner, "adjustment/confirm", DUAL, &confirm).await;
+    assert_eq!(
+        (status, &done["state"]),
+        (StatusCode::OK, &json!("credited"))
+    );
+    // A lost answer is asked for again and credits nothing twice.
+    assert_eq!(
+        post(&owner, "adjustment/confirm", DUAL, &confirm).await.1["credit"],
+        done["credit"]
+    );
+    let handed = until(&owner, "credit/", "accepted").await;
+    assert_eq!(handed["kind"], "credit");
+    let seen = konto.takes(3).await;
+    let batch = seen[2].json();
+    assert_eq!(seen[2].id, handed["reference"]);
+    assert_eq!(batch.as_array().unwrap().len(), 1);
+    let negative = &batch[0]["data"];
+    assert_eq!(negative["corrects"], line);
+    assert_eq!(negative["gross_amount"]["value"], "-4.00");
+    assert_eq!(negative["client_reference"], done["credit"]);
+    assert_eq!(negative["section"], "laden");
+
+    let (_, found) = post(&owner, "adjustment/lookup", DUAL, &scope).await;
+    assert_eq!(found["lines"][0]["left"], "7.90");
+    assert_eq!(found["lines"][1]["left"], "11.90");
+    let (status, _) = post(&owner, "adjustment/review", DUAL, &credit(&line, "7.91")).await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "what is left counts the credit"
+    );
+    // A correction is never corrected.
+    let (status, _) = post(
+        &owner,
+        "adjustment/review",
         DUAL,
-        &json!({"number":invoice,"agreement":other}),
+        &credit(&done["credit"], "1.00"),
     )
     .await;
-    assert_eq!(second["lines"][0]["remaining_minor"], 1000);
-    assert_eq!(second["lines"][0]["last_credit"], Value::Null);
-    assert_eq!(
-        post(&owner, "withdrawal/evidence", DUAL, &scope)
-            .await
-            .json::<Value>()
-            .await
-            .unwrap()["state"],
-        "line_adjusted"
-    );
-    assert_eq!(deliver(&owner, &offer, 1, true).await, StatusCode::OK);
-    let changed = json_call(&owner, "review", &june()).await;
-    assert_eq!(changed["state"], "held");
-    assert!(
-        changed["withheld"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|h| h["reason"] == "line_credit_issued")
-    );
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(!journalled(&owner).contains("<Invoice") && !journalled(&owner).contains("CreditNote"));
+
+    // The credit survives a restart: what is left is still what is left.
     owner.kill().await;
-    let restored = run(&scratch, &url, keys).await;
-    assert_eq!(ok(&restored, "adjustment/confirm", DUAL, &req).await, a);
+    let owner = run_with(&dir, &url, keys, &konto.url, JULY).await;
+    let (_, found) = post(&owner, "adjustment/lookup", DUAL, &scope).await;
+    assert_eq!(found["lines"][0]["left"], "7.90");
+    assert_eq!(konto.seen().len(), 3, "nothing is sent twice");
+    owner.kill().await;
+}
+
+// 064-the-estate-among-others/SR-425
+#[tokio::test]
+async fn sr_425_a_credit_on_a_month_not_yet_accepted_waits_behind_it() {
+    let (roster, _) = fixture();
+    let url = provider(Arc::new(Mutex::new(roster))).await;
+    let dir = Scratch::new("line-credit-waits");
+    let keys = env();
+    let away = run_with(&dir, &url, Arc::clone(&keys), NOWHERE, JULY).await;
+    close(&away).await;
+    let scope = json!({"account": FLEET, "period": "2026-06"});
+    let (_, found) = post(&away, "adjustment/lookup", DUAL, &scope).await;
+    let line = found["lines"][0]["line"].clone();
+    let (_, ready) = post(&away, "adjustment/review", DUAL, &credit(&line, "2.00")).await;
+    let mut confirm = credit(&line, "2.00");
+    confirm["review"] = ready["review"].clone();
     assert_eq!(
-        ok(&restored, "customer/balance-basis", "payer", &original).await,
-        basis
+        post(&away, "adjustment/confirm", DUAL, &confirm).await.0,
+        StatusCode::OK
     );
-    assert_eq!(
-        ok(&restored, "adjustment/lookup", DUAL, &scope).await["lines"][0]["last_credit"],
-        a["credit"]
+    until(&away, "holder/", "waiting").await;
+    until(&away, "credit/", "due").await;
+    away.kill().await;
+
+    let konto = Konto::start().await;
+    let back = run_with(&dir, &url, keys, &konto.url, JULY).await;
+    until(&back, "credit/", "accepted").await;
+    let order: Vec<String> = konto.seen().iter().map(|s| s.id.clone()).collect();
+    assert!(
+        order[0].starts_with("holder/") && order[1].starts_with("month/"),
+        "{order:?}"
     );
-    assert_eq!(
-        post(&restored, "customer/document", "payer", &original)
-            .await
-            .text()
-            .await
-            .unwrap(),
-        xml
+    assert!(
+        order[2].starts_with("credit/"),
+        "the credit is never sent first: {order:?}"
     );
-    let archived = call(
-        &restored,
-        "document",
-        FINANCE,
-        &json!({"account":FLEET,"period":"2026-06","number":a["credit"]}),
-    )
-    .await;
-    assert_eq!(archived.text().await.unwrap(), credit_xml);
-    let feed: Value = reqwest::Client::new()
-        .get(format!("http://{}/v1/billd/receivables", restored.http))
-        .bearer_auth(FINANCE)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(feed["documents"].as_array().unwrap().len(), 2);
-    let row = &feed["documents"][1];
-    assert_eq!(row["kind"], "line_credit");
-    assert_eq!(row["amount_minor"], 298);
-    assert_eq!(row["predecessor"], *invoice);
-    access.lock().unwrap().get_mut("payer").unwrap()["accounts"] = json!([]);
-    assert_eq!(
-        post(&restored, "customer/balance-basis", "payer", &original)
-            .await
-            .status(),
-        StatusCode::NOT_FOUND
-    );
-    assert_eq!(
-        post(&restored, "customer/document", "payer", &credit)
-            .await
-            .status(),
-        StatusCode::NOT_FOUND
-    );
-    restored.kill().await;
+    back.kill().await;
 }

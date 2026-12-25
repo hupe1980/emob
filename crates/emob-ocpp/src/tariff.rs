@@ -182,6 +182,9 @@ pub fn to_ocpp(
     // `ClearTariffs` or the next `SetDefaultTariff` — and an operator who has
     // not been told that will find out from an invoice.
     if let Some(until) = tariff.valid_until {
+        let until = until
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap_or_else(|_| until.to_string());
         crossing.note(
             "/validFrom",
             format!(

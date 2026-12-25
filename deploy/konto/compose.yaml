@@ -1,0 +1,15 @@
+# konto, the account system that issues the customers' bills, for `just accounts`:
+# the released image on an in-memory database. For this machine only: the tokens
+# and keys are in konto.env, and anyone who reaches the port can set the clock.
+name: emob-konto
+
+services:
+  konto:
+    # v0.22.0; move the tag and the digest together (`just pins` lists it).
+    image: ghcr.io/hupe1980/konto-kontod:v0.22.0@sha256:2b0a4d90db2f647b2dfafa6415cc60c43296d7f9026e59f2955b6fa205201285
+    env_file: konto.env
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    ports:
+      - "127.0.0.1:${EMOB_KONTO_PORT:-9592}:8080"

@@ -17,6 +17,8 @@ emob-core    = { workspace = true }
 emob-cdr     = { workspace = true }
 emob-tariff  = { workspace = true }
 rust_decimal = { workspace = true }
+hex          = { workspace = true }
+sha2         = { workspace = true }
 serde        = { workspace = true, optional = true }
 thiserror    = { workspace = true }
 time         = { workspace = true }
@@ -44,7 +46,5 @@ ocmf           = { workspace = true }
 # The end-to-end test signs real OCMF records at test time.
 emob-eichrecht = { workspace = true }
 emob-session   = { workspace = true }
-hex            = { workspace = true }
 p256           = { workspace = true }
 serde_json     = { workspace = true }
-sha2           = { workspace = true }

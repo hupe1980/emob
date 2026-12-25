@@ -270,10 +270,15 @@ pub(super) fn spool(
             .get("subject")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        let until = held.get("until").and_then(Value::as_str);
+        // The group it was put in: its own date, else the journal's retention.
+        let until = held
+            .get("until")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| default_until.map(|d| d.to_string()));
         let Some((_, until, at, tag, next)) = placed
             .iter_mut()
-            .find(|(s, u, ..)| s == subject && u.as_deref() == until)
+            .find(|(s, u, ..)| s == subject && *u == until)
         else {
             return;
         };

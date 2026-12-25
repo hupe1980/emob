@@ -69,7 +69,6 @@ fn private_section(prefix: &str) -> Option<&'static str> {
     fn name(key: &str) -> Option<&'static str> {
         match key.trim().trim_matches(['\'', '"']) {
             "retail_accounts" => Some("retail payer"),
-            "portal_users" => Some("customer login"),
             "uid" | "card_stock" | "contracts" => Some("card"),
             _ => None,
         }

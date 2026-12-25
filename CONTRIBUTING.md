@@ -8,14 +8,14 @@ not "it looks right".
 ```console
 just doctor                     # what is missing on this machine
 just demo                       # the whole estate in one process, seeded
-just dev-keys > .env && just dev   # the eleven daemons from source
+just dev-keys > .env && just dev   # the ten daemons from source
 cargo xtask check estate.toml      # check an estate file before a daemon reads it
 ```
 
 ## Before a pull request
 
 ```console
-just ci      # fmt, clippy, purity, tests, guards, deny, docs — what CI runs
+just ci      # fmt, clippy, purity, tests, the desk, guards, deny, docs
 ```
 
 The guards (`cargo xtask check-all`) hold the documentation to the code: a
@@ -38,8 +38,10 @@ By opening a pull request, you license your contribution under the
   fold; nothing writes state around it.
 - **Refuse rather than guess.** An unknown estate key, a malformed identifier,
   an unset secret: a refusal that names the key.
-- **Pages, not an app.** Server-rendered, no build step, under 30 kB, usable
-  without script, WCAG 2.2 AA (`just a11y`, with axe `just ui-check`). The look
+- **A driver's page is a page.** Receipt, price, invoice and portal are rendered on the
+  server, under 30 kB and usable without script. The operator desk is React
+  ([`web/desk`](web/desk/README.md)), its build committed (`just desk-check`).
+  Both hold WCAG 2.2 AA (`just a11y`, with axe `just ui-check`). The look
   is the stack's `stack.css` and `icons.svg`, copied unchanged; `ui.css` keeps
   only emob's own rules in its tokens (`cargo xtask lint-ui`).
 

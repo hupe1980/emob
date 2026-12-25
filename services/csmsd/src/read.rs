@@ -28,6 +28,7 @@ use axum::routing::get;
 use emob_service::Operators;
 use emob_service::journal::Journal;
 use emob_service::page::{self, Page, Refused};
+use emob_service::ui::Lang;
 use emob_session::success::{Rate, Tally};
 use serde::{Deserialize, Serialize};
 
@@ -51,6 +52,20 @@ pub struct Params {
     pub refused: Option<u64>,
     /// Skip this many silent stations.
     pub silent: Option<u64>,
+    /// Skip this many agents' holds.
+    pub agent: Option<u64>,
+}
+
+/// An agent's command a station has not answered.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AgentHold {
+    /// Which station is held.
+    pub station: String,
+    /// The tool that was sent.
+    pub tool: String,
+    /// Who asked, which call, and when it was sent.
+    #[serde(flatten)]
+    pub hold: crate::agent::guard::Hold,
 }
 
 /// The bounded read model.
@@ -58,6 +73,9 @@ pub struct Params {
 pub struct Today {
     /// Stations currently registered in this estate.
     pub station_count: usize,
+    /// Agents' commands no station has answered: each holds its station
+    /// until it boots, reports, or the desk settles it (spec 064).
+    pub agent_holds: Page<AgentHold>,
     /// The rows per list this answer was cut at.
     pub limit: usize,
     /// How many meter keys verification runs against.
@@ -220,7 +238,26 @@ impl Today {
         let (silent, networks) = silent(csmsd, stations, params.silent.unwrap_or(0), limit);
         let now = csmsd.now();
         let mut view = csmsd.with_state(|state| {
-            Self::from_state(state, now, limit, params.refused, registry_keys, silent)
+            let mut view =
+                Self::from_state(state, now, limit, params.refused, registry_keys, silent);
+            view.agent_holds = Page::from_offset(
+                state.agents.holds.iter().flat_map(|(station, holds)| {
+                    holds.iter().map(|(tool, hold)| AgentHold {
+                        station: station.clone(),
+                        tool: tool.clone(),
+                        hold: hold.clone(),
+                    })
+                }),
+                state
+                    .agents
+                    .holds
+                    .values()
+                    .map(|holds| holds.len() as u64)
+                    .sum(),
+                params.agent.unwrap_or(0),
+                limit,
+            );
+            view
         });
         view.networks = networks;
         Ok(view)
@@ -230,6 +267,7 @@ impl Today {
     /// `now`'s day in the estate zone, and the refusals strictly older than
     /// `refused` — a binary search over the index, then `limit` rows (SR-090,
     /// SR-091). What it costs is independent of how many sessions settled.
+    /// The agents' holds are [`Self::of`]'s to page.
     #[must_use]
     pub fn from_state(
         state: &State,
@@ -295,6 +333,7 @@ impl Today {
         );
         Self {
             station_count: state.registry.len(),
+            agent_holds: Page::from_offset(std::iter::empty(), 0, 0, limit),
             limit,
             registry_keys,
             success,
@@ -306,15 +345,15 @@ impl Today {
 }
 
 /// The estate's silent stations, the most recently silent first, from
-/// `offset` on, and the networks they are silent on. Presence is about the
-/// link, so it is read on the wall clock it was written with.
+/// `offset` on, and the networks they are silent on, judged by the clock that
+/// dated what was heard.
 fn silent<J: Journal>(
     csmsd: &Csmsd<J>,
     stations: &[(String, String)],
     offset: u64,
     limit: usize,
 ) -> (Page<StationView>, Vec<NetworkShare>) {
-    let wall = time::OffsetDateTime::now_utc();
+    let now = csmsd.now();
     let mut per_network: std::collections::BTreeMap<String, (u64, u64)> =
         std::collections::BTreeMap::new();
     let mut silent: Vec<StationView> = stations
@@ -339,11 +378,11 @@ fn silent<J: Journal>(
                 }
                 Some(crate::journal::Presence::Online(online)) => {
                     let last_heard = csmsd.last_heard(identity).or(Some(online));
-                    (last_heard, silent_since(last_heard, csmsd.started(), wall)?)
+                    (last_heard, silent_since(last_heard, csmsd.started(), now)?)
                 }
                 None => {
                     let last_heard = csmsd.last_heard(identity);
-                    (last_heard, silent_since(last_heard, csmsd.started(), wall)?)
+                    (last_heard, silent_since(last_heard, csmsd.started(), now)?)
                 }
             };
             if let Some(network) = &network {
@@ -470,6 +509,10 @@ pub fn router<J: Journal>(
         .route(
             "/v1/csmsd/stations/{identity}/notes/{number}/remove",
             axum::routing::post(remove_note::<J>),
+        )
+        .route(
+            "/v1/csmsd/stations/{identity}/agent-holds/{tool}/settle",
+            axum::routing::post(settle_agent_hold::<J>),
         )
         .route(
             "/v1/csmsd/stations/{identity}/reservations",
@@ -808,6 +851,34 @@ async fn remove_note<J: Journal>(
         Ok(true) => axum::http::StatusCode::NO_CONTENT.into_response(),
         Ok(false) => axum::http::StatusCode::NOT_FOUND.into_response(),
         Err(refusal) => refused_write(&refusal),
+    }
+}
+
+/// `POST /v1/csmsd/stations/{identity}/agent-holds/{tool}/settle`: the desk
+/// has looked at the station and decided an agent's unanswered command.
+async fn settle_agent_hold<J: Journal>(
+    Extract((csmsd, _)): Extract<Shared<J>>,
+    axum::Extension(by): axum::Extension<emob_service::Actor>,
+    axum::extract::Path((identity, tool)): axum::extract::Path<(String, String)>,
+) -> Response {
+    let held = csmsd.with_state(|state| {
+        state
+            .agents
+            .holds
+            .get(&identity)
+            .is_some_and(|holds| holds.contains_key(&tool))
+    });
+    if !held {
+        return axum::http::StatusCode::NOT_FOUND.into_response();
+    }
+    let settled = crate::journal::Event::AgentSettled {
+        station: identity,
+        tool,
+        at: csmsd.now(),
+    };
+    match csmsd.record(&by, settled) {
+        Ok(()) => axum::http::StatusCode::NO_CONTENT.into_response(),
+        Err(_) => axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
 }
 
@@ -1398,6 +1469,8 @@ pub struct StationPage {
     pub recent: Vec<RecentView>,
     /// Operators' notes, newest first (spec 023).
     pub notes: Vec<crate::journal::Note>,
+    /// Agents' commands it has not answered, one per tool at most (spec 064).
+    pub agent_holds: Vec<AgentHold>,
     /// The reservation holding it, if one is open (spec 025).
     pub reservation: Option<ReservationView>,
     /// The price a session starting now is rated with, as the price page
@@ -1419,11 +1492,20 @@ pub struct ReservationView {
     pub until_local: String,
 }
 
+/// A price line in both languages of the price page.
+#[derive(Debug, Serialize)]
+pub struct PriceLine {
+    /// `0,49 € pro kWh`.
+    pub de: String,
+    /// `€0.49 per kWh`.
+    pub en: String,
+}
+
 /// The price in force, as the asset card names it.
 #[derive(Debug, Serialize)]
 pub struct PriceView {
-    /// Its first line, e.g. `0,49 € pro kWh`.
-    pub line: String,
+    /// Its first line.
+    pub line: PriceLine,
     /// The Preisstand.
     pub preisstand: String,
     /// The public price page, `/p/{evse}`.
@@ -1623,6 +1705,20 @@ impl StationPage {
                 })
                 .collect(),
             notes: known.notes.into_iter().rev().collect(),
+            agent_holds: csmsd.with_state(|state| {
+                state
+                    .agents
+                    .holds
+                    .get(&entry.identity)
+                    .into_iter()
+                    .flatten()
+                    .map(|(tool, hold)| AgentHold {
+                        station: entry.identity.clone(),
+                        tool: tool.clone(),
+                        hold: hold.clone(),
+                    })
+                    .collect()
+            }),
             reservation: csmsd
                 .reservation(&entry.identity)
                 .map(|held| ReservationView {
@@ -1633,7 +1729,10 @@ impl StationPage {
                 .tariff(&entry.tariff)
                 .and_then(|history| history.in_force_at(now))
                 .map(|tariff| PriceView {
-                    line: crate::price::headline(tariff, now),
+                    line: PriceLine {
+                        de: crate::price::headline(tariff, now, Lang::De),
+                        en: crate::price::headline(tariff, now, Lang::En),
+                    },
                     preisstand: crate::price::preisstand(tariff),
                     path: crate::price::path(&entry.evse),
                 }),

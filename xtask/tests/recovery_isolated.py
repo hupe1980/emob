@@ -95,7 +95,7 @@ def qualify(image, report_file, root):
         == first["owed_after"]["invoice_subscriber"]
         == 1
     )
-    assert set(first["services"]) == {"csmsd", "billd", "roamd", "empd", "poid", "accountingd"}
+    assert set(first["services"]) == {"csmsd", "billd", "roamd", "empd", "poid"}
     assert all(
         r["witness"] == "exact" and r["replay"] == "folded"
         for r in first["services"].values()

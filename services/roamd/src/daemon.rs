@@ -12,7 +12,7 @@ use anyhow::{Context as _, Result};
 use emob_poi::site::{Address, ChargingPoint, Connector, Coordinates, Facility, Site};
 use emob_roam::{Partner as RoamPartner, PartnerRegistry, Wire};
 use emob_service::estate::{
-    Env, EstateError, Operator, Parties, Partner, Roaming, Services, Station,
+    Env, EstateError, Operator, Parties, Partner, PartnerRole, Roaming, Services, Station,
 };
 use emob_service::head::{self, SigningKey};
 use emob_service::journal::{Journal as _, Store};
@@ -200,6 +200,14 @@ pub fn registry(estate: &Estate) -> PartnerRegistry {
         PartnerRegistry::new(estate.parties.operator.clone()),
         |registry, partner| {
             let mut entry = RoamPartner::emsp(partner.party.clone());
+            entry.roles = partner
+                .roles
+                .iter()
+                .map(|role| match role {
+                    PartnerRole::Cpo => emob_core::Role::Cpo,
+                    PartnerRole::Emsp => emob_core::Role::Emsp,
+                })
+                .collect();
             entry.cdr_owners.clone_from(&partner.cdr_owners);
             if partner.signed_data {
                 entry = entry.on_signed_data();
@@ -403,7 +411,7 @@ pub async fn run(options: Options) -> Result<Running> {
         loop {
             tokio::select! {
                 _ = ticker.tick() => {
-                    drain(&queue, &dispatcher, &reach).await;
+                    drain(&queue, &dispatcher, &reach, |id| pushing.place(id)).await;
                     hand_over(&queue, &billing).await;
                     pushing.drain().await;
                 }
@@ -900,7 +908,19 @@ async fn hand_over(service: &Mutex<Node<Journal>>, billing: &Billing) {
 ///
 /// Only an answer is recorded: a push nobody answered leaves the record owed,
 /// and [`Roamd::unsettled`] reports it against that partner's window.
-pub async fn drain(service: &Mutex<Node<Journal>>, dispatcher: &Dispatcher, reach: &ReachBack) {
+///
+/// A registration can change while a name resolves or a partner answers. The
+/// record is then left for the next drain: an answer to a withdrawn token is no
+/// verdict on the record.
+///
+/// `place` answers with the published Location of an id, which an older version
+/// embeds.
+pub async fn drain<J: emob_service::journal::Journal>(
+    service: &Mutex<Node<J>>,
+    dispatcher: &Dispatcher,
+    reach: &ReachBack,
+    place: impl Fn(&str) -> Option<ocpi_kit::v2_3_0::locations::Location>,
+) {
     let now = time::OffsetDateTime::now_utc();
     let pending: Vec<_> = lock(service).state().pending().cloned().collect();
     emob_service::metrics::owed("roamd", pending.len());
@@ -914,29 +934,63 @@ pub async fn drain(service: &Mutex<Node<Journal>>, dispatcher: &Dispatcher, reac
             tracing::warn!(key = %consignment.key, "this record was routed without a document, so there is nothing to send");
             continue;
         };
-        let Some(to) = lock(service)
-            .state()
-            .peers()
-            .registered()
-            .find(|peer| {
-                peer.roles
-                    .contains(&(consignment.recipient().clone(), emob_core::Role::Emsp))
-            })
-            .cloned()
-        else {
+        let registered = || {
+            lock(service)
+                .state()
+                .peers()
+                .registered()
+                .find(|peer| {
+                    peer.roles
+                        .contains(&(consignment.recipient().clone(), emob_core::Role::Emsp))
+                })
+                .cloned()
+        };
+        let Some(to) = registered() else {
             tracing::debug!(key = %consignment.key, recipient = %consignment.recipient(), "no platform has registered for this party yet, so the record stays owed");
             continue;
         };
+        let changed = || registered().is_none_or(|held| held.incoming != to.incoming);
+        let key = lock(service).key();
+        let route = match dispatcher.route(&to, &key) {
+            Ok(route) => route,
+            Err(why) => {
+                tracing::warn!(key = %consignment.key, %why, "this record cannot be sent, so it stays owed");
+                continue;
+            }
+        };
         // The endpoint is one the peer advertised, so it passes the same guard
         // its versions URL did.
-        if let Some(endpoint) = to.endpoint("cdrs", "RECEIVER")
-            && let Err(why) = reach.admit(endpoint).await
-        {
+        if let Err(why) = reach.admit(route.endpoint()).await {
             tracing::error!(key = %consignment.key, %why, "the partner's endpoint is refused");
             continue;
         }
-        let key = lock(service).key();
-        let answer = dispatcher.deliver(&to, &key, &document).await;
+        let place = place(document.value.cdr_location.id.as_str());
+        let record = match dispatcher.render(&document, &to, place.as_ref()) {
+            Ok(record) => record,
+            Err(why) => {
+                tracing::error!(key = %consignment.key, recipient = %consignment.recipient(), %why, "the record stays queued");
+                continue;
+            }
+        };
+        if changed() {
+            tracing::info!(key = %consignment.key, "the partner registered anew, so the record goes with the next drain");
+            continue;
+        }
+        // Before the bytes leave: a body the journal did not take is not sent.
+        if let Err(error) =
+            lock(service).sending(&Actor::Timer, &consignment.key, record.sent.clone())
+        {
+            tracing::error!(key = %consignment.key, %error, "the body could not be recorded, so it is not sent");
+            continue;
+        }
+        let mut answer = dispatcher.deliver(&route, &record).await;
+        if let Answer::Refused { reason } = &answer
+            && changed()
+        {
+            answer = Answer::Unreached {
+                why: format!("the partner registered anew while this was sent: {reason}"),
+            };
+        }
         match &answer {
             Answer::Accepted { .. } => {
                 tracing::info!(key = %consignment.key, recipient = %consignment.recipient(), "the partner took it");
@@ -948,7 +1002,13 @@ pub async fn drain(service: &Mutex<Node<Journal>>, dispatcher: &Dispatcher, reac
                 tracing::warn!(key = %consignment.key, why = why.as_str(), "nobody answered, so the record stays owed");
             }
         }
-        if let Err(error) = lock(service).answered(&Actor::Timer, &consignment.key, &answer, now) {
+        if let Err(error) = lock(service).answered(
+            &Actor::Timer,
+            &consignment.key,
+            &answer,
+            now,
+            &record.sent.digest,
+        ) {
             tracing::error!(key = %consignment.key, %error, "the answer could not be recorded");
         }
     }
@@ -1049,8 +1109,9 @@ mod tests {
             peer_id: "DE*EMT".to_owned(),
             incoming: key.digest(crate::peering::INCOMING, b"token-c"),
             outgoing: key.seal_str(crate::peering::OUTGOING, "token-b"),
+            raw_token: false,
             versions_url: "https://emt.example/versions".to_owned(),
-            version: "2.3.0".to_owned(),
+            version: ocpi_kit::VersionNumber::V2_3_0,
             endpoints: Vec::new(),
             roles: vec![("DE*EMT".parse().unwrap(), emob_core::Role::Emsp)],
         };

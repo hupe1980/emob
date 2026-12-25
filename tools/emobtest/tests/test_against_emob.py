@@ -28,7 +28,6 @@ from datetime import datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from html.parser import HTMLParser
 from pathlib import Path
-from xml.etree import ElementTree
 
 import pytest
 
@@ -213,6 +212,30 @@ def test_a_blocked_card_does_not_charge(cp):
 @pytest.mark.skipif(
     not os.environ.get("EMOB_PARTNER_NL_TNM_TOKEN_A"), reason="needs a CPO partner's Token A"
 )
+def test_an_agent_reaches_a_station_only_through_its_manifest():
+    """csmsd's gate: no manifest grants a start, and an agent's token opens nothing else."""
+
+    def ask(path: str, body: dict | None = None) -> dict:
+        request = urllib.request.Request(
+            CSMSD + path,
+            data=json.dumps(body).encode() if body is not None else None,
+            headers={
+                "authorization": f"Bearer {os.environ['EMOB_AGENT_SUPPORT_TOKEN']}",
+                "content-type": "application/json",
+            },
+        )
+        with urllib.request.urlopen(request, timeout=10) as answer:
+            return json.load(answer)
+
+    call = {"case": "E2E-1", "tool": "remote_start", "station": "CP-1", "arguments": {}}
+    answer = ask("/v1/csmsd/agent/calls", call)
+    assert (answer["outcome"], answer["reason"]) == ("refused", "not_granted")
+    with pytest.raises(urllib.error.HTTPError) as refused:
+        ask("/v1/csmsd/stations/CP-1")
+    with refused.value:
+        assert refused.value.code in (401, 403)
+
+
 def test_a_cpo_partner_registers_reads_cards_and_reports_a_session():
     from emobtest import ocpi
 
@@ -227,15 +250,8 @@ def test_a_cpo_partner_registers_reads_cards_and_reports_a_session():
     assert report.passed, report
 
 
-def test_an_emsp_partners_driver_charges_here_and_the_partner_sees_it(station):
-    """Spec 051: a partner eMSP registers with emob as its CPO, reads its
-    Locations and Tariffs, pushes a card; the card charges at a public
-    station; the partner receives the EVSE status, the session and the CDR."""
-    from emobtest import ocpi
-
-    roamd = os.environ.get("EMOB_ROAMD", "http://127.0.0.1:9583")
-    uid = f"04EE{uuid.uuid4().hex[:10].upper()}"
-    site = _api("/v1/csmsd/stations/CP-1")["location"]
+def _public_station() -> tuple[str, dict]:
+    """A public 2.0.1 station at CP-1's site, as csmsd registered it."""
     identity = f"ET-ROAM-{uuid.uuid4().hex[:6].upper()}"
     registered = _api(
         "/v1/csmsd/stations",
@@ -247,10 +263,22 @@ def test_an_emsp_partners_driver_charges_here_and_the_partner_sees_it(station):
             "rated_power_kw": "60",
             "tariff": "ad-hoc",
             "connector": "iec62196_t2_combo",
-            "location": site,
+            "location": _api("/v1/csmsd/stations/CP-1")["location"],
             "publicly_accessible": True,
         },
     )
+    return identity, registered
+
+
+def test_an_emsp_partners_driver_charges_here_and_the_partner_sees_it(station):
+    """Spec 051: a partner eMSP registers with emob as its CPO, reads its
+    Locations and Tariffs, pushes a card; the card charges at a public
+    station; the partner receives the EVSE status, the session and the CDR."""
+    from emobtest import ocpi
+
+    roamd = os.environ.get("EMOB_ROAMD", "http://127.0.0.1:9583")
+    uid = f"04EE{uuid.uuid4().hex[:10].upper()}"
+    identity, registered = _public_station()
     with ocpi.Emsp(party="DE*EMT", cards={uid: True}, whitelist="ALWAYS") as emsp:
         report = emsp.rehearse(
             f"{roamd}/ocpi/versions", os.environ["EMOB_PARTNER_DE_EMT_TOKEN_A"], keep=True
@@ -281,6 +309,56 @@ def test_an_emsp_partners_driver_charges_here_and_the_partner_sees_it(station):
             assert emsp.cdrs[0].get("signed_data"), "with the meter's signed values"
         finally:
             emsp.leave()
+
+
+def test_a_card_two_partners_hold_is_the_card_of_the_one_that_allowed(station):
+    """Spec 064: two eMSP partners push one uid. A tap asks both, charges for
+    the one that answers ALLOWED, and the other receives nothing."""
+    from emobtest import ocpi
+
+    roamd = os.environ.get("EMOB_ROAMD", "http://127.0.0.1:9583")
+    uid = f"04CC{uuid.uuid4().hex[:10].upper()}"
+    identity, registered = _public_station()
+    with (
+        ocpi.Emsp(party="BE*FLX", cards={uid: True}) as refusing,
+        ocpi.Emsp(party="NL*FLX", name="emobtest eMSP two", cards={uid: True}) as allowing,
+    ):
+        refusing.refuses.add(uid)
+        try:
+            for emsp, token_a in (
+                (refusing, "EMOB_PARTNER_BE_FLX_TOKEN_A"),
+                (allowing, "EMOB_PARTNER_NL_FLX_TOKEN_A"),
+            ):
+                report = emsp.rehearse(f"{roamd}/ocpi/versions", os.environ[token_a], keep=True)
+                assert report.passed, report
+            cp = station(identity, password=registered["password"], ocpp="2.0.1", **ESTATE_METER)
+            charged = cp.charge(card=uid, minutes=5)
+            assert charged.accepted, (
+                f"the CSMS answered {charged.status}: csmsd {_warnings('csmsd')}, "
+                f"roamd {_roamd('/v1/roamd/today')['collisions']} {_warnings('roamd')}, "
+                f"asked {refusing.authorised} {allowing.authorised}"
+            )
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline and not allowing.cdrs:
+                time.sleep(0.2)
+            assert uid in refusing.authorised, "the holder that refuses was asked"
+            assert uid in allowing.authorised, "the holder that allows was asked"
+            assert allowing.cdrs, f"no CDR reached NL*FLX: {_warnings('roamd')}"
+            contract = allowing.cdrs[0]["cdr_token"]["contract_id"]
+            assert contract == allowing.token(uid)["contract_id"], "the CDR names its card"
+            assert not refusing.sessions, "the other holder receives no session"
+            assert not refusing.cdrs, "and no CDR"
+            shared = [
+                row
+                for row in _roamd("/v1/roamd/today")["collisions"]["items"]
+                if row["last4"] == uid[-4:]
+            ]
+            assert [row["holders"] for row in shared] == [["BE*FLX", "NL*FLX"]], shared
+            assert shared[0]["last"]["outcome"] == "accepted", shared
+            assert shared[0]["last"]["party"] == "NL*FLX", shared
+        finally:
+            refusing.leave()
+            allowing.leave()
 
 
 @pytest.mark.parametrize("cp", ["2.0.1", "2.1"], indirect=True)
@@ -380,22 +458,18 @@ def test_public_provider_price_and_saved_terms(request):
         assert "Archived terms" in response.read().decode()
 
 
-class _DeskPage(HTMLParser):
+class _Page(HTMLParser):
+    """The links and forms of a page a daemon renders."""
+
     def __init__(self, html: str):
         super().__init__()
         self.links: list[str] = []
-        self.options: dict[str, list[str]] = {}
-        self.select: str | None = None
         self.forms: list[tuple[str, dict[str, str]]] = []
         self.current_form: dict[str, str] | None = None
         self.feed(html)
 
     def handle_starttag(self, tag, attrs):
         attributes = dict(attrs)
-        if tag == "select":
-            self.select = attributes.get("name")
-        if tag == "option" and self.select and attributes.get("value"):
-            self.options.setdefault(self.select, []).append(attributes["value"])
         if tag == "a" and "href" in attributes:
             self.links.append(attributes["href"])
         if tag == "form" and attributes.get("method", "").lower() == "post":
@@ -406,33 +480,40 @@ class _DeskPage(HTMLParser):
                 self.current_form[attributes["name"]] = attributes["value"]
 
     def handle_endtag(self, tag):
-        if tag == "select":
-            self.select = None
         if tag == "form":
             self.current_form = None
 
-    def form(self, path, **matching):
-        return next(
-            (action, fields)
-            for action, fields in self.forms
-            if action.split("?")[0] == path and matching.items() <= fields.items()
-        )
+    def form(self, path):
+        return next(form for form in self.forms if form[0].split("?")[0] == path)
 
 
-def _read_desk(path, fields=None, *, token=TOKEN, origin=None):
+def _desk(path, body=None, *, token=TOKEN, origin=None, method=None):
+    """One call of the desk's own API, as the operator `token` names."""
     desk = os.environ.get("EMOB_DESKD", "http://127.0.0.1:9587")
     headers = {"Authorization": "Basic " + base64.b64encode(f"desk:{token}".encode()).decode()}
-    data = None
-    if fields is not None:
+    if body is not None:
         headers["Origin"] = origin or desk
         headers["Sec-Fetch-Site"] = "same-origin" if headers["Origin"] == desk else "cross-site"
-        data = urllib.parse.urlencode(fields).encode()
-    req = urllib.request.Request(desk + path, headers=headers, data=data)
-    with urllib.request.urlopen(req, timeout=10) as reply:
-        page = reply.read()
-        assert len(page) < 150_000
+        headers["Content-Type"] = "application/json"
+    request = urllib.request.Request(
+        desk + "/api" + path,
+        headers=headers,
+        data=None if body is None else json.dumps(body).encode(),
+        method=method,
+    )
+    with urllib.request.urlopen(request, timeout=10) as reply:
+        answer = reply.read()
+        assert len(answer) < 150_000
         assert "no-store" in reply.headers["Cache-Control"]
-        return page.decode()
+        return json.loads(answer) if answer else None
+
+
+def _refused(status, call):
+    """`call` is refused with `status`."""
+    with pytest.raises(urllib.error.HTTPError) as error:
+        call()
+    with error.value as reply:
+        assert reply.code == status
 
 
 def test_follow_a_refused_session_from_the_operator_desk(station, onboarded):
@@ -443,46 +524,45 @@ def test_follow_a_refused_session_from_the_operator_desk(station, onboarded):
     session = cp.charge(card=KNOWN, minutes=15, fault="tampered").assert_accepted()
     last = _decision(identity, session.transaction)
     assert not last["billed"]
-    decision = next(
+
+    today = _desk("/today")
+    assert today["csmsd"]["state"] == "up"
+    refused = next(
         item
-        for item in _api("/v1/csmsd/today")["refused"]["items"]
+        for item in today["csmsd"]["view"]["refused"]["items"]
         if item["position"] == last["position"]
     )
-    assert decision["identity"] == identity and decision["transaction"] == last["transaction"]
-
-    home = _DeskPage(_read_desk("/?lang=en"))
-    path = f"/sessions/{decision['position']}?lang=en"
-    assert path in home.links
-    evidence = _read_desk(path)
-    assert "Session evidence" in evidence and "Not billed" in evidence and KNOWN not in evidence
-    subject = _DeskPage(evidence)
-    station_path = f"/station/{identity}?lang=en"
-    assert station_path in subject.links and identity in _read_desk(station_path)
-    assert CSMSD + last["receipt"] in subject.links
-    with urllib.request.urlopen(CSMSD + last["receipt"], timeout=10) as receipt:
+    assert refused["identity"] == identity and refused["transaction"] == last["transaction"]
+    path = f"/sessions/{last['position']}"
+    evidence = _desk(path)
+    assert not evidence["billed"] and evidence["why"]["headline"]
+    assert evidence["identity"] == identity and KNOWN not in json.dumps(evidence)
+    assert _desk(f"/stations/{identity}")["station"]["identity"] == identity
+    assert evidence["receipt"] == CSMSD + last["receipt"]
+    with urllib.request.urlopen(evidence["receipt"], timeout=10) as receipt:
         assert "Nicht abgerechnet" in receipt.read().decode()
-    card = _read_desk(*subject.form("/lookup", kind="reference"))
-    assert "Card unblocked" in card and KNOWN not in card
-    visual = re.search(r"EM-[A-F0-9]{12}", card)
-    assert visual
+    card = _open_card(evidence["card_reference"])
+    assert not card["blocked"] and KNOWN not in json.dumps(card)
+    assert re.fullmatch(r"EM-[A-F0-9]{12}", card["visual"])
     for kind, value in (("visual", "MOB-1001"), ("emaid", "DE-MSP-C00000001-W")):
-        found = _read_desk("/lookup?lang=en", {"kind": kind, "value": value})
-        assert visual[0] in found and value not in found and KNOWN not in found
-    hits = _DeskPage(
-        _read_desk("/lookup?lang=en", {"kind": "transaction", "value": last["transaction"]})
-    )
-    assert path in hits.links
-    with pytest.raises(urllib.error.HTTPError) as denied:
-        urllib.request.urlopen(desk + path, timeout=10)
-    with denied.value as reply:
-        assert reply.code == 401
+        found = json.dumps(_desk("/lookup", {"kind": kind, "value": value}))
+        assert card["visual"] in found and value not in found and KNOWN not in found
+    hits = _desk("/lookup", {"kind": "transaction", "value": last["transaction"]})
+    assert last["position"] in [hit["position"] for hit in hits["items"]]
+    for address in (path, "/api" + path):
+        _refused(401, lambda address=address: urllib.request.urlopen(desk + address, timeout=10))
 
 
-def _open_card(printed, *, token=TOKEN):
-    listing = _DeskPage(
-        _read_desk("/lookup?lang=en", {"kind": "visual", "value": printed}, token=token)
-    )
-    return _read_desk(*listing.form("/lookup", kind="reference"), token=token)
+def _open_card(reference, *, token=TOKEN):
+    found = _desk("/lookup", {"kind": "reference", "value": reference}, token=token)
+    assert found["found"] == "card"
+    return found["card"]
+
+
+def _find_card(printed, *, token=TOKEN):
+    found = _desk("/lookup", {"kind": "visual", "value": printed}, token=token)
+    card = found["card"] if found["found"] == "card" else found["items"][0]
+    return _open_card(card["reference"], token=token)
 
 
 @pytest.mark.skipif(os.environ.get("EMOB_TEST_ESTATE") != "private", reason="private estate only")
@@ -494,27 +574,29 @@ def test_named_card_actions_change_online_charging(station):
         ("MOB-1001", KNOWN, True, "lost"),
         ("MOB-1003", BLOCKED, False, "recovered"),
     ):
-        preview_path, fields = _DeskPage(_open_card(printed)).form("/cards/preview")
-        assert fields["blocked"] == str(blocking).lower()
-        assert "/cards/preview" not in _open_card(printed, token=reader)
-        fields["reason"] = reason
-        with pytest.raises(urllib.error.HTTPError) as foreign:
-            _read_desk(preview_path, fields, origin="https://other.example")
-        with foreign.value as reply:
-            assert reply.code == 403
-        review = _read_desk(preview_path, fields)
-        assert "offline" in review.lower() and uid not in review and TOKEN not in review
-        confirm_path, operation = _DeskPage(review).form("/cards/confirm")
+        card = _find_card(printed, token=reader)
+        assert card["blocked"] is not blocking
+        proposal = {"reference": card["reference"], "blocked": blocking, "reason": reason}
+        _refused(403, lambda proposal=proposal: _desk("/cards/preview", proposal, token=reader))
+        _refused(
+            403,
+            lambda proposal=proposal: _desk(
+                "/cards/preview", proposal, origin="https://other.example"
+            ),
+        )
+        review = _desk("/cards/preview", proposal)
+        assert review["offline_cache"] == "unchanged"
+        assert uid not in json.dumps(review) and TOKEN not in json.dumps(review)
         # Review alone has no charging effect.
         attempt = cp.charge(card=uid, minutes=5)
         if blocking:
             attempt.assert_accepted()
         else:
             attempt.assert_refused("Blocked")
-        result = _read_desk(confirm_path, operation)
-        assert ("Card blocked" if blocking else "Card unblocked") in result
-        assert "demo operator" in result
-        assert operation["operation"] not in confirm_path
+        change = _desk(
+            "/cards/confirm", {"operation": review["operation"], "reference": card["reference"]}
+        )
+        assert change["blocked"] is blocking and "demo operator" in change["actor"]
         attempt = cp.charge(card=uid, minutes=5)
         if blocking:
             attempt.assert_refused("Blocked")
@@ -529,15 +611,20 @@ def test_named_card_actions_survive_provider_restart(station):
     """heute-acts/SR-033. Query the restored owner and charge on its replayed standing."""
     cp = station("CP-1", password=CP1_KEY, ocpp="1.6", **ESTATE_METER)
     for printed, uid, blocked in (("MOB-1001", KNOWN, True), ("MOB-1003", BLOCKED, False)):
-        page = _open_card(printed, token=os.environ["EMOB_DESK_READ_TOKEN"])
-        assert ("Card blocked" if blocked else "Card unblocked") in page
-        assert "demo operator" in page and uid not in page
-        assert "/cards/confirm" not in page and "/cards/preview" not in page
+        card = _find_card(printed, token=os.environ["EMOB_DESK_READ_TOKEN"])
+        assert card["blocked"] is blocked and "demo operator" in card["history"][0]["actor"]
+        assert uid not in json.dumps(card)
         attempt = cp.charge(card=uid, minutes=5)
         if blocked:
             attempt.assert_refused("Blocked")
         else:
             attempt.assert_accepted()
+
+
+def _intake(point, stock, account):
+    """An enrolment of `stock` at `point`, under the plan the provider offers there."""
+    offer = next(offer for offer in _desk("/contracts")["offers"] if offer["point"] == point)
+    return {"account": account, "point": point, "plan": offer["plan"], "stock": stock}
 
 
 STOCK_CODE = "STOCK-1004"
@@ -547,43 +634,37 @@ STOCK_UID = "04AB0000000004"
 @pytest.mark.skipif(os.environ.get("EMOB_TEST_ESTATE") != "private", reason="private estate only")
 def test_enrol_a_stocked_card_at_its_agreed_point(station, onboarded):
     """native-driver-enrolment/SR-303 and native-driver-enrolment/SR-306."""
-    home = _DeskPage(_read_desk("/?lang=en"))
-    entry = next(href for href in home.links if href.split("?")[0] == "/contracts")
-    listing = _DeskPage(_read_desk(entry.split("?")[0] + "?lang=en"))
-    selected = next(
-        value for value in listing.options["selection"] if value.startswith("DE*ABC*E00001|")
-    )
-    preview_path, fields = listing.form("/contracts/preview")
-    fields.update(selection=selected, stock=STOCK_CODE, account="PAYER-FLEET")
+    intake = _intake("DE*ABC*E00001", STOCK_CODE, "PAYER-FLEET")
     for token, origin in (
         (os.environ["EMOB_DESK_READ_TOKEN"], None),
         (TOKEN, "https://other.example"),
     ):
-        with pytest.raises(urllib.error.HTTPError) as denied:
-            _read_desk(preview_path, fields, token=token, origin=origin)
-        with denied.value as reply:
-            assert reply.code == 403
-    review = _read_desk(preview_path, fields)
-    assert "Review driver contract" in review and "DE*ABC*E00001" in review
-    assert STOCK_UID not in review and STOCK_CODE not in review and TOKEN not in review
+        _refused(
+            403,
+            lambda token=token, origin=origin: _desk(
+                "/contracts/preview", intake, token=token, origin=origin
+            ),
+        )
+    review = _desk("/contracts/preview", intake)
+    assert review["offer"]["point"] == "DE*ABC*E00001"
+    for secret in (STOCK_UID, STOCK_CODE, TOKEN):
+        assert secret not in json.dumps(review)
     cp = station("CP-1", password=CP1_KEY, ocpp="1.6", **ESTATE_METER)
     cp.charge(card=STOCK_UID, minutes=5).assert_refused("Invalid")
-    confirm_path, form = _DeskPage(review).form("/contracts/confirm")
-    receipt = _read_desk(confirm_path, form)
-    operation = form["operation"]
+    operation = review["operation"]
     assert re.fullmatch(r"[0-9a-f]{64}", operation)
-    assert "Agreement issued" in receipt and "demo operator" in receipt and operation in receipt
-    assert STOCK_UID not in receipt and STOCK_CODE not in receipt
-    assert all(operation not in href for href in _DeskPage(receipt).links)
-    assert _read_desk(confirm_path, form) == receipt
+    receipt = _desk("/contracts/confirm", {"operation": operation})
+    assert receipt["reference"] == operation and "demo operator" in receipt["actor"]
+    assert STOCK_UID not in json.dumps(receipt) and STOCK_CODE not in json.dumps(receipt)
+    assert _desk("/contracts/confirm", {"operation": operation}) == receipt
     usage_start = datetime.fromisoformat(os.environ["EMOB_TEST_USAGE_START"])
     billed = cp.charge(card=STOCK_UID, minutes=5, started_at=usage_start).assert_accepted()
     assert _decision("CP-1", billed.transaction)["billed"]
     # A second driver shares the payer, but has a separate card and agreement.
-    review_two = _read_desk(preview_path, {**fields, "stock": "STOCK-1005"})
-    confirm_two, form_two = _DeskPage(review_two).form("/contracts/confirm")
-    receipt_two = _read_desk(confirm_two, form_two)
-    assert form_two["operation"] != operation and "PAYER-FLEET" in receipt_two
+    second_intake = {**intake, "stock": "STOCK-1005"}
+    operation_two = _desk("/contracts/preview", second_intake)["operation"]
+    receipt_two = _desk("/contracts/confirm", {"operation": operation_two})
+    assert operation_two != operation and receipt_two["account"] == "PAYER-FLEET"
     second = cp.charge(
         card="04AB0000000005", minutes=10, started_at=usage_start + timedelta(hours=1)
     ).assert_accepted()
@@ -596,15 +677,14 @@ def test_enrol_a_stocked_card_at_its_agreed_point(station, onboarded):
     assert not _decision("CP-1", refused.transaction)["billed"]
     retail = {
         "period": usage_start.strftime("%Y-%m"),
-        "agreements": [operation, form_two["operation"]],
+        "agreements": [operation, operation_two],
         "session_kwh": [str(billed.kwh), str(second.kwh)],
     }
-    private = _read_desk(
-        preview_path, {**fields, "account": "PAYER-PRIVATE", "stock": "STOCK-PRIVATE"}
-    )
-    private_confirm, private_fields = _DeskPage(private).form("/contracts/confirm")
-    assert "PAYER-PRIVATE" in _read_desk(private_confirm, private_fields)
-    retail["private_agreement"] = private_fields["operation"]
+    private = _desk(
+        "/contracts/preview", {**intake, "account": "PAYER-PRIVATE", "stock": "STOCK-PRIVATE"}
+    )["operation"]
+    assert _desk("/contracts/confirm", {"operation": private})["account"] == "PAYER-PRIVATE"
+    retail["private_agreement"] = private
     Path(os.environ["EMOB_TEST_INVOICE"]).write_text(json.dumps(retail))
     identity, password = onboarded["2.1"]
     other = station(identity, password=password, ocpp="2.1", **ESTATE_METER)
@@ -643,15 +723,9 @@ def test_a_partner_cpo_pushes_the_signed_record_of_a_drivers_charge():
     reference, and pushes its CDR with the meter's signed values."""
     from emobtest import ocpi
 
-    listing = _DeskPage(_read_desk("/contracts?lang=en"))
-    selected = next(
-        value for value in listing.options["selection"] if value.startswith(PARTNER_POINT + "|")
-    )
-    preview_path, fields = listing.form("/contracts/preview")
-    fields.update(selection=selected, stock="STOCK-ROAM", account="PAYER-ROAM")
-    confirm_path, form = _DeskPage(_read_desk(preview_path, fields)).form("/contracts/confirm")
-    assert "Agreement issued" in _read_desk(confirm_path, form)
-    agreement = form["operation"]
+    review = _desk("/contracts/preview", _intake(PARTNER_POINT, "STOCK-ROAM", "PAYER-ROAM"))
+    agreement = review["operation"]
+    assert _desk("/contracts/confirm", {"operation": agreement})["reference"] == agreement
 
     roamd = os.environ.get("EMOB_ROAMD", "http://127.0.0.1:9583")
     started = datetime.fromisoformat(os.environ["EMOB_TEST_USAGE_START"]) + timedelta(hours=5)
@@ -684,32 +758,14 @@ def test_a_partner_cpo_pushes_the_signed_record_of_a_drivers_charge():
 
 
 def _set_point_offer(published):
-    edit = _DeskPage(_read_desk("/station/CP-1/edit?lang=en"))
-    path, fields = edit.form("/station/CP-1/edit")
-    fields.update(
-        identity="CP-1",
-        ocpp="1.6",
-        security_profile="2",
-        evse="DE*ABC*E00001",
-        rated_power_kw="150",
-        tariff="ad-hoc",
-        connector="iec62196_t2_combo",
-        location_id="LOC-1",
-        location_name="Depot Mitte",
-        street="Invalidenstrasse",
-        house_number="1",
-        postal_code="10115",
-        city="Berlin",
-        country="DE",
-        latitude="52.5318",
-        longitude="13.3849",
-        time_zone="Europe/Berlin",
+    form = _desk("/stations/CP-1/form")
+    form.update(
+        publicly_accessible=published,
+        show_price=False,
+        fully_renewable=False,
         reason="Publish the local offer" if published else "End the local offer",
-        publicly_accessible=str(published).lower(),
-        show_price="false",
-        fully_renewable="false",
     )
-    _read_desk(path, fields)
+    _desk("/stations/CP-1", form, method="PUT")
 
 
 @pytest.mark.skipif(
@@ -719,14 +775,9 @@ def test_native_agreement_survives_restart_and_offer_withdrawal(station):
     """native-driver-enrolment/SR-304. Reopen the same agreement after real replay."""
     operation = Path(os.environ["EMOB_TEST_AGREEMENT"]).read_text()
     reader = os.environ["EMOB_DESK_READ_TOKEN"]
-    page = _DeskPage(_read_desk("/contracts?lang=en", token=reader))
-    assert not any(action.startswith("/contracts/preview") for action, _ in page.forms)
-    path, fields = page.form("/contracts/lookup")
-    receipt = _read_desk(path, {**fields, "agreement": operation}, token=reader)
-    repeated = _read_desk("/contracts/confirm?lang=en", {"operation": operation})
-    assert repeated == _read_desk(path, {**fields, "agreement": operation})
-    assert operation in receipt and "Agreement issued" in receipt and "PAYER-FLEET" in receipt
-    assert "/contracts/change/preview" not in receipt and "/contracts/change/preview" in repeated
+    receipt = _desk("/contracts/lookup", {"agreement": operation}, token=reader)
+    assert _desk("/contracts/confirm", {"operation": operation}) == receipt
+    assert receipt["reference"] == operation and receipt["account"] == "PAYER-FLEET"
     cp = station("CP-1", password=CP1_KEY, ocpp="1.6", **ESTATE_METER)
     usage_start = datetime.fromisoformat(os.environ["EMOB_TEST_USAGE_START"])
     charged = cp.charge(
@@ -749,9 +800,7 @@ def test_native_agreement_survives_restart_and_offer_withdrawal(station):
         assert reply.code == 422
     assert not cp.reservations
 
-    assert (
-        _read_desk("/contracts/lookup?lang=en", {"agreement": operation}, token=reader) == receipt
-    )
+    assert _desk("/contracts/lookup", {"agreement": operation}, token=reader) == receipt
 
 
 @pytest.mark.skipif(os.environ.get("EMOB_TEST_ESTATE") != "closed", reason="after billing cutoff")
@@ -760,57 +809,49 @@ def test_close_the_fleet_billing_month():
     path = Path(os.environ["EMOB_TEST_INVOICE"])
     expected = json.loads(path.read_text())
     reader = os.environ["EMOB_DESK_READ_TOKEN"]
-    with pytest.raises(urllib.error.HTTPError) as anonymous:
-        urllib.request.urlopen(os.environ["EMOB_DESKD"] + "/retail-invoices", timeout=5)
-    with anonymous.value as response:
-        assert response.code == 401
-    page = _DeskPage(_read_desk("/retail-invoices?lang=en"))
-    assert set(page.options["account"]) == {"PAYER-FLEET", "PAYER-PRIVATE", "PAYER-ROAM"}
-    review_path, request = page.form("/retail-invoices/review")
-    request.update(account="PAYER-FLEET", period=expected["period"])
+    for address in ("/retail-invoices", "/api/accounts"):
+        _refused(
+            401,
+            lambda address=address: urllib.request.urlopen(
+                os.environ["EMOB_DESKD"] + address, timeout=5
+            ),
+        )
+    accounts = {account["id"] for account in _desk("/accounts")["accounts"]}
+    assert accounts == {"PAYER-FLEET", "PAYER-PRIVATE", "PAYER-ROAM"}
+    asked = {"account": "PAYER-FLEET", "period": expected["period"]}
     deadline = time.monotonic() + 15
     while True:
-        preview = _read_desk(review_path, request, token=reader)
-        if preview.count("Charging session ·") == len(expected["session_kwh"]):
+        preview = _desk("/months/review", asked, token=reader)
+        kinds = [line["kind"] for line in preview["lines"]]
+        if kinds.count("session") == len(expected["session_kwh"]):
             break
         if time.monotonic() >= deadline:
             raise AssertionError("The billing owner did not include all verified fleet charges")
         time.sleep(0.15)
-    assert preview.count("Monthly fee ·") == 2
-    assert "/retail-invoices/close?" not in preview
-    for agreement in expected["agreements"]:
-        assert agreement in preview
-    preview = _read_desk(review_path, request, token=os.environ["EMOB_CASE_FINANCE_TOKEN"])
-    close_path, form = _DeskPage(preview).form("/retail-invoices/close")
+    assert kinds.count("monthly") == 2 and preview["state"] == "ready"
+    assert {line["agreement"] for line in preview["lines"]} == set(expected["agreements"])
+    finance = os.environ["EMOB_CASE_FINANCE_TOKEN"]
+    form = {**asked, "review": _desk("/months/review", asked, token=finance)["review"]}
     for credential, origin in ((reader, None), (TOKEN, "https://other.example")):
-        with pytest.raises(urllib.error.HTTPError) as refused:
-            _read_desk(close_path, form, token=credential, origin=origin)
-        with refused.value as reply:
-            assert reply.code == 403
-    issued = _read_desk(close_path, form, token=os.environ["EMOB_CASE_FINANCE_TOKEN"])
-    assert "Issued retail invoice" in issued
-    download, fields = _DeskPage(issued).form("/retail-invoices/document")
-    document = _read_desk(download, fields, token=os.environ["EMOB_FINANCE_TOKEN"])
-    xml = ElementTree.fromstring(document)
-    payable = Decimal(xml.findtext("./{*}LegalMonetaryTotal/{*}PayableAmount"))
+        _refused(
+            403,
+            lambda credential=credential, origin=origin: _desk(
+                "/months/close", form, token=credential, origin=origin
+            ),
+        )
+    closed = _desk("/months/close", form, token=finance)
+    assert closed["state"] == "closed" and closed["currency"] == "EUR"
+    payable, net, tax = (Decimal(closed[name]) for name in ("payable", "net", "tax"))
     cents = Decimal("0.01")
     total = sum(
         (Decimal(kwh) * Decimal("0.60") + Decimal("0.30")).quantize(cents, rounding=ROUND_HALF_UP)
         for kwh in expected["session_kwh"]
     ) + 2 * Decimal("5.95")
     assert payable == total
-    tax = Decimal(xml.findtext("./{*}TaxTotal/{*}TaxAmount"))
-    net = Decimal(xml.findtext("./{*}LegalMonetaryTotal/{*}TaxExclusiveAmount"))
     assert tax == (net * Decimal("0.19")).quantize(cents, rounding=ROUND_HALF_UP)
-    assert "PAYER-PRIVATE" not in document
-    assert _read_desk(close_path, form, token=os.environ["EMOB_CASE_FINANCE_TOKEN"]) == issued
-    with pytest.raises(urllib.error.HTTPError) as denied:
-        _read_desk(
-            download, {**fields, "account": "PAYER-PRIVATE"}, token=os.environ["EMOB_FINANCE_TOKEN"]
-        )
-    with denied.value as reply:
-        assert reply.code in (403, 404)
-    expected.update(close=form, number=fields["number"], document=document)
+    assert "PAYER-PRIVATE" not in json.dumps(closed)
+    assert _desk("/months/close", form, token=finance) == closed
+    expected.update(close=form, payable=str(payable))
     path.write_text(json.dumps(expected))
 
 
@@ -818,76 +859,47 @@ def test_close_the_fleet_billing_month():
 def test_close_the_month_with_the_roamed_line():
     """043-roaming-retail-close SC-001–SC-003: the month bills the partner
     charge at the driver's offer, keeps the partner's claim beside it for
-    finance, and never shows that claim to the payer."""
+    finance, and hands the payer's account system the driver's price alone
+    (test_handover.py reads what arrived)."""
     roamed = json.loads(Path(os.environ["EMOB_TEST_ROAMED"]).read_text())
     reader = os.environ["EMOB_DESK_READ_TOKEN"]
-    page = _DeskPage(_read_desk("/retail-invoices?lang=en"))
-    review_path, request = page.form("/retail-invoices/review")
-    request.update(account="PAYER-ROAM", period=roamed["period"])
-    line = f"Charging session at a partner · {ROAMED_GROSS} EUR"
+    asked = {"account": "PAYER-ROAM", "period": roamed["period"]}
     deadline = time.monotonic() + 15
-    while line not in (preview := _read_desk(review_path, request, token=reader)):
+    while not (preview := _desk("/months/review", asked, token=reader))["lines"]:
         if time.monotonic() >= deadline:
             raise AssertionError(f"no roamed line: {preview}")
         time.sleep(0.15)
-    assert preview.count("Charging session") == 1, "the record is billed once"
-    assert f"{PARTNER_GROSS} EUR · DE*PRT" in preview, "the partner's claim, beside it"
-    assert roamed["agreement"] in preview
+    (line,) = preview["lines"]
+    assert line["kind"] == "session" and Decimal(line["gross"]) == ROAMED_GROSS
+    assert line["cpo"] == "DE*PRT" and Decimal(line["cpo_gross"]) == PARTNER_GROSS, (
+        "the partner's claim, beside it"
+    )
+    assert line["agreement"] == roamed["agreement"]
     finance = os.environ["EMOB_CASE_FINANCE_TOKEN"]
-    close_path, form = _DeskPage(_read_desk(review_path, request, token=finance)).form(
-        "/retail-invoices/close"
-    )
-    issued = _read_desk(close_path, form, token=finance)
-    assert "Issued retail invoice" in issued
-    assert _read_desk(close_path, form, token=finance) == issued, "a repeat close is the same"
-    download, fields = _DeskPage(issued).form("/retail-invoices/document")
-    document = _read_desk(download, fields, token=os.environ["EMOB_FINANCE_TOKEN"])
-    xml = ElementTree.fromstring(document)
-    payable = Decimal(xml.findtext("./{*}LegalMonetaryTotal/{*}PayableAmount"))
-    assert payable == ROAMED_GROSS, "10 kWh × (0.357 + 0.119), to the cent"
-    assert str(PARTNER_GROSS) not in document, "the partner's claim is finance's, not the payer's"
+    form = {**asked, "review": _desk("/months/review", asked, token=finance)["review"]}
+    closed = _desk("/months/close", form, token=finance)
+    assert closed["state"] == "closed"
+    assert _desk("/months/close", form, token=finance) == closed, "a repeat close is the same"
+    assert Decimal(closed["payable"]) == ROAMED_GROSS, "10 kWh × (0.357 + 0.119), to the cent"
 
 
-@pytest.mark.skipif(os.environ.get("EMOB_TEST_ESTATE") != "issued", reason="after billing restart")
-def test_reopen_the_issued_fleet_invoice():
-    """The original UBL survives a fresh billing owner. A repeated close spends no number."""
+@pytest.mark.skipif(
+    os.environ.get("EMOB_TEST_ESTATE") != "reopened", reason="after billing restart"
+)
+def test_reopen_the_closed_fleet_month():
+    """The closed month survives a fresh billing owner. A repeated close closes nothing again."""
     state = json.loads(Path(os.environ["EMOB_TEST_INVOICE"]).read_text())
-    request = {"account": "PAYER-FLEET", "period": state["period"]}
-    page = _read_desk(
-        "/retail-invoices/lookup?lang=en", request, token=os.environ["EMOB_FINANCE_TOKEN"]
-    )
-    assert "/line-credits/lookup" not in page
-    writer_page = _read_desk(
-        "/retail-invoices/lookup?lang=en", request, token=os.environ["EMOB_CASE_FINANCE_TOKEN"]
-    )
-    document, fields = _DeskPage(page).form("/retail-invoices/document")
-    assert fields["number"] == state["number"]
-    assert _read_desk(document, fields, token=os.environ["EMOB_FINANCE_TOKEN"]) == state["document"]
-    assert (
-        _read_desk(
-            "/retail-invoices/close?lang=en",
-            state["close"],
-            token=os.environ["EMOB_CASE_FINANCE_TOKEN"],
-        )
-        == writer_page
-    )
-    private = _read_desk(
-        "/retail-invoices/review?lang=en",
-        {**request, "account": "PAYER-PRIVATE"},
-        token=os.environ["EMOB_CASE_FINANCE_TOKEN"],
-    )
-    assert state["private_agreement"] in private and "Charging session ·" not in private
-    issued = _read_desk(
-        *_DeskPage(private).form("/retail-invoices/close"),
-        token=os.environ["EMOB_CASE_FINANCE_TOKEN"],
-    )
-    download, fields = _DeskPage(issued).form("/retail-invoices/document")
-    assert fields["number"] != state["number"]
-    xml = ElementTree.fromstring(
-        _read_desk(download, fields, token=os.environ["EMOB_FINANCE_TOKEN"])
-    )
-    assert xml.findtext("./{*}LegalMonetaryTotal/{*}PayableAmount") == "5.95"
-    assert xml.findtext(".//{*}AccountingCustomerParty//{*}RegistrationName") == "Mika Muster"
+    asked = {"account": "PAYER-FLEET", "period": state["period"]}
+    month = _desk("/months/lookup", asked, token=os.environ["EMOB_FINANCE_TOKEN"])
+    assert month["state"] == "closed" and month["payable"] == state["payable"]
+    finance = os.environ["EMOB_CASE_FINANCE_TOKEN"]
+    assert _desk("/months/close", state["close"], token=finance) == month
+    asked["account"] = "PAYER-PRIVATE"
+    private = _desk("/months/review", asked, token=finance)
+    (fee,) = private["lines"]
+    assert fee["kind"] == "monthly" and fee["agreement"] == state["private_agreement"]
+    closed = _desk("/months/close", {**asked, "review": private["review"]}, token=finance)
+    assert Decimal(closed["payable"]) == Decimal("5.95")
 
 
 def _provider_decision(uid):
@@ -911,21 +923,21 @@ def test_replace_and_end_one_fleet_agreement():
     agreement = invoice["agreements"][0]
     original = _provider_decision(STOCK_UID)
     assert original["status"] == "Accepted"
-    lookup = "/contracts/lookup?lang=en"
-    receipt = _read_desk(lookup, {"agreement": agreement})
     for change in ("replace", "end"):
-        route, fields = _DeskPage(receipt).form("/contracts/change/preview", action=change)
+        asked = {"agreement": agreement, "action": change}
         if change == "replace":
-            fields["stock"] = "STOCK-1006"
-        with pytest.raises(urllib.error.HTTPError) as denied:
-            _read_desk(route, fields, token=os.environ["EMOB_DESK_READ_TOKEN"])
-        with denied.value as response:
-            assert response.code == 403
-        review = _read_desk(route, fields)
-        assert "PAYER-FLEET" in review and "04AB0000000006" not in review
-        confirm, reviewed = _DeskPage(review).form("/contracts/change/confirm")
-        _read_desk(confirm, reviewed)
-        _read_desk(confirm, reviewed)
+            asked["stock"] = "STOCK-1006"
+        _refused(
+            403,
+            lambda asked=asked: _desk(
+                "/contracts/change/preview", asked, token=os.environ["EMOB_DESK_READ_TOKEN"]
+            ),
+        )
+        review = _desk("/contracts/change/preview", asked)
+        assert review["account"] == "PAYER-FLEET" and "04AB0000000006" not in json.dumps(review)
+        reviewed = {"agreement": agreement, "operation": review["operation"]}
+        done = _desk("/contracts/change/confirm", reviewed)
+        assert done == _desk("/contracts/change/confirm", reviewed)
         assert _provider_decision(STOCK_UID)["status"] != "Accepted"
         new = _provider_decision("04AB0000000006")
         if change == "replace":
@@ -934,8 +946,9 @@ def test_replace_and_end_one_fleet_agreement():
             assert new["token"]["contract_id"] == original["token"]["contract_id"]
         else:
             assert new["status"] != "Accepted"
-        receipt = _read_desk(lookup, {"agreement": agreement})
-        assert "PAYER-FLEET" in receipt and agreement in receipt
+        receipt = _desk("/contracts/lookup", {"agreement": agreement})
+        assert receipt["account"] == "PAYER-FLEET" and receipt["reference"] == agreement
+        assert receipt["change"]["action"] == change
     assert _provider_decision("04AB0000000005")["status"] == "Accepted"
 
 
@@ -945,10 +958,9 @@ def test_retired_fleet_credentials_stay_retired():
     assert _provider_decision("04AB0000000006")["status"] != "Accepted"
     assert _provider_decision("04AB0000000005")["status"] == "Accepted"
     state = json.loads(Path(os.environ["EMOB_TEST_INVOICE"]).read_text())
-    request = {"account": "PAYER-FLEET", "period": state["period"], "number": state["number"]}
-    assert (
-        _read_desk(
-            "/retail-invoices/document?lang=en", request, token=os.environ["EMOB_FINANCE_TOKEN"]
-        )
-        == state["document"]
+    month = _desk(
+        "/months/lookup",
+        {"account": "PAYER-FLEET", "period": state["period"]},
+        token=os.environ["EMOB_FINANCE_TOKEN"],
     )
+    assert month["payable"] == state["payable"], "the closed month stands"

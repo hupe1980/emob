@@ -31,10 +31,25 @@ pub struct Tokens<J: emob_service::journal::Journal> {
     empd: String,
     service_token: String,
     provider: emob_core::PartyId,
-    budget: Mutex<BTreeMap<String, (Instant, u32)>>,
+    budget: Arc<Mutex<BTreeMap<String, (Instant, u32)>>>,
     /// Partner points by the OCPI `evse_uid` their CPO names them by, to the
     /// EVSE id an agreement covers (spec 043).
     points: BTreeMap<String, String>,
+}
+
+/// One budget for every version the sender is mounted under.
+impl<J: emob_service::journal::Journal> Clone for Tokens<J> {
+    fn clone(&self) -> Self {
+        Self {
+            node: Arc::clone(&self.node),
+            client: self.client.clone(),
+            empd: self.empd.clone(),
+            service_token: self.service_token.clone(),
+            provider: self.provider.clone(),
+            budget: Arc::clone(&self.budget),
+            points: self.points.clone(),
+        }
+    }
 }
 
 impl<J: emob_service::journal::Journal> Tokens<J> {
@@ -52,7 +67,7 @@ impl<J: emob_service::journal::Journal> Tokens<J> {
             empd: empd.trim_end_matches('/').to_owned(),
             service_token,
             provider,
-            budget: Mutex::new(BTreeMap::new()),
+            budget: Arc::new(Mutex::new(BTreeMap::new())),
             points: BTreeMap::new(),
         }
     }
@@ -261,6 +276,14 @@ fn is_cpo(state: &crate::Roamd, context: &RequestContext) -> bool {
 /// The Sessions receiver: the latest of each session a partner's stations run.
 pub struct Sessions<J: emob_service::journal::Journal> {
     node: Arc<Mutex<Node<J>>>,
+}
+
+impl<J: emob_service::journal::Journal> Clone for Sessions<J> {
+    fn clone(&self) -> Self {
+        Self {
+            node: Arc::clone(&self.node),
+        }
+    }
 }
 
 impl<J: emob_service::journal::Journal> Sessions<J> {

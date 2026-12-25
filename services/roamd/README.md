@@ -1,6 +1,6 @@
 # roamd
 
-The EV roaming node, OCPI 2.3.0/2.2.1 both ways — as CPO (locations, tariffs, sessions, commands, CDRs to partner eMSPs) and as eMSP (tokens, real-time authorisation, sessions and CDRs from partner CPOs). It decides who a charge detail record (CDR) goes to, whether it may be sent, when it is late, who may push records here, and what to do with one that arrives.
+The EV roaming node, OCPI 2.3.0, 2.2.1 and 2.1.1 both ways — as CPO (locations, tariffs, sessions, commands, CDRs to partner eMSPs) and as eMSP (tokens, real-time authorisation, sessions and CDRs from partner CPOs). It decides who a charge detail record (CDR) goes to, whether it may be sent, when it is late, who may push records here, and what to do with one that arrives.
 
 A replacement CDR receiver can use the event schema, signed headers and acknowledgement rules in the [integration OpenAPI document](../../schemas/openapi.json).
 
@@ -8,15 +8,16 @@ A replacement CDR receiver can use the event schema, signed headers and acknowle
 
 | | |
 |---|---|
-| ✅ library | `roamd::Roamd` and `roamd::Node` implement routing, the OCPI CDR seal and correction order, per-partner settlement windows, Cedar-gated inbound verdicts, settlement against a retail tariff, the OCPI push client (`roamd::Dispatcher`) and the OCPI `versions`/`credentials`/CDRs receiver (`roamd::inbound::router`) — tested in `tests/a_record_reaches_its_partner.rs` and `tests/the_ledger_holds_under_any_order.rs` |
+| ✅ library | `roamd::Roamd` and `roamd::Node` implement routing, the OCPI CDR seal and correction order, per-partner settlement windows, Cedar-gated inbound verdicts, settlement against a retail tariff, the OCPI push client (`roamd::Dispatcher`) and the OCPI `versions`/`credentials`/CDRs receiver (`roamd::inbound::router`) — tested in `tests/a_record_reaches_its_partner.rs`, `tests/a_partner_on_an_older_version.rs` and `tests/the_ledger_holds_under_any_order.rs` |
 | ✅ journal | on start the daemon folds its factlog journal (`roamd/` under `EMOB_JOURNAL_DIR`): consignments, deliveries, received records and registrations. Record bodies are sealed under `ROAMD_DATA_KEY`, because consignments carry the CDR's token UID; a journal sealed under another key refuses to start. Every record names its actor; the head is signed under `ROAMD_SIGNING_KEY` after every append, and a journal shorter than its signed head refuses the start |
 | ✅ OCPI, eMSP side | the OCPI router is mounted at `/ocpi` behind the reach-back guard: versions, credentials, the CDRs receiver, the eMSP's Tokens sender (cards and real-time authorisation, read from `empd`) and the Sessions receiver. An accepted partner CDR for this provider's own driver goes to `billd` as `de.emob.cdr.received`. A partner registers with emob, or — with `register` on its `[[partners]]` entry — emob registers with it at start and retries with backoff. Incoming tokens are held as keyed digests, outgoing ones sealed; registration tokens are 32 random bytes |
-| ✅ OCPI, CPO side | for a partner eMSP's drivers: the Locations and Tariffs senders (from `csmsd`'s public points and the estate's tariffs, pushed when a partner registers, EVSE status patched on `de.emob.point.changed`), the Tokens receiver and an hourly pull of the partner's cards, the Sessions sender (sessions from `de.emob.session.changed`, sent only to the card's issuer), the CDRs sender, and the Commands receiver (remote start, stop and hold through `csmsd`, the result posted to `response_url` through the reach-back guard). `POST /v1/roamd/authorize` answers `csmsd` about a card `empd` never issued, behind the service token |
+| ✅ OCPI, CPO side | for a partner eMSP's drivers: the Locations and Tariffs senders (from `csmsd`'s public points and the estate's tariffs, pushed when a partner registers, EVSE status patched on `de.emob.point.changed`), the Tokens receiver and an hourly pull of the partner's cards, the Sessions sender (sessions from `de.emob.session.changed`, sent only to the card's issuer), the CDRs sender, and the Commands receiver (remote start, stop and hold through `csmsd`, the result posted to `response_url` through the reach-back guard). `POST /v1/roamd/authorize` answers `csmsd` about a card `empd` never issued, behind the service token, inside the time `csmsd` says it has left (`within_ms`) |
+| ✅ a uid two partners hold | every holder is asked at once under one deadline, whatever its whitelist says; the tap charges only when exactly one answers `ALLOWED`, or exactly one commanded the start. The session and the CDR go to that partner alone. The collision and each tap are journalled, the uid in the spool, and `GET /v1/roamd/today` lists them by the uid's last four characters |
 | ✅ operators | `GET /v1/roamd/registrations` (each partner's roles, cards held, last push), `GET /v1/roamd/published` (what partners read and what was left out), `GET /v1/roamd/sessions`, and `POST /v1/roamd/partners/{party}/reopen` for a writing operator |
-| ✅ deliveries | `POST /v1/deliveries` takes the `de.emob.cdr.issued` CloudEvents `csmsd` emits (signed, fresh, from an estate partner) and consigns each to the contract's issuer with the estate station's location and the verbatim OCMF records; a drain loop pushes them |
+| ✅ deliveries | `POST /v1/deliveries` takes the `de.emob.cdr.issued` CloudEvents `csmsd` emits (signed, fresh, from an estate partner) and consigns each to the card's issuer with the estate station's location and the verbatim OCMF records; a drain loop pushes them |
 | — not wired | the OICP client (Hubject) — the library builds OICP documents, the daemon does not send them |
 
-Every document is `emob-roam`'s (`for_partner`, `to_oicp`, `from_ocpi`); `roamd`
+Every document is `emob-roam`'s (`to_ocpi`, `to_oicp`, `from_ocpi`); `roamd`
 keeps the ledger of what was sent to whom and what came back, the operator's
 policies about partners, and the sockets.
 
@@ -24,16 +25,16 @@ policies about partners, and the sockets.
 
 The estate advertises its operator as CPO and its provider as eMSP. An authenticated credentials GET returns the caller’s own token and the estate’s versions URL. A registered peer rotates with PUT. Repeating POST after registration, or sending PUT or DELETE before registration, returns HTTP 405.
 
-In the platform’s `[[partners]]` entry, set `cdr_owners = ["NL*TNM", "BE*ALT"]` to approve its two sending CPOs. An empty list grants no CDR sender roles. The platform must also declare each CPO in its Credentials exchange. Registration and rotation check each claim against the estate.
+In the platform’s `[[partners]]` entry, set `roles = ["cpo"]` for a party that is itself a CPO (`["emsp"]` is the default) and `cdr_owners = ["BE*ALT"]` for further CPOs its platform sends for. The platform must also declare each CPO in its Credentials exchange. Registration and rotation check each claim against the estate.
 
 POST a CDR to the advertised receiver endpoint and retain the returned `Location`. That URL identifies the owner and local CDR ID. An exact retry returns the original URL. A conflicting document leaves the first original intact. Current CPO grants also govern reads after restart.
 
 ## What it owns
 
-### 1. Routing by the contract's issuer
+### 1. Routing by the card's issuer
 
-A record goes to the issuer named in its contract identifier (eMAID): a direct
-peer claiming that namespace first, then a hub, otherwise refused.
+A record goes to the card's issuer, the partner that allowed the charge: a
+direct peer first, then a hub, otherwise refused.
 
 ```rust
 let consignment = node.consign(&cdr, &token)?;
@@ -139,21 +140,29 @@ node.answered(&consignment.key, &answer, now)?;   // record only after the answe
 ### 7. The OCPI credentials module
 
 `[OCPI 2.3.0 §credentials]` is mandatory and symmetric. `inbound::router`
-serves `versions`, `credentials` and the CDRs receiver:
+serves every module once per version, under `/ocpi/<version>/`, with the same
+handlers and checks:
 
+- a partner is registered in the version whose credentials endpoint it called.
+  Calls to another version are refused with `2001`; a `PUT credentials` there
+  moves it;
+- OCPI 2.1.1 writes no role, so a connection is one CPO and one eMSP. A 2.1.1
+  eMSP uses `/ocpi/versions`, a 2.1.1 CPO `/ocpi/emsp/versions`;
+- a CDR is written in the partner's version when it is sent. The journal takes
+  the version, the body's SHA-256 and what the crossing lost before the bytes
+  leave;
 - a `POST credentials` is answered only after this node has read the client's
   versions with the token it was handed (status `3001` otherwise);
 - a registration is journalled before the peer is told;
 - the principal comes from the credential, never from the pushed document;
-- the served path, advertised URL and returned `Location` come from one
-  computation.
+- a returned `Location` is under the endpoint the request arrived at.
 
 The tests run the handshake from the other side with `ocpi-kit`'s own client,
 reading every URL from this node's version-details document.
 
 ### State that survives a restart
 
-`Node` is `Roamd` folded from a journal of `consigned`, `delivered`,
+`Node` is `Roamd` folded from a journal of `consigned`, `sent`, `delivered`,
 `received`, `offered`, `registered` and `unregistered` facts. The partner
 registry and the policies are configuration, not journalled, so a replay never
 routes today's records by yesterday's contracts. A delivery is recorded only
@@ -196,17 +205,18 @@ Or `just up` for the whole estate (`roamd`'s shell on `localhost:8081`).
 
 | Path | Answers |
 |---|---|
-| `/ocpi/…` | OCPI `versions`, `credentials` and the modules above for registered partners |
+| `/ocpi/versions`, `/ocpi/{version}/…` | OCPI `versions`, `credentials` and the modules above for registered partners |
+| `/ocpi/emsp/versions`, `/ocpi/emsp/2.1.1/…` | the same for a CPO partner on OCPI 2.1.1 |
 | `POST /v1/deliveries` | a `de.emob.cdr.issued` CloudEvent from `csmsd`: Standard-Webhooks signature, 300 s freshness, size cap; a signed sample marked `emobtest` is `202` and never booked |
 | `GET /v1/roamd/head` | operator token: the journal's signed head, `text/plain`, verifier key in `Emob-Verifier-Key` |
 | `GET /v1/roamd/registrations` | operator token: the last registration attempt with each partner emob registers with, and the clause that failed |
 | `GET /v1/roamd/published` | operator token: what partners read of emob, and what OCPI could not carry |
 | `POST /v1/roamd/partners/{party}/reopen` | writing operator: re-open registration for a partner whose Token A was spent |
-| `POST /v1/roamd/authorize` | service token: `csmsd` asks about a card `empd` never issued |
+| `POST /v1/roamd/authorize` | service token: `csmsd` asks about a card `empd` never issued, `{ uid, evse, within_ms }` |
 | `GET /v1/roamd/sessions` | operator token: every session the partners' stations reported, the card's UID masked to its last four characters |
-| `/ocpi/tokens`, `/ocpi/tokens/{uid}/authorize` | a registered CPO partner's Token C: the eMSP's cards, paged, and a real-time authorisation (20 a second per partner) |
-| `/ocpi/receiver/sessions/{cc}/{party}/{id}` | a registered CPO partner's Token C: `PUT`, `PATCH` and `GET` a session, only for a CPO it declared |
-| `GET /v1/roamd/today?limit=&consignments=` | operator token: partners (registered or not), counts, and the consignments no partner has accepted yet — each list `{ total, items, older }` — the newest `limit` (default 50, max 200; anything else is `400`), with `older` the cursor for the next page |
+| `/ocpi/{version}/tokens`, `/ocpi/{version}/tokens/{uid}/authorize` | a registered CPO partner's Token C: the eMSP's cards, paged, and a real-time authorisation (20 a second per partner) |
+| `/ocpi/{version}/receiver/sessions/{cc}/{party}/{id}` | a registered CPO partner's Token C: `PUT`, `PATCH` and `GET` a session, only for a CPO it declared |
+| `GET /v1/roamd/today?limit=&consignments=&collisions=` | operator token: partners (registered or not), counts, the consignments no partner has accepted yet and the uids two partners hold — each list `{ total, items, older }` — the newest `limit` (default 50, max 200; anything else is `400`), with `older` the cursor for the next page |
 | `GET /livez` (operations port) | `200` while the process runs |
 | `GET /readyz` (operations port) | `200` once the registry and journal are loaded; `503` listing what is missing |
 | `GET /about` | name and version |
@@ -214,7 +224,7 @@ Or `just up` for the whole estate (`roamd`'s shell on `localhost:8081`).
 ## Built on
 
 `emob-roam` (documents and routing), `emob-cdr`, `emob-events`, `emob-service` (shell,
-journal, Cedar policies), [`ocpi-kit`](https://crates.io/crates/ocpi-kit) 0.7
+journal, Cedar policies), [`ocpi-kit`](https://crates.io/crates/ocpi-kit) 0.12
 (client and server). See [Roaming](https://hupe1980.github.io/emob/docs/roaming/)
 and the [workspace README](../../README.md).
 

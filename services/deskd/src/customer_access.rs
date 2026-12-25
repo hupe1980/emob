@@ -1,323 +1,171 @@
-//! Named staff review customer access at its owner before changing a grant.
-use std::{fmt::Write as _, sync::Arc};
+//! Named staff invite a customer to an agreement or account, and review a
+//! person's access at its owner before taking a grant away.
 
-use axum::extract::{DefaultBodyLimit, Form, Query, State};
-use axum::http::{HeaderMap, StatusCode};
-use axum::response::{IntoResponse as _, Response};
-use axum::routing::{get, post};
-use axum::{Extension, Router};
-use emob_service::authority::OperatorAccess;
-use emob_service::ui::{Lang, escape};
+use std::sync::Arc;
+
+use axum::extract::State;
+use axum::routing::post;
+use axum::{Json, Router};
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::Page;
+use crate::api::{Answer, Body, Problem, Writer, at, valid_reference};
 use crate::fetch::Why;
-use crate::investigation::{Params, shell, valid_reference, with_status};
-use crate::{Page, language, writer};
+use crate::retail::valid_account;
 
-pub(super) fn routes() -> Router<Arc<Page>> {
+pub(crate) fn routes() -> Router<Arc<Page>> {
     Router::new()
-        .route("/customer-access", get(index))
+        .route("/customer-access/invite", post(invite))
         .route("/customer-access/open", post(open))
-        .route("/customer-access/review", post(review))
-        .route("/customer-access/confirm", post(confirm))
-        .layer(DefaultBodyLimit::max(2048))
+        .route("/customer-access/revoke", post(revoke))
 }
 
-fn title(lang: Lang) -> &'static str {
-    lang.pick("Portalzugriff", "Customer access")
-}
-
-fn page(lang: Lang, content: &str) -> Response {
-    shell(lang, title(lang), content)
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Subject {
-    subject: String,
-}
-
-#[derive(Deserialize)]
-struct Access {
-    subject: String,
-    revision: u64,
-    accounts: Vec<String>,
-    agreements: Vec<String>,
-}
-
-#[derive(Clone, Copy, Deserialize, Serialize)]
+/// What a grant opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
-enum Kind {
+pub enum GrantKind {
+    /// A billing account.
     Account,
+    /// A driver agreement.
     Agreement,
 }
 
-impl Kind {
-    const fn key(self) -> &'static str {
+impl GrantKind {
+    fn takes(self, reference: &str) -> bool {
         match self {
-            Self::Account => "account",
-            Self::Agreement => "agreement",
-        }
-    }
-    fn label(self, lang: Lang) -> &'static str {
-        match self {
-            Self::Account => lang.pick("Rechnungskonto", "Billing account"),
-            Self::Agreement => lang.pick("Ladevertrag", "Driver agreement"),
+            Self::Account => valid_account(reference),
+            Self::Agreement => valid_reference(reference),
         }
     }
 }
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Change {
-    subject: String,
-    revision: u64,
-    kind: Kind,
+struct Invite {
+    kind: GrantKind,
     reference: String,
-    granted: bool,
 }
 
-fn hidden(name: &str, value: &str) -> String {
-    format!(
-        r#"<input type="hidden" name="{name}" value="{}">"#,
-        escape(value)
-    )
+/// The code `empd` made: it keeps the hash, so this answer is the only copy.
+#[derive(Clone, Deserialize, Serialize, JsonSchema)]
+pub struct Invitation {
+    /// The code, shown once.
+    pub code: String,
+    /// Until when it can be redeemed.
+    #[serde(with = "time::serde::rfc3339")]
+    #[schemars(with = "String")]
+    pub expires_at: time::OffsetDateTime,
 }
 
-async fn index(
-    Extension(access): Extension<OperatorAccess>,
-    Query(params): Query<Params>,
-    headers: HeaderMap,
-) -> Response {
-    let lang = language(params.lang.as_deref(), &headers);
-    if !access.can_write() {
-        return with_status(
-            page(
-                lang,
-                lang.pick(
-                    "Dafür ist Schreibzugriff erforderlich.",
-                    "A writer account is required.",
-                ),
-            ),
-            StatusCode::FORBIDDEN,
-        );
+async fn invite(
+    State(desk): State<Arc<Page>>,
+    Writer(operator): Writer,
+    Body(asked): Body<Invite>,
+) -> Answer<Invitation> {
+    if !asked.kind.takes(&asked.reference) {
+        return Err(Problem::invalid().at("reference"));
     }
-    page(
-        lang,
-        &format!(
-            r#"<form class="card" method="post" action="/customer-access/open?lang={}" autocomplete="off"><label>{}<br><input type="text" name="subject" required maxlength="64" spellcheck="false"></label><p><button class="btn">{}</button></p></form>"#,
-            lang.tag(),
-            lang.pick("Portal-Kennung", "Customer sign-in ID"),
-            lang.pick("Zugriff öffnen", "Open access")
-        ),
-    )
+    desk.reader
+        .operator_action(
+            &at(&desk.empd, "/v1/empd/customer/invitations"),
+            &operator.token,
+            &json!(asked),
+        )
+        .await
+        .map(Json)
+        .map_err(|why| Problem::asked("empd", why))
 }
 
-impl Access {
-    fn render(&self, lang: Lang, saved: bool) -> Response {
-        let id = escape(&self.subject);
-        let scope = format!(
-            "{}{}",
-            hidden("subject", &self.subject),
-            hidden("revision", &self.revision.to_string())
-        );
-        let mut out = format!("<section><h2>{id}</h2>");
-        if saved {
-            let _ = write!(
-                out,
-                "<p role=\"status\">{}</p>",
-                lang.pick("Zugriff gespeichert.", "Access saved.")
-            );
-        }
-        if self.accounts.is_empty() && self.agreements.is_empty() {
-            let _ = write!(
-                out,
-                "<p>{}</p>",
-                lang.pick("Keine Berechtigungen vergeben.", "No access assigned.")
-            );
-        }
-        for (kind, ids) in [
-            (Kind::Account, &self.accounts),
-            (Kind::Agreement, &self.agreements),
-        ] {
-            for reference in ids {
-                let _ = write!(
-                    out,
-                    r#"<form method="post" action="/customer-access/review?lang={}" class="card">{scope}{}{}{}<strong>{}</strong><p>{}</p><button class="btn ghost">{}</button></form>"#,
-                    lang.tag(),
-                    hidden("kind", kind.key()),
-                    hidden("reference", reference),
-                    hidden("granted", "false"),
-                    kind.label(lang),
-                    escape(reference),
-                    lang.pick("Entzug prüfen", "Review removal")
-                );
-            }
-        }
-        let _ = write!(
-            out,
-            r#"</section><section class="card"><h2>{}</h2><form method="post" action="/customer-access/review?lang={}">{scope}{}<p><label>{}<br><select name="kind"><option value="agreement">{}</option><option value="account">{}</option></select></label></p><p><label>{}<br><input name="reference" type="text" maxlength="64" required autocomplete="off" spellcheck="false"></label></p><button class="btn">{}</button></form></section>"#,
-            lang.pick("Berechtigung vergeben", "Assign access"),
-            lang.tag(),
-            hidden("granted", "true"),
-            lang.pick("Berechtigung für", "Access to"),
-            Kind::Agreement.label(lang),
-            Kind::Account.label(lang),
-            lang.pick(
-                "Vertrags- oder Kontoreferenz",
-                "Agreement or account reference"
-            ),
-            lang.pick("Zuweisung prüfen", "Review assignment")
-        );
-        page(lang, &out)
-    }
+/// What one person may see in the portal.
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+pub struct CustomerAccess {
+    /// The person, as the identity provider names them.
+    pub subject: String,
+    /// The version of this record.
+    pub revision: u64,
+    /// Billing accounts.
+    pub accounts: Vec<String>,
+    /// Agreements.
+    pub agreements: Vec<String>,
 }
 
-fn problem(lang: Lang, why: Why) -> Response {
-    let (status, text) = match why {
-        Why::Refused => (
-            StatusCode::FORBIDDEN,
-            lang.pick("Zugriff verweigert.", "Access denied."),
-        ),
-        Why::Status(404) => (
-            StatusCode::NOT_FOUND,
-            lang.pick(
-                "Kennung oder Referenz ist unbekannt.",
-                "Unknown sign-in ID or reference.",
-            ),
-        ),
-        Why::Status(409) => (
-            StatusCode::CONFLICT,
-            lang.pick(
-                "Der Zugriff hat sich geändert. Öffnen Sie ihn erneut.",
-                "Access has changed. Open it again to review.",
-            ),
-        ),
-        Why::Status(400) => (
-            StatusCode::BAD_REQUEST,
-            lang.pick(
-                "Kennung oder Referenz prüfen.",
-                "Check the sign-in ID and reference.",
-            ),
-        ),
-        _ => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            lang.pick(
-                "Der Mobilitätsanbieter ist nicht erreichbar. Zugriff erneut öffnen.",
-                "The provider is unavailable. Reopen access to check the outcome.",
-            ),
-        ),
-    };
-    let body = format!(
-        r#"<p role="alert">{text}</p><a class="btn ghost" href="/customer-access?lang={}">{}</a>"#,
-        lang.tag(),
-        lang.pick("Kundenzugriff öffnen", "Open customer access")
-    );
-    with_status(page(lang, &body), status)
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Subject {
+    subject: String,
+}
+
+fn valid_subject(subject: &str) -> bool {
+    !subject.is_empty() && subject.len() <= 64
 }
 
 async fn open(
     State(desk): State<Arc<Page>>,
-    Extension(access): Extension<OperatorAccess>,
-    Query(params): Query<Params>,
-    headers: HeaderMap,
-    Form(input): Form<Subject>,
-) -> Response {
-    let lang = language(params.lang.as_deref(), &headers);
-    let token = match writer(&headers, access) {
-        Ok(t) => t,
-        Err(e) => return e.into_response(),
-    };
-    let url = format!(
-        "{}/v1/empd/customer/access",
-        desk.empd.trim_end_matches('/')
-    );
+    Writer(operator): Writer,
+    Body(asked): Body<Subject>,
+) -> Answer<CustomerAccess> {
+    if !valid_subject(&asked.subject) {
+        return Err(Problem::invalid().at("subject"));
+    }
     match desk
         .reader
-        .operator_action::<Access>(&url, &token, &json!({"subject":input.subject}))
+        .operator_action::<CustomerAccess>(
+            &at(&desk.empd, "/v1/empd/customer/access"),
+            &operator.token,
+            &json!(asked),
+        )
         .await
     {
-        Ok(a) if a.subject == input.subject => a.render(lang, false),
-        Ok(_) => problem(lang, Why::Unreadable),
-        Err(why) => problem(lang, why),
+        Ok(access) if access.subject == asked.subject => Ok(Json(access)),
+        Ok(_) => Err(Problem::unavailable("empd")),
+        Err(why) => Err(Problem::asked("empd", why)),
     }
 }
 
-async fn review(
-    Extension(access): Extension<OperatorAccess>,
-    Query(params): Query<Params>,
-    headers: HeaderMap,
-    Form(change): Form<Change>,
-) -> Response {
-    let lang = language(params.lang.as_deref(), &headers);
-    if let Err(e) = writer(&headers, access) {
-        return e.into_response();
-    }
-    let valid = match change.kind {
-        Kind::Account => crate::retail::valid_account(&change.reference),
-        Kind::Agreement => valid_reference(&change.reference),
-    };
-    if !valid || change.subject.is_empty() || change.subject.len() > 64 {
-        return problem(lang, Why::Status(400));
-    }
-    let action = if change.granted {
-        lang.pick("Zugriff gewähren", "Grant access")
-    } else {
-        lang.pick("Zugriff entziehen", "Remove access")
-    };
-    page(
-        lang,
-        &format!(
-            r#"<section class="card"><h2>{action}</h2><dl class="kv"><dt>{}</dt><dd>{}</dd><dt>{}</dt><dd>{}</dd></dl><p>{}</p><form method="post" action="/customer-access/confirm?lang={}">{}{}{}{}{}<button class="btn">{}</button></form></section>"#,
-            lang.pick("Portal-Kennung", "Customer sign-in ID"),
-            escape(&change.subject),
-            change.kind.label(lang),
-            escape(&change.reference),
-            match change.kind {
-                Kind::Account => lang.pick(
-                    "Gilt für alle Rechnungen und Gutschriften dieses Kontos.",
-                    "Applies to all invoices and credits for this account."
-                ),
-                Kind::Agreement => lang.pick(
-                    "Gilt für den Vertrag und seine Ladebelege.",
-                    "Applies to this agreement and its charging receipts."
-                ),
-            },
-            lang.tag(),
-            hidden("subject", &change.subject),
-            hidden("revision", &change.revision.to_string()),
-            hidden("kind", change.kind.key()),
-            hidden("reference", &change.reference),
-            hidden("granted", if change.granted { "true" } else { "false" }),
-            lang.pick("Bestätigen", "Confirm change")
-        ),
-    )
+/// One grant taken away, on the version of the record it was read from.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Revoke {
+    subject: String,
+    revision: u64,
+    kind: GrantKind,
+    reference: String,
 }
 
-async fn confirm(
+async fn revoke(
     State(desk): State<Arc<Page>>,
-    Extension(access): Extension<OperatorAccess>,
-    Query(params): Query<Params>,
-    headers: HeaderMap,
-    Form(change): Form<Change>,
-) -> Response {
-    let lang = language(params.lang.as_deref(), &headers);
-    let token = match writer(&headers, access) {
-        Ok(t) => t,
-        Err(e) => return e.into_response(),
-    };
-    let url = format!(
-        "{}/v1/empd/customer/grants",
-        desk.empd.trim_end_matches('/')
-    );
+    Writer(operator): Writer,
+    Body(asked): Body<Revoke>,
+) -> Answer<CustomerAccess> {
+    if !asked.kind.takes(&asked.reference) || !valid_subject(&asked.subject) {
+        return Err(Problem::invalid());
+    }
     match desk
         .reader
-        .operator_action::<Access>(&url, &token, &json!(change))
+        .operator_action::<CustomerAccess>(
+            &at(&desk.empd, "/v1/empd/customer/grants"),
+            &operator.token,
+            &json!(asked),
+        )
         .await
     {
-        Ok(a) if a.subject == change.subject => a.render(lang, true),
-        Ok(_) => problem(lang, Why::Unreadable),
-        Err(why) => problem(lang, why),
+        Ok(access) if access.subject == asked.subject => Ok(Json(access)),
+        Ok(_) => Err(Problem::confirmed("empd", Why::Unreadable)),
+        Err(why) => Err(Problem::confirmed("empd", why)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_invitation_names_an_account_or_an_agreement_and_not_one_as_the_other() {
+        assert!(GrantKind::Account.takes("PAYER-1"));
+        assert!(GrantKind::Agreement.takes(&"a".repeat(64)));
+        assert!(!GrantKind::Agreement.takes("PAYER-1"));
+        assert!(!valid_subject("") && !valid_subject(&"s".repeat(65)));
     }
 }

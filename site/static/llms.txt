@@ -1,17 +1,17 @@
 # emob
 
-> Self-hosted EV charging software for charge point operators and mobility providers. The Rust services manage OCPP stations and driver contracts, verify signed OCMF meter values, exchange OCPI records, publish DATEX II data, issue invoices, reconcile retail payments and line credits and manage driver withdrawals and customer portal erasure. Run just demo for a local estate with simulated stations.
+> Self-hosted EV charging software for charge point operators and mobility providers. Ten Rust services manage OCPP stations and driver contracts, verify signed OCMF meter values, roam over OCPI, publish DATEX II data, invoice partners and hand each customer's closed month to an account system. Run `just demo` for a local estate with simulated stations.
 
 ## Docs
 
-- [Run the estate](https://hupe1980.github.io/emob/docs/run-the-estate/): `just demo`, the estate file, the operator page Heute, the driver receipt and the customer portal for agreements and invoice downloads
+- [Run the estate](https://hupe1980.github.io/emob/docs/run-the-estate/): `just demo`, the estate file, the operator page Heute, the driver receipt and the customer portal
 - [Getting started](https://hupe1980.github.io/emob/docs/getting-started/): install the crates, verify a session, price it, settle it
 - [Eichrecht](https://hupe1980.github.io/emob/docs/eichrecht/): how an OCMF signed meter value becomes an invoice line
 - [OCPP](https://hupe1980.github.io/emob/docs/ocpp/): the seam between the station protocol and the money
 - [Settlement](https://hupe1980.github.io/emob/docs/settlement/): quarter-hour split, CDRs, EN 16931 invoices, SEPA
 - [Pricing](https://hupe1980.github.io/emob/docs/pricing/): one tariff that rates and displays; AFIR price transparency
 - [Locations](https://hupe1980.github.io/emob/docs/locations/): the charge point register and the DATEX II feed
-- [Roaming](https://hupe1980.github.io/emob/docs/roaming/): OCPI 2.3.0/2.2.1 and OICP 2.3
+- [Roaming](https://hupe1980.github.io/emob/docs/roaming/): OCPI 2.3.0, 2.2.1 and 2.1.1 in both directions, and OICP 2.3
 - [Plug & Charge](https://hupe1980.github.io/emob/docs/plug-and-charge/): ISO 15118 contract certificates
 - [Smart charging](https://hupe1980.github.io/emob/docs/smart-charging/): § 14a EnWG over EEBUS
 - [Compliance](https://hupe1980.github.io/emob/docs/compliance/): the obligation calendar
@@ -21,7 +21,8 @@
 - [Build a service](https://hupe1980.github.io/emob/docs/service-sdk/): a daemon on emob-service with the same probes, journal, signed events and estate file
 - [emobtest](https://hupe1980.github.io/emob/docs/emobtest/): the Python toolkit: OCPP stations and cars for any CSMS, OCMF signing, conformance suites
 - [Glossary](https://hupe1980.github.io/emob/docs/glossary/): CPO, eMSP, OCPP, OCPI, OCMF, Eichrecht, AFIR, CDR and more
-
+- [Customer sign-in](https://hupe1980.github.io/emob/docs/sign-in/): the portal at your own OpenID Connect provider
+- [Agents on stations](https://hupe1980.github.io/emob/docs/agents/): reset, unlock and trigger through a gate, each call journalled
 - [Replacement interfaces](https://hupe1980.github.io/emob/docs/interfaces/): authorization, tariff, signed delivery and recovery, local MCP and conformance.
 - [OpenAPI](https://hupe1980.github.io/emob/schemas/openapi.json): machine-readable HTTP and event contracts; every daemon also links it from `/.well-known/api-catalog` (RFC 9727).
 

@@ -48,10 +48,10 @@ use ocpi_kit::v2_3_0::cdrs::{
 use ocpi_kit::v2_3_0::{Price, TaxAmount};
 use rust_decimal::Decimal;
 
-use crate::crossing::{AbsorbLossy as _, Crossing};
+use crate::crossing::Crossing;
 use crate::error::RoamError;
 use crate::ocpi::location::{bounded, bounded_ocpi};
-use crate::partner::{OcpiVersion, Partner};
+use crate::partner::Partner;
 use crate::token::RoamingToken;
 
 /// The decimal places a duration in hours is rounded to when it has no exact
@@ -910,86 +910,6 @@ pub fn key_of(cdr: &ocpi_kit::v2_3_0::Cdr) -> Option<emob_cdr::CdrKey> {
         party: emob_core::PartyId::new(cdr.country_code.as_str(), cdr.party_id.as_str()).ok()?,
         id: cdr.id.as_str().parse().ok()?,
     })
-}
-
-/// A CDR in the version the partner it is addressed to actually speaks.
-///
-/// # Why the choice is not the caller's
-///
-/// [`Partner::version`] is what the registry records a peer as speaking, and
-/// nothing read it: [`to_ocpi`] produced 2.3.0 for every partner and
-/// [`downgrade`] was a second step a caller had to remember. A registry field
-/// that decides nothing is a rule that is not enforced (rule 1) — and the thing
-/// it fails to prevent is sending a 2.3.0 document to a peer that parses 2.2.1,
-/// which is the ordinary case in this market rather than the exceptional one
-/// (D265).
-///
-/// So the version decides, once, here. The account of what the downgrade cost
-/// travels with the document either way, folded into the same [`Crossing`] as
-/// everything else the translation could not carry.
-#[derive(Debug, Clone, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[non_exhaustive]
-pub enum Outbound {
-    /// The canonical version.
-    V2_3_0(Box<ocpi_kit::v2_3_0::Cdr>),
-    /// The version most of the market still runs.
-    V2_2_1(Box<ocpi_kit::v2_2_1::cdrs::Cdr>),
-}
-
-impl Outbound {
-    /// Which version this document is written in.
-    #[must_use]
-    pub const fn version(&self) -> OcpiVersion {
-        match self {
-            Self::V2_3_0(_) => OcpiVersion::V2_3_0,
-            Self::V2_2_1(_) => OcpiVersion::V2_2_1,
-        }
-    }
-}
-
-/// Carry a canonical CDR onto the OCPI version **this partner** speaks.
-///
-/// The one entry point a sender needs: it applies every refusal [`to_ocpi`]
-/// applies, and then the version the registry records for the recipient rather
-/// than the one the caller happened to reach for.
-///
-/// # Errors
-///
-/// Everything [`to_ocpi`] refuses.
-pub fn for_partner(
-    cdr: &Cdr,
-    partner: &Partner,
-    context: &Context<'_>,
-) -> Result<Crossing<Outbound>, RoamError> {
-    let crossing = to_ocpi(cdr, partner, context)?;
-    Ok(match partner.version {
-        OcpiVersion::V2_3_0 => crossing.map(|value| Outbound::V2_3_0(Box::new(value))),
-        OcpiVersion::V2_2_1 => downgrade(crossing).map(|value| Outbound::V2_2_1(Box::new(value))),
-    })
-}
-
-/// Carry a CDR onto a partner's older OCPI version, folding the downgrade's
-/// own loss report into the crossing's.
-///
-/// A partner on 2.2.1 is the ordinary case, not the exceptional one. What is
-/// not ordinary is handing them a document with two half-accounts of what it
-/// cost to reach them. [`for_partner`] is what chooses between this and
-/// [`to_ocpi`]; this stays public because a caller that already knows the
-/// version — a re-send, a test — should not have to build a `Partner` to say so.
-#[must_use]
-pub fn downgrade(
-    crossing: Crossing<ocpi_kit::v2_3_0::Cdr>,
-) -> Crossing<ocpi_kit::v2_2_1::cdrs::Cdr> {
-    use ocpi_kit::convert::Downgrade;
-
-    let mut carried = Crossing::lossless(());
-    for note in crossing.notes() {
-        carried.note(note.pointer.clone(), note.reason.clone());
-    }
-    let converted = crossing.value.downgrade();
-    carried.absorb("", &converted.lossy);
-    carried.map(|()| converted.value)
 }
 
 #[cfg(test)]

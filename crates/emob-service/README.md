@@ -16,7 +16,7 @@ Use it to build a service that runs beside emob's daemons and looks the same to 
 
 ```toml
 [dependencies]
-emob-service = "0.18"
+emob-service = "0.19"
 ```
 
 The [service guide](https://hupe1980.github.io/emob/docs/service-sdk/) walks through the [heartbeat example](https://docs.rs/crate/emob-service/latest/source/examples/heartbeat.rs). It records a fact per start in its journal, serves its count and answers the probes. From an emob checkout:
@@ -270,8 +270,9 @@ others a refusal to start.
 
 ### Server-rendered pages: `ui`
 
-The operator page (Heute, in `deskd`), the driver receipt (in `csmsd`) and the
-invoice page (in `billd`, with a print layout) share one stylesheet and one set of helpers.
+The driver receipt (in `csmsd`), the invoice page (in `billd`, with a print layout) and the
+customer portal (`portald`) share one stylesheet and one set of helpers. The operator desk is a
+React app and takes only the headers and the sign-in from here.
 The stylesheet is the stack's `stack.css`, copied unchanged with its stamp, then
 `ui.css` with emob's own rules in the stack's tokens; the icons are the stack's
 `icons.svg` at `/ui/icons.svg`. `ui::status` writes a status as the word, its
@@ -280,7 +281,7 @@ decorative icon, and `ui::gallery` serves `/ui/gallery`, every shared part in
 light and dark. The rest: `ui::page` and `ui::escape`,
 `Lang::negotiate` (German first, `?lang=en`), `Lang::date` and `Lang::decimal`
 for the reader's conventions, `ui::hardened` for the security headers,
-`ui::script` for a page's script, nonced per answer, `ui::page_with` for a
+`ui::page_with` for a
 page with a footer, and `ui::operator_page` — HTTP
 Basic over `Operators` with a hardened `401` challenge, so a browser can sign
 in.
@@ -432,7 +433,7 @@ holds a process's lines so a test (and `cargo xtask demo --check`) can search th
 | `vault::DataKey`, `vault::Digest`, `vault::Sealed` | data keys, keyed digests, sealed values |
 | `Operators`, `serve::operator_only`, `serve::operator_write`, `serve::read_bounded`, `Server::serve_on` | operator read models, bounded bodies, a caller-bound listener |
 | `webhook::receive`, `webhook::Refusal` | a signed, fresh inter-daemon delivery, or why not |
-| `ui::page`, `ui::page_with`, `ui::operator_page`, `ui::script`, `ui::hardened`, `ui::nonce`, `Lang` | server-rendered pages |
+| `ui::page`, `ui::page_with`, `ui::operator_page`, `ui::hardened`, `ui::nonce`, `Lang` | server-rendered pages |
 | `policy::Gate`, `policy::Policies` | Cedar policies (feature `policy`) |
 
 ## Feature flags

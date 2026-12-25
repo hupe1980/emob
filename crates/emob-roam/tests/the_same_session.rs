@@ -1,8 +1,8 @@
-//! One session, three ways out, and the same money on each.
+//! One session, two ways out, and the same money on each.
 //!
 //! The property M4 exists to prove: a session settles **identically** whether
-//! it stays inside one company, goes to a partner on OCPI 2.3.0, or goes to
-//! one still on 2.2.1. Going multi-party changes the transport and nothing
+//! it stays inside one company or goes to a partner on OCPI 2.3.0 (the 2.2.1
+//! crossing is `roamd`'s, tested there). Going multi-party changes the transport and nothing
 //! about the arithmetic — and where it *does* change something, the record
 //! says so rather than the two sides finding out from a reconciliation report.
 //!
@@ -17,12 +17,10 @@ use emob_eichrecht::{Evidence, KeyRegistry};
 use emob_poi::site::{
     Address, ChargingPoint, Connector, ConnectorType, Coordinates, Facility, Site,
 };
-use emob_roam::ocpi::cdr::{
-    Context, Outbound, SignedPayload, check_conserves, downgrade, for_partner, to_ocpi,
-};
+use emob_roam::ocpi::cdr::{Context, SignedPayload, check_conserves, to_ocpi};
 use emob_roam::ocpi::inbound::from_ocpi;
 use emob_roam::ocpi::location::cdr_location;
-use emob_roam::{OcpiVersion, Partner, PartnerRegistry, Reach, RoamError, RoamingToken, TokenType};
+use emob_roam::{Partner, PartnerRegistry, Reach, RoamError, RoamingToken, TokenType};
 use emob_session::{
     Authorization, EndReason, MeterReading, MeterSeries, ReadingContext, Session, SessionState,
 };
@@ -297,42 +295,6 @@ fn one_session_settles_at_the_same_money_on_every_wire() {
         wire.validate().unwrap_err().iter().collect::<Vec<_>>()
     );
 
-    // ── The 2.2.1 leg ────────────────────────────────────────────────────
-    let older = downgrade(crossing.clone());
-    assert_eq!(
-        older.value.total_energy.get().to_string(),
-        "18.000",
-        "the same session, and the same energy, on the version most of the market runs"
-    );
-    assert!(
-        older.notes().len() >= crossing.notes().len(),
-        "a downgrade never explains less than the crossing it came from"
-    );
-
-    // …and the version is the **registry's**, not the caller's. `Partner`
-    // records which OCPI version a peer speaks and nothing read it, so sending a
-    // 2.3.0 document to a 2.2.1 peer was one forgotten call away (D265).
-    let legacy = Partner::emsp(PartyId::new("NL", "TNM").unwrap())
-        .on_signed_data()
-        .speaking(OcpiVersion::V2_2_1);
-    let addressed = for_partner(&cdr, &legacy, &context).expect("the same record, the older wire");
-    assert_eq!(addressed.value.version(), OcpiVersion::V2_2_1);
-    let Outbound::V2_2_1(document) = &addressed.value else {
-        panic!("the registry says 2.2.1, so the document is 2.2.1");
-    };
-    assert_eq!(document.total_energy.get().to_string(), "18.000");
-    assert_eq!(
-        addressed.notes().len(),
-        older.notes().len(),
-        "and it carries the same account the two-step path produced"
-    );
-
-    // A partner on the canonical version gets the canonical document, through
-    // the same door.
-    let current = for_partner(&cdr, &partner, &context).expect("and the newer wire");
-    assert_eq!(current.value.version(), OcpiVersion::V2_3_0);
-    assert!(matches!(current.value, Outbound::V2_3_0(_)));
-
     // ── Self-roaming ─────────────────────────────────────────────────────
     // The same path with this operator as its own provider. Nothing about the
     // arithmetic may depend on who is on the other end.
@@ -420,8 +382,8 @@ fn the_record_comes_back_as_the_record_that_went_out() {
 
     // The partner's own figure, for the comparison an eMSP re-rating makes.
     assert_eq!(
-        back.value.stated_total,
-        original.total_cost().unwrap(),
+        back.value.stated_gross,
+        original.total_cost(),
         "what the CPO says it costs comes back beside the record, not inside it"
     );
     assert!(
@@ -551,26 +513,26 @@ fn an_unrated_record_cannot_cross_because_zero_means_free() {
 }
 
 #[test]
-fn the_record_is_routed_by_what_the_contract_itself_says() {
-    // Not by a map somebody maintains beside it. The contract names NL*TNM,
-    // and NL*TNM is who pays.
+fn the_record_is_routed_to_the_party_whose_card_it_was() {
     let registry = PartnerRegistry::new(PartyId::new("DE", "ABC").unwrap())
         .with(Partner::hub(PartyId::new("DE", "HUB").unwrap()))
         .with(Partner::emsp(PartyId::new("NL", "TNM").unwrap()));
 
-    let contract = token().contract_id;
     assert_eq!(
-        registry.route(&contract),
+        registry.reach(&token().issuer),
         Some(Reach::Direct(PartyId::new("NL", "TNM").unwrap()))
     );
 
-    // A provider this node does not peer with goes through the hub, and the
-    // CPO still knows who the contract named.
-    let elsewhere = "FR-XYZ-C00000001".parse().unwrap();
-    assert!(matches!(
-        registry.route(&elsewhere),
-        Some(Reach::Hub { .. })
-    ));
+    // An issuer this node does not peer with goes through the hub, and the
+    // CPO still knows whose card it was.
+    let elsewhere = PartyId::new("FR", "XYZ").unwrap();
+    assert_eq!(
+        registry.reach(&elsewhere),
+        Some(Reach::Hub {
+            hub: PartyId::new("DE", "HUB").unwrap(),
+            issuer: elsewhere,
+        })
+    );
 }
 
 #[test]

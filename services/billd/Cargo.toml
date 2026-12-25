@@ -39,7 +39,9 @@ tokio        = { workspace = true, features = ["rt-multi-thread", "macros", "sig
 tracing      = { workspace = true }
 
 [dev-dependencies]
-emob-service = { workspace = true, features = ["dataschema"] }
+# The local identity provider signs the customers' tokens in tests.
+portald        = { path = "../portald", features = ["local-idp"] }
+emob-service = { workspace = true, features = ["dataschema", "oidc"] }
 # The published event schemas, held to what is sent.
 jsonschema     = { workspace = true }
 # The invoice files, read back and validated.

@@ -7,6 +7,46 @@ breaking one. Every publishable crate carries the one workspace version.
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-25
+
+### Added
+
+- **A new operator desk**, in React: workspaces in one rail, commands and search on `Ctrl`/`⌘ K`, keyboard lists, light and dark, German and English in place, and every review in a dialogue that names its effect. `deskd` serves it from one binary, over a typed `/api`.
+- **An account system takes the money side.** `billd` hands every closed retail month to the system named in `[account_system]`: the payer as `account-holder@1`, then one `rated-charge@1` line per charge and fee, each at its agreed gross. A credit is a negative line that names the original. The account system writes the bill, takes the payment and keeps the balance; its delivery changes and paid states come back over its feed. Heute's **Handovers** shows what is owed, taken or refused, and a finance clerk sends one again. `emob accounts import` writes the opening balances and refuses a file that does not balance.
+- **Customers sign in at your identity provider** (`[portal.sign_in]`): authorization code with PKCE `[RFC 7636]`, tokens kept on the server, sign-out at the provider and Back-Channel Logout `[OIDC BCL 1.0 §2.8]`. `empd` and `billd` check the provider's access token themselves `[RFC 9068 §4]`. A first grant comes from a one-time invitation code. [Customer sign-in](https://hupe1980.github.io/emob/docs/sign-in/)
+- **OCPI 2.2.1 and 2.1.1 in both directions**, beside 2.3.0. A partner is served and called in the version it registered. A CDR is written in that version when it is sent, and the journal holds the body's digest and what the version could not carry before the bytes leave. A 2.1.1 partner reads sessions and CDRs with the published Location.
+- **A card uid two partners hold** is settled by asking each of them in real time: exactly one `ALLOWED` charges, anything else is refused. The session names the partner that allowed it, and Heute lists the collision.
+- **Agents on stations** (`[[agents]]`): `reset`, `unlock_connector` and `trigger_message` through a gate in `csmsd`, never while a transaction runs, each call signed and journalled with agent, case and outcome. [Agents](https://hupe1980.github.io/emob/docs/agents/)
+- Partner `roles` in the estate file: a partner can be a CPO only. OCPI 2.1.1 needs it, because one 2.1.1 connection carries one role each way.
+- Hostile partners push in all three OCPI versions; `emobtest ocpi cpo` and `emsp` take `--version`.
+- `cargo xtask` guards: `check-tree` (what a release may not link), `check-edge` (only `roamd` names an OCPI version), `check-words` (what is gone stays gone).
+
+### Changed
+
+- **Breaking**: journals are not migrated. Start 0.19 on empty journals.
+- **Breaking** (`roamd`): OCPI modules live under `/ocpi/<version>/`, for example `/ocpi/2.3.0/`; `/ocpi/versions` lists them. A CPO partner on 2.1.1 reads `/ocpi/emsp/versions`. Every partner registers again.
+- **Breaking** (`roamd`): `POST /v1/roamd/authorize` needs `within_ms`, the time left for an answer.
+- **Breaking** (`de.emob.cdr.received`): `stated_net` is required, and `stated_gross` is there only when the partner's record states a tax. An OCPI 2.1.1 total was read as gross before.
+- **Breaking** (`billd`): the credit bodies of `/v1/billd/adjustment/*` and `/v1/billd/withdrawal/*` name account, period and line.
+- **Breaking** (`portald`): the customer cookie is `SameSite=Lax`, so the return from the identity provider arrives signed in.
+- **Breaking** (`emob-roam`): `Outbound`, `for_partner`, `OcpiVersion` and `Partner::version` are gone; `to_ocpi` writes 2.3.0 and `roamd` translates. `Inbound::stated_total` is `stated_net` and `stated_gross`.
+- **Breaking** (`deskd`): the desk needs JavaScript, and its forms are JSON under `/api`.
+- **Breaking** (`emob-service`): `ui::page_with` takes no navigation, `ui::page_with_navigation` and `ui::script` are gone, and pages allow no Trusted Types policy.
+- `[[retail_accounts]]` takes `language`, `delivery` and `consented_on` `[UStG §14(1)]`.
+- Dependencies: ocpi-kit 0.12.2, jsonwebtoken 12.
+
+### Removed
+
+- **Breaking**: the daemon that kept receivables, bank import, allocations and offsets, with its routes and pages. Ad-hoc payments and roaming settlement stay in emob.
+- **Breaking**: the retail invoice `billd` rendered, with `GET /v1/billd/receivables`, `POST /v1/billd/customer/balance-basis`, `/customer/document` and `/retail/document`.
+- **Breaking**: `[[portal_users]]`, the customer access key, and `POST /v1/empd/customer/login` and `/logout`. `[portal.sign_in]` replaces them.
+
+### Fixed
+
+- A CDR refused because the partner had just rotated its token, or registered anew, was closed as refused. It stays owed.
+- A partner that takes its token only without Base64 kept working through registration and failed on every call after it.
+- A partner that gave up its eMSP role kept the cards it had handed over.
+
 ## [0.18.0] - 2026-12-19
 
 ### Added
@@ -752,7 +792,10 @@ could not.
 First release: fifteen crates from the signed meter value to the ledger posting,
 and eight daemons.
 
-[Unreleased]: https://github.com/hupe1980/emob/compare/v0.16.0...HEAD
+[Unreleased]: https://github.com/hupe1980/emob/compare/v0.19.0...HEAD
+[0.19.0]: https://github.com/hupe1980/emob/compare/v0.18.0...v0.19.0
+[0.18.0]: https://github.com/hupe1980/emob/compare/v0.17.0...v0.18.0
+[0.17.0]: https://github.com/hupe1980/emob/compare/v0.16.0...v0.17.0
 [0.16.0]: https://github.com/hupe1980/emob/compare/v0.15.0...v0.16.0
 [0.15.0]: https://github.com/hupe1980/emob/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/hupe1980/emob/compare/v0.13.0...v0.14.0

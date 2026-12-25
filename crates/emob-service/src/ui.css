@@ -24,36 +24,7 @@ header.bar { display: flex; gap: 16px; align-items: baseline; flex-wrap: wrap; m
   padding: 12px var(--page-gutter); border-bottom: 1px solid var(--separator); background: var(--sidebar); }
 header.bar .brand { font-weight: 600; color: var(--text); text-decoration: none; }
 header.bar .where { color: var(--text-2); }
-header.bar .spacer { flex: 1; }
-/* The operator desk has one workspace bar across queue, record and review pages. */
-header.bar:has(.workspace-nav) { align-items: center; gap: 4px 12px; padding-block: 4px; }
-.workspace-nav { display: flex; align-items: center; flex-wrap: wrap; gap: 2px; margin-inline-start: 12px; }
-.workspace-nav a, .workspace-more { display: inline-flex; align-items: center; min-height: 44px; padding: 6px 12px;
-  background: transparent; color: var(--text); font: inherit; font-weight: 600; text-decoration: none; border: 0;
-  border-radius: var(--radius-control); }
-.workspace-more { cursor: pointer; anchor-name: --workspace-toggle; }
-.workspace-more::after { content: ""; width: 6px; height: 6px; border: solid currentColor; border-width: 0 1.5px 1.5px 0;
-  transform: translateY(-2px) rotate(45deg); margin-inline-start: 8px; }
-.workspace-nav a:hover, .workspace-more:hover, .workspace-nav:has(:popover-open) .workspace-more { background: var(--fill); }
-.workspace-nav [aria-current], .workspace-more.current { color: var(--accent); box-shadow: inset 0 -3px var(--accent); }
-.workspace-menu { width: 224px; margin: 0; inset: 64px 16px auto auto; padding: 6px; color: var(--text);
-  background: var(--surface-raised); border: 1px solid var(--separator); border-radius: var(--radius-panel);
-  box-shadow: 0 8px 24px var(--fill-strong); max-width: calc(100vw - 32px); }
-@supports (top: anchor(bottom)) {
-  .workspace-menu { position-anchor: --workspace-toggle; top: anchor(bottom); right: anchor(right); }
-}
-.workspace-menu a { display: flex; padding-inline: 16px; }
-.workspace-nav .narrow-link, .workspace-nav .compact-only { display: none; }
-@media (max-width: 58rem) {
-  header.bar:has(.workspace-nav) { padding-inline: 12px; }
-  .workspace-nav { margin: 0; flex-basis: 100%; }
-  .workspace-menu { left: 12px; right: auto; width: calc(100vw - 24px); max-width: 320px; }
-  .workspace-nav .wide-link { display: none; }
-  .workspace-nav .narrow-link, .workspace-nav .compact-only { display: flex; }
-  .workspace-nav > a, .workspace-more { padding-inline: 8px; }
-  .workspace-more.compact-current { color: var(--accent); box-shadow: inset 0 -3px var(--accent); }
-}
-@media print { .workspace-menu { display: none !important; } }
+
 main { max-width: 1024px; margin: 0 auto; padding: var(--page-gutter) var(--page-gutter) 64px; }
 main.reading { max-width: var(--page-reading); }
 @media (max-width: 30rem) { main { padding-inline: 16px; } header.bar { padding-inline: 16px; } }
@@ -80,12 +51,14 @@ table { width: 100%; border-collapse: collapse; }
 th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--separator); vertical-align: top; }
 th { color: var(--text-2); font-weight: 600; }
 td.num, th.num { text-align: right; }
+/* With the room for it, a heading or an amount never breaks inside a word. */
+@media (min-width: 640px) { th { overflow-wrap: normal; } td.num, th.num { white-space: nowrap; } }
 .scroll { overflow-x: auto; }
 .btn { display: inline-flex; align-items: center; gap: 6px; min-height: 32px; padding: 6px 14px; border-radius: var(--radius-control);
   border: 1px solid var(--accent); background: var(--accent); color: var(--text-on-accent); font: inherit; font-weight: 600;
   text-decoration: none; cursor: pointer; }
 .btn.ghost { background: transparent; color: var(--accent); }
-.btn.danger { background: var(--critical); border-color: var(--critical); }
+
 .stat { display: flex; flex-direction: column; gap: 2px; }
 .stat .value { font-size: var(--text-title1); line-height: var(--text-title1--line-height); font-weight: 600; }
 .stats { display: grid; gap: 16px; grid-template-columns: repeat(auto-fit, minmax(176px, 1fr)); }
@@ -96,16 +69,12 @@ footer.foot { color: var(--text-2); font-size: var(--text-callout); line-height:
 footer.foot p > a:only-child { display: inline-block; padding: 5px 4px; }
 @media print { header.bar, .noprint { display: none; } body { background: transparent; } }
 
-/* ── the operator's queue (deskd's Heute) ───────────────────────────────── */
+/* ── a page's head, its forms and a list of what arrived ────────────────── */
 .head { display: flex; flex-wrap: wrap; gap: 6px 16px; align-items: baseline; justify-content: space-between; }
-.shift-title { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 14px; }
-.desk-nav { display: flex; flex-wrap: wrap; gap: 4px 10px; margin: 8px 0 20px; }
-.desk-nav a { display: inline-flex; align-items: center; min-height: 44px; padding: 4px 10px; }
-@media print { .desk-nav.noprint { display: none; } }
+
 .head .when { color: var(--text-2); margin: 0; }
 /* Search and forms: a field is a full-width target with its label above. */
-form.search { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 0 0 16px; }
-form.search input { flex: 1 1 256px; }
+
 input[type=text], input[type=password], input[type=search], input[type=date], input[type=datetime-local], input[type=month],
 input[type=number], select, textarea { font: inherit; padding: 6px 10px; min-height: 32px; border: 1px solid var(--separator);
   border-radius: var(--radius-control); background: var(--surface); color: var(--text); width: 100%; max-width: 512px; }
@@ -115,24 +84,11 @@ input[aria-invalid=true] { border-color: var(--critical); }
 td > a:first-child, th > a:first-child { display: inline-block; min-height: 24px; padding: 3px 0; margin: -3px 0; }
 .card-controls > a, ol.values li > a { display: inline-flex; align-items: center; min-height: 24px; }
 summary { min-height: 24px; padding-block: 3px; }
-.back a, .more a { display: inline-block; padding: 7px 2px; }
+.back a { display: inline-block; padding: 7px 2px; }
 .eyebrow { font-size: var(--text-headline); line-height: var(--text-headline--line-height); font-weight: 600; color: var(--text-2); margin: 0 0 6px; }
-.rate { display: grid; gap: 12px 32px; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }
-.rate > h2 { grid-column: 1 / -1; margin: 0; }
-.rate .window > h3 { margin: 0; }
-.rate .window > p { margin: 4px 0; }
-.rate .window > .value { margin: 8px 0 2px; }
-@media (max-width: 40rem) { .rate { grid-template-columns: 1fr; } }
-.rate .value, .figure { font-size: var(--text-large-title); line-height: var(--text-large-title--line-height); font-weight: 600; }
-.rate meter { width: 100%; height: 10px; margin: 8px 0 4px; }
-.chips { display: flex; flex-wrap: wrap; gap: 6px; list-style: none; padding: 0; margin: 4px 0 10px; }
-.chips li { max-width: none; }
-.worst { margin: 0; padding: 0; list-style: none; }
-.worst li { display: flex; justify-content: space-between; align-items: baseline; gap: 16px; padding: 4px 0;
-  border-bottom: 1px dashed var(--separator); max-width: none; }
-/* An identifier is one word: "CP-2" never breaks at its hyphen; the sentence beside it wraps instead. */
-.worst li a { white-space: nowrap; flex: none; display: inline-flex; align-items: center; min-height: 24px; }
-.worst li .num { text-align: right; }
+
+.figure { font-size: var(--text-large-title); line-height: var(--text-large-title--line-height); font-weight: 600; }
+
 .group h3 { margin: 26px 0 8px; display: flex; gap: 8px; align-items: baseline; }
 .count { font-size: var(--text-callout); line-height: var(--text-callout--line-height); font-weight: 600; color: var(--text-2);
   border: 1px solid var(--separator); border-radius: var(--radius-control); padding: 0 8px; }
@@ -147,28 +103,10 @@ summary { min-height: 24px; padding-block: 3px; }
 .rows .act:hover, .rows .act:focus-visible { text-decoration: underline; }
 .rows details { grid-column: 1 / -1; margin-top: 4px; }
 .rows summary { cursor: pointer; color: var(--accent); font-weight: 600; width: max-content; }
-.findings { margin: 8px 0 0; padding-left: 20px; display: grid; gap: 10px; }
-.findings p { margin: 2px 0; }
-.findings .detail { font-size: var(--text-callout); line-height: var(--text-callout--line-height); color: var(--text-2); overflow-wrap: anywhere; }
-.findings .fix { border-inline-start: 3px solid var(--done); padding-left: 10px; }
-.more { color: var(--text-2); margin: 6px 0 0; }
-.due { cursor: help; }
-.due:is(:hover, :focus)::after { content: " · " attr(data-exact); font-weight: 400; }
-.calm { font-size: var(--text-title3); line-height: var(--text-title3--line-height); }
-.sources { display: inline-flex; flex-wrap: wrap; gap: 10px; list-style: none; padding: 0; margin: 0; }
 
-/* A recorded decision, including long station-supplied references and diagnostics. */
-.investigation { overflow-wrap: anywhere; }
-.investigation summary { cursor: pointer; min-height: 24px; }
-.timeline { list-style-type: decimal; margin: 0; padding-inline-start: 26px; }
-.timeline li { padding: 7px 0 10px 3px; border-bottom: 1px solid var(--separator); }
-.timeline li:last-child { border-bottom: 0; }
 .card-controls { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
-.timeline time { display: block; }
-@media print {
-  .investigation .card { background: transparent; }
-  .timeline li { break-inside: avoid; }
-}
+nav.card-controls { margin: 0 0 16px; }
+.card-controls > .btn[aria-current] { background: var(--accent); color: var(--text-on-accent); }
 
 /* The receipt (csmsd /r/{token}): a big verdict, the key in groups a person
    can compare with a printed label, one line per signed value. */
@@ -206,35 +144,8 @@ table.totals th { color: var(--text); font-weight: 400; }
   .print-url { color: var(--text); }
 }
 
-/* Maps drawn on the server (deskd): land is the surface, borders the
-   separator; a station is status as tint, and the legend says it in words. */
-.map { margin: 0 0 16px; }
-.map > svg { display: block; width: 100%; height: auto; background: var(--info-fill);
-  border: 1px solid var(--separator); border-radius: var(--radius-panel); }
-.map .land { fill: var(--surface); stroke: var(--text-2); stroke-opacity: 0.45; stroke-width: 1.2; stroke-linejoin: round; }
-.map .dot { stroke: var(--surface); stroke-width: 2; fill: var(--tone, var(--text-2)); }
-.map .cell { fill: var(--accent); fill-opacity: 0.28; stroke: var(--accent); stroke-width: 1.5; }
-.map a:hover .dot, .map a:hover .cell { stroke: var(--text); }
-.map .pin { fill: var(--accent); fill-opacity: 0.2; stroke: var(--accent); stroke-width: 2; }
-.map .pin-core { fill: var(--accent); }
-.map figcaption { font-size: var(--text-callout); line-height: var(--text-callout--line-height); color: var(--text-2);
-  margin-top: 6px; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 14px; }
-.map .credit { margin-left: auto; }
-.callout { padding: 10px 12px; border-radius: var(--radius-control); background: var(--tone-fill, var(--fill)); color: var(--text);
-  border-inline-start: 4px solid var(--tone, var(--separator)); }
-.callout > .icon { color: var(--tone, var(--text-2)); margin-inline-end: 4px; }
-.group .lead { margin: 4px 0 10px; }
-
-/* Notes on a station (deskd): what the next person needs, in their own
-   words, with who wrote it and when. */
 input[type=file] { max-width: 100%; min-height: 32px; font: inherit; }
 textarea { min-height: 80px; resize: vertical; }
-ol.notes { list-style: none; padding: 0; margin: 0 0 16px; }
-ol.notes li { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: baseline; padding: 10px 0; border-bottom: 1px solid var(--separator); }
-ol.notes .text { flex-basis: 100%; white-space: pre-line; margin: 0; }
-ol.notes form { margin-left: auto; }
-.rows .note { margin: 4px 0 0; white-space: pre-line; }
-#notes details > summary { cursor: pointer; color: var(--accent); font-weight: 600; padding: 6px 0; min-height: 24px; }
 
 /* The price page (csmsd /p/{evse}): the price per kWh is the largest thing on
    it, then the other components in AFIR's order, then what a session costs,
@@ -257,6 +168,3 @@ details.signed pre { margin: 4px 0 0; padding: 8px; border-radius: var(--radius-
 .gallery > section { background: var(--bg); color: var(--text); border: 1px solid var(--separator); border-radius: var(--radius-panel); padding: 16px; min-width: 0; }
 .gallery > [data-theme="light"] { color-scheme: light; }
 .gallery > [data-theme="dark"] { color-scheme: dark; }
-/* A filter in force: grey, because it is no state. */
-.chip { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: var(--radius-control); background: var(--fill);
-  font-size: var(--text-callout); line-height: var(--text-callout--line-height); font-weight: 600; }

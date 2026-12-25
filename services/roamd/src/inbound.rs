@@ -6,6 +6,14 @@
 //! the four gates `Roamd::receive` already applies, in the order that makes them
 //! mean something.
 //!
+//! Every module is served once per version in [`crate::peering::versions`],
+//! under `/ocpi/<version>/`, by the same handlers: the kit carries an older body
+//! onto the 2.3.0 model and back. A partner is registered in the version whose
+//! credentials endpoint it called, and may call no other.
+//!
+//! OCPI 2.1.1 writes no role, so one connection is one CPO and one eMSP. A
+//! 2.1.1 eMSP registers at `/ocpi`, a 2.1.1 CPO at [`LEGACY_EMSP`] below it.
+//!
 //! Nothing here decides anything. Every rule is [`crate::Roamd`]'s and every document
 //! is `emob-roam`'s; what is added is the socket, and the one fact a socket
 //! brings with it — **who** is calling.
@@ -13,16 +21,18 @@
 use std::sync::{Arc, Mutex};
 
 use ocpi_kit::VersionNumber;
-use ocpi_kit::client::{ClientConfig, OcpiClient};
+use ocpi_kit::client::{ClientConfig, Discovered, OcpiClient, Selected};
 use ocpi_kit::server::{
     CdrsReceiver, CredentialsHandler, Handled, OcpiRouter, RequestContext, ServerConfig,
 };
 use ocpi_kit::transport::{CredentialsToken, OcpiError};
 use ocpi_kit::types::Url;
-use ocpi_kit::v2_3_0::credentials::Credentials;
+use ocpi_kit::v2_3_0::credentials::{Credentials, PartyRole};
+use ocpi_kit::v2_3_0::types::Role;
 
-use crate::peering::{Registration, Registry, served};
+use crate::peering::{Registration, Registry, versions};
 use crate::{Node, Verdict};
+use emob_roam::crossing::AbsorbLossy as _;
 use emob_service::Actor;
 
 /// How a registration's own token is minted.
@@ -41,6 +51,54 @@ pub struct Handshake<J: emob_service::journal::Journal> {
     client: OcpiClient,
     mint: MintToken,
     reach: crate::reach::ReachBack,
+}
+
+impl<J: emob_service::journal::Journal> Clone for Handshake<J> {
+    fn clone(&self) -> Self {
+        Self {
+            me: self.me.clone(),
+            node: Arc::clone(&self.node),
+            client: self.client.clone(),
+            mint: Arc::clone(&self.mint),
+            reach: self.reach.clone(),
+        }
+    }
+}
+
+/// Where, below the OCPI root, this node is an OCPI 2.1.1 eMSP: a CPO partner
+/// on 2.1.1 reads its versions here.
+pub const LEGACY_EMSP: &str = "emsp";
+
+/// The refusal of a partner no served version reaches `[OCPI 2.2.1
+/// §credentials]`, naming what it offered.
+fn nothing_common(peer_id: &str, discovered: &Discovered) -> String {
+    let offered: Vec<_> = discovered
+        .versions()
+        .iter()
+        .map(|v| v.version.to_string())
+        .collect();
+    format!("no common version: {peer_id} offers {}", offered.join(", "))
+}
+
+/// The newest version both sides serve.
+fn common(peer_id: &str, discovered: &Discovered) -> Result<VersionNumber, String> {
+    versions()
+        .into_iter()
+        .find(|ours| discovered.versions().iter().any(|v| v.version == *ours))
+        .ok_or_else(|| nothing_common(peer_id, discovered))
+}
+
+/// The version whose credentials endpoint a request arrived at.
+fn called(context: &RequestContext) -> Result<VersionNumber, OcpiError> {
+    versions()
+        .into_iter()
+        .find(|version| {
+            context
+                .endpoint
+                .as_str()
+                .ends_with(&format!("/{version}/credentials"))
+        })
+        .ok_or_else(|| OcpiError::NotFound("no such credentials endpoint".into()))
 }
 
 impl<J: emob_service::journal::Journal> Handshake<J> {
@@ -78,10 +136,15 @@ impl<J: emob_service::journal::Journal> Handshake<J> {
     /// A peer that hands over a token nobody can use has not registered, and
     /// recording it would leave this node holding a credential for a platform it
     /// cannot reach. The failure is `3001`, which is what the paragraph names.
+    ///
+    /// The registration is in `version`, the one whose endpoint was called, so
+    /// the partner has to offer it.
     async fn reach_back(
         &self,
+        peer_id: &str,
+        version: &VersionNumber,
         credentials: &Credentials,
-    ) -> Result<ocpi_kit::client::Selected, OcpiError> {
+    ) -> Result<Selected, OcpiError> {
         // Before anything is sent: a registrant's URL is a request this node
         // makes on its behalf.
         self.reach
@@ -105,12 +168,22 @@ impl<J: emob_service::journal::Journal> Handshake<J> {
                     credentials.url.as_str()
                 )),
             })?;
-        // `select_best` fetches the **version details**, which is where the
+        // Nothing in common is refused before anything is stored or issued.
+        if !discovered.versions().iter().any(|v| v.version == *version) {
+            return Err(OcpiError::Remote {
+                status_code: ocpi_kit::transport::StatusCode::UNSUPPORTED_VERSION,
+                status_message: Some(format!(
+                    "registering in {version}: {}",
+                    nothing_common(peer_id, &discovered)
+                )),
+            });
+        }
+        // `select` fetches the **version details**, which is where the
         // peer's endpoints are. Reading the versions list alone tells this node
         // where the peer's directory is and not where to push a record — and
         // this is the only moment the endpoints are on offer (D330).
-        discovered
-            .select_best(self.client.transport())
+        let selected = discovered
+            .select(self.client.transport(), version)
             .await
             .map_err(|error| OcpiError::Remote {
                 status_code: ocpi_kit::transport::StatusCode::new(3002),
@@ -119,7 +192,8 @@ impl<J: emob_service::journal::Journal> Handshake<J> {
                      register at: {error}",
                     credentials.url.as_str()
                 )),
-            })
+            })?;
+        Ok(selected)
     }
 
     /// Turn a peer's credentials, once reached, into the registration this node
@@ -128,7 +202,7 @@ impl<J: emob_service::journal::Journal> Handshake<J> {
         &self,
         peer_id: &str,
         credentials: &Credentials,
-        selected: &ocpi_kit::client::Selected,
+        selected: &Selected,
         previous: Option<&emob_service::vault::Digest>,
     ) -> Handled<Credentials> {
         let issued = (self.mint)(peer_id);
@@ -147,8 +221,9 @@ impl<J: emob_service::journal::Journal> Handshake<J> {
             peer_id: peer_id.to_owned(),
             incoming: key.digest(crate::peering::INCOMING, issued.as_bytes()),
             outgoing: key.seal_str(crate::peering::OUTGOING, credentials.token.as_str()),
+            raw_token: selected.quirks().send_unencoded_token,
             versions_url: credentials.url.as_str().to_owned(),
-            version: selected.version().to_string(),
+            version: selected.version().clone(),
             endpoints: selected
                 .details()
                 .endpoints
@@ -199,11 +274,13 @@ impl<J: emob_service::journal::Journal> Handshake<J> {
         let url = Url::new_lenient(versions.to_owned());
         let token = CredentialsToken::new(token_a)
             .map_err(|_| "credentials: Token A is not a token".to_owned())?;
-        let selected = ocpi_kit::client::Registration::new(url, token)
+        let discovered = ocpi_kit::client::Registration::new(url, token)
             .discover(self.client.transport())
             .await
-            .map_err(|error| format!("versions: {}", clause(&error)))?
-            .select_best(self.client.transport())
+            .map_err(|error| format!("versions: {}", clause(&error)))?;
+        let version = common(peer_id, &discovered).map_err(|why| format!("versions: {why}"))?;
+        let selected = discovered
+            .select(self.client.transport(), &version)
             .await
             .map_err(|error| format!("version details: {}", clause(&error)))?;
         let origin = origin(versions).ok_or("versions: not an absolute URL")?;
@@ -223,7 +300,11 @@ impl<J: emob_service::journal::Journal> Handshake<J> {
             }
         }
         let issued = (self.mint)(peer_id);
-        let mut mine = self.me.clone();
+        let mut mine = if version == VersionNumber::V2_1_1 {
+            self.as_legacy(peer_id)?
+        } else {
+            self.me.clone()
+        };
         mine.token = issued.clone().into();
         let endpoints = selected
             .details()
@@ -235,7 +316,7 @@ impl<J: emob_service::journal::Journal> Handshake<J> {
                 url: endpoint.url.as_str().to_owned(),
             })
             .collect();
-        let version = selected.version().to_string();
+        let version = selected.version().clone();
         let peer = selected
             .register(self.client.transport(), &mine)
             .await
@@ -247,6 +328,7 @@ impl<J: emob_service::journal::Journal> Handshake<J> {
             peer_id: peer_id.to_owned(),
             incoming: key.digest(crate::peering::INCOMING, issued.as_bytes()),
             outgoing: key.seal_str(crate::peering::OUTGOING, peer.token().expose_secret()),
+            raw_token: peer.quirks().send_unencoded_token,
             versions_url: versions.to_owned(),
             version,
             endpoints,
@@ -254,6 +336,55 @@ impl<J: emob_service::journal::Journal> Handshake<J> {
         };
         node.register(&Actor::Estate, registration)
             .map_err(|error| format!("this node could not record the registration: {error}"))
+    }
+}
+
+impl<J: emob_service::journal::Journal> Handshake<J> {
+    /// This node's credentials for a 2.1.1 partner: the one role the partner
+    /// does not hold, and the versions URL that serves it.
+    fn as_legacy(&self, peer_id: &str) -> Result<Credentials, String> {
+        let party: emob_core::PartyId = peer_id
+            .parse()
+            .map_err(|_| format!("{peer_id} is not a party"))?;
+        let (cpo, emsp) = {
+            let node = lock(&self.node);
+            let grant = node
+                .state()
+                .registry()
+                .get(&party)
+                .ok_or_else(|| format!("{peer_id} is not a partner in the estate"))?;
+            (
+                grant.has_role(emob_core::Role::Cpo) || !grant.cdr_owners.is_empty(),
+                grant.has_role(emob_core::Role::Emsp),
+            )
+        };
+        match (cpo, emsp) {
+            (false, true) => Ok(self.only(Role::Cpo)),
+            (true, false) => Ok(self.legacy_emsp()),
+            _ => Err(format!(
+                "credentials: an OCPI 2.1.1 connection has one CPO and one eMSP, and the estate \
+                 does not grant {peer_id} exactly one of the two"
+            )),
+        }
+    }
+
+    fn only(&self, role: Role) -> Credentials {
+        let mut mine = self.me.clone();
+        mine.roles.retain(|held| held.role == role);
+        mine
+    }
+
+    /// This node as an eMSP on 2.1.1, read at [`LEGACY_EMSP`].
+    fn legacy_emsp(&self) -> Credentials {
+        let mut mine = self.only(Role::Emsp);
+        let root = mine.url.as_str().trim_end_matches("/versions").to_owned();
+        mine.url = Url::new_lenient(format!("{root}/{LEGACY_EMSP}/versions"));
+        mine
+    }
+
+    /// The party this node is in `role`.
+    fn party(&self, role: Role) -> Option<PartyRole> {
+        self.me.party_roles().find(|held| held.role == role)
     }
 }
 
@@ -414,8 +545,10 @@ impl<J: emob_service::journal::Journal> CredentialsHandler for Handshake<J> {
             &context.peer.peer_id,
             &credentials,
         )?;
-        let selected = self.reach_back(&credentials).await?;
-        self.accept(&context.peer.peer_id, &credentials, &selected, None)
+        let reached = self
+            .reach_back(&context.peer.peer_id, &called(&context)?, &credentials)
+            .await?;
+        self.accept(&context.peer.peer_id, &credentials, &reached, None)
     }
 
     async fn put(&self, credentials: Credentials, context: RequestContext) -> Handled<Credentials> {
@@ -431,11 +564,13 @@ impl<J: emob_service::journal::Journal> CredentialsHandler for Handshake<J> {
             approved_roles(node.state(), &context.peer.peer_id, &credentials)?;
             digest
         };
-        let selected = self.reach_back(&credentials).await?;
+        let reached = self
+            .reach_back(&context.peer.peer_id, &called(&context)?, &credentials)
+            .await?;
         self.accept(
             &context.peer.peer_id,
             &credentials,
-            &selected,
+            &reached,
             Some(&previous),
         )
     }
@@ -459,17 +594,20 @@ impl<J: emob_service::journal::Journal> CredentialsHandler for Handshake<J> {
     }
 }
 
-/// The CDRs module's receiving half.
-///
-/// `base` is the endpoint this node **advertises** for the module, because the
-/// `Location` it returns has to be a URL the sender can `GET`. It is computed
-/// by [`router`] rather than supplied, for the reason the path and the
-/// advertised URL are one argument there: handed in separately, a `Location`
-/// pointing at a 404 is a response that looks perfect and is dead (D333).
+/// The CDRs module's receiving half. The `Location` it returns is under the
+/// endpoint the record arrived at, so the sender can `GET` it (D333).
 pub struct Inbox<J: emob_service::journal::Journal> {
     node: Arc<Mutex<Node<J>>>,
-    base: Url,
     handoff: Arc<Handoff>,
+}
+
+impl<J: emob_service::journal::Journal> Clone for Inbox<J> {
+    fn clone(&self) -> Self {
+        Self {
+            node: Arc::clone(&self.node),
+            handoff: Arc::clone(&self.handoff),
+        }
+    }
 }
 
 /// What a received record owes billing, for a charge by this provider's
@@ -502,14 +640,17 @@ impl Handoff {
             return None;
         }
         let key = inbound.cdr.key.to_string();
-        let data = serde_json::json!({
+        let mut data = serde_json::json!({
             "signed_values": verified_payloads(document, &inbound.cdr),
             "cdr": inbound.cdr,
             "token": { "issuer": issuer, "contract_id": token.contract_id.as_str() },
             "partner": inbound.cdr.key.party,
-            "stated_gross": inbound.stated_total.amount().to_string(),
-            "currency": inbound.stated_total.currency().to_string(),
+            "stated_net": inbound.stated_net.amount().to_string(),
+            "currency": inbound.stated_net.currency().to_string(),
         });
+        if let Some(gross) = inbound.stated_gross {
+            data["stated_gross"] = gross.amount().to_string().into();
+        }
         let event = self
             .emitter
             .event(
@@ -712,16 +853,14 @@ impl<J: emob_service::journal::Journal> CdrsReceiver for Inbox<J> {
                 ))
             })?;
             let handoff = Arc::clone(&self.handoff);
-            let document = cdr.clone();
+            let mut arrived = emob_roam::Crossing::lossless(cdr);
+            arrived.absorb("", &context.lossy);
+            let evidence = evidence(&self.handoff.keys, &arrived.value);
+            let document = arrived.value.clone();
             let actor = by.clone();
-            node.receive_handing(
-                &by,
-                &principal,
-                &cdr,
-                evidence(&self.handoff.keys, &cdr),
-                at,
-                move |inbound| handoff.owed(&actor, &document, inbound, at),
-            )
+            node.receive_handing(&by, &principal, &arrived, evidence, at, move |inbound| {
+                handoff.owed(&actor, &document, inbound, at)
+            })
             .map_err(|error| OcpiError::Remote {
                 status_code: ocpi_kit::transport::StatusCode::new(3000),
                 status_message: Some(error.to_string()),
@@ -742,30 +881,22 @@ impl<J: emob_service::journal::Journal> CdrsReceiver for Inbox<J> {
         };
         Ok(Url::new_lenient(format!(
             "{}/{}",
-            self.base.as_str(),
+            context.endpoint.as_str(),
             handle(&receipt_key(key))
         )))
     }
 }
 
-/// The router this node serves: versions, credentials, and the CDRs receiver.
+/// The router this node serves: one `/versions`, and every module once per
+/// version in [`versions`].
 ///
-/// # The path and the advertised URL are one decision
+/// `base` is where partners reach this node and `path` where it is mounted; the
+/// kit advertises exactly what is mounted below `base`, so the two have to
+/// agree or every partner reads a document pointing at 404s.
 ///
-/// The kit mounts its routes at the router's **root** — `/versions`,
-/// `/credentials`, `/cdrs` — and advertises `base_url.join(module)` in the
-/// version-details document. So the nesting and the base URL have to agree, and
-/// getting them apart is the failure that looks like nothing: this node answers
-/// perfectly on paths nobody was told about, and every peer reads a document
-/// pointing at 404s.
+/// # Panics
 ///
-/// They are one argument here for that reason. `base` is where this node is
-/// reachable, the router is nested at that path, and a caller cannot set one
-/// without the other.
-///
-/// `served()` is the module list advertised and the same list mounted — a module
-/// in the document and not on the router is a peer told to call an endpoint that
-/// answers 404.
+/// When `handshake`'s credentials name no CPO or no eMSP: this node is both.
 pub fn router<J: emob_service::journal::Journal>(
     base: Url,
     path: &str,
@@ -775,34 +906,36 @@ pub fn router<J: emob_service::journal::Journal>(
     cpo: crate::cpo::Cpo<J>,
     handoff: Handoff,
 ) -> axum::Router {
+    let path = path.trim_end_matches('/');
     debug_assert!(
-        served().contains(&ocpi_kit::ModuleId::Cdrs)
-            && served().contains(&ocpi_kit::ModuleId::Credentials),
-        "the advertised module list and the mounted routes are one list"
+        base.as_str().ends_with(path),
+        "base {base:?} does not end with {path:?}"
     );
-    debug_assert!(
-        base.as_str().ends_with(path.trim_end_matches('/')),
-        "the path this router is nested at and the URL it advertises have to agree, or every \
-         peer reads a document pointing at 404s: base {base:?} does not end with {path:?}"
-    );
-    let registry = Registry::new(Arc::clone(&node));
-    let config = ServerConfig::default();
-    // The one place the Receiver's own URL is worked out. `version_details`
-    // advertises `base / prefix / module` for a Receiver endpoint, so the
-    // `Location` a push gets back is built the same way, from the same values.
-    let mut receiver = base.clone();
-    if let Some(prefix) = &config.receiver_path_prefix {
-        receiver = receiver.join(prefix);
-    }
+    let registry = Arc::new(Registry::new(Arc::clone(&node)));
     let sessions = crate::emsp::Sessions::new(Arc::clone(&node));
     let inbox = Inbox {
         node,
-        base: receiver.join(ocpi_kit::ModuleId::Cdrs.as_str()),
         handoff: Arc::new(handoff),
     };
-    let accept_unencoded = config.quirks.accept_unencoded_token;
-    let inner = OcpiRouter::new(VersionNumber::V2_3_0, base, Arc::new(registry))
-        .with_config(config)
+    let as_cpo = handshake.party(Role::Cpo).expect("this node is a CPO");
+    let as_emsp = handshake.party(Role::Emsp).expect("this node is an eMSP");
+    let mut for_cpos = handshake.clone();
+    for_cpos.me = handshake.legacy_emsp();
+
+    // A 2.1.1 CPO's side: the eMSP's modules only.
+    let emsp = OcpiRouter::new(base.join(LEGACY_EMSP), Arc::clone(&registry) as _)
+        .versions([])
+        .serve_2_1_1_as(as_emsp)
+        .with_config(ServerConfig::default())
+        .credentials(for_cpos)
+        .cdrs_receiver(inbox.clone())
+        .tokens_sender(tokens.clone())
+        .sessions_receiver(sessions.clone())
+        .build();
+    let app = OcpiRouter::new(base, registry)
+        .versions([VersionNumber::V2_3_0, VersionNumber::V2_2_1])
+        .serve_2_1_1_as(as_cpo)
+        .with_config(ServerConfig::default())
         .credentials(handshake)
         .cdrs_receiver(inbox)
         .tokens_sender(tokens)
@@ -817,22 +950,31 @@ pub fn router<J: emob_service::journal::Journal>(
         .cdrs_sender(cpo.clone())
         .commands_receiver(cpo)
         .build()
-        .route_layer(axum::middleware::from_fn(
-            move |request: axum::extract::Request, next: axum::middleware::Next| async move {
-                if request.method() == http::Method::GET
-                    && request.uri().path() == "/credentials"
-                    && let Some(token) = request
-                        .headers()
-                        .get(http::header::AUTHORIZATION)
-                        .and_then(|value| value.to_str().ok())
-                        .and_then(|value| {
-                            CredentialsToken::parse_header(value, accept_unencoded).ok()
-                        })
-                {
-                    return CREDENTIAL_READ_TOKEN.scope(token, next.run(request)).await;
-                }
-                next.run(request).await
-            },
-        ));
-    axum::Router::new().nest_service(path, inner)
+        .nest(&format!("/{LEGACY_EMSP}"), emsp)
+        .layer(axum::middleware::from_fn(keep_read_token));
+    axum::Router::new().nest_service(path, app)
+}
+
+/// Hold the presented token for a credentials read; see
+/// [`CREDENTIAL_READ_TOKEN`].
+async fn keep_read_token(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let path = request.uri().path();
+    if request.method() == http::Method::GET
+        && path.ends_with("/credentials")
+        && let Some(token) = request
+            .headers()
+            .get(http::header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| {
+                // A 2.1.1 partner sends its token as it was issued.
+                let legacy = path.ends_with(&format!("/{}/credentials", VersionNumber::V2_1_1));
+                CredentialsToken::parse_header(value, legacy).ok()
+            })
+    {
+        return CREDENTIAL_READ_TOKEN.scope(token, next.run(request)).await;
+    }
+    next.run(request).await
 }

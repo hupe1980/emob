@@ -28,7 +28,7 @@
       <p class="hero-eyebrow">Open source · Rust · OCPP 2.1 · OCPI 2.3.0 · Eichrecht · AFIR</p>
       <p class="status-note"><strong>Experimental</strong> · pre-1.0 · APIs can change between releases</p>
       <h1 class="hero-title">Charging operations from station to settlement.</h1>
-      <p class="hero-sub">Manage stations, driver agreements and billing in one self-hosted platform. Trace a charge from its meter reading to its invoice, payment and line credits.</p>
+      <p class="hero-sub">Manage stations, driver agreements and billing in one self-hosted platform. Trace a charge from its signed meter reading to the line on the bill.</p>
       <div class="hero-cta">
         <a class="btn btn-primary" href="{{ get_url(path='@/docs/getting-started.md') | safe }}">Get started</a>
         <a class="btn btn-ghost" href="{{ get_url(path='@/docs/_index.md') | safe }}">Documentation</a>
@@ -55,7 +55,7 @@
   <div class="stats-inner">
     <div><strong>{{ config.extra.stat_obligations }}</strong><span>dated, cited duties in the compliance calendar</span></div>
     <div><strong>{{ config.extra.stat_tests }}</strong><span>tests, all deterministic</span></div>
-    <div><strong>{{ config.extra.stat_crates }}</strong><span>Rust crates, sixteen on crates.io</span></div>
+    <div><strong>{{ config.extra.stat_crates }}</strong><span>Rust crates on crates.io</span></div>
     <div><strong>{{ config.extra.stat_floats }}</strong><span>binary floats anywhere near money</span></div>
     <div><strong>{{ config.extra.stat_curves }}</strong><span>ECDSA curves verified in pure Rust</span></div>
   </div>
@@ -74,7 +74,7 @@
       <a class="aud" href="{{ get_url(path='@/docs/settlement.md') | safe }}">
         <span class="aud-icon" aria-hidden="true">🧾</span>
         <h3>E-mobility providers</h3>
-        <p>Issue driver cards, give customers access to charging receipts and invoices, and reconcile fleet payments. Manage portal access separately from the agreement.</p>
+        <p>Issue driver cards, let customers sign in at your identity provider to see their agreements and receipts, and hand each closed month to your account system.</p>
         <span class="more">Settlement and roaming →</span>
       </a>
       <a class="aud" href="{{ get_url(path='@/docs/getting-started.md') | safe }}">

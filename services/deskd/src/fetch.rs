@@ -208,7 +208,7 @@ impl Reader {
         let url = format!(
             "{}/v1/csmsd/stations/{}",
             base.trim_end_matches('/'),
-            crate::station::href(identity).trim_start_matches("/station/")
+            crate::station::segment(identity)
         );
         match self.fetch(&url).await {
             Ok(page) => Ok(Some(page)),
@@ -354,20 +354,30 @@ impl Reader {
             .await
     }
 
-    /// Keep the original statement bytes so the owner can reject ambiguous JSON fields.
-    pub(crate) async fn statement<T: DeserializeOwned>(
+    /// Read under the signed-in operator's credential.
+    pub(crate) async fn operator_read<T: DeserializeOwned>(
         &self,
         url: &str,
         operator: &str,
-        bytes: &[u8],
     ) -> Result<T, Why> {
-        let request = self
-            .client
-            .post(url)
-            .bearer_auth(operator)
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(bytes.to_owned());
-        self.fetch_request(request).await
+        self.fetch_request(self.client.get(url).bearer_auth(operator))
+            .await
+    }
+
+    /// An operator action that answers with a status alone.
+    pub(crate) async fn operator_command(&self, url: &str, operator: &str) -> Result<(), Why> {
+        let request = self.client.post(url).bearer_auth(operator);
+        match request
+            .send()
+            .await
+            .map_err(|_| Why::NoAnswer)?
+            .status()
+            .as_u16()
+        {
+            200..=204 => Ok(()),
+            401 | 403 => Err(Why::Refused),
+            other => Err(Why::Status(other)),
+        }
     }
 
     async fn fetch_request<T: DeserializeOwned>(
@@ -389,26 +399,6 @@ impl Reader {
             body.extend_from_slice(&chunk);
         }
         serde_json::from_slice(&body).map_err(|_| Why::Unreadable)
-    }
-
-    pub(crate) async fn document(
-        &self,
-        url: &str,
-        operator: &str,
-        body: &serde_json::Value,
-    ) -> Result<axum::body::Body, Why> {
-        let response =
-            Self::response(self.client.post(url).bearer_auth(operator).json(body)).await?;
-        if response
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.split(';').next())
-            != Some("application/xml")
-        {
-            return Err(Why::Unreadable);
-        }
-        Ok(axum::body::Body::new(reqwest::Body::from(response)))
     }
 
     async fn response(request: reqwest::RequestBuilder) -> Result<reqwest::Response, Why> {

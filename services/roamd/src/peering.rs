@@ -75,10 +75,15 @@ pub struct Registration {
     pub incoming: Digest,
     /// The token the **peer** issued, which this node presents to it — sealed.
     pub outgoing: Sealed,
+    /// Whether the peer compares that token as it was issued, without the
+    /// Base64 `[OCPI 2.3.0 §transport_and_format_authorization_header]`
+    /// requires: some platforms on 2.2.1 do, every one on 2.1.1.
+    pub raw_token: bool,
     /// Where the peer's versions endpoint is.
     pub versions_url: String,
-    /// Which version the connection was registered at.
-    pub version: String,
+    /// The version the connection was registered at: what this node sends the
+    /// partner, and the only version whose endpoints the partner may call.
+    pub version: VersionNumber,
     /// The endpoints the peer published for that version — module, role, URL.
     ///
     /// Read off the version-details document during the handshake and kept,
@@ -94,20 +99,22 @@ pub struct Registration {
 
 impl Registration {
     /// Where this peer takes a record of `module` in `role`, if it published
-    /// one.
+    /// one. A 2.1.1 peer lists one endpoint per module and no role.
     #[must_use]
     pub fn endpoint(&self, module: &str, role: &str) -> Option<&str> {
         self.endpoints
             .iter()
             .find(|endpoint| {
                 endpoint.module.eq_ignore_ascii_case(module)
-                    && endpoint.role.eq_ignore_ascii_case(role)
+                    && (self.version == VersionNumber::V2_1_1
+                        || endpoint.role.eq_ignore_ascii_case(role))
             })
             .map(|endpoint| endpoint.url.as_str())
     }
 
     /// The peer as the **client** addresses it: the token this node presents,
-    /// the version registered, and the endpoints the peer published.
+    /// the version registered, and the endpoints the peer published. `me` is
+    /// this node's operator, the CPO every outbound call speaks as.
     ///
     /// Built from the registration and nowhere else, which is the point: a
     /// second description of a partner is a second answer to *where does a
@@ -118,16 +125,21 @@ impl Registration {
     /// [`PeerError`] when the sealed token does not open under `key`, when the
     /// token the peer issued is not one the specification's character set
     /// allows, or its party is not a party.
-    pub fn as_client_peer(&self, key: &DataKey) -> Result<ocpi_kit::client::Peer, PeerError> {
+    pub fn as_client_peer(
+        &self,
+        key: &DataKey,
+        me: &PartyRef,
+    ) -> Result<ocpi_kit::client::Peer, PeerError> {
         let token = key
             .open_str(OUTGOING, &self.outgoing)
             .map_err(PeerError::Sealed)?;
         let token = CredentialsToken::new(token).map_err(PeerError::Token)?;
-        let version = self
-            .version
-            .parse()
-            .unwrap_or(ocpi_kit::VersionNumber::V2_3_0);
-        let mut peer = ocpi_kit::client::Peer::builder(version, token);
+        // A 2.1.1 object names no owner, so its crossing is told who is who.
+        let mut quirks = ocpi_kit::transport::Quirks::for_version(&self.version);
+        quirks.send_unencoded_token |= self.raw_token;
+        let mut peer = ocpi_kit::client::Peer::builder(self.version.clone(), token)
+            .quirks(quirks)
+            .acting_as(me.clone(), ocpi_kit::v2_3_0::types::Role::Cpo);
         for endpoint in &self.endpoints {
             if let (Ok(module), Ok(role)) = (
                 endpoint.module.parse::<ModuleId>(),
@@ -173,11 +185,24 @@ impl Registration {
                     Some(ocpi_kit::v2_3_0::credentials::PartyRole::new(party, role))
                 })
                 .collect(),
-            version: self
-                .version
-                .parse()
-                .unwrap_or(ocpi_kit::VersionNumber::V2_3_0),
+            version: self.version.clone(),
         }
+    }
+
+    /// Whether this platform registered `party` as an eMSP: the only cards it
+    /// may hand over are that party's.
+    #[must_use]
+    pub fn issues(&self, party: &PartyId) -> bool {
+        self.roles
+            .iter()
+            .any(|(held, role)| held == party && *role == emob_core::Role::Emsp)
+    }
+
+    /// The first party this platform holds in `role`.
+    #[must_use]
+    pub fn party_as(&self, role: emob_core::Role) -> Option<PartyRef> {
+        let (party, _) = self.roles.iter().find(|(_, held)| *held == role)?;
+        PartyRef::new(party.country_code(), party.party_id()).ok()
     }
 
     /// Whether this platform speaks for a party.
@@ -351,22 +376,12 @@ pub enum PeerError {
     Party(ocpi_kit::types::InvalidString),
 }
 
-/// The modules this node serves, for the version-details document a peer reads
-/// before it registers.
-///
-/// Named here rather than derived from the router so that adding a handler and
-/// advertising it are one change: a module in the document and not on the
-/// router is a peer told to call an endpoint that answers 404, and the reverse
-/// is an endpoint nobody will ever call.
+/// The OCPI versions this node speaks, newest first.
 #[must_use]
-pub const fn served() -> &'static [ModuleId] {
-    &[
-        ModuleId::Credentials,
-        ModuleId::Cdrs,
-        ModuleId::Tokens,
-        ModuleId::Sessions,
-        ModuleId::Locations,
-        ModuleId::Tariffs,
-        ModuleId::Commands,
+pub const fn versions() -> [VersionNumber; 3] {
+    [
+        VersionNumber::V2_3_0,
+        VersionNumber::V2_2_1,
+        VersionNumber::V2_1_1,
     ]
 }

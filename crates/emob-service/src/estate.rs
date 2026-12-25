@@ -178,12 +178,12 @@ pub struct Estate {
     /// How invoices are issued (`billd`).
     #[serde(default)]
     pub billing: Option<BillingSection>,
+    /// The account system closed retail months are handed to (`billd`).
+    #[serde(default)]
+    pub account_system: Option<AccountSystem>,
     /// Driver contracts `empd` seeds.
     #[serde(default)]
     pub contracts: Vec<ContractSeed>,
-    /// Customer sign-in subjects. Grants are held in the provider journal.
-    #[serde(default)]
-    pub portal_users: Vec<PortalUser>,
     /// Private bill-to accounts available for native enrolment.
     #[serde(default)]
     pub retail_accounts: Vec<RetailAccount>,
@@ -193,6 +193,9 @@ pub struct Estate {
     /// Who may read and act.
     #[serde(default)]
     pub operators: Vec<Operator>,
+    /// Agents that reach a station through `csmsd`'s gate.
+    #[serde(default)]
+    pub agents: Vec<Agent>,
     /// The OCPP listener.
     #[serde(default)]
     pub csms: Option<Csms>,
@@ -301,6 +304,8 @@ pub struct Portal {
     /// URL. Without it `/readyz` says so.
     #[serde(default)]
     pub privacy_url: Option<String>,
+    /// The identity provider customers sign in at.
+    pub sign_in: SignIn,
 }
 
 /// `[mobilithek]` configures the separate static and dynamic offers that
@@ -1045,6 +1050,12 @@ pub struct Csms {
     /// `Authorize`. Empty: a forwarded contract certificate is refused.
     #[serde(default)]
     pub plug_and_charge: Vec<PlugAndChargePool>,
+    /// The file the agents' signed records are kept in; required with `[[agents]]`.
+    #[serde(default)]
+    pub agent_store: Option<PathBuf>,
+    /// The most actions agents may send one station in an hour.
+    #[serde(default = "default_agent_actions_per_hour")]
+    pub agent_actions_per_hour: u32,
     /// The directory the estate file is in, which relative paths are read
     /// against. Set by the daemon that loads the file; empty (the working
     /// directory) for an estate parsed from text.
@@ -1063,6 +1074,8 @@ impl Default for Csms {
             messages_per_minute: default_messages_per_minute(),
             idle_timeout_secs: default_idle_timeout_secs(),
             plug_and_charge: Vec::new(),
+            agent_store: None,
+            agent_actions_per_hour: default_agent_actions_per_hour(),
             dir: PathBuf::new(),
         }
     }
@@ -1104,6 +1117,10 @@ const fn default_max_connections() -> usize {
 
 const fn default_messages_per_minute() -> u32 {
     120
+}
+
+const fn default_agent_actions_per_hour() -> u32 {
+    4
 }
 
 // Three missed heartbeats at the 300 s interval `csmsd` answers a boot with.
@@ -1675,7 +1692,11 @@ pub struct Partner {
         schemars(with = "String", regex(pattern = r"^[A-Z]{2}\*?[A-Z0-9]{3}$"))
     )]
     pub party: PartyId,
-    /// CPO parties this platform may represent when sending or reading charge records.
+    /// What the party itself is: `emsp` where nothing is said. A partner on
+    /// OCPI 2.1.1 is one of the two, because that version carries one role.
+    #[serde(default = "emsp_only")]
+    pub roles: Vec<PartnerRole>,
+    /// Further CPO parties this platform may represent when sending or reading charge records.
     #[serde(default)]
     #[cfg_attr(feature = "schema", schemars(with = "Vec<String>"))]
     pub cdr_owners: Vec<PartyId>,
@@ -1704,6 +1725,21 @@ pub struct Partner {
     pub register: Option<Registering>,
 }
 
+/// A role a roaming partner holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum PartnerRole {
+    /// It operates charge points and sends emob its records.
+    Cpo,
+    /// It holds the drivers' contracts and takes emob's records.
+    Emsp,
+}
+
+fn emsp_only() -> Vec<PartnerRole> {
+    vec![PartnerRole::Emsp]
+}
+
 /// `register` on a partner: where emob starts the OCPI registration.
 #[derive(Debug, Clone, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -1724,7 +1760,7 @@ pub struct BillingSection {
     pub series: String,
     /// The CPO seller on partner invoices.
     pub seller: Billing,
-    /// The mobility provider issuing native retail invoices.
+    /// The mobility provider that sells to retail customers.
     pub retail_seller: Option<Billing>,
     /// The standard VAT rate, in percent, where the energy is supplied.
     #[cfg_attr(
@@ -1881,7 +1917,7 @@ pub struct Operator {
     /// Permit named operator actions. Omit for read-only access.
     #[serde(default)]
     pub write: bool,
-    /// Permit finance reads, statement imports and reviewed allocations.
+    /// Permit finance reads: the handovers to the account system, the partner invoices, the credits.
     #[serde(default)]
     pub finance: bool,
     /// Permit a named reviewer to erase customer portal access bindings.
@@ -1896,8 +1932,6 @@ pub struct Operator {
 pub struct Services {
     /// `billd`'s base URL.
     pub billd: String,
-    /// Optional receivables owner used by the finance desk.
-    pub accountingd: Option<String>,
     /// `roamd`'s base URL.
     pub roamd: String,
     /// `empd`'s base URL.
@@ -2556,8 +2590,16 @@ pub use retail_offer::{RetailOffer, RetailTerms, roaming_reference};
 
 mod retail_account;
 pub use retail_account::{
-    RetailAccount, RetailAccountKind, valid_account_id, validate_retail_accounts,
+    Delivery, RetailAccount, RetailAccountKind, consents_are_past, valid_account_id,
+    validate_retail_accounts,
 };
 
-mod portal_user;
-pub use portal_user::{PortalUser, portal_credentials};
+mod account_system;
+use account_system::names_a_variable;
+pub use account_system::{AccountCredentials, AccountSystem, led_accounts};
+
+mod sign_in;
+pub use sign_in::SignIn;
+
+mod agent;
+pub use agent::{Agent, AgentCredential, agents, public_half as agent_public_key};

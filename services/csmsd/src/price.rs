@@ -159,13 +159,13 @@ pub fn preisstand(tariff: &Tariff) -> String {
     tariff.fingerprint().code()
 }
 
-/// The first line a driver reads, in German: the price per kWh, or "kostenlos".
+/// The first line a driver reads: the price per kWh, or that it is free.
 #[must_use]
-pub fn headline(tariff: &Tariff, at: time::OffsetDateTime) -> String {
-    lines(tariff, at, Lang::De)
+pub fn headline(tariff: &Tariff, at: time::OffsetDateTime, lang: Lang) -> String {
+    lines(tariff, at, lang)
         .into_iter()
         .next()
-        .unwrap_or_else(|| "kostenlos".to_owned())
+        .unwrap_or_else(|| lang.pick("kostenlos", "free of charge").to_owned())
 }
 
 /// The page's own address, for the sentence that tells a driver what they

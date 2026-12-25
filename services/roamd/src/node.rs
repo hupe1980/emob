@@ -33,17 +33,29 @@ use crate::{Answer, Consignment, Delivery, DispatchError, Roamd, Verdict};
 #[serde(tag = "fact", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum Event {
-    /// A record was addressed to a partner, and the document it will go as.
+    /// A record was addressed to a partner, and the document it is.
     Consigned {
         /// Who it went to, over what, and where it had got to when it was
         /// written down.
         consignment: Box<Consignment>,
-        /// The document, rendered once at this moment. See `Roamd`'s outbox:
-        /// the account of what the crossing cost points **into this copy**, so
-        /// a re-rendering at send time would describe a document nobody
-        /// received. It carries the card's UID: kept in the spool for the
-        /// record's retention, erased after.
-        document: Option<Personal<Box<emob_roam::ocpi::cdr::Outbound>>>,
+        /// The OCPI 2.3.0 document, rendered once at this moment. It carries
+        /// the card's UID: kept in the spool for the record's retention,
+        /// erased after.
+        document: Option<Personal<Box<ocpi_kit::v2_3_0::Cdr>>>,
+        /// What `to_ocpi` lost, by JSON Pointer into that document.
+        notes: Vec<emob_roam::Note>,
+    },
+    /// A record is about to leave as these bytes: appended before they do,
+    /// once per key and digest (SR-453).
+    Sent {
+        /// Which record.
+        key: CdrKey,
+        /// The OCPI version the body is written in.
+        version: ocpi_kit::VersionNumber,
+        /// The SHA-256 of the bytes, in hex.
+        digest: String,
+        /// What the crossings lost.
+        loss: Vec<emob_roam::Note>,
     },
     /// A receiver answered.
     Delivered {
@@ -51,6 +63,9 @@ pub enum Event {
         key: CdrKey,
         /// What the receiver said.
         delivery: Delivery,
+        /// The digest of the body it answered; `None` for an answer recorded
+        /// without a send.
+        digest: Option<String>,
     },
     /// A bootstrap token was handed to a platform out of band.
     ///
@@ -121,6 +136,47 @@ pub enum Event {
         /// The session, in the spool.
         session: Personal<Box<ocpi_kit::v2_3_0::sessions::Session>>,
     },
+    /// A second partner holds a valid card of a uid (SR-450).
+    CollisionRaised {
+        /// The keyed digest of the uid.
+        card: String,
+        /// The uid, in the spool.
+        uid: Personal<String>,
+        /// Every partner that holds it.
+        holders: Vec<emob_core::PartyId>,
+        /// When.
+        #[serde(with = "time::serde::rfc3339")]
+        at: time::OffsetDateTime,
+    },
+    /// A shared uid was tapped, and what came of asking its holders (SR-447,
+    /// SR-448).
+    CollisionTapped {
+        /// The keyed digest of the uid.
+        card: String,
+        /// The holders that were asked.
+        asked: Vec<emob_core::PartyId>,
+        /// Those that answered `ALLOWED` before the deadline.
+        allowed: Vec<emob_core::PartyId>,
+        /// Whether it may charge.
+        outcome: crate::cpo::TapOutcome,
+        /// The partner whose card it was, when accepted.
+        party: Option<emob_core::PartyId>,
+        /// The reason `csmsd` was given.
+        reason: String,
+        /// Whether one holder's command settled it, and nobody was asked.
+        commanded: bool,
+        /// When.
+        #[serde(with = "time::serde::rfc3339")]
+        at: time::OffsetDateTime,
+    },
+    /// Fewer than two partners hold a valid card of the uid.
+    CollisionEnded {
+        /// The keyed digest of the uid.
+        card: String,
+        /// When.
+        #[serde(with = "time::serde::rfc3339")]
+        at: time::OffsetDateTime,
+    },
     /// A partner's record was accepted into this node's inbound ledger.
     Received {
         /// The record, as this side re-built it.
@@ -129,6 +185,8 @@ pub enum Event {
         /// what it sent rather than a rebuild of it — in the spool, for the
         /// record's retention, because it carries the card's UID.
         document: Personal<Box<ocpi_kit::v2_3_0::Cdr>>,
+        /// What reading it out of the partner's OCPI version lost or assumed.
+        loss: Vec<emob_roam::Note>,
         /// For a charge by this provider's driver, the signed
         /// `de.emob.cdr.received` owed to billing — in the same fact, so no
         /// restart separates the record from its handoff (spec 043).
@@ -146,6 +204,7 @@ impl Kinded for Event {
     fn kind(&self) -> &'static str {
         match self {
             Self::Consigned { .. } => "consigned",
+            Self::Sent { .. } => "sent",
             Self::Delivered { .. } => "delivered",
             Self::Offered { .. } => "offered",
             Self::Registered { .. } => "registered",
@@ -158,6 +217,9 @@ impl Kinded for Event {
             Self::Commanded { .. } => "commanded",
             Self::CommandAnswered { .. } => "command_answered",
             Self::SessionSent { .. } => "session_sent",
+            Self::CollisionRaised { .. } => "collision_raised",
+            Self::CollisionTapped { .. } => "collision_tapped",
+            Self::CollisionEnded { .. } => "collision_ended",
         }
     }
 }
@@ -303,7 +365,7 @@ impl<J: Journal> Node<J> {
         }
     }
 
-    /// Address a record to the partner its contract identifier names.
+    /// Address a record to the card's issuer, the partner that allowed the charge.
     ///
     /// # Errors
     ///
@@ -326,14 +388,14 @@ impl<J: Journal> Node<J> {
         // the journal holds the bytes that will go out. A record whose document
         // cannot be built here is routed and carries none, which the drain loop
         // reports by name rather than sending something it re-derived.
-        let document = match context {
-            None => None,
+        let (document, notes) = match context {
+            None => (None, Vec::new()),
             Some(context) => {
                 // A document that cannot be built takes the routing back with
                 // it: a consignment in memory and not in the journal would sit
                 // in the queue with nothing to send until the next restart.
                 let rendered = match self.folded.state().prepare(&key, cdr, context) {
-                    Ok(crossing) => crossing.value,
+                    Ok(crossing) => crossing,
                     Err(error) => {
                         if !known {
                             self.folded.state_mut().unfile(&key);
@@ -350,7 +412,11 @@ impl<J: Journal> Node<J> {
                 self.folded
                     .state_mut()
                     .hold_document(&key, rendered.clone());
-                Some(Personal::new(key.to_string(), Box::new(rendered)))
+                let notes = rendered.notes().to_vec();
+                (
+                    Some(Personal::new(key.to_string(), Box::new(rendered.value))),
+                    notes,
+                )
             }
         };
         self.commit(
@@ -358,6 +424,7 @@ impl<J: Journal> Node<J> {
             &Event::Consigned {
                 consignment: Box::new(consignment),
                 document,
+                notes,
             },
             &key.to_string(),
         )?;
@@ -377,18 +444,76 @@ impl<J: Journal> Node<J> {
         at: time::OffsetDateTime,
         location: Option<String>,
     ) -> Result<(), NodeError> {
+        self.delivered(by, key, Delivery::Accepted { at, location }, None)
+    }
+
+    fn delivered(
+        &mut self,
+        by: &Actor,
+        key: &CdrKey,
+        delivery: Delivery,
+        digest: Option<&str>,
+    ) -> Result<(), NodeError> {
         self.guard()?;
-        self.folded
-            .state_mut()
-            .accepted(key, at, location.clone())?;
+        match delivery.clone() {
+            Delivery::Accepted { at, location } => {
+                self.folded.state_mut().accepted(key, at, location)?;
+            }
+            Delivery::Refused { at, reason } => {
+                self.folded.state_mut().refused(key, at, reason)?;
+            }
+            Delivery::Pending => {}
+        }
         self.commit(
             by,
             &Event::Delivered {
                 key: key.clone(),
-                delivery: Delivery::Accepted { at, location },
+                delivery,
+                digest: digest.map(ToOwned::to_owned),
             },
             &key.to_string(),
         )
+    }
+
+    /// Record the bytes a record is about to leave as, before they leave: the
+    /// version, their digest and what the crossings lost. A digest already
+    /// recorded for the record appends nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`NodeError::Dispatch`] for a record nobody addressed, and
+    /// [`NodeError::Journal`] where it could not be recorded, after which
+    /// nothing is sent.
+    pub fn sending(
+        &mut self,
+        by: &Actor,
+        key: &CdrKey,
+        sent: crate::Sent,
+    ) -> Result<(), NodeError> {
+        self.guard()?;
+        if self.folded.state().consignment(key).is_none() {
+            return Err(NodeError::from(DispatchError::NotConsigned {
+                key: key.to_string(),
+            }));
+        }
+        if self
+            .folded
+            .state()
+            .sent(key)
+            .iter()
+            .any(|earlier| earlier.digest == sent.digest)
+        {
+            return Ok(());
+        }
+        let event = Event::Sent {
+            key: key.clone(),
+            version: sent.version,
+            digest: sent.digest,
+            loss: sent.loss,
+        };
+        self.commit(by, &event, &key.to_string())?;
+        self.folded.state_mut().apply(event);
+        Ok(())
     }
 
     /// Record that a receiver refused one, and what it said.
@@ -404,17 +529,8 @@ impl<J: Journal> Node<J> {
         at: time::OffsetDateTime,
         reason: impl Into<String>,
     ) -> Result<(), NodeError> {
-        self.guard()?;
         let reason = reason.into();
-        self.folded.state_mut().refused(key, at, reason.clone())?;
-        self.commit(
-            by,
-            &Event::Delivered {
-                key: key.clone(),
-                delivery: Delivery::Refused { at, reason },
-            },
-            &key.to_string(),
-        )
+        self.delivered(by, key, Delivery::Refused { at, reason }, None)
     }
 
     /// Hand a bootstrap token to a platform, out of band.
@@ -513,6 +629,9 @@ impl<J: Journal> Node<J> {
 
     /// Record what a partner said about a record this node sent.
     ///
+    /// `digest` is that of the body the answer is to, as [`Self::sending`]
+    /// recorded it.
+    ///
     /// The **order** this type exists for: the answer comes back from the wire
     /// first, and only then does it reach the ledger. A node that recorded a
     /// delivery before the `POST` would seal — `[OCPI 2.3.0 §mod_cdrs]` — a
@@ -535,12 +654,20 @@ impl<J: Journal> Node<J> {
         key: &CdrKey,
         answer: &Answer,
         at: time::OffsetDateTime,
+        digest: &str,
     ) -> Result<(), NodeError> {
-        match answer {
-            Answer::Accepted { location } => self.accepted(by, key, at, location.clone()),
-            Answer::Refused { reason } => self.refused(by, key, at, reason.clone()),
-            Answer::Unreached { .. } => Ok(()),
-        }
+        let delivery = match answer {
+            Answer::Accepted { location } => Delivery::Accepted {
+                at,
+                location: location.clone(),
+            },
+            Answer::Refused { reason } => Delivery::Refused {
+                at,
+                reason: reason.clone(),
+            },
+            Answer::Unreached { .. } => return Ok(()),
+        };
+        self.delivered(by, key, delivery, Some(digest))
     }
 
     /// Take a partner's record, and write down that it was taken.
@@ -563,10 +690,12 @@ impl<J: Journal> Node<J> {
         evidence: Option<emob_cdr::EvidenceRef>,
         at: time::OffsetDateTime,
     ) -> Result<Verdict, NodeError> {
-        self.receive_handing(by, from, document, evidence, at, |_| None)
+        let document = emob_roam::Crossing::lossless(document.clone());
+        self.receive_handing(by, from, &document, evidence, at, |_| None)
     }
 
-    /// As [`Self::receive`], owing billing what `handoff` makes of an
+    /// As [`Self::receive`], for a document with what its version's crossing
+    /// lost or assumed, owing billing what `handoff` makes of an
     /// accepted record — `None` for a record that is not this provider's
     /// driver's (spec 043).
     ///
@@ -577,18 +706,21 @@ impl<J: Journal> Node<J> {
         &mut self,
         by: &Actor,
         from: &emob_service::Principal,
-        document: &ocpi_kit::v2_3_0::Cdr,
+        document: &emob_roam::Crossing<ocpi_kit::v2_3_0::Cdr>,
         evidence: Option<emob_cdr::EvidenceRef>,
         at: time::OffsetDateTime,
         handoff: impl FnOnce(&emob_roam::ocpi::inbound::Inbound) -> Option<String>,
     ) -> Result<Verdict, NodeError> {
         self.guard()?;
-        let verdict = self.state().evaluate_received(from, document, evidence, at);
+        let verdict = self
+            .state()
+            .evaluate_received(from, &document.value, evidence, at);
         if let Verdict::Accepted(inbound) = &verdict {
             let key = inbound.cdr.key.to_string();
             let event = Event::Received {
                 cdr: Box::new(inbound.cdr.clone()),
-                document: Personal::new(key.clone(), Box::new(document.clone())),
+                document: Personal::new(key.clone(), Box::new(document.value.clone())),
+                loss: document.notes().to_vec(),
                 owed: handoff(inbound).map(|body| Personal::new(key, body)),
             };
             self.commit(by, &event, &inbound.cdr.key.to_string())?;
@@ -600,30 +732,52 @@ impl<J: Journal> Node<J> {
 
 impl Roamd {
     /// Fold one recorded fact back in.
+    #[allow(clippy::too_many_lines)] // One arm per event.
     pub(crate) fn apply(&mut self, event: Event) {
         match event {
             Event::Consigned {
                 consignment,
                 document,
+                notes,
             } => {
                 if let Some(document) = document.and_then(Personal::into_value) {
-                    self.outbox.insert(consignment.key.clone(), *document);
+                    let mut crossing = emob_roam::Crossing::lossless(*document);
+                    crossing.absorb_notes("", notes);
+                    self.hold_document(&consignment.key, crossing);
                 }
                 let key = consignment.key.clone();
                 self.outbound.insert(key.clone(), *consignment);
                 self.reindex(&key);
             }
-            Event::Delivered { key, delivery } => {
+            Event::Sent {
+                key,
+                version,
+                digest,
+                loss,
+            } => self.hold_sent(
+                &key,
+                crate::Sent {
+                    version,
+                    digest,
+                    loss,
+                },
+            ),
+            Event::Delivered { key, delivery, .. } => {
                 if let Some(consignment) = self.outbound.get_mut(&key) {
                     consignment.delivery = delivery;
                 }
                 self.reindex(&key);
             }
             Event::Offered { peer_id, token } => self.peers.offer(peer_id, token),
-            Event::Registered { registration } => self.peers.register(*registration),
+            Event::Registered { registration } => {
+                // An eMSP party it no longer declares takes its cards with it.
+                self.cpo
+                    .keep_cards(&registration.peer_id, |issuer| registration.issues(issuer));
+                self.peers.register(*registration);
+            }
             Event::Unregistered { peer_id } => {
                 // A partner that leaves takes its cards with it.
-                self.cpo.drop_partner(&peer_id);
+                self.cpo.keep_cards(&peer_id, |_| false);
                 self.peers.unregister(&peer_id);
             }
             Event::CardHeld { peer_id, card } => {
@@ -652,6 +806,26 @@ impl Roamd {
                     self.cpo.sent(issuer, station, transaction, *session);
                 }
             }
+            Event::CollisionRaised {
+                card,
+                uid,
+                holders,
+                at,
+            } => {
+                if let Some(uid) = uid.into_value() {
+                    self.cpo.collision_raised(card, uid, holders, at);
+                }
+            }
+            Event::CollisionTapped {
+                card,
+                outcome,
+                party,
+                at,
+                ..
+            } => self
+                .cpo
+                .collision_tapped(&card, crate::cpo::Tap { outcome, party, at }),
+            Event::CollisionEnded { card, .. } => self.cpo.collision_ended(&card),
             Event::SessionReceived { owner, session } => {
                 if let Some(session) = session.into_value() {
                     self.sessions
@@ -662,6 +836,7 @@ impl Roamd {
                 cdr,
                 document,
                 owed,
+                ..
             } => {
                 if let Some(document) = document.into_value() {
                     self.received

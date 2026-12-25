@@ -7,7 +7,7 @@ name: Release
 # What a tag produces: the eighteen crates on crates.io (trusted publishing — no
 # stored token), a GitHub release carrying every `.crate`, one CycloneDX SBOM of
 # the workspace and `SHA256SUMS`, all three under a build-provenance
-# attestation, and the eleven daemon images plus the `emob` CLI image and the
+# attestation, and the ten daemon images plus the `emob` CLI image and the
 # `emob-tools` image (what `just demo` runs without Rust) on ghcr.io with
 # BuildKit provenance.
 on:
@@ -53,6 +53,10 @@ jobs:
       - uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
         with:
           tool: cargo-deny
+      # `just ci` rebuilds the operator desk and compares it with web/desk/dist.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
 
       # A tag naming a version the manifests do not carry publishes something
       # nobody asked for, under a name nobody can reissue.
@@ -325,7 +329,7 @@ jobs:
             --notes-file "$RUNNER_TEMP/release-notes.md" \
             --verify-tag
 
-  # The eleven daemons, the `emob` CLI and the estate tools, from `deploy/docker-bake.hcl`
+  # The ten daemons, the `emob` CLI and the estate tools, from `deploy/docker-bake.hcl`
   # (the list lives there and only there). Each architecture builds on its own native
   # runner; a tag pushes every image by digest with BuildKit's SBOM and SLSA provenance,
   # and `manifests` joins the two digests into one list per image and attests it. The

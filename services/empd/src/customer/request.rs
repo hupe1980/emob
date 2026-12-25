@@ -2,8 +2,8 @@
 //! for good when a privacy operator has confirmed.
 //!
 //! A sender in `[[senders]]` posts the event signed with its own key. `empd`
-//! looks the person up by every reference it can hold: a portal sign-in
-//! subject (`party`), an agreement by id or eMAID (`contract`), a bill-to
+//! looks the person up by every reference it can hold: the `sub` at this
+//! estate's identity provider (`party` with scheme `oidc`), an agreement by id or eMAID (`contract`), a bill-to
 //! account (`account`). It answers in the same request:
 //!
 //! | Found | First answer | Then |
@@ -39,7 +39,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use time::{Date, OffsetDateTime};
 
-use super::{Kind, subject_tag};
+use super::Kind;
 use crate::Book;
 use crate::http::{Shared, lock};
 use crate::outbox::Owed;
@@ -262,19 +262,30 @@ struct Match {
 
 impl crate::Empd {
     /// Every reference this provider can hold, looked up.
-    fn lookup(&self, references: &[&Reference]) -> Match {
+    fn lookup(&self, references: &[&Reference], issuer: Option<&str>) -> anyhow::Result<Match> {
         let mut found = Match::default();
         let mut agreements = BTreeSet::new();
         let mut accounts = BTreeSet::new();
         for reference in references {
             match reference.kind.as_str() {
+                // A person is named by the `sub` of this estate's identity
+                // provider: `erasure@1` has no room for an issuer, so the
+                // scheme `oidc` means the one customers sign in at. Any
+                // other party is nobody here.
                 "party" => {
-                    let tag = subject_tag(&self.key, &reference.id);
-                    if self.grants.witnessed.contains(&tag) {
+                    let (Some(issuer), Some("oidc")) = (issuer, reference.scheme.as_deref()) else {
+                        continue;
+                    };
+                    let subject = emob_service::oidc::subject(issuer, &reference.id);
+                    let generations = self.generations(&subject)?;
+                    if generations
+                        .erased
+                        .is_some_and(|(tag, _)| self.grants.witnessed.contains(&tag))
+                    {
                         found.erased = true;
                     }
-                    if self.grants.subjects.contains_key(&reference.id) {
-                        found.tags.insert(tag);
+                    if self.grants.subjects.contains_key(&subject) {
+                        found.tags.insert(generations.current);
                     }
                 }
                 "contract" => {
@@ -301,10 +312,10 @@ impl crate::Empd {
                 Kind::Account => accounts.contains(id),
             });
             if bound {
-                found.tags.insert(subject_tag(&self.key, subject));
+                found.tags.insert(self.generations(subject)?.current);
             }
         }
-        found
+        Ok(found)
     }
 
     /// The blinded tags no erasure has reached yet, of those given.
@@ -504,6 +515,10 @@ impl<J: Journal> Book<J> {
     }
 
     /// Record a request and its first answer, or return the answer it already has.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one delivery: its envelope, its sender and the instant"
+    )]
     fn receive_erasure(
         &mut self,
         emitter: &Emitter,
@@ -511,6 +526,7 @@ impl<J: Journal> Book<J> {
         erasure: &str,
         correlation: &str,
         request: &Erasure,
+        issuer: Option<&str>,
         now: OffsetDateTime,
     ) -> Result<(StatusCode, serde_json::Value), Refused> {
         if self.is_halted() || !self.state().grants.readable() {
@@ -551,7 +567,9 @@ impl<J: Journal> Book<J> {
         let references: Vec<&Reference> = std::iter::once(&request.subject)
             .chain(&request.also_known_as)
             .collect();
-        let found = state.lookup(&references);
+        let found = state
+            .lookup(&references, issuer)
+            .map_err(|_| Refused::Unavailable)?;
         let outcome = if !found.tags.is_empty() {
             Outcome::Pending
         } else if found.vouchers {
@@ -622,7 +640,11 @@ impl<J: Journal> Book<J> {
                     .grants
                     .subjects
                     .keys()
-                    .filter(|s| r.tags.contains(&subject_tag(&state.key, s)))
+                    .filter(|s| {
+                        state
+                            .generations(s)
+                            .is_ok_and(|generations| r.tags.contains(&generations.current))
+                    })
                     .cloned()
                     .collect();
                 OpenRequest {
@@ -778,6 +800,10 @@ fn decide<J: Journal>(
         id,
         &correlation,
         &request,
+        shared
+            .provider
+            .as_deref()
+            .map(emob_service::oidc::Provider::issuer),
         now,
     ) {
         Ok(answer) => Ok(answer),

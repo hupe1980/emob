@@ -26,6 +26,9 @@
 // and nothing past the right edge at 320 px. Each violation names the page,
 // the scheme, the width and the element (SR-135).
 //
+// `--part=journeys|pages` splits the checks into two runs at once; `--only=<regex>`
+// takes the pages whose name matches, for work on one of them.
+//
 // `--axe=<file>` (`just ui-check`) also runs axe-core (WCAG 2.2 A and AA) in
 // every view, and adds each daemon's `/ui/gallery` in light and dark with and
 // without "more contrast"; zero violations allowed. The file is axe-core's
@@ -34,10 +37,11 @@
 // writes Heute at 1440×900 in light and dark as PNG, for the stack's platforms
 // page.
 import { spawn } from "node:child_process";
-import { mkdirSync, writeFileSync, readFileSync, rmSync, mkdtempSync, existsSync } from "node:fs";
+import { mkdirSync, writeFileSync, readFileSync, readdirSync, rmSync, mkdtempSync, existsSync } from "node:fs";
 import { join, extname, normalize } from "node:path";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
+import { fileURLToPath } from "node:url";
 import { setTimeout as sleep } from "node:timers/promises";
 
 const argv = process.argv.slice(2);
@@ -134,6 +138,17 @@ async function within(promise, label, milliseconds = 20000) {
   } finally { clearTimeout(timer); }
 }
 
+const onDesk = (url) => new URL(url).origin === new URL(links.heute).origin;
+// Polls the page until `expression` holds: the desk draws in the browser, so
+// no document load says that it is done.
+async function until(expression, label) {
+  for (let i = 0; i < 100; i++) {
+    if (await js(expression)) return;
+    await sleep(100);
+  }
+  throw new Error(`Timed out waiting for ${label}`);
+}
+
 async function open(url, metrics, scheme = "light", headers = {}, contrast = "no-preference") {
   await send("Network.setExtraHTTPHeaders", { headers });
   await send("Emulation.setDeviceMetricsOverride", metrics);
@@ -145,6 +160,7 @@ async function open(url, metrics, scheme = "light", headers = {}, contrast = "no
   if (navigation.errorText) throw new Error(`Navigation failed: ${navigation.errorText}`);
   if (navigation.loaderId) await within(loaded, "document load");
   await within(js("document.fonts.ready.then(() => true)"), "document fonts");
+  if (onDesk(url)) await until(`!!document.querySelector("#workspace") && (location.pathname === "/gallery" || !document.querySelector(".skeleton"))`, "the desk's view");
   await sleep(300);
   // The site is served here from 127.0.0.1, so its absolute links to its real
   // origin are cross-origin only in this check.
@@ -225,8 +241,7 @@ const receipt = `${links.receipt}?lang=de`;
 const refused = `${links.refused}?lang=de`;
 // Spec 012: one station's page, the asset card — CP-3 runs 2.1 and bills.
 const station = `${links.heute.replace(/\/$/, "")}/station/CP-3?lang=de`;
-// Spec 021: the registry searched, and the onboarding form.
-const stationList = `${links.heute.replace(/\/$/, "")}/stations?lang=de`;
+// Spec 021: the onboarding form.
 const stationNew = `${links.heute.replace(/\/$/, "")}/stations/new?lang=de`;
 // Spec 022: changing a station, from its card.
 const stationEdit = `${links.heute.replace(/\/$/, "")}/station/CP-3/edit?lang=de`;
@@ -317,9 +332,9 @@ const PAGE_CHECKS = `(() => {
   const interactive = "a[href], button, input:not([type=hidden]), select, textarea, summary, [tabindex]:not([tabindex='-1'])";
   for (const el of document.querySelectorAll(interactive)) {
     if (!visible(el) || el.classList.contains("skip")) continue;
-    // A dot on a map is exempt as an "equivalent" (2.5.8): the table under
+    // A mark on a map is exempt as an "equivalent" (2.5.8): the table beside
     // the map links every station it draws, at full size (spec 022).
-    if (el.closest("figure.map")) continue;
+    if (el.closest("figure svg")) continue;
     const box = el.getBoundingClientRect();
     if (box.width >= 24 && box.height >= 24) continue;
     const inline = getComputedStyle(el).display === "inline" && el.parentElement &&
@@ -408,15 +423,17 @@ async function accessible(url, metrics, scheme, headers, then, contrast) {
   // A step to take first; when it answers with findings, they count too.
   const said = typeof then === "function" ? await then() : then ? await js(then) : null;
   if (then) await sleep(300);
-  if (typeof then === "function") await send("Emulation.setEmulatedMedia", { media: "screen", features: [
-    { name: "prefers-color-scheme", value: scheme }, { name: "prefers-reduced-motion", value: "reduce" },
-    { name: "prefers-contrast", value: contrast ?? "no-preference" }] });
+  if (typeof then === "function") {
+    // A step may have emulated print, which drops the scheme; its colours fade back in.
+    await send("Emulation.setEmulatedMedia", { media: "screen", features: [
+      { name: "prefers-color-scheme", value: scheme }, { name: "prefers-reduced-motion", value: "reduce" },
+      { name: "prefers-contrast", value: contrast ?? "no-preference" }] });
+    await sleep(400);
+  }
   const found = [...(Array.isArray(said) ? said : []), ...await js(PAGE_CHECKS), ...await treeFindings(), ...await axeFindings()];
-  const navCount = await js('document.querySelectorAll("header nav.workspace-nav").length');
-  // The gallery is the stack's, not a workspace of the desk: no bar there.
-  const desk = new URL(url).origin === new URL(links.heute).origin && new URL(url).pathname !== "/ui/gallery";
-  if (navCount !== (desk ? 1 : 0))
-    found.push("operator workspace bar missing or shown outside the desk");
+  // The desk's rail, or on a narrow screen the button that opens it.
+  if (onDesk(url) && !await js(`!!document.querySelector('nav[aria-label="Workspaces"], nav[aria-label="Arbeitsbereiche"], header button[aria-label="Open workspaces"], header button[aria-label="Bereiche öffnen"]')`))
+    found.push("the desk shows no way to its workspaces");
   if (metrics.width <= 320) {
     const overflow = await js("document.documentElement.scrollWidth - document.documentElement.clientWidth");
     if (overflow > 0) found.push(`reflow: scrolls sideways by ${overflow} px`);
@@ -472,125 +489,95 @@ const VERIFY_EXAMPLE = `(async () => {
 // Follow the refusal that this demo actually recorded. Never send the desk's
 // Authorization header to an origin supplied by the page.
 await open(heute, DESKTOP, "light", basic);
-const sessionPath = await js(`document.querySelector('a[href^="/sessions/"]')?.getAttribute("href")`);
-if (!/^\/sessions\/\d+(?:\?lang=(?:de|en))?$/.test(sessionPath ?? "")) {
+const sessionPath = await js(`document.querySelector('main a[href^="/sessions/"]')?.getAttribute("href")`);
+if (!/^\/sessions\/\d+$/.test(sessionPath ?? "")) {
   done();
   throw new Error("Heute has no link to the recorded refusal");
 }
-const session = new URL(sessionPath, heute);
-session.searchParams.set("lang", "en");
+const at = (path) => new URL(path, heute).href;
+const session = at(`${sessionPath}?lang=en`);
 
-// Exercise the same native, body-only forms as an operator. Only the disposable
-// a11y estate runs confirmations. Each result alternates the card's state.
-async function submitDeskForm(path, fields) {
-  const submitted = await js(`(() => {
-    const form = [...document.forms].find(el => el.method === "post" &&
-      new URL(el.action).origin === location.origin && new URL(el.action).pathname === ${JSON.stringify(path)} &&
-      (${JSON.stringify(path)} !== "/lookup" || el.elements.kind?.value === "reference"));
+// Works the desk as an operator does: by the words on a control, never by its
+// markup. Only the disposable a11y estate runs confirmations.
+const VISIBLE = `const visible = (el) => el.checkVisibility() && !el.disabled;
+  const named = (el) => (el.getAttribute("aria-label") ?? el.textContent).trim();`;
+const see = (words) => until(`(() => { ${VISIBLE}
+  return document.querySelector("main").innerText.includes(${JSON.stringify(words)}); })()`, `“${words}”`);
+async function press(words, within = "main") {
+  await until(`(() => { ${VISIBLE}
+    const all = [...document.querySelectorAll(${JSON.stringify(within)} + " :is(a[href], button, summary)")].filter(visible);
+    const found = all.find((el) => named(el) === ${JSON.stringify(words)}) ?? all.find((el) => named(el).startsWith(${JSON.stringify(words)}));
+    found?.click();
+    return !!found;
+  })()`, `the control “${words}”`);
+}
+async function fill(fields) {
+  await until(`(() => { ${VISIBLE}
+    const names = ${JSON.stringify(Object.keys(fields))};
+    const form = [...document.querySelectorAll("main form")].find((form) => names.every((name) => form.elements[name]) && visible(form));
     if (!form) return false;
-    if (form.elements.reason && form.elements.blocked) {
-      form.elements.reason.value = form.elements.blocked.value === "true" ? "lost" : "recovered";
-    }
     for (const [name, value] of Object.entries(${JSON.stringify(fields)})) {
-      if (!form.elements[name]) return false;
-      form.elements[name].value = value;
+      const field = form.elements[name];
+      Object.getOwnPropertyDescriptor(Object.getPrototypeOf(field), "value").set.call(field, value);
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+      if (field.value !== value) return false;
     }
-    if (!form.checkValidity()) return false;
-    setTimeout(() => form.requestSubmit(), 0);
-    return true;
-  })()`);
-  if (!submitted) throw new Error(`Missing or invalid desk form for ${path}`);
+    return form.checkValidity();
+  })()`, `a form with ${Object.keys(fields).join(", ")}`);
 }
-async function deskStep(path, fields = {}) {
-  const loaded = event("Page.loadEventFired");
-  await submitDeskForm(path, fields);
-  await within(loaded, `desk form ${path}`);
+const shows = (words) => js(`document.querySelector("main").innerText.includes(${JSON.stringify(words)})`);
+async function key(name, code) {
+  for (const type of ["keyDown", "keyUp"]) {
+    const event = { type, key: name, code: name, windowsVirtualKeyCode: code };
+    if (name === "Enter" && type === "keyDown") event.text = "\r";
+    await send("Input.dispatchKeyEvent", event);
+  }
 }
-// Follow a rendered control, including its actual href or form action.
-async function activate(selector) {
+// The portal's pages are server HTML: a form or a link loads the next one.
+async function portalStep(selector) {
   const loaded = event("Page.loadEventFired");
-  const clicked = await js(`(() => {
+  const went = await js(`(() => {
     const control = document.querySelector(${JSON.stringify(selector)});
-    if (!control || !control.getClientRects().length) return false;
+    if (!control?.getClientRects().length) return false;
     setTimeout(() => control.click(), 0);
     return true;
   })()`);
-  if (!clicked) throw new Error(`Missing visible control: ${selector}`);
-  await within(loaded, `activate ${selector}`);
+  if (!went) throw new Error(`Missing visible control: ${selector}`);
+  await within(loaded, `the portal after ${selector}`);
 }
 
-async function workspaceJourney() {
-  const current = await js(`document.querySelector('.workspace-nav [aria-current="location"]')?.pathname`);
-  if (current !== "/stations") return ["station workspace is not marked on its record"];
-  await js('document.querySelector(".workspace-more").focus()');
-  async function press(key, code) {
-    for (const type of ["keyDown", "keyUp"]) {
-      const event = { type, key, code: key, windowsVirtualKeyCode: code };
-      if (key === "Enter" && type === "keyDown") event.text = "\r";
-      await send("Input.dispatchKeyEvent", event);
-    }
-  }
-  await press("Enter", 13);
-  if (!await js('document.querySelector("#workspace-menu").matches(":popover-open")'))
-    return ["keyboard did not open More"];
-  const layout = await js(`(() => {
-    const bar = document.querySelector(".workspace-nav");
-    const menu = document.querySelector("#workspace-menu").getBoundingClientRect();
-    return bar.firstElementChild.offsetTop === bar.querySelector(".workspace-more").offsetTop &&
-      menu.left >= 0 && menu.right <= innerWidth && menu.bottom <= innerHeight;
-  })()`);
-  if (!layout) return ["workspace links wrap or the open menu is clipped"];
-  await press("Tab", 9);
-  if (!await js('document.querySelector("#workspace-menu").contains(document.activeElement)'))
-    return ["Tab skipped the open workspace menu"];
-  await press("Escape", 27);
-  if (!await js('!document.querySelector("#workspace-menu").matches(":popover-open") && document.activeElement.matches(".workspace-more")'))
-    return ["Escape did not close More and retain keyboard focus"];
-  const compact = await js('matchMedia("(max-width: 58rem)").matches');
-  if (compact) await press("Enter", 13);
-  const link = compact ? ".narrow-link" : ".wide-link";
-  await activate(`.workspace-nav ${link}[href^="/contracts?"]`);
-  return await js(`location.pathname === "/contracts" && document.documentElement.lang === "en" &&
-    [...document.querySelectorAll('.workspace-nav a[aria-current="page"]')].every(a => a.pathname === "/contracts") &&
-    !!document.querySelector('.workspace-nav a[aria-current="page"]')`) ? [] : ["workspace switch lost selection or language"];
+// From a station to its colleague's workspace by the command palette, and back
+// by the browser: every step by keyboard.
+async function paletteJourney() {
+  await press("Search or command", "header");
+  await until(`document.activeElement?.matches("dialog[open] input")`, "the palette's field");
+  for (const letter of "Driver contracts") await send("Input.insertText", { text: letter });
+  await key("Enter", 13);
+  await until(`location.pathname === "/contracts" && document.querySelector("h1").textContent === "Driver contracts"`, "the driver contracts");
+  await js("history.back()");
+  await until(`location.pathname === "/station/CP-3" && document.querySelector("h1").textContent === "CP-3"`, "the station again");
+  return await js("!document.querySelector('dialog[open]')") ? [] : ["the palette stayed open"];
 }
 
+// Search, open, work and return: the list is as it was left.
 async function fleetJourney(writeNote = false) {
-  await activate('nav[aria-label="Workspaces"] a[href^="/stations?"]');
-  if (!await js('document.documentElement.lang === "en"')) return ["lost desk language"];
-  await js('document.querySelector("input[type=search]").value = "CP-3"');
-  await activate('form[role="search"] button');
+  await fill({ q: "CP-3" });
+  await until(`new URLSearchParams(location.search).get("q") === "CP-3" && document.querySelectorAll("tbody tr").length === 1`, "one match");
   const search = await js("location.href");
-  const rowsFirst = await js(`(() => {
-    const map = document.querySelector("figure.map");
-    const panel = map?.closest("details");
-    const first = document.querySelector("tbody a");
-    return (!map || (panel && !panel.open)) && first && first.getBoundingClientRect().top < innerHeight;
-  })()`);
-  if (!rowsFirst) return ["first station is below the viewport or its map is expanded"];
-  await activate('tbody a[href^="/station/CP-3?"]');
-  if (!await js('document.querySelector("h1").textContent.includes("CP-3")')) return ["wrong station"];
+  await press("CP-3", "tbody");
+  await see("Recent sessions");
   if (writeNote) {
     const note = "Shift handoff browser check";
-    const detail = await js("location.href");
-    await js(`document.querySelector("#notes summary").click()`);
-    await js(`document.querySelector("#note-text").value = ${JSON.stringify(note)}`);
-    await activate("#notes details button");
-    const removeAction = await js(`[...document.querySelectorAll("#notes li")]
-      .find(item => item.querySelector(".text")?.textContent === ${JSON.stringify(note)})
-      ?.querySelector("form")?.getAttribute("action")`);
-    if (!removeAction || await js("location.href") !== detail + "#notes") return ["saving the note lost the station, search or language"];
-    await activate(`form[action=${JSON.stringify(removeAction)}] button`);
-    if (await js("location.href") !== detail + "#notes" ||
-      await js(`[...document.querySelectorAll("#notes .text")].some(el => el.textContent === ${JSON.stringify(note)})`))
-      return ["removing the note lost the station or its working context"];
+    await press("Add a note");
+    await fill({ text: note });
+    await press("Save the note");
+    await see(note);
+    await js(`[...document.querySelectorAll("main li")].find((li) => li.textContent.includes(${JSON.stringify(note)})).querySelector("button").click()`);
+    await until(`!document.querySelector("main").innerText.includes(${JSON.stringify(note)})`, "the note removed");
   }
-  await activate('main .back a[href^="/stations?"]');
-  const restored = await js(`document.documentElement.lang === "en" &&
-    document.querySelector("input[type=search]")?.value === "CP-3" &&
-    new URLSearchParams(location.search).get("q") === new URL(${JSON.stringify(search)}).searchParams.get("q") &&
-    !!document.querySelector('tbody a[href^="/station/CP-3?"]')`);
-  return restored ? [] : ["station return lost the search, station or language"];
+  await js("history.back()");
+  await until(`location.href === ${JSON.stringify(search)} && document.querySelector("input[name=q]")?.value === "CP-3"`, "the search again");
+  return [];
 }
 
 const portal = new URL(links.portal);
@@ -598,200 +585,177 @@ if (portal.hostname !== "127.0.0.1" || portal.protocol !== "http:") {
   throw new Error("Customer demo must use its loopback portal");
 }
 portal.searchParams.set("lang", "en");
-const customerKey = readFileSync(links.customer_key, "utf8").trim();
-secrets.push(customerKey);
+// The customer signs in at the demo's identity provider: the portal's link, then the provider's button.
 async function customerJourney(signedIn) {
   if (await js(`!!document.querySelector('form[action^="/customer/logout"]')`)) {
-    await deskStep("/customer/logout");
+    await portalStep('form[action^="/customer/logout"] button');
   }
-  if (!signedIn) return [];
-  await deskStep("/customer/login", { subject: "mika", secret: customerKey });
-  return await js(`!!document.querySelector('form[action^="/customer/document"]') &&
-    !!document.querySelector('a[href*="/r/"]')`) ? [] : ["missing issued invoice or receipt"];
+  if (!signedIn) {
+    return await js(`!!document.querySelector('a[href^="/customer/signin"]') && !document.querySelector("form")`)
+      ? [] : ["the sign-in page is not one link to the provider"];
+  }
+  await portalStep('a[href^="/customer/signin"]');
+  await portalStep('button[name="sub"][value="mika"]');
+  return await js(`location.origin === ${JSON.stringify(portal.origin)} &&
+    !!document.querySelector('form[action^="/customer/logout"]') &&
+    !!document.querySelector('a[href*="/r/"]')`) ? [] : ["not signed in, or missing receipt"];
 }
-const financeDesk = new URL("/receivables?lang=en", heute).href;
-async function financeJourney(stage) {
-  await deskStep("/receivables/balance", { account: "PAYER-PRIVATE", currency: "EUR" });
-  const number = await js('document.querySelector("#documents option")?.value');
-  if (!number) return ["missing issued retail invoice in the finance desk"];
-  if (stage === "balance") return [];
-  await deskStep("/receivables/review", {
-    source: "LOCAL-BANK", reference: "DEMO-PAYMENT", number, amount: "1.00",
-  });
-  return await js(`!!document.querySelector('form[action^="/receivables/confirm"]')`) ? [] : ["missing finance confirmation"];
+const lineDesk = at("/line-credits?lang=en");
+async function openMonth(account, period) {
+  await until(`!!document.querySelector("main form [name=account]")`, "the accounts");
+  await fill({ account, period });
 }
-const lineDesk = new URL("/line-credits?lang=en", heute).href;
-let lineConfirmation;
 async function lineJourney(stage) {
-  await deskStep("/line-credits/lookup", { number: links.fleet_invoice, agreement: links.fleet_agreement });
-  if (stage === "lines") return await js(`!!document.querySelector('select[name="line_id"] option')`) ? [] : ["missing attributed lines"];
-  await deskStep("/line-credits/review", { amount: "1.00", reason: "service_dispute" });
-  if (stage === "review") return await js(`!!document.querySelector('form[action^="/line-credits/confirm"]')`) ? [] : ["missing credit review"];
-  lineConfirmation ??= await js(`Object.fromEntries(new FormData(document.querySelector('form[action^="/line-credits/confirm"]')))`);
-  await deskStep("/line-credits/confirm", lineConfirmation);
-  return await js(`document.querySelector("h1")?.textContent === "Line credit issued"`) ? [] : ["missing issued line credit"];
+  await openMonth("PAYER-FLEET", links.fleet_period);
+  await press("Open the month's lines");
+  await see("Handed-over lines");
+  if (stage === "lines") return [];
+  await press("Credit ");
+  await fill({ amount: "1.00", reason: "service_dispute" });
+  await press("Review the credit");
+  await see("Still creditable afterwards");
+  if (stage === "review") return [];
+  await press("Record the credit");
+  await see("Credit recorded");
+  return [];
 }
 
-const erasureDesk = new URL("/customer-erasure?lang=en", heute).href;
+const erasureDesk = at("/customer-erasure?lang=en");
 async function erasureJourney(stage) {
-  await deskStep("/customer-erasure/status", { subject: "mika" });
-  if (stage === "status") return await js(`!!document.querySelector('form[action^="/customer-erasure/review"]')`) ? [] : ["missing active erasure status"];
-  if (await js(`!!document.querySelector('form[action^="/customer-erasure/review"]')`)) {
-    await deskStep("/customer-erasure/review");
-    if (stage === "review") return await js(`!!document.querySelector('form[action^="/customer-erasure/confirm"]')`) ? [] : ["missing erasure review"];
-    await deskStep("/customer-erasure/confirm");
-  }
-  return await js(`document.querySelector("h1")?.textContent === "Erasure receipt"`) ? [] : ["missing durable erasure receipt"];
+  await fill({ subject: links.customer });
+  await press("Open customer");
+  await see("What stays");
+  if (await shows("Portal access erased")) return stage === "receipt" ? [] : ["the customer is erased already"];
+  if (stage === "status") return [];
+  await press("Review the erasure");
+  await see("Permanent erasure");
+  if (stage === "review") return [];
+  await press("Permanently erase the portal access");
+  await see("Receipt reference");
+  return [];
 }
 
-const withdrawalDesk = new URL("/contracts/withdrawal?lang=en", heute).href;
+const withdrawalDesk = at("/contracts/withdrawal?lang=en");
 async function withdrawalJourney(stage) {
-  await deskStep("/contracts/withdrawal/lookup", { agreement: links.agreement });
-  if (stage === "intake") return await js(`!!document.querySelector('input[name="received_at"]')`) ? [] : ["missing intake time"];
-  if (await js(`!!document.querySelector('form[action^="/contracts/withdrawal/intake"]')`)) {
-    await deskStep("/contracts/withdrawal/intake", {
-      request_ref: "DEMO-DECLARATION", channel: "email",
-      received_at: new Date(links.received_at).toISOString().slice(0, 19),
-    });
+  await fill({ agreement: links.agreement });
+  await press("Open withdrawal");
+  await until(`!document.querySelector("main input[name=agreement]")`, "the case file");
+  if (stage === "intake") return await shows("Time received (UTC)") ? [] : ["missing intake time"];
+  if (await shows("No withdrawal yet")) {
+    await fill({ request_ref: "DEMO-DECLARATION", channel: "email",
+      received_at: new Date(links.received_at).toISOString().slice(0, 16) });
+    await press("Record the request");
   }
-  if (stage === "case") return await js(`!!document.querySelector('form[action^="/contracts/withdrawal/review"]')`) ? [] : ["missing recorded withdrawal"];
-  await deskStep("/contracts/withdrawal/review", {
-    evidence_ref: "DEMO-DOSSIER", outcome: "hold", billing: "review_required",
-  });
-  return await js(`!!document.querySelector('form[action^="/contracts/withdrawal/confirm"]')`) ? [] : ["missing withdrawal decision review"];
-}
-
-async function withdrawalCreditJourney(stage) {
-  await deskStep("/contracts/withdrawal/lookup", { agreement: links.agreement });
-  if (await js(`!!document.querySelector('form[action^="/contracts/withdrawal/review"]')`)) {
-    await deskStep("/contracts/withdrawal/review", {
-      evidence_ref: "DEMO-DOSSIER", outcome: "approve", billing: "review_required",
-    });
-    await deskStep("/contracts/withdrawal/confirm");
+  await see("Recorded by");
+  if (stage === "case") return await shows("Decide the case") ? [] : ["missing the decision"];
+  if (await shows("Decide the case")) {
+    await fill({ evidence_ref: "DEMO-DOSSIER", outcome: stage === "review" ? "hold" : "approve", billing: "review_required" });
+    await press("Review the decision");
+    await see("Confirm by");
+    if (stage === "review") return [];
+    await press("Confirm the decision");
   }
-  await deskStep("/contracts/withdrawal/evidence", { number: links.retail_invoice });
-  if (stage === "evidence") return await js(`document.body.innerText.includes("Payment allocations")`) ? [] : ["missing allocation evidence"];
-  if (await js(`!!document.querySelector('form[action^="/contracts/withdrawal/credit-review"]')`)) {
-    await deskStep("/contracts/withdrawal/credit-review");
-    if (stage === "review") return await js(`!!document.querySelector('form[action^="/contracts/withdrawal/credit-confirm"]')`) ? [] : ["missing reviewed credit"];
-    await deskStep("/contracts/withdrawal/credit-confirm");
-  }
-  return await js(`document.body.innerText.includes("Credit issued")`) ? [] : ["missing issued credit"];
+  await see("Withdrawal approved");
+  if (stage === "decided") return [];
+  await press("Open this agreement's lines");
+  await see("Only lines of the withdrawn agreement.");
+  await openMonth("PAYER-PRIVATE", links.retail_period);
+  await press("Open the month's lines");
+  await see("Handed-over lines");
+  if (stage === "evidence" || await shows("· Credit ")) return [];
+  await press("Credit ");
+  await fill({ amount: "0.10" });
+  await press("Review the credit");
+  await press("Record the credit");
+  await see("Credit recorded");
+  return [];
 }
 
 async function cardJourney(stage) {
-  await deskStep("/lookup");
-  if (!await js('!!document.querySelector("#card-history")')) return ["missing card history"];
+  await press("Open card");
+  await see("Recent changes");
   if (stage === "detail") {
     await send("Emulation.setEmulatedMedia", { media: "print" });
-    const printed = await js(`document.querySelector("#card-history").getClientRects().length > 0 &&
-      ![...document.querySelectorAll("main form")].some(el => el.getClientRects().length)`);
+    const printed = await js(`document.querySelector("main").innerText.includes("Recent changes") &&
+      ![...document.querySelectorAll("main button")].some((el) => el.checkVisibility())`);
     await send("Emulation.setEmulatedMedia", { media: "" });
-    return printed ? [] : ["printed card must show history and hide forms"];
+    return printed ? [] : ["a printed card shows its history and no action"];
   }
-  await deskStep("/cards/preview");
-  if (!await js(`!!document.querySelector('form[action^="/cards/confirm"]')`)) return ["missing reviewed confirmation"];
+  const blocks = await js(`!!document.querySelector("main option[value=lost]")`);
+  await fill({ reason: blocks ? "lost" : "recovered" });
+  await press("Review");
+  await see("A station without a connection");
   if (stage === "review") return [];
-  await deskStep("/cards/confirm");
-  return await js('!!document.querySelector("#card-history") && document.body.innerText.includes("Change confirmed")')
-    ? [] : ["missing applied decision or history"];
+  await press(blocks ? "Confirm the block" : "Confirm the unblock");
+  await see("Change confirmed.");
+  return [];
 }
 
-const contracts = new URL("/contracts?lang=en", heute);
+const contracts = at("/contracts?lang=en");
 let issuedAgreement;
 async function enrolmentJourney(stage) {
   if (stage === "receipt" && issuedAgreement) {
-    await deskStep("/contracts/lookup", { agreement: issuedAgreement });
+    await fill({ agreement: issuedAgreement });
+    await press("Open agreement");
   } else {
-    const selection = await js(`[...document.querySelectorAll("select[name=selection] option")]
-      .find(option => option.value.endsWith("|standard"))?.value`);
-    if (!selection) return ["missing eligible provider offer"];
-    await deskStep("/contracts/preview", { selection, stock: "STOCK-1004", account: "PAYER-FLEET" });
-    const operation = await js('document.querySelector("input[name=operation]")?.value');
-    if (!operation || !await js('document.body.innerText.includes("Gross contract prices")')) {
-      return ["missing reviewed price or confirmation"];
-    }
+    await until(`!!document.querySelector("main select[name=offer] option:nth-child(2)")`, "an offer");
+    const offer = await js(`document.querySelector("main select[name=offer] option:nth-child(2)").value`);
+    await fill({ offer, stock: "STOCK-1004", account: "PAYER-FLEET" });
+    await press("Review the agreement");
+    await see("Agreed gross prices");
     if (stage === "review") return [];
-    await deskStep("/contracts/confirm");
-    issuedAgreement = operation;
+    await press("Create the agreement");
+    await see("Agreement created.");
+    issuedAgreement = await js(`[...document.querySelectorAll("main dd")].map((el) => el.textContent).find((text) => /^[0-9a-f]{64}/.test(text))?.slice(0, 64)`);
+    if (!issuedAgreement) return ["the agreement shows no reference"];
   }
-  return await js('document.body.innerText.includes("Agreement issued")')
-    ? [] : ["missing issued agreement"];
+  await see("Issued by");
+  return [];
 }
 
 if (A11Y) {
-  await open(session.href, DESKTOP, "light", basic);
+  await open(session, DESKTOP, "light", basic);
   await send("Emulation.setEmulatedMedia", { media: "print" });
   const printable = await js(`(() => {
     const timeline = document.querySelector(".timeline");
     return timeline?.getClientRects().length && timeline.querySelector("time") &&
-      ![...document.querySelectorAll("header .workspace-nav, main nav, main form")].some(el => el.getClientRects().length);
+      ![...document.querySelectorAll("nav, main button")].some((el) => el.checkVisibility());
   })()`);
   if (!printable) problems.push("printed session: missing timeline or visible navigation/actions");
   await send("Emulation.setEmulatedMedia", { media: "" });
   const pages = [
-    ["Heute", heute, basic, async () => {
-      await js(`document.querySelector('a[href="#queue"]')?.focus()`);
-      for (const type of ["keyDown", "keyUp"]) {
-        await send("Input.dispatchKeyEvent", { type, key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
-      }
-      const queue = await js('location.hash === "#queue" && document.activeElement?.id === "queue"');
-      return queue ? [] : ["shift shortcut did not move focus to the queue"];
-    }],
-    ["session evidence", session.href, basic,
-      `(() => document.querySelector("h1")?.textContent === "Session evidence" &&
-        document.querySelector("main time") && document.querySelector('form[method="post"]')
-        ? [] : ["missing recorded evidence or card action"])()`],
-    ...["detail", "review", "result"].map(stage => [
-      `card ${stage}`, session.href, basic, () => cardJourney(stage),
-    ]),
+    ["Heute", heute, basic],
+    ["search", at("/lookup?lang=de"), basic],
+    ["session evidence", session, basic],
+    ...["detail", "review", "result"].map((stage) => [`card ${stage}`, session, basic, () => cardJourney(stage)]),
     ["withdrawal lookup", withdrawalDesk, basic],
-    ...["intake", "case", "review"].map(stage => [
-      `withdrawal ${stage}`, withdrawalDesk, basic, () => withdrawalJourney(stage),
-    ]),
-    ["finance import", financeDesk, basic],
-    ...["balance", "review"].map(stage => [
-      `finance ${stage}`, financeDesk, basic, () => financeJourney(stage),
-    ]),
+    ...["intake", "case", "review"].map((stage) => [`withdrawal ${stage}`, withdrawalDesk, basic, () => withdrawalJourney(stage)]),
+    ["handovers", at("/handovers?lang=en"), basic],
     ["customer sign-in", portal.href, {}, () => customerJourney(false)],
     ["customer overview", portal.href, {}, () => customerJourney(true)],
-    ["customer invoice balance", portal.href, {}, async () => {
-      const issues = await customerJourney(true);
-      if (issues.length) return issues;
-      const button = 'form[action^="/customer/balance"] button';
-      await activate(button);
-      if (!await js('location.search.includes("page=0") && !location.search.includes("number=")')) return ["invalid balance navigation state"];
-      await activate('main a[href^="/customer/?"]');
-      if (!await js('location.search.includes("page=0")')) return ["lost invoice history position"];
-      await activate(button);
-      return await js(`document.querySelector("h1")?.textContent === "Invoice balance"`) ? [] : ["missing payer balance"];
+    ["customer access", at("/customer-access?lang=en"), basic, async () => {
+      await fill({ subject: links.customer });
+      await press("Open access");
+      await see("PAYER-PRIVATE");
+      return [];
     }],
-    ["customer access", new URL("/customer-access?lang=en", heute).href, basic, async () => {
-      await deskStep("/customer-access/open", { subject: "mika" });
-      return await js(`document.body.textContent.includes("PAYER-PRIVATE")`) ? [] : ["missing payer grant"];
+    ["driver contracts", contracts, basic],
+    ["month close", at("/retail-invoices?lang=en"), basic],
+    ["month review", at("/retail-invoices?lang=en"), basic, async () => {
+      await openMonth("PAYER-FLEET", "2025-01");
+      await press("Review the charges");
+      await see("PAYER-FLEET, January 2025");
+      return await shows("Close the month") ? ["a held month offers to close"] : [];
     }],
-    ["driver contracts", contracts.href, basic],
-    ["retail invoices", new URL("/retail-invoices?lang=en", heute).href, basic],
-    ["retail month review", new URL("/retail-invoices?lang=en", heute).href, basic, async () => {
-      await deskStep("/retail-invoices/review", { account: "PAYER-FLEET", period: "2025-01" });
-      return await js(`document.body.innerText.includes("PAYER-FLEET") && !document.querySelector('form[action^="/retail-invoices/close"]')`) ? [] : ["expected a held month without issue controls"];
-    }],
-    ...["review", "receipt"].map(stage => [
-      `enrolment ${stage}`, contracts.href, basic, () => enrolmentJourney(stage),
-    ]),
-    ["operator lookup from session evidence", session.href, basic, async () => {
-      await activate('nav a[href^="/lookup?"]');
-      return await js(`location.search === "?lang=en" && !!document.querySelector('form[method="post"] input[name="value"]')`)
-        ? [] : ["missing direct private lookup or lost language"];
-    }],
+    ...["review", "receipt"].map((stage) => [`enrolment ${stage}`, contracts, basic, () => enrolmentJourney(stage)]),
+    ["roaming partners", at("/roaming?lang=en"), basic],
+    ["stations", at("/stations?lang=de"), basic],
     ["station", station, basic],
-    ["monthly success", new URL("/reliability?month=2026-06&lang=en", heute).href, basic,
-      `(() => document.querySelector("h1")?.textContent === "Monthly charging success" &&
-        document.querySelector('input[type="month"]') ? [] : ["monthly success: missing heading or month picker"])()`],
+    ["monthly success", at("/reliability?month=2026-06&lang=en"), basic],
     ["published months", `${new URL(links.receipt).origin}/reliability?lang=en`, {}],
-    ["switch workspace from station", new URL("/station/CP-3?lang=en", heute).href, basic, workspaceJourney],
-    ["stations via Today and station detail", new URL("/?lang=en", heute).href, basic, fleetJourney],
-    ["station note handoff", new URL("/?lang=en", heute).href, basic, () => fleetJourney(true)],
+    ["palette from station", at("/station/CP-3?lang=en"), basic, paletteJourney],
+    ["stations and back", at("/stations?lang=en"), basic, fleetJourney],
+    ["station note handoff", at("/stations?lang=en"), basic, () => fleetJourney(true)],
     ["new station", stationNew, basic],
     ["change station", stationEdit, basic],
     ["price", price, {}, PRICE_FIRST],
@@ -811,27 +775,27 @@ if (A11Y) {
     ["receipt (refused)", refused],
     ["receipt (checked)", receipt, {}, SELF_CHECK],
     ...(links.invoice ? [["invoice", `${links.invoice}?lang=de`]] : []),
-    ...["evidence", "review", "issued"].map(stage => [
-      `withdrawal credit ${stage}`, withdrawalDesk, basic, () => withdrawalCreditJourney(stage),
-    ]),
-    ["line credit lookup", lineDesk, basic],
-    ...["lines", "review", "issued"].map(stage => [
-      `line credit ${stage}`, lineDesk, basic, () => lineJourney(stage),
-    ]),
+    ...["decided", "evidence", "credited"].map((stage) => [`withdrawal ${stage}`, withdrawalDesk, basic, () => withdrawalJourney(stage)]),
+    ["line credit", lineDesk, basic],
+    ...["lines", "review", "issued"].map((stage) => [`line credit ${stage}`, lineDesk, basic, () => lineJourney(stage)]),
     ["erasure entry", erasureDesk, basic],
-    ...["status", "review", "receipt"].map(stage => [
-      `erasure ${stage}`, erasureDesk, basic, () => erasureJourney(stage),
-    ]),
-    // The stack design's gallery on every daemon that serves pages.
+    ...["status", "review", "receipt"].map((stage) => [`erasure ${stage}`, erasureDesk, basic, () => erasureJourney(stage)]),
+    // Every part in every state: the desk's gallery, and the stack design's on
+    // every daemon that serves pages of its own.
     ...(AXE ? [
-      ["gallery (deskd)", new URL("/ui/gallery?lang=de", heute).href, basic],
+      ["gallery (deskd)", at("/gallery?lang=de"), basic],
       ["gallery (csmsd)", new URL("/ui/gallery?lang=en", links.receipt).href],
       ["gallery (portald)", new URL("/ui/gallery?lang=de", portal).href],
       ...(links.invoice ? [["gallery (billd)", new URL("/ui/gallery?lang=en", links.invoice).href]] : []),
     ] : []),
   ];
+  // `--part=journeys` works the estate, `--part=pages` only reads it, so the two
+  // run side by side against one demo.
+  const PART = flag("part");
+  const journey = /^(card|withdrawal|enrolment|line credit|erasure|customer) /;
+  const wanted = pages.filter(([name]) => !PART || journey.test(name) === (PART === "journeys")).filter(([name]) => !flag("only") || new RegExp(flag("only")).test(name));
   let checked = 0;
-  for (const [name, url, headers = {}, then] of pages) {
+  for (const [name, url, headers = {}, then] of wanted) {
     for (const scheme of ["light", "dark"]) {
       for (const metrics of [{ ...PHONE, width: 320 }, DESKTOP]) {
       for (const contrast of name.startsWith("gallery") ? ["no-preference", "more"] : ["no-preference"]) {
@@ -841,15 +805,14 @@ if (A11Y) {
             problems.push(`${where}: ${found}`);
           }
         } catch (error) {
-          done();
-          throw new Error(`${where}: ${error.message}`);
+          problems.push(`${where}: ${error.message}`);
         }
         checked++;
       }
       }
     }
   }
-  if (UI_SHOTS) {
+  if (UI_SHOTS && PART !== "journeys") {
     // The stack's platforms page: Heute at 1440×900, invented data, the demo's fixed clock.
     mkdirSync(UI_SHOTS, { recursive: true });
     for (const scheme of ["light", "dark"]) {
@@ -861,7 +824,7 @@ if (A11Y) {
   }
   done();
   if (problems.length) { console.error(problems.join("\n")); console.error(`✕ ${problems.length} accessibility violation(s)`); process.exit(1); }
-  console.log(`✓ accessibility${AXE ? " and axe" : ""}: ${pages.length} pages × 2 schemes × 2 widths (${checked} views), 0 violations${links.invoice ? "" : " — no invoice page in the links file"}`);
+  console.log(`✓ accessibility${AXE ? " and axe" : ""}: ${wanted.length} pages × 2 schemes × 2 widths (${checked} views), 0 violations${links.invoice ? "" : " — no invoice page in the links file"}`);
   process.exit(0);
 }
 
@@ -872,51 +835,62 @@ await inspect("receipt", receipt);
 await inspect("refused receipt", refused);
 if (links.inbox) await inspect("partner inbox", links.inbox);
 
-await shot("operator-workspaces-mobile.webp", {
-  url: new URL("/station/CP-3?lang=en", heute).href, metrics: { ...PHONE, width: 320 }, headers: basic,
-  then: async () => {
-    await js('document.querySelector(".workspace-more").click()');
-    return await js('document.querySelector("#workspace-menu").matches(":popover-open")') ? [] : ["More did not open"];
-  },
-});
-await shot("heute-light.webp", { url: heute, metrics: DESKTOP, headers: basic });
-await shot("heute-dark.webp", { url: heute, metrics: DESKTOP, scheme: "dark", headers: basic });
-await shot("heute-mobile-light.webp", { url: heute, metrics: PHONE, headers: basic });
-await shot("heute-mobile-dark.webp", { url: heute, metrics: PHONE, scheme: "dark", headers: basic });
-for (const scheme of ["light", "dark"]) {
-  await shot(`customer-overview-${scheme}.webp`, { url: portal.href, metrics: DESKTOP, scheme, then: () => customerJourney(true) });
-}
-for (const scheme of ["light", "dark"]) {
-  await shot(`line-credit-review-${scheme}.webp`, { url: lineDesk, metrics: DESKTOP, headers: basic, scheme, then: () => lineJourney("review") });
-  await shot(`erasure-review-${scheme}.webp`, { url: erasureDesk, metrics: DESKTOP, headers: basic, scheme, then: () => erasureJourney("review") });
-  await shot(`withdrawal-review-${scheme}.webp`, { url: withdrawalDesk, metrics: DESKTOP, headers: basic, scheme, then: () => withdrawalJourney("review") });
-  await shot(`payment-review-${scheme}.webp`, { url: financeDesk, metrics: DESKTOP, headers: basic, scheme, then: () => financeJourney("review") });
-}
-await shot("session-evidence-light.webp", { url: session.href, metrics: DESKTOP, headers: basic });
-await shot("session-evidence-dark.webp", { url: session.href, metrics: DESKTOP, scheme: "dark", headers: basic });
-await shot("enrolment-review-light.webp", { url: contracts.href, metrics: DESKTOP, headers: basic, then: () => enrolmentJourney("review") });
-await shot("enrolment-review-dark.webp", { url: contracts.href, metrics: DESKTOP, scheme: "dark", headers: basic, then: () => enrolmentJourney("review") });
-await shot("card-review-light.webp", { url: session.href, metrics: DESKTOP, headers: basic, then: () => cardJourney("review") });
-await shot("card-review-dark.webp", { url: session.href, metrics: DESKTOP, scheme: "dark", headers: basic, then: () => cardJourney("review") });
-await shot("station-light.webp", { url: station, metrics: DESKTOP, headers: basic });
-await shot("station-dark.webp", { url: station, metrics: DESKTOP, scheme: "dark", headers: basic });
-await shot("stations-light.webp", { url: stationList, metrics: DESKTOP, headers: basic });
-await shot("stations-dark.webp", { url: stationList, metrics: DESKTOP, scheme: "dark", headers: basic });
-await shot("station-new-light.webp", { url: stationNew, metrics: DESKTOP, headers: basic });
-await shot("price-light.webp", { url: price, metrics: PHONE });
-await shot("price-dark.webp", { url: price, metrics: PHONE, scheme: "dark" });
-await shot("receipt-light.webp", { url: receipt, metrics: PHONE });
-await shot("receipt-dark.webp", { url: receipt, metrics: PHONE, scheme: "dark" });
-await shot("receipt-refused.webp", { url: refused, metrics: PHONE });
-await shot("receipt-checked.webp", {
-  url: receipt, metrics: PHONE,
-  then: `(async () => {
+// Every image, once: [file, page, view]. `{scheme}` in the name takes it in light
+// and dark. A page of the README, the site or a service README shows each one;
+// `heute-stack-*` is for the umbrella's site.
+const WIDE = { width: 1600, height: 1000, deviceScaleFactor: 1, mobile: false };
+const desk = { metrics: DESKTOP, headers: basic };
+const SHOTS = [
+  ["operator-workspaces-mobile", at("/station/CP-3?lang=en"), {
+    metrics: { ...PHONE, width: 320 }, headers: basic, then: async () => {
+      await press("Open workspaces", "header");
+      await until(`!!document.querySelector("dialog[open] nav")`, "the workspaces");
+      return [];
+    } }],
+  ["heute-{scheme}", heute, desk],
+  ["heute-mobile-{scheme}", heute, { metrics: PHONE, headers: basic }],
+  ["heute-stack-{scheme}", heute, { metrics: WIDE, headers: basic }],
+  ["customer-overview-{scheme}", portal.href, { metrics: DESKTOP, then: () => customerJourney(true) }],
+  ["handovers-{scheme}", at("/handovers?lang=en"), desk],
+  ["line-credit-review-{scheme}", lineDesk, { ...desk, then: () => lineJourney("review") }],
+  ["erasure-review-{scheme}", erasureDesk, { ...desk, then: () => erasureJourney("review") }],
+  ["withdrawal-review-{scheme}", withdrawalDesk, { ...desk, then: () => withdrawalJourney("review") }],
+  ["session-evidence-{scheme}", session, desk],
+  ["enrolment-review-{scheme}", contracts, { ...desk, then: () => enrolmentJourney("review") }],
+  ["card-review-{scheme}", session, { ...desk, then: () => cardJourney("review") }],
+  ["station-{scheme}", station, desk],
+  ["price-{scheme}", price, { metrics: PHONE }],
+  ["receipt-{scheme}", receipt, { metrics: PHONE }],
+  ["receipt-refused", refused, { metrics: PHONE }],
+  ["receipt-checked", receipt, { metrics: PHONE, then: `(async () => {
     document.getElementById('self-check-run').click();
     for (let i = 0; i < 50 && !document.querySelector('.check[data-status]'); i++) await new Promise((r) => setTimeout(r, 100));
     document.querySelector('ol.values').scrollIntoView({ block: 'start' }); window.scrollBy(0, -72);
     return true;
-  })()`,
-});
+  })()` }],
+];
+const taken = new Set();
+for (const [name, url, view] of SHOTS) {
+  for (const scheme of name.includes("{scheme}") ? ["light", "dark"] : ["light"]) {
+    const file = `${name.replace("{scheme}", scheme)}.webp`;
+    await shot(file, { url, scheme, ...view });
+    taken.add(file);
+  }
+}
+
+// An image nobody shows, one left over from an earlier list, and a page that
+// shows one nobody takes.
+const root = fileURLToPath(new URL("..", import.meta.url));
+const prose = (at) => readdirSync(join(root, at), { withFileTypes: true }).flatMap((entry) =>
+  entry.isDirectory() ? prose(join(at, entry.name)) : /\.(md|html)$/.test(entry.name) ? [join(at, entry.name)] : []);
+const shown = new Map();
+for (const page of ["README.md", ...["site/content", "site/templates"].flatMap(prose),
+  ...readdirSync(join(root, "services")).map((s) => `services/${s}/README.md`).filter((f) => existsSync(join(root, f)))]) {
+  for (const [, file] of readFileSync(join(root, page), "utf8").matchAll(/img\/([a-z0-9-]+\.webp)/g)) shown.set(file, page);
+}
+for (const file of taken) if (!shown.has(file) && !file.startsWith("heute-stack-")) problems.push(`${file}: no page shows it`);
+for (const [file, page] of shown) if (!taken.has(file)) problems.push(`${page}: shows ${file}, which nothing takes`);
+for (const file of readdirSync(dir)) if (file.endsWith(".webp") && !taken.has(file)) problems.push(`${join(dir, file)}: not in the list; delete it`);
 
 done();
 if (problems.length) { console.error(problems.join("\n")); process.exit(1); }

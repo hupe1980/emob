@@ -1,6 +1,6 @@
 [package]
 name        = "emob-roam"
-description = "EV roaming edge: one CDR onto OCPI 2.3.0/2.2.1 and OICP 2.3, with an account of what each crossing loses, routed by eMAID"
+description = "EV roaming edge: one CDR onto OCPI 2.3.0/2.2.1 and OICP 2.3, with an account of what each crossing loses, routed to the card's issuer"
 keywords    = ["ev-charging", "ocpi", "oicp", "roaming", "cdr"]
 categories  = ["api-bindings", "data-structures"]
 readme      = "README.md"

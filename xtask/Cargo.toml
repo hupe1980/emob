@@ -19,7 +19,6 @@ datex2         = { workspace = true }
 # `demo`: the estate's daemons, started in-process.
 billd          = { path = "../services/billd" }
 csmsd          = { path = "../services/csmsd" }
-accountingd    = { path = "../services/accountingd" }
 portald        = { path = "../services/portald" }
 deskd          = { path = "../services/deskd" }
 empd           = { path = "../services/empd" }
@@ -30,7 +29,7 @@ emob-core      = { workspace = true }
 emob-roam      = { workspace = true }
 emob-ocpp      = { workspace = true }
 emob-events = { workspace = true, features = ["envelope"] }
-emob-service   = { workspace = true, features = ["schema", "webhook-client"] }
+emob-service   = { workspace = true, features = ["schema", "webhook-client", "dataschema"] }
 emob-sim       = { workspace = true }
 ocpp-kit       = { workspace = true, features = ["std", "tokio", "station", "rustls", "v1_6", "v2_0_1", "v2_1"] }
 ocpi-kit       = { workspace = true, features = ["client", "server", "testkit"] }
@@ -51,6 +50,10 @@ tokio          = { workspace = true, features = ["rt-multi-thread", "macros", "s
 
 tower          = { version = "0.5", features = ["util"] }
 sha2           = { workspace = true }
+
+[features]
+# `cargo xtask idp` and the demo's sign-in: `portald`'s local identity provider.
+local-idp = ["portald/local-idp", "emob-service/oidc"]
 
 [dev-dependencies]
 emob-eichrecht = { workspace = true }

@@ -11,15 +11,21 @@ just test     # every test in the workspace
 just fuzz 60  # hostile stations and partners against csmsd and roamd, 60 s each
 just lint     # clippy, warnings as errors
 just fmt      # rustfmt
-just ci       # everything CI runs: fmt, lint, purity, tests, guards, deny, docs
+just ci       # everything CI runs: fmt, lint, purity, tests, desk, guards, deny, docs
+just desk-check # the React desk: types, lint, tests, audit, and that dist/ is its build
 just ui-check # every page in Chromium: accessibility, axe, the gallery
 just demo     # the seeded estate in one command
-just dev      # the eleven daemons from source
+just dev      # the ten daemons from source
 ```
 
 `tools/emobtest` (the Python toolkit) builds with `just emobtest`. The receipt
 verifier's WebAssembly is rebuilt with `just wasm` and committed; CI fails when it
 differs.
+
+The operator desk is `web/desk` (React). `deskd` compiles in `web/desk/dist`, which is
+committed: run `just desk-build` after a change there. Its types come from
+`services/deskd/desk-api.schema.json`; a changed answer is written there with
+`UPDATE_SCHEMAS=1 cargo test -p deskd typed_from`.
 
 ## Rules
 
@@ -44,6 +50,7 @@ differs.
 - `services/csmsd/assets/emob_verify.wasm` by hand: run `just wasm`.
 - `crates/emob-service/src/stack.css` and `icons.svg`: the umbrella's design
   files, copied unchanged; copy them again to update.
+- `web/desk/dist/` and `web/desk/src/api/schema.ts` by hand: run `just desk-build`.
 - Signed fixtures and test vectors (`*.pem`, OCMF samples, recovery fixtures).
 - The gitignored folders: `concepts/`, `specs/`, `.specify/`, `FEEDBACK_*.md`.
 - Secrets: `.env`, keys under `target/dev-tls/`. Never commit them.

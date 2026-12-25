@@ -14,7 +14,6 @@ use tower::ServiceExt as _;
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Expected {
-    pub receivables_digest: String,
     pub settled: String,
     pub energy_kwh: String,
     pub price: String,
@@ -150,18 +149,6 @@ pub(super) fn run(
         ))?))?
         .last_accepted())
     })?;
-    let cash = fold(report, "accountingd", || {
-        let data = Arc::new(key(&state, "accountingd")?);
-        ok(accountingd::recovery_proof(
-            &state.take("accountingd")?,
-            data,
-            &estate.parties.provider,
-        ))
-    })?;
-    report.compare(
-        "receivables",
-        cash["digest"].as_str() == Some(e.receivables_digest.as_str()),
-    );
     let exact = csms
         .state()
         .cdrs

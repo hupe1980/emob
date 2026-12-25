@@ -1,19 +1,22 @@
-//! Build a candidate semantic invoice from the two owners' evidence.
+//! Build a month's candidate from the two owners' evidence.
 use std::collections::BTreeMap;
 
-use emob_billing::{Counterparty, InvoiceBuilder, Specification, Subscription, Syntax, TaxStatus};
+use emob_billing::handover;
+use emob_billing::{Counterparty, InvoiceBuilder, Subscription, TaxStatus};
 use emob_cdr::Cdr;
 use emob_core::{Currency, Money, PartyId};
 use emob_service::estate::{Billing, RetailAccountKind};
 use rust_decimal::Decimal;
 use sha2::{Digest as _, Sha256};
 
-use super::{Agreement, Invoice, Line, Period, Profile, Summary, money};
+use super::{Agreement, Invoice, Line, Period, Profile, SectionKey, Summary, money};
 
 pub(super) struct Candidate {
     pub summary: Summary,
-    pub doc: Option<Invoice>,
+    /// Over everything but the revision: the same month is the same content.
     pub content: String,
+    /// Section keys this month gives for the first time.
+    pub sections: Vec<SectionKey>,
 }
 
 fn digest(value: &impl serde::Serialize) -> String {
@@ -21,18 +24,41 @@ fn digest(value: &impl serde::Serialize) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
+/// `sha256:<hex>` over what a line was rated from, never over how it reads:
+/// for a session the record, its signed payloads and the offer.
+fn session_evidence(record: &str, payloads: &[[u8; 32]], offer: &str) -> String {
+    let payloads: Vec<String> = payloads.iter().map(hex::encode).collect();
+    format!("sha256:{}", digest(&("session/1", record, payloads, offer)))
+}
+
+/// For a fee: the agreement, the offer and the month's first day.
+fn fee_evidence(agreement: &str, offer: &str, month: time::Date) -> String {
+    let month = month.to_string();
+    format!("sha256:{}", digest(&("fee/1", agreement, offer, month)))
+}
+
 impl Candidate {
-    pub(super) fn confirmation(
-        &self,
-        actor: &emob_service::Actor,
-        previous: Option<&str>,
-    ) -> String {
-        digest(&("retail-confirm/1", actor, &self.content, previous))
+    pub(super) fn confirmation(&self, actor: &emob_service::Actor, revision: u32) -> String {
+        digest(&("retail-confirm/2", actor, &self.content, revision))
+    }
+
+    /// Name the close: every line gets the reference it is handed over under.
+    pub(super) fn stamp(&mut self, revision: u32) {
+        self.summary.revision = Some(revision);
+        if let Some(lines) = self.summary.handed_over(revision) {
+            for (shown, line) in self.summary.lines.iter_mut().zip(lines) {
+                shown.reference = Some(line.reference);
+            }
+        }
     }
 }
 
 struct Item<'a> {
-    document_lines: Vec<String>,
+    /// Whether the document carries it.
+    billed: bool,
+    description: String,
+    /// The digest of what it was rated from.
+    evidence: String,
     agreement: &'a Agreement,
     source: String,
     monthly: bool,
@@ -112,6 +138,25 @@ fn rated(
         .map_err(|_| "unrateable_evidence")
 }
 
+/// A session as its line reads: where, how much and the day.
+fn described(cdr: &Cdr) -> String {
+    format!(
+        "{} · {} kWh · {}",
+        cdr.evse_id,
+        cdr.total_energy.kwh().normalize(),
+        cdr.ended_at.to_offset(time::UtcOffset::UTC).date()
+    )
+}
+
+/// The digests of a record's signed payloads.
+fn payloads(received: &crate::Received) -> &[[u8; 32]] {
+    received
+        .cdr
+        .evidence
+        .as_ref()
+        .map_or(&[], |e| &e.payload_digests)
+}
+
 /// Rate a record whose signed values were not billed yet this month, and
 /// remember them: one signed measurement bills once, so a second record
 /// restating it under another id is set aside (spec 043, SR-030).
@@ -120,12 +165,7 @@ fn once(
     received: &crate::Received,
     rate: impl FnOnce() -> Result<Cdr, &'static str>,
 ) -> Result<Cdr, &'static str> {
-    let digests = received
-        .cdr
-        .evidence
-        .as_ref()
-        .map(|e| e.payload_digests.clone())
-        .unwrap_or_default();
+    let digests = payloads(received).to_vec();
     if digests.iter().any(|d| measured.contains(d)) {
         return Err("measurement_already_billed");
     }
@@ -213,7 +253,9 @@ pub(super) fn prepare(
                     .gross()
                     .amount();
                 items.push(Item {
-                    document_lines: Vec::new(),
+                    billed: false,
+                    description: described(&received.cdr),
+                    evidence: session_evidence(&key, payloads(received), &ag.offer.reference),
                     agreement: ag,
                     source: key,
                     monthly: false,
@@ -229,60 +271,115 @@ pub(super) fn prepare(
             Err(reason) => summary.hold(&key, reason),
         }
     }
-    let mut doc = None;
     if items.is_empty() && summary.withheld.is_empty() {
         summary.hold(&input.account, "no_billable_items");
     }
+    let (keys, known) = section_keys(state, &mut summary, &items);
     if !items.is_empty() {
         match build(seller, profile, period, rate, &records, subs, &mut items) {
-            Some(invoice) => {
-                totals(&mut summary, &items, rate, &invoice);
-                if super::feed::minor_units(invoice.currency, invoice.payable_total().amount())
-                    .is_none()
-                {
-                    summary.hold(&input.account, "payable_out_of_range");
-                }
-                doc = Some(invoice);
-            }
+            Some(invoice) => totals(&mut summary, &items, &keys, rate, &invoice),
             None => summary.hold(&input.account, "invalid_invoice"),
         }
     }
     if summary.withheld.is_empty() {
         summary.state = "ready".into();
     }
-    let content = digest(&("retail-month/1", provider, &doc, &summary));
+    let content = digest(&("retail-month/2", provider, &summary));
     Candidate {
         summary,
-        doc,
         content,
+        sections: keys
+            .into_iter()
+            .skip(known)
+            .map(|(agreement, key)| SectionKey {
+                account: input.account.clone(),
+                agreement,
+                key,
+            })
+            .collect(),
     }
 }
 
-fn totals(summary: &mut Summary, items: &[Item<'_>], rate: Decimal, invoice: &Invoice) {
+/// The account's section keys with this month's new ones, and how many
+/// were known. An agreement keeps the key it was first given.
+fn section_keys(
+    state: &crate::Billd,
+    summary: &mut Summary,
+    items: &[Item<'_>],
+) -> (Vec<(String, String)>, usize) {
+    let account = summary.account.clone();
+    let mut keys = state.retail.sections(&account).to_vec();
+    let known = keys.len();
+    let mut titled = std::collections::BTreeSet::new();
+    for item in items {
+        if !keys
+            .iter()
+            .any(|(agreement, _)| agreement == &item.agreement.id)
+        {
+            keys.push((item.agreement.id.clone(), handover::section_key(keys.len())));
+        }
+        // The offer's name heads the section: `bill-section@1` takes 80 characters.
+        if item.agreement.offer.terms.name.chars().count() > 80 && titled.insert(&item.agreement.id)
+        {
+            summary.hold(&item.agreement.id, "offer_name_exceeds_80");
+        }
+    }
+    // `account-holder@1` names at most 100 contracts.
+    if keys.len() > 100 {
+        summary.hold(&account, &format!("{}_agreements_exceed_100", keys.len()));
+    }
+    (keys, known)
+}
+
+fn totals(
+    summary: &mut Summary,
+    items: &[Item<'_>],
+    keys: &[(String, String)],
+    rate: Decimal,
+    invoice: &Invoice,
+) {
+    summary.tax_rate = (rate / Decimal::ONE_HUNDRED).normalize().to_string();
     summary.net = money(invoice.taxable_total().amount());
     summary.tax = money(invoice.tax_total().amount());
     summary.gross = money(invoice.gross_total().amount());
     summary.rounding = money(invoice.payable_rounding().amount());
     summary.payable = money(invoice.payable_total().amount());
-    let mut net_running = Decimal::ZERO;
     for item in items {
-        let next_net = net_running + item.net;
-        let tax = rounded(next_net * rate / Decimal::ONE_HUNDRED)
-            - rounded(net_running * rate / Decimal::ONE_HUNDRED);
+        let kind = if item.monthly { "monthly" } else { "session" };
         summary.lines.push(Line {
-            document_lines: item.document_lines.clone(),
-            kind: if item.monthly { "monthly" } else { "session" }.into(),
+            reference: None,
+            kind: kind.into(),
             source: item.source.clone(),
             agreement: item.agreement.id.clone(),
+            section: keys
+                .iter()
+                .find(|(agreement, _)| agreement == &item.agreement.id)
+                .map(|(_, key)| key.clone())
+                .unwrap_or_default(),
             offer: item.agreement.offer.reference.clone(),
+            description: item.description.clone(),
+            evidence: item.evidence.clone(),
             net: money(item.net),
-            tax: money(tax),
-            gross: money(item.net + tax),
+            // The line is the agreed gross: the lines sum to the payable.
+            tax: money(item.gross - item.net),
+            gross: money(item.gross),
             cpo: item.roamed.map(|r| r.cpo.to_string()),
-            cpo_gross: item.roamed.map(|r| money(r.stated_gross)),
+            cpo_net: item.roamed.map(|r| money(r.stated_net)),
+            cpo_gross: item.roamed.and_then(|r| r.stated_gross).map(money),
         });
-        net_running = next_net;
     }
+    summary.sections = keys
+        .iter()
+        .filter(|(_, key)| summary.lines.iter().any(|line| &line.section == key))
+        .filter_map(|(agreement, key)| {
+            let item = items.iter().find(|i| &i.agreement.id == agreement)?;
+            Some(super::Section {
+                key: key.clone(),
+                agreement: agreement.clone(),
+                title: item.agreement.offer.terms.name.clone(),
+            })
+        })
+        .collect();
 }
 
 fn monthly(
@@ -324,7 +421,9 @@ fn monthly(
     Ok(Some((
         subscription,
         Item {
-            document_lines: Vec::new(),
+            billed: false,
+            description: format!("{} · {} · {}", terms.name, ag.emaid, period.start),
+            evidence: fee_evidence(&ag.id, &ag.offer.reference, period.start),
             agreement: ag,
             source: ag.id.clone(),
             monthly: true,
@@ -392,13 +491,43 @@ fn build(
             }
             None => &mut items[subscriptions.next()?],
         };
-        item.document_lines.push(line.id.clone());
+        item.billed = true;
     }
-    if subscriptions.next().is_some() || items.iter().any(|item| item.document_lines.is_empty()) {
+    if subscriptions.next().is_some() || items.iter().any(|item| !item.billed) {
         return None;
     }
     let agreed: Decimal = items.iter().map(|i| i.gross).sum();
     invoice.payable_rounding = agreed - invoice.gross_total().amount();
-    emob_billing::en16931::write(&invoice, Specification::Core, Syntax::Ubl).ok()?;
     Some(invoice)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // 064-the-estate-among-others/FR-001
+    #[test]
+    fn a_lines_evidence_digest_is_over_what_it_was_rated_from() {
+        let session =
+            |record, payload: u8, offer| session_evidence(record, &[[payload; 32]], offer);
+        let stands = session("DE*ABC/S-1", 1, "offer-1");
+        assert!(stands.starts_with("sha256:") && stands.len() == 71);
+        assert_eq!(stands, session("DE*ABC/S-1", 1, "offer-1"));
+        for other in [
+            session("DE*ABC/S-2", 1, "offer-1"),
+            session("DE*ABC/S-1", 2, "offer-1"),
+            session("DE*ABC/S-1", 1, "offer-2"),
+            session_evidence("DE*ABC/S-1", &[[1; 32], [2; 32]], "offer-1"),
+        ] {
+            assert_ne!(stands, other);
+        }
+        let june = time::macros::date!(2026 - 06 - 01);
+        let fee = fee_evidence("agreement", "offer-1", june);
+        assert_ne!(
+            fee,
+            fee_evidence("agreement", "offer-1", june.next_day().unwrap())
+        );
+        assert_ne!(fee, fee_evidence("agreement", "offer-2", june));
+        assert_ne!(fee, fee_evidence("other", "offer-1", june));
+    }
 }

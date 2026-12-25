@@ -345,6 +345,82 @@ pub enum Event {
         #[serde(with = "time::serde::rfc3339")]
         at: time::OffsetDateTime,
     },
+    /// An agent called the gate (spec 064): what it named, before anything was decided.
+    AgentCalled {
+        /// The agent.
+        agent: String,
+        /// The call's id, which the answer and the signed record carry.
+        call: String,
+        /// The case it named, when the call could be read.
+        case: Option<String>,
+        /// The tool it named.
+        tool: Option<String>,
+        /// The station it named.
+        station: Option<String>,
+        /// The body as sent, at most 4 KiB of it.
+        sent: String,
+        /// The id of the key the agent signs with.
+        key: String,
+        /// When.
+        #[serde(with = "time::serde::rfc3339")]
+        at: time::OffsetDateTime,
+    },
+    /// An agent's call was refused; nothing was sent.
+    AgentRefused {
+        /// The agent.
+        agent: String,
+        /// The call.
+        call: String,
+        /// Why, as the answer says it.
+        reason: String,
+        /// When.
+        #[serde(with = "time::serde::rfc3339")]
+        at: time::OffsetDateTime,
+    },
+    /// An agent's command is about to be handed to the station.
+    AgentSent {
+        /// The agent.
+        agent: String,
+        /// The call.
+        call: String,
+        /// The case it acts in.
+        case: String,
+        /// The id of the key the agent signs with; a case keeps its first.
+        key: String,
+        /// Which station.
+        station: String,
+        /// Which tool.
+        tool: String,
+        /// When.
+        #[serde(with = "time::serde::rfc3339")]
+        at: time::OffsetDateTime,
+    },
+    /// What came of an agent's command; `unknown` holds the station.
+    AgentAnswered {
+        /// The agent.
+        agent: String,
+        /// The call.
+        call: String,
+        /// Which station.
+        station: String,
+        /// Which tool.
+        tool: String,
+        /// `accepted`, `rejected`, `scheduled`, `not_supported`, `unknown` or `refused`.
+        outcome: String,
+        /// When.
+        #[serde(with = "time::serde::rfc3339")]
+        at: time::OffsetDateTime,
+    },
+    /// The desk decided an agent's unanswered command: the hold ends.
+    AgentSettled {
+        /// Which station.
+        station: String,
+        /// Which tool's hold.
+        tool: String,
+        /// When.
+        #[serde(with = "time::serde::rfc3339")]
+        at: time::OffsetDateTime,
+    },
     /// An admitted start did not happen: the station refused it or did not answer.
     Released {
         /// Which station.
@@ -412,6 +488,11 @@ impl Kinded for Event {
             Self::ReservationEnded { .. } => "reservation_ended",
             Self::Admitted { .. } => "admitted",
             Self::Released { .. } => "released",
+            Self::AgentCalled { .. } => "agent_called",
+            Self::AgentRefused { .. } => "agent_refused",
+            Self::AgentSent { .. } => "agent_sent",
+            Self::AgentAnswered { .. } => "agent_answered",
+            Self::AgentSettled { .. } => "agent_settled",
         }
     }
 }
@@ -638,6 +719,8 @@ pub struct State {
     pub published: BTreeMap<emob_session::reliability::Month, crate::reliability::Publication>,
     /// Starts admitted on a feeder, by station (spec 060).
     pub admitted: BTreeMap<String, Admitted>,
+    /// What the agents' gate decides on (spec 064): cases, sends and holds.
+    pub agents: crate::agent::guard::Agents,
 }
 
 /// How long an admitted start may wait for its transaction after its delay.
@@ -978,6 +1061,7 @@ impl State {
             payments: BTreeMap::new(),
             published: BTreeMap::new(),
             admitted: BTreeMap::new(),
+            agents: crate::agent::guard::Agents::default(),
             receipt_for: BTreeMap::new(),
             stations: BTreeMap::new(),
             registry: BTreeMap::new(),
@@ -1039,6 +1123,10 @@ pub fn apply(state: &mut State, event: Event) {
             received_at,
             observation,
         } => {
+            // A status report answers an unlock and a trigger, not a reset.
+            for tool in ["unlock_connector", "trigger_message"] {
+                state.agents.settle(&station, Some(tool));
+            }
             if state.registry.contains_key(&station)
                 && let Some(known) = state.stations.get_mut(&station)
                 && !matches!(known.presence, Some(Presence::Offline { .. }))
@@ -1177,6 +1265,35 @@ pub fn apply(state: &mut State, event: Event) {
         Event::Released { station, .. } => {
             state.admitted.remove(&station);
         }
+        // Only a call that reached a station is kept: a refused one binds nothing.
+        Event::AgentCalled { .. } | Event::AgentRefused { .. } => {}
+        Event::AgentSent {
+            agent,
+            call,
+            case,
+            key,
+            station,
+            tool,
+            at,
+        } => {
+            state
+                .agents
+                .cases
+                .entry((agent.clone(), case))
+                .or_insert(key);
+            state.agents.sent(station, tool, agent, call, at);
+        }
+        Event::AgentAnswered {
+            station,
+            tool,
+            outcome,
+            ..
+        } => {
+            if outcome != crate::agent::guard::UNKNOWN {
+                state.agents.settle(&station, Some(&tool));
+            }
+        }
+        Event::AgentSettled { station, tool, .. } => state.agents.settle(&station, Some(&tool)),
         Event::ReservationEnded {
             station,
             number,
@@ -1224,6 +1341,8 @@ pub fn apply(state: &mut State, event: Event) {
             identity,
             ..
         } => {
+            // A station that booted has answered whatever an agent last asked it.
+            state.agents.settle(&station, None);
             let known = state.stations.entry(station).or_default();
             let before = known
                 .identity

@@ -5,15 +5,15 @@
 
 use std::process::ExitCode;
 
-pub(crate) const USAGE: &str = "usage: cargo xtask check [--secrets] [--schema] <estate.toml>\n       cargo xtask subscribers test <name> [--estate PATH]\n       cargo xtask demo [--check] [--seed N] [--clock RFC3339] [--speed N|max] [--listen IP] [--tls DIR] [--links FILE]\n       cargo xtask witness [--file PATH] <url>...\n       cargo xtask check-feed <file>\n       cargo xtask qr <estate.toml> <evse-id>\n       cargo xtask recovery-drill | recovery-fixture\n\n\
+pub(crate) const USAGE: &str = "usage: cargo xtask check [--secrets] [--schema] <estate.toml>\n       cargo xtask subscribers test <name> [--estate PATH]\n       cargo xtask demo [--check] [--seed N] [--clock RFC3339] [--speed N|max] [--listen IP] [--tls DIR] [--links FILE] [--account-system ADDR]\n       cargo xtask witness [--file PATH] <url>...\n       cargo xtask check-feed <file>\n       cargo xtask qr <estate.toml> <evse-id>\n       cargo xtask recovery-drill | recovery-fixture\n       cargo xtask account-system [--listen ADDR] [--source PREFIX]\n\n\
     check   Checks an estate before a daemon reads it: every section, every\n\
             daemon's own checks, and with --secrets every *_env is set.\n\
             Errors point at the file, the line and the key.\n\
     subscribers test\n\
             Sends one signed sample of every event type a [[subscribers]]\n\
             entry takes, marked emobtest, and prints each answer.\n\
-    demo    Runs seven services on loopback: three simulated stations, a roaming\n\
-            partner, a seeded morning. --check plays it at full speed and asserts\n\
+    demo    Runs six services on loopback: three simulated stations, two roaming\n\
+            partners, a seeded morning. --check plays it at full speed and asserts\n\
             what it prints.\n\
     witness Reads each daemon's signed journal head (EMOB_OPERATOR_TOKEN) and\n\
             alarms when one went backwards, forked or changed key.\n\
@@ -21,6 +21,8 @@ pub(crate) const USAGE: &str = "usage: cargo xtask check [--secrets] [--schema] 
             Reads a DATEX II AFIR file (XML or JSON), lists what the reader\n\
             tolerated and holds every publication to the Mobilithek profile.\n\
     qr      Writes the QR code of a charge point's price page as SVG, for print.\n\
+    account-system\n\
+            Takes what billd hands over, checked as konto checks it, for tests.\n\
     recovery-drill   Checks a synthetic cold cut inside the isolated recovery launcher.\n\
     recovery-fixture Generates a fresh synthetic recovery fixture from the example estate.\n\
 \n\
@@ -37,6 +39,10 @@ pub(crate) fn run(command: &str, rest: &[String]) -> Option<ExitCode> {
         "qr" => crate::qr::main(rest, &mut out, &mut err),
         "check-feed" => crate::check_feed::main(rest, &mut out, &mut err),
         "subscribers" => crate::subscribers::main(rest, &mut out, &mut err),
+        "account-system" => {
+            drop((out, err));
+            return Some(crate::account_system::main(rest));
+        }
         "witness" => {
             drop((out, err));
             return Some(crate::witness::main(rest));

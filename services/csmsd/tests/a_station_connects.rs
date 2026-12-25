@@ -15,6 +15,7 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
 use csmsd::{
@@ -88,6 +89,15 @@ fn csmsd(registry: KeyRegistry, journal: Memory) -> Arc<Csmsd<Memory>> {
 
 /// A CSMS over any journal.
 fn csmsd_over<J: Journal>(registry: KeyRegistry, journal: J) -> Arc<Csmsd<J>> {
+    csmsd_on(emob_service::system_clock(), registry, journal)
+}
+
+/// A CSMS that dates and judges by `clock`.
+fn csmsd_on<J: Journal>(
+    clock: emob_service::Clock,
+    registry: KeyRegistry,
+    journal: J,
+) -> Arc<Csmsd<J>> {
     Arc::new(
         Csmsd::open(
             PartyId::new("DE", "ABC").unwrap(),
@@ -100,7 +110,8 @@ fn csmsd_over<J: Journal>(registry: KeyRegistry, journal: J) -> Arc<Csmsd<J>> {
                 "csmsd",
             ),
         )
-        .expect("the journal folds"),
+        .expect("the journal folds")
+        .with_clock(clock),
     )
 }
 
@@ -785,7 +796,16 @@ async fn a_station_is_told_the_time_and_not_the_epoch() {
 /// change as one fact naming both versions, its reports, and offline once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sr_136_sr_138_sr_140_a_station_is_known_by_its_transitions_and_its_word() {
-    let csmsd = csmsd(registry(), Memory::new());
+    let minutes = Arc::new(AtomicI64::new(0));
+    let clock = Arc::clone(&minutes);
+    let csmsd = csmsd_on(
+        Arc::new(move || {
+            time::macros::datetime!(2026-06-01 08:00 UTC)
+                + time::Duration::minutes(clock.load(Ordering::SeqCst))
+        }),
+        registry(),
+        Memory::new(),
+    );
     let (addr, _server) = serve(Arc::clone(&csmsd)).await;
     let handle = connect(&addr, "CP-1");
 
@@ -847,9 +867,13 @@ async fn sr_136_sr_138_sr_140_a_station_is_known_by_its_transitions_and_its_word
     assert_eq!(onlines, 1);
 
     // Silent past the heartbeat: offline once, however often the sweep runs.
-    let later = time::OffsetDateTime::now_utc() + time::Duration::minutes(10);
-    assert_eq!(csmsd.sweep(later).unwrap(), 1);
-    assert_eq!(csmsd.sweep(later + time::Duration::minutes(1)).unwrap(), 0);
+    // Both sides of the comparison are on the CSMS's own clock, months from the
+    // machine's here.
+    assert_eq!(csmsd.sweep().unwrap(), 0);
+    minutes.store(10, Ordering::SeqCst);
+    assert_eq!(csmsd.sweep().unwrap(), 1);
+    minutes.store(11, Ordering::SeqCst);
+    assert_eq!(csmsd.sweep().unwrap(), 0);
     assert!(matches!(
         csmsd.known("CP-1").unwrap().presence,
         Some(csmsd::journal::Presence::Offline { .. })

@@ -289,11 +289,11 @@ pub enum RoamError {
 
     /// Nothing in the registry can receive this record.
     #[error(
-        "no partner routes a contract issued by {issuer}: a CDR sent to the wrong party is \
+        "no partner routes a card issued by {issuer}: a CDR sent to the wrong party is \
          settlement money leaving for a company that never had the driver"
     )]
     NoRoute {
-        /// The provider the contract identifier names.
+        /// The party that issued the card.
         issuer: String,
     },
 

@@ -32,9 +32,13 @@ PORTS = {
     "sited": 9586,
     "deskd": 9587,
     "portald": 9589,
-    "accountingd": 9591,
+    "account_system": 9591,
+    "idp": 9592,
     "ocpp": 9000,
 }
+# Not daemons of the estate: csmsd's OCPP listener, the account system's receiver
+# and the identity provider the customers sign in at.
+BESIDE = ("ocpp", "account_system", "idp")
 
 
 # Each daemon's operations listener, reserved beside its public one: the
@@ -126,7 +130,7 @@ def run() -> int:
             sock.bind(("127.0.0.1", 0))
             hosts[name] = f"127.0.0.1:{sock.getsockname()[1]}"
             reserved[name] = sock
-            if name != "ocpp":
+            if name not in BESIDE:
                 probe = sockets.enter_context(socket.socket())
                 probe.bind(("127.0.0.1", 0))
                 OPS[hosts[name]] = f"127.0.0.1:{probe.getsockname()[1]}"
@@ -155,18 +159,12 @@ name = "case finance reviewer"
 token_env = "EMOB_CASE_FINANCE_TOKEN"
 finance = true
 write = true
-
-[[operators]]
-name = "second finance reviewer"
-token_env = "EMOB_SECOND_FINANCE_TOKEN"
-finance = true
-write = true
 """
         # A CPO partner for `emobtest ocpi cpo`: it may register as NL*TNM.
         config += """
 [[partners]]
 party = "NL*TNM"
-cdr_owners = ["NL*TNM"]
+roles = ["cpo"]
 token_a_env = "EMOB_PARTNER_NL_TNM_TOKEN_A"
 [partners.billing]
 name = "TNM Charging B.V."
@@ -181,7 +179,7 @@ vat_id = "NL123456789B01"
 # estate's SIM-METER-00002, which the partner's prices pass through.
 [[partners]]
 party = "DE*PRT"
-cdr_owners = ["DE*PRT"]
+roles = ["cpo"]
 token_a_env = "EMOB_PARTNER_DE_PRT_TOKEN_A"
 signed_data = true
 [partners.billing]
@@ -259,12 +257,49 @@ post_code = "80331"
 city = "München"
 country = "DE"
 vat_id = "DE123456789"
+
+# Two more eMSP partners, which hold one card uid between them (spec 064).
+[[partners]]
+party = "NL*FLX"
+token_a_env = "EMOB_PARTNER_NL_FLX_TOKEN_A"
+[partners.billing]
+name = "Flex Laden B.V."
+street = "Kade 2"
+post_code = "1011AA"
+city = "Amsterdam"
+country = "NL"
+vat_id = "NL987654321B01"
+
+[[partners]]
+party = "BE*FLX"
+token_a_env = "EMOB_PARTNER_BE_FLX_TOKEN_A"
+[partners.billing]
+name = "Flex Laden BV"
+street = "Kaai 3"
+post_code = "2000"
+city = "Antwerpen"
+country = "BE"
+vat_id = "BE0123456749"
 """
-        customers = {}
-        for subject in ("mika", "nico", "driver-one", "driver-two", "finance"):
-            key = "PORTAL_TEST_" + subject.upper().replace("-", "_")
-            customers[key] = secrets.token_hex(32)
-            config += f'\n[[portal_users]]\nsubject = "{subject}"\nsecret_env = "{key}"\n'
+        # An agent at csmsd's gate, with the example manifest. The key is RFC 8032's
+        # first test vector: public, and good for nothing but this run.
+        (work / "support.key").write_text(
+            "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
+        )
+        shutil.copy(ROOT / "deploy/agents/support.yaml", work / "support.yaml")
+        config = config.replace("[csms]\n", '[csms]\nagent_store = "agents.redb"\n', 1)
+        config += """
+[[agents]]
+name = "support"
+party = "DE*ABC"
+token_env = "EMOB_AGENT_SUPPORT_TOKEN"
+key_file = "support.key"
+public_key = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+manifest = "support.yaml"
+"""
+        # The customers sign in at `cargo xtask idp`, the portal's local provider.
+        issuer = f"http://{hosts['idp']}"
+        config = config.replace('"https://id.example/realms/kunden"', f'"{issuer}"', 1)
         inbox = sockets.enter_context(Inbox())
         cdr_type = "de.emob.cdr.issued"
         subscriber = "recovery-probe"
@@ -278,7 +313,7 @@ types = ["{cdr_type}"]
         estate.write_text(config.replace("../target/dev-tls/", str(ROOT / "target/dev-tls") + "/"))
         env = dict(
             os.environ,
-            **customers,
+            EMOB_TEST_ISSUER=issuer,
             EMOB_ESTATE=str(estate),
             EMOB_TEST_SUBSCRIBER_SECRET=inbox.secret,
             EMOB_TEST_AGREEMENT=str(work / "agreement-reference"),
@@ -287,33 +322,77 @@ types = ["{cdr_type}"]
             EMOB_JOURNAL_DIR=str(journals),
             EMPD_CUSTODY_DIR=str(work / "custody"),
             EMOB_PRIVACY_TOKEN=secrets.token_hex(32),
+            EMOB_AGENT_SUPPORT_TOKEN=secrets.token_hex(32),
             SITED_FAILSAFE_KW="11",
             EMOB_CSMSD=f"http://{hosts['csmsd']}",
             EMOB_FINANCE_TOKEN=secrets.token_hex(32),
             EMOB_CASE_FINANCE_TOKEN=secrets.token_hex(32),
-            EMOB_SECOND_FINANCE_TOKEN=secrets.token_hex(32),
-            EMOB_ACCOUNTINGD=f"http://{hosts['accountingd']}",
+            EMOB_ACCOUNT_SYSTEM=f"http://{hosts['account_system']}",
             EMOB_PORTALD=f"http://{hosts['portald']}",
             EMOB_EMPD=f"http://{hosts['empd']}",
             EMOB_BILLD=f"http://{hosts['billd']}",
             EMOB_ROAMD=f"http://{hosts['roamd']}",
             EMOB_PARTNER_NL_TNM_TOKEN_A=secrets.token_urlsafe(24),
             EMOB_PARTNER_DE_EMT_TOKEN_A=secrets.token_urlsafe(24),
+            EMOB_PARTNER_NL_FLX_TOKEN_A=secrets.token_urlsafe(24),
+            EMOB_PARTNER_BE_FLX_TOKEN_A=secrets.token_urlsafe(24),
             EMOB_PARTNER_DE_PRT_TOKEN_A=secrets.token_urlsafe(24),
             EMOB_TARIFFD=f"http://{hosts['tariffd']}",
             EMOB_DESKD=f"http://{hosts['deskd']}",
             CSMSD_BIND=hosts["ocpp"],
         )
         children: dict[str, subprocess.Popen] = {}
+        receiver = None
+        provider = None
         month_start = datetime.now(UTC).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
         # Use the previous complete month even when the suite runs across midnight on the first.
         month_start = (month_start - timedelta(days=1)).replace(day=1)
         env["EMOB_TEST_USAGE_START"] = month_start.replace(day=15, hour=10).isoformat()
         enrolled_at = month_start - timedelta(days=10)
         closed_at = (month_start + timedelta(days=32)).replace(day=1) + timedelta(days=1)
+        use_at = closed_at.replace(day=15, hour=10)
+        case_at = (use_at + timedelta(days=32)).replace(day=2)
         try:
+            # The provider dates its tokens from the latest instant an owner is started at:
+            # empd checks their expiry on its fixture clock, the portal on the real one.
+            reserved["idp"].close()
+            provider = subprocess.Popen(
+                [
+                    ROOT / "target/debug/xtask",
+                    "idp",
+                    "--listen",
+                    hosts["idp"],
+                    "--clock",
+                    case_at.isoformat(),
+                ],
+                env=env,
+                stdout=subprocess.PIPE,
+                text=True,
+            )
+            for line in provider.stdout:
+                # Its last line, once it listens.
+                if line.startswith("EMOB_PORTAL_CLIENT_SECRET="):
+                    env["EMOB_PORTAL_CLIENT_SECRET"] = line.strip().split("=", 1)[1]
+                    break
+            else:
+                raise RuntimeError("cargo xtask idp did not start: build xtask with local-idp")
+            # What billd hands its closed months to: `cargo xtask account-system`,
+            # which refuses what konto refuses and lists what it took.
+            reserved["account_system"].close()
+            with (work / "account_system.log").open("a") as output:
+                receiver = subprocess.Popen(
+                    [
+                        ROOT / "target/debug/xtask",
+                        "account-system",
+                        "--listen",
+                        hosts["account_system"],
+                    ],
+                    env=env,
+                    stdout=output,
+                    stderr=output,
+                )
             for name in PORTS:
-                if name == "ocpp":
+                if name in BESIDE:
                     continue
                 reserved[name].close()
                 reserved[f"{name}-ops"].close()
@@ -331,7 +410,8 @@ types = ["{cdr_type}"]
 
             closing = suite + "::test_close_the_fleet_billing_month"
             roamed = suite + "::test_close_the_month_with_the_roamed_line"
-            reopening = suite + "::test_reopen_the_issued_fleet_invoice"
+            reopening = suite + "::test_reopen_the_closed_fleet_month"
+            handover = "tests/test_handover.py"
 
             lifecycle = suite + "::test_replace_and_end_one_fleet_agreement"
             retired = suite + "::test_retired_fleet_credentials_stay_retired"
@@ -396,10 +476,15 @@ types = ["{cdr_type}"]
                 status = run_tests("replayed", *replay)
             if status == 0:
                 restart("billd", closed_at)
-                status = run_tests("closed", closing, roamed)
+                status = run_tests(
+                    "closed",
+                    closing,
+                    roamed,
+                    handover + "::test_closed_months_reach_the_account_system",
+                )
             if status == 0:
                 restart("billd", closed_at)
-                status = run_tests("issued", reopening)
+                status = run_tests("reopened", reopening)
             if status == 0:
                 # End the first fleet agreement on a month boundary. The other
                 # agreement then has a complete next month for the offset exercise.
@@ -422,60 +507,44 @@ types = ["{cdr_type}"]
                 status = run_tests("authority-offline", portal + "::test_unavailable_authority")
             if status == 0:
                 restart("empd", closed_at)
-                status = run_tests("restored", portal + "::test_grants_and_archive_after_replay")
-            cash = "tests/test_receivables.py"
+                status = run_tests("restored", portal + "::test_grants_after_replay")
             adjustment = "tests/test_line_credit.py"
             if status == 0:
                 status = run_tests(
-                    "cash",
-                    cash + "::test_finance_can_reconcile_the_issued_ubl",
-                    adjustment + "::test_review_one_fleet_line_and_reconcile_its_credit",
-                    cash + "::test_settle_the_remaining_fleet_debt",
-                )
-            if status == 0:
-                children["billd"].terminate()
-                stop(children["billd"])
-                status = run_tests(
-                    "cash-offline",
-                    cash + "::test_unavailable_issuer_cannot_authorize_a_new_allocation",
+                    "credit",
+                    handover + "::test_only_a_refused_handover_is_sent_again",
+                    adjustment + "::test_review_one_fleet_line_and_hand_over_its_credit",
                 )
             if status == 0:
                 restart("billd", closed_at)
-                restart("accountingd")
                 status = run_tests(
-                    "cash-restored",
-                    cash + "::test_allocations_and_unapplied_cash_survive_replay",
-                    adjustment + "::test_line_credit_receipt_xml_and_balance_survive_replay",
+                    "credit-restored",
+                    adjustment + "::test_line_credit_receipt_survives_replay",
+                    handover + "::test_handovers_survive_replay",
                 )
             withdrawal = "tests/test_withdrawal.py"
             if status == 0:
-                use_at = closed_at.replace(day=15, hour=10)
-                case_at = (use_at + timedelta(days=32)).replace(day=2)
                 env["EMOB_TEST_WITHDRAWAL_USE"] = use_at.isoformat()
                 restart("empd", case_at)
                 restart("billd", case_at)
                 status = run_tests(
                     "withdrawal",
-                    withdrawal
-                    + "::test_a_paid_driver_withdraws_and_finance_issues_one_reviewed_credit",
-                    cash + "::test_apply_credit_to_a_second_fleet_invoice",
+                    withdrawal + "::test_a_driver_withdraws_and_finance_credits_each_reviewed_line",
                 )
             if status == 0:
                 restart("empd", case_at)
                 restart("billd", case_at)
-                restart("accountingd")
                 status = run_tests(
                     "withdrawal-restored",
-                    withdrawal + "::test_standing_original_invoice_and_cash_reconcile_after_replay",
-                    cash + "::test_offset_survives_billing_and_accounting_restart",
+                    withdrawal + "::test_decision_and_credits_stand_after_replay",
                 )
             erasure = "tests/test_erasure.py"
             if status == 0:
                 status = run_tests(
                     "erasure-cut",
-                    erasure + "::test_capture_an_active_grant_and_partially_paid_invoice",
+                    erasure + "::test_capture_an_active_grant_and_a_closed_month",
                 )
-            owners = ("empd", "billd", "accountingd")
+            owners = ("empd", "billd")
             backup = work / "before-erasure"
             if status == 0:
                 backup.mkdir()
@@ -487,7 +556,7 @@ types = ["{cdr_type}"]
                     # and the spool travel together.
                     shutil.copytree(journals / name, backup / name)
                 for name in owners:
-                    restart(name, case_at if name != "accountingd" else None)
+                    restart(name, case_at)
                 status = run_tests(
                     "erasure", erasure + "::test_review_erase_and_reopen_the_durable_receipt"
                 )
@@ -515,7 +584,7 @@ types = ["{cdr_type}"]
                         probe.terminate()
                         stop(probe)
                 for name in owners:
-                    restart(name, case_at if name != "accountingd" else None)
+                    restart(name, case_at)
                 status = run_tests(
                     "erasure-restored",
                     erasure + "::test_an_old_operational_cut_cannot_reinstate_erased_links",
@@ -525,23 +594,27 @@ types = ["{cdr_type}"]
                 child.terminate()
             for child in children.values():
                 stop(child)
+            for beside in (receiver, provider):
+                if beside is not None:
+                    beside.terminate()
+                    stop(beside)
         # Check flushed service logs for private identifiers and credentials used by the clients.
-        for name in ("deskd", "empd", "csmsd", "billd", "portald", "accountingd"):
+        for name in ("deskd", "empd", "csmsd", "billd", "portald", "account_system"):
             log = (work / f"{name}.log").read_bytes()
             sensitive = [b"MOB-1001", b"MOB-1003", b"04AB0000000004", b"STOCK-1004"]
-            sensitive.extend(value.encode() for value in customers.values())
+            sensitive.append(env["EMOB_PORTAL_CLIENT_SECRET"].encode())
             sensitive.append(inbox.secret.encode())
-            sensitive.extend([env["EMOB_FINANCE_TOKEN"].encode(), b"EXTERNAL-FINANCE-0001"])
             sensitive.extend(
-                [
-                    env["EMOB_CASE_FINANCE_TOKEN"].encode(),
-                    env["EMOB_SECOND_FINANCE_TOKEN"].encode(),
-                    b"POSTROOM-036-431",
-                    b"FILE-036-721",
-                    b"PAY-036-451",
-                ]
+                env[key].encode()
+                for key in (
+                    "EMOB_FINANCE_TOKEN",
+                    "EMOB_CASE_FINANCE_TOKEN",
+                    "EMOB_PRIVACY_TOKEN",
+                    "EMOB_KONTO_SIGNING_SECRET",
+                    "EMOB_KONTO_PRODUCER_TOKEN",
+                )
             )
-            sensitive.extend([env["EMOB_PRIVACY_TOKEN"].encode(), b"CASH-037-CUT"])
+            sensitive.extend([b"POSTROOM-036-431", b"FILE-036-721"])
             receipt = Path(env["EMOB_TEST_AGREEMENT"])
             session = receipt.with_suffix(".session")
             if session.exists():

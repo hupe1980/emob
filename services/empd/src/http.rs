@@ -156,7 +156,10 @@ pub struct Shared<J: Journal> {
     pub book: Arc<Mutex<Book<J>>>,
     /// The token `csmsd` presents.
     pub service: Token,
-    pub(crate) customers: Arc<Mutex<crate::customer::Identity>>,
+    /// The identity provider customers sign in at; none without `[portal]`.
+    pub(crate) provider: Option<Arc<emob_service::oidc::Provider>>,
+    /// Failed invitation redemptions, per subject.
+    pub(crate) tries: Arc<Mutex<crate::customer::invitation::Tries>>,
     pub(crate) catalog: Arc<crate::enrol::Catalog>,
     pub(crate) clock: emob_service::Clock,
     /// The systems that may send `erasure@1`, each with its own key.
@@ -175,7 +178,8 @@ impl<J: Journal> Clone for Shared<J> {
             book: Arc::clone(&self.book),
             service: self.service.clone(),
             catalog: Arc::clone(&self.catalog),
-            customers: Arc::clone(&self.customers),
+            provider: self.provider.clone(),
+            tries: Arc::clone(&self.tries),
             clock: Arc::clone(&self.clock),
             senders: Arc::clone(&self.senders),
             emitter: self.emitter.clone(),

@@ -35,6 +35,10 @@ fn env() -> Env {
         ("EMOB_DESK_READ_TOKEN", "reader-token"),
         ("PRIVACY_TEST", "privacy-token"),
         ("PRIVACY_SECOND", "second-privacy"),
+        (
+            "SECOND_WRITER",
+            "b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3",
+        ),
         ("KONTO_SEND", "whsec_GvZKN+qcJ8DGI6w4AYhHNuBUAJyoxcXr"),
         ("ESALES_SEND", "whsec_WG6FzUJcaV9z6Y+T+PxbTpKBPKd1oPsK"),
         ("KONTO_SUB", "whsec_cfKbaU6uYLXt8zu93un87LYNtdNPECiT"),
@@ -42,11 +46,7 @@ fn env() -> Env {
     ]
     .into_iter()
     .collect();
-    Arc::new(move |name| match name {
-        "CUSTOMER_TEST_KEY" => Some("9a".repeat(32)),
-        "CUSTOMER_TEST_OTHER" => Some("b3".repeat(32)),
-        _ => values.get(name).map(|v| (*v).to_owned()),
-    })
+    Arc::new(move |name| values.get(name).map(|v| (*v).to_owned()))
 }
 
 fn book() -> Book<Memory> {
@@ -975,6 +975,12 @@ async fn authorize_card(addr: std::net::SocketAddr, uid: &str) -> serde_json::Va
 
 #[path = "customer/access.rs"]
 mod customer_access;
+
+#[path = "customer/a_token_is_the_proof.rs"]
+mod a_token_is_the_proof;
+
+#[path = "customer/an_invitation_binds_once.rs"]
+mod an_invitation_binds_once;
 
 #[path = "withdrawal/case.rs"]
 mod withdrawal_case;

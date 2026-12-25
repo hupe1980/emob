@@ -110,6 +110,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs, clippy::pedantic, clippy::doc_markdown)]
 
+pub mod command;
 pub mod error;
 pub mod fixtures;
 pub mod kit;

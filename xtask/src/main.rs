@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
+mod account_system;
 mod actions;
 use actions::check_actions;
 
@@ -25,6 +26,10 @@ mod witness;
 
 fn main() -> Result<std::process::ExitCode> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(feature = "local-idp")]
+    if args.first().map(String::as_str) == Some("idp") {
+        return idp(&args[1..]);
+    }
     if let Some((command, rest)) = args.split_first()
         && let Some(code) = tools::run(command, rest)
     {
@@ -32,6 +37,44 @@ fn main() -> Result<std::process::ExitCode> {
     }
     guards()?;
     Ok(std::process::ExitCode::SUCCESS)
+}
+
+/// `cargo xtask idp --listen 127.0.0.1:<port> [--backchannel <url>] [--clock <RFC 3339>]`:
+/// `portald`'s local identity provider on its own, for a test kit that is not Rust. Prints
+/// the `[portal.sign_in]` section and the client secret, then serves until killed.
+/// An address that is not loopback is refused. `--clock` dates its tokens from a fixed
+/// instant, for an estate whose daemons run on fixture clocks.
+#[cfg(feature = "local-idp")]
+fn idp(args: &[String]) -> Result<std::process::ExitCode> {
+    use portald::idp::{Options, SECRET_ENV, start};
+    use time::format_description::well_known::Rfc3339;
+    let (mut listen, mut backchannel) = ("127.0.0.1:0".to_owned(), None);
+    let mut clock = emob_service::system_clock();
+    for pair in args.chunks(2) {
+        match pair {
+            [flag, value] if flag == "--listen" => listen.clone_from(value),
+            [flag, value] if flag == "--backchannel" => backchannel = Some(value.clone()),
+            [flag, value] if flag == "--clock" => {
+                let at = time::OffsetDateTime::parse(value, &Rfc3339).context("--clock")?;
+                clock = std::sync::Arc::new(move || at);
+            }
+            _ => bail!(
+                "usage: cargo xtask idp --listen 127.0.0.1:<port> [--backchannel <url>] [--clock <RFC 3339>]"
+            ),
+        }
+    }
+    tokio::runtime::Runtime::new()?.block_on(async {
+        let idp = start(Options {
+            listen: listen.parse().context("--listen")?,
+            people: vec![("mika".into(), "Mika".into())],
+            ..Options::local(clock)
+        })
+        .await?;
+        idp.behave(|b| b.backchannel = backchannel);
+        println!("{}{SECRET_ENV}={}", idp.section(), idp.client_secret());
+        std::future::pending::<()>().await;
+        Ok(std::process::ExitCode::SUCCESS)
+    })
 }
 
 /// The workspace guards: `cargo xtask check-all` and each check on its own.
@@ -42,6 +85,7 @@ fn guards() -> Result<()> {
         Some("check-citations") => check_citations(&root),
         Some("check-manifests") => check_manifests(&root),
         Some("check-graph") => check_graph(&root),
+        Some("check-tree") => check_tree(&root),
         Some("check-wire") => check_wire(&root),
         Some("check-prose") => check_prose(&root),
         Some("check-concepts") => check_concepts(&root),
@@ -50,6 +94,8 @@ fn guards() -> Result<()> {
         Some("check-constructors") => check_constructors(&root),
         Some("check-actions") => check_actions(&root),
         Some("check-docs") => check_docs(&root),
+        Some("check-edge") => check_edge(&root),
+        Some("check-words") => check_words(&root),
         Some("lint-ui") => lint_ui::lint_ui(&root),
         Some("check-conformance") => conformance::check_conformance(
             &root,
@@ -67,8 +113,11 @@ fn guards() -> Result<()> {
             check_api(&root)?;
             check_constructors(&root)?;
             check_docs(&root)?;
+            check_edge(&root)?;
+            check_words(&root)?;
             conformance::check_conformance(&root, false)?;
             lint_ui::lint_ui(&root)?;
+            check_tree(&root)?;
             check_graph(&root)
         }
         Some("help" | "--help" | "-h") | None => {
@@ -94,6 +143,10 @@ cargo xtask <task>
                     daemon's router, and every emob release a document names
                     has a git tag — the 404 and the release that never existed
                     were the two findings spec 012 started from
+  check-edge        no code outside `roamd` names an OCPI version: a partner's
+                    version is translated at the edge and nowhere else
+  check-words       only the changelog still names the deleted ledger and the
+                    customer sign-in that preceded the identity provider
   check-conformance every `// OCA TC_…_CSMS` marker above a test names an Open
                     Charge Alliance test case, and the site's conformance
                     table is what the markers say (`--write` rewrites it)
@@ -144,6 +197,9 @@ cargo xtask <task>
                     duration or font size off the ramp in a stylesheet (the
                     copied stack.css aside), no inline style, and no aria-label
                     that is a literal rather than a word from the catalogue
+  check-tree        what is linked into a release: no `rsa`, no `openidconnect`,
+                    `ring` in tests only, and `portald` without its local
+                    identity provider, also in the image
   check-all         all of the above
 "
     );
@@ -1538,6 +1594,121 @@ fn code_part(line: &str) -> &str {
     }
 }
 
+// ── check-edge ──────────────────────────────────────────────────────────────
+
+/// `roamd` translates a partner's OCPI version at its edge. Any other code that
+/// names one is a second place to decide it. Tests are free to, and so are the
+/// demo's partner platforms, which are not emob.
+fn check_edge(root: &Path) -> Result<()> {
+    let mut offenders = Vec::new();
+    for file in rust_sources(root)? {
+        let name = file.strip_prefix(root).unwrap_or(&file).to_owned();
+        let free = name.starts_with("services/roamd")
+            || name.starts_with("xtask/src")
+            || name.components().any(|part| part.as_os_str() == "tests");
+        if !free {
+            for (line, code) in version_names(&std::fs::read_to_string(&file)?) {
+                offenders.push(format!("{}:{line} — {code}", name.display()));
+            }
+        }
+    }
+    if offenders.is_empty() {
+        println!("check-edge: only roamd names an OCPI version");
+        return Ok(());
+    }
+    bail!(
+        "{} place(s) outside roamd name an OCPI version:\n  {}",
+        offenders.len(),
+        offenders.join("\n  ")
+    )
+}
+
+/// The lines of `source` before its test module that name an OCPI version. A
+/// lone `#[cfg(test)]` item ends nothing: what follows it is still the daemon.
+fn version_names(source: &str) -> Vec<(usize, String)> {
+    let lines: Vec<&str> = source.lines().collect();
+    let end = lines
+        .windows(2)
+        .position(|pair| pair[0].trim() == "#[cfg(test)]" && pair[1].trim().starts_with("mod "))
+        .unwrap_or(lines.len());
+    lines[..end]
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| {
+            ["V2_1_1", "V2_2_1", "V2_3_0", "OcpiVersion", "VersionNumber"]
+                .iter()
+                .any(|name| find_type_token(code_part(line), name).is_some())
+        })
+        .map(|(n, line)| (n + 1, line.trim().to_owned()))
+        .collect()
+}
+
+// ── check-words ─────────────────────────────────────────────────────────────
+
+/// What only the changelog may still name: the deleted ledger, and the
+/// customer's second way in beside the identity provider (SR-441).
+const GONE: [&str; 7] = [
+    "accountingd",
+    "portal_users",
+    "access key",
+    "customer_key",
+    "zugangsschlüssel",
+    "emob_customer_local",
+    "customer/login",
+];
+
+/// Refuse a file a contributor sees that names something [`GONE`].
+fn check_words(root: &Path) -> Result<()> {
+    let listed = std::process::Command::new("git")
+        .current_dir(root)
+        .args([
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+        ])
+        .output()
+        .context("listing the repository's files")?;
+    if !listed.status.success() {
+        bail!("git could not list the repository's files");
+    }
+    let names = String::from_utf8_lossy(&listed.stdout);
+    let found: Vec<String> = names
+        .split('\0')
+        .filter(|name| !name.is_empty() && !["CHANGELOG.md", "xtask/src/main.rs"].contains(name))
+        // An image or a file already deleted has no words.
+        .filter_map(|name| Some((name, std::fs::read_to_string(root.join(name)).ok()?)))
+        .flat_map(|(name, text)| {
+            gone_words(&text)
+                .into_iter()
+                .map(move |(line, word)| format!("{name}:{line} — {word}"))
+        })
+        .collect();
+    if found.is_empty() {
+        println!("check-words: nothing names what is gone");
+        return Ok(());
+    }
+    bail!(
+        "{} place(s) name what is gone:\n  {}",
+        found.len(),
+        found.join("\n  ")
+    )
+}
+
+/// Each line of `text` that names something [`GONE`], in any case.
+fn gone_words(text: &str) -> Vec<(usize, &'static str)> {
+    text.lines()
+        .enumerate()
+        .flat_map(|(n, line)| {
+            let line = line.to_lowercase();
+            GONE.into_iter()
+                .filter(move |word| line.contains(word))
+                .map(move |word| (n + 1, word))
+        })
+        .collect()
+}
+
 // ── no-floats ───────────────────────────────────────────────────────────────
 
 /// Every energy and money value in this workspace either *is* money or
@@ -1725,6 +1896,47 @@ const CITATION_SOURCES: &[(&str, &str, &str)] = &[
     ("[RFC 6797", "HTTP Strict Transport Security", "rfc6797.txt"),
     ("[RFC 6585", "Additional HTTP Status Codes", "rfc6585.txt"),
     ("[RFC 9727", "api-catalog", "rfc9727.txt"),
+    (
+        "[RFC 6749",
+        "The OAuth 2.0 Authorization Framework",
+        "rfc6749.txt",
+    ),
+    ("[RFC 7636", "Proof Key for Code Exchange", "rfc7636.txt"),
+    (
+        "[RFC 8707",
+        "Resource Indicators for OAuth 2.0",
+        "rfc8707.txt",
+    ),
+    (
+        "[RFC 9068",
+        "JWT Profile for OAuth 2.0 Access Tokens",
+        "rfc9068.txt",
+    ),
+    (
+        "[RFC 9207",
+        "OAuth 2.0 Authorization Server Issuer Identification",
+        "rfc9207.txt",
+    ),
+    (
+        "[OIDC BCL 1.0",
+        "OpenID Connect Back-Channel Logout 1.0",
+        "openid-backchannel-1_0.html",
+    ),
+    (
+        "[OIDC Core 1.0",
+        "OpenID Connect Core 1.0",
+        "openid-connect-core-1_0.html",
+    ),
+    (
+        "[OIDC Discovery 1.0",
+        "OpenID Connect Discovery 1.0",
+        "openid-connect-discovery-1_0.html",
+    ),
+    (
+        "[CSP 3",
+        "Content Security Policy Level 3",
+        "https://www.w3.org/TR/CSP3/",
+    ),
     ("[BFSG ", "Barrierefreiheitsstärkungsgesetz", "bfsg.pdf"),
     ("[DDG ", "Digitale-Dienste-Gesetz", "ddg.pdf"),
     (
@@ -3118,6 +3330,109 @@ fn check_graph(root: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Crates no build links: `rsa` has no constant-time private-key operation
+/// (RUSTSEC-2023-0071) and `openidconnect` brings it in.
+const NEVER_LINKED: [&str; 2] = ["rsa", "openidconnect"];
+
+/// What a dependency tree with one name per line says against SR-446.
+/// `released` holds the normal and build edges, `tested` the dev edges too.
+fn tree_problems(released: &str, tested: &str) -> Vec<String> {
+    let names = |tree: &str| -> BTreeSet<String> {
+        tree.lines()
+            .filter_map(|line| line.split_whitespace().next())
+            .map(str::to_owned)
+            .collect()
+    };
+    let (released, tested) = (names(released), names(tested));
+    let mut problems: Vec<String> = NEVER_LINKED
+        .iter()
+        .filter(|name| tested.contains(**name))
+        .map(|name| format!("`{name}` is in the dependency tree"))
+        .collect();
+    if released.contains("ring") {
+        problems
+            .push("`ring` is linked outside tests: the estate's one backend is aws-lc-rs".into());
+    }
+    problems
+}
+
+/// Whether `cargo tree -e normal -f '{p} {f}'` shows `portald` with its
+/// local identity provider (SR-444).
+fn local_idp_is_released(features: &str) -> bool {
+    features.lines().any(|line| {
+        let mut words = line.split_whitespace();
+        words.next() == Some("portald")
+            && words.any(|word| word.split(',').any(|f| f == "local-idp"))
+    })
+}
+
+/// The one build that may carry the local identity provider: the estate tools,
+/// whose demo signs its customers in there.
+const TOOLS_BUILD: &str = "cargo build --release --locked -p xtask --features local-idp";
+
+/// Whether the image's daemons are built in the default feature graph, which
+/// has no local identity provider in it, and installed before the tools are.
+fn daemons_are_built_plainly(dockerfile: &str) -> bool {
+    let (daemons, tools) = dockerfile
+        .split_once(TOOLS_BUILD)
+        .unwrap_or((dockerfile, ""));
+    let plain = |part: &str| !part.contains("local-idp") && !part.contains("features ");
+    daemons.contains("cargo build --release --locked --workspace --bins")
+        && daemons.contains("for service in services/*; do install")
+        && !tools.contains("services/")
+        && !tools.contains("cargo build")
+        && plain(daemons)
+        && plain(tools)
+}
+
+fn check_tree(root: &Path) -> Result<()> {
+    let tree = |args: &[&str]| -> Result<String> {
+        let output =
+            std::process::Command::new(std::env::var("CARGO").as_deref().unwrap_or("cargo"))
+                .current_dir(root)
+                .args(["tree", "--workspace", "--prefix", "none"])
+                .args(args)
+                .output()
+                .context("running `cargo tree`")?;
+        if !output.status.success() {
+            bail!(
+                "`cargo tree` failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    };
+    let mut problems = tree_problems(
+        &tree(&["--all-features", "--edges", "normal,build"])?,
+        &tree(&["--all-features"])?,
+    );
+    if local_idp_is_released(&tree(&["--edges", "normal", "--format", "{p} {f}"])?) {
+        problems.push(
+            "`portald` is built with `local-idp` by default: only xtask's own feature may turn it on"
+                .into(),
+        );
+    }
+    let dockerfile = std::fs::read_to_string(root.join("deploy/Dockerfile"))
+        .context("reading deploy/Dockerfile")?;
+    if !daemons_are_built_plainly(&dockerfile) {
+        problems.push(
+            "deploy/Dockerfile must build and install the daemons without features, before the \
+             estate tools: only the tools may carry the local identity provider"
+                .into(),
+        );
+    }
+    if !problems.is_empty() {
+        for problem in &problems {
+            eprintln!("  {problem}");
+        }
+        bail!("{} problem(s) in what a release links", problems.len());
+    }
+    println!(
+        "🌳 check-tree: no rsa, no openidconnect, ring in tests only, portald released without its local identity provider"
+    );
+    Ok(())
+}
+
 fn check_manifests(root: &Path) -> Result<()> {
     let crates_dir = root.join("crates");
     if !crates_dir.exists() {
@@ -3254,6 +3569,70 @@ fn check_manifests(root: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn check_edge_finds_a_version_outside_a_comment_and_a_test() {
+        let source = "// VersionNumber::V2_2_1 in prose\n#[cfg(test)]\nlet v = VersionNumber::V2_2_1;\n#[cfg(test)]\nmod tests { use VersionNumber; }\n";
+        let found = super::version_names(source);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].0, 3);
+    }
+
+    #[test]
+    fn check_words_finds_each_word_in_any_case() {
+        for word in super::GONE {
+            let text = format!("fine\nsee `{}` here\n", word.to_uppercase());
+            assert_eq!(super::gone_words(&text), [(2, word)]);
+        }
+        assert!(super::gone_words("an accounting system, a customer signs in").is_empty());
+    }
+
+    #[test]
+    fn check_tree_names_what_a_release_must_not_link() {
+        use super::{TOOLS_BUILD, daemons_are_built_plainly, local_idp_is_released, tree_problems};
+        let clean =
+            "portald v0.18.0 (/src/services/portald)\njsonwebtoken v10.0.0\naws-lc-rs v1.13.0\n";
+        assert!(tree_problems(clean, &format!("{clean}ring v0.17.14\n")).is_empty());
+        // `ring` in a released binary, and either refused crate anywhere.
+        let linked = format!("{clean}ring v0.17.14 (*)\n");
+        assert_eq!(tree_problems(&linked, &linked).len(), 1);
+        for name in ["rsa", "openidconnect"] {
+            let tested = format!("{clean}{name} v1.0.0\n");
+            let problems = tree_problems(clean, &tested);
+            assert_eq!(problems.len(), 1, "{name}");
+            assert!(problems[0].contains(name));
+        }
+        // A name that only contains one is another crate.
+        assert!(
+            tree_problems("ring-compat v0.8.0\nspring v1.0.0\n", "rsa-der v0.3.0\n").is_empty()
+        );
+
+        assert!(!local_idp_is_released(
+            "portald v0.18.0 (/src/services/portald) \nxtask v0.18.0 (/src/xtask) local-idp\n"
+        ));
+        assert!(local_idp_is_released(
+            "portald v0.18.0 (/src/services/portald) default,local-idp\n"
+        ));
+        assert!(local_idp_is_released(
+            "portald v0.18.0 (/src/services/portald) local-idp (*)\n"
+        ));
+
+        let daemons = "RUN cargo build --release --locked --workspace --bins \\\n \
+             && for service in services/*; do install \"$service\" /out/bin/; done";
+        let image = format!("{daemons} \\\n && {TOOLS_BUILD} \\\n && install xtask /out/bin/\n");
+        assert!(daemons_are_built_plainly(&image));
+        assert!(daemons_are_built_plainly(daemons));
+        for broken in [
+            image.replace("--bins", "--bins --all-features "),
+            image.replace("--bins", "--bins --features xtask/local-idp"),
+            // Daemons installed after the tools' build may be the ones it linked.
+            format!("{image} && for service in services/*; do install \"$service\"; done\n"),
+            format!("{image} && cargo build --release -p portald\n"),
+            "RUN cargo build --release -p portald\n".to_owned(),
+        ] {
+            assert!(!daemons_are_built_plainly(&broken), "{broken}");
+        }
+    }
+
     #[test]
     fn wire_adapter_recognizes_reordered_serde_options() {
         assert!(super::has_wire_adapter(

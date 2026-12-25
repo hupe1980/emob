@@ -108,6 +108,9 @@ pub enum Event {
         /// The requests this erasure answered for good.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         answered: Vec<crate::customer::request::Answered>,
+        /// The open invitations to what the person held, withdrawn with it.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        invitations: Vec<String>,
     },
     /// Another platform asked emob to erase a person, and was answered at once.
     ErasureRequested {
@@ -130,6 +133,32 @@ pub enum Event {
         /// Blinded customer key selector.
         subject_tag: String,
         /// Sealed subject, target and desired standing.
+        change: emob_service::vault::Sealed,
+    },
+    /// The desk made a one-time code for one agreement or account.
+    Invited {
+        /// The keyed hash of the code; the code is kept nowhere.
+        hash: String,
+        /// What the code grants.
+        kind: crate::customer::Kind,
+        /// The agreement or account.
+        reference: String,
+        /// Until when it can be redeemed.
+        #[serde(with = "time::serde::rfc3339")]
+        expires_at: time::OffsetDateTime,
+    },
+    /// A signed-in person redeemed a code: the invitation is spent and the
+    /// grant is theirs, in one fact. Who it is stays inside the sealed grant,
+    /// so an erasure takes it from the journal too.
+    InvitationRedeemed {
+        /// The keyed hash of the code.
+        hash: String,
+        /// When.
+        #[serde(with = "time::serde::rfc3339")]
+        at: time::OffsetDateTime,
+        /// Blinded customer key selector.
+        subject_tag: String,
+        /// The sealed grant, which names the subject.
         change: emob_service::vault::Sealed,
     },
     /// Another platform handed an order over; every immediate effect of it
@@ -179,6 +208,8 @@ impl Kinded for Event {
             Self::Withdrawal { .. } => "withdrawal",
             Self::CustodyBound { .. } => "custody_bound",
             Self::CustomerGrant { .. } => "customer_grant",
+            Self::Invited { .. } => "invited",
+            Self::InvitationRedeemed { .. } => "invitation_redeemed",
             Self::CustomerErased { .. } => "customer_erased",
             Self::ErasureRequested { .. } => "erasure_requested",
             Self::Settled { .. } => "settled",
@@ -623,8 +654,9 @@ impl Empd {
                 operation,
                 owed,
                 answered,
+                invitations,
             } => {
-                self.apply_erasure_witness(subject_tag, &operation);
+                self.apply_erasure_witness(subject_tag, &operation, &invitations);
                 self.outbox.owe(owed);
                 self.requests.answer(&answered);
             }
@@ -641,10 +673,9 @@ impl Empd {
                     self.forgettable.push(about);
                 }
             }
-            Event::CustomerGrant {
-                subject_tag,
-                change,
-            } => self.apply_customer_grant(&subject_tag, &change),
+            event @ (Event::CustomerGrant { .. }
+            | Event::Invited { .. }
+            | Event::InvitationRedeemed { .. }) => self.apply_customer_access(event),
             Event::Enrolled {
                 agreement,
                 held,

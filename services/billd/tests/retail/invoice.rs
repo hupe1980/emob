@@ -18,6 +18,10 @@ const DUAL: &str = "withdrawal-finance-writer";
 const WRITER: &str = "retail-clerk";
 const READER: &str = "retail-reader";
 const SECRET: &str = "whsec_c2VjcmV0LXNlY3JldC1zZWNyZXQ=";
+const KONTO_SECRET: &str = "whsec_a29udG8tc2lnbmluZy1zZWNyZXQtMDAwMQ==";
+const KONTO_TOKEN: &str = "konto-producer-token-0001";
+/// Nothing listens here: an account system that does not answer.
+const NOWHERE: &str = "http://127.0.0.1:9/v1";
 
 fn fixture() -> (Value, RetailOffer) {
     let estate: Estate = emob_service::estate::from_str(ESTATE).unwrap();
@@ -67,14 +71,52 @@ fn env() -> Env {
         "EMOB_OPERATOR_TOKEN" => Some(WRITER.into()),
         "EMOB_DESK_READ_TOKEN" => Some(READER.into()),
         "EMOB_WEBHOOK_SECRET" => Some(SECRET.into()),
+        "EMOB_KONTO_SIGNING_SECRET" => Some(KONTO_SECRET.into()),
+        "EMOB_KONTO_PRODUCER_TOKEN" => Some(KONTO_TOKEN.into()),
         _ => None,
     })
 }
 
-type CustomerAccess = Arc<Mutex<std::collections::BTreeMap<String, Value>>>;
+/// The provider's customers: a local identity provider signs their tokens, and
+/// the map says what each `sub` may read.
+#[derive(Clone)]
+struct CustomerAccess {
+    idp: Arc<portald::idp::Idp>,
+    verifier: Arc<emob_service::oidc::Provider>,
+    grants: Arc<Mutex<std::collections::BTreeMap<String, Value>>>,
+}
+
+impl CustomerAccess {
+    async fn start() -> Self {
+        let idp = portald::idp::start(portald::idp::Options::local(emob_service::system_clock()))
+            .await
+            .unwrap();
+        let portal: emob_service::estate::Portal = emob_service::estate::from_str(&format!(
+            "public_url = \"http://localhost:9589\"\n{}",
+            idp.section().replace("[portal.sign_in]", "[sign_in]")
+        ))
+        .unwrap();
+        Self {
+            verifier: Arc::new(emob_service::oidc::Provider::new(&portal.sign_in)),
+            idp: Arc::new(idp),
+            grants: Arc::default(),
+        }
+    }
+
+    /// What `sub` may read from now on.
+    fn grant(&self, sub: &str, grants: Value) {
+        let subject = emob_service::oidc::subject(&self.idp.issuer, sub);
+        self.grants.lock().unwrap().insert(subject, grants);
+    }
+
+    /// An access token for `sub`, as the portal presents it.
+    fn token(&self, sub: &str) -> String {
+        self.idp.access_token(sub)
+    }
+}
 
 async fn provider(profile: Arc<Mutex<Value>>) -> String {
-    provider_with_customers(profile, CustomerAccess::default()).await
+    provider_with_customers(profile, CustomerAccess::start().await).await
 }
 
 async fn provider_with_customers(profile: Arc<Mutex<Value>>, customers: CustomerAccess) -> String {
@@ -108,21 +150,25 @@ async fn provider_with_case(
         "/v1/empd/customer/me",
         axum::routing::post(
             move |headers: axum::http::HeaderMap, Json(body): Json<Value>| {
-                let access = Arc::clone(&customers);
+                let access = customers.clone();
                 async move {
                     assert_eq!(body, json!({}));
-                    let session = headers
+                    let token = headers
                         .get("authorization")
                         .and_then(|v| v.to_str().ok())
                         .and_then(|v| v.strip_prefix("Bearer "))
                         .ok_or(StatusCode::UNAUTHORIZED)?;
-                    let grants = access
-                        .lock()
-                        .unwrap()
-                        .get(session)
-                        .cloned()
-                        .ok_or(StatusCode::UNAUTHORIZED)?;
-                    Ok::<_, StatusCode>(Json(grants))
+                    // As `empd` does: the token is checked, then the person looked up.
+                    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+                    let person = access
+                        .verifier
+                        .access(token, now)
+                        .await
+                        .map_err(|_| StatusCode::UNAUTHORIZED)?;
+                    let grants = access.grants.lock().unwrap().get(&person.subject).cloned();
+                    Ok::<_, StatusCode>(Json(grants.unwrap_or_else(
+                        || json!({"subject":person.subject,"accounts":[],"agreements":[]}),
+                    )))
                 }
             },
         ),
@@ -150,6 +196,29 @@ async fn provider_with_case(
 }
 
 async fn run(scratch: &Scratch, provider: &str, env: Env) -> billd::daemon::Running {
+    run_with(
+        scratch,
+        provider,
+        env,
+        NOWHERE,
+        datetime!(2026-07-01 00:00 UTC),
+    )
+    .await
+}
+
+/// `billd` handing over to the account system at `konto`, at `now`.
+async fn run_with(
+    scratch: &Scratch,
+    provider: &str,
+    env: Env,
+    konto: &str,
+    now: time::OffsetDateTime,
+) -> billd::daemon::Running {
+    run_estate(scratch, estate_for(provider, konto), env, now).await
+}
+
+/// The example estate with the test's operators, `empd` and account system.
+fn estate_for(provider: &str, konto: &str) -> billd::daemon::Estate {
     let mut estate: billd::daemon::Estate = emob_service::estate::from_str(ESTATE).unwrap();
     estate.operators.push(
         serde_json::from_value(json!({
@@ -160,8 +229,19 @@ async fn run(scratch: &Scratch, provider: &str, env: Env) -> billd::daemon::Runn
     estate.operators.push(serde_json::from_value(json!({"name":"withdrawal-finance","token_env":"EMOB_TEST_DUAL_TOKEN","write":true,"finance":true})).unwrap());
     estate.operators.push(serde_json::from_value(json!({"name":"second finance writer","token_env":"EMOB_TEST_SECOND_FINANCE_WRITER_TOKEN","write":true,"finance":true})).unwrap());
     estate.services.empd = provider.to_owned();
+    estate.services.retry_secs = 1;
+    estate.account_system.as_mut().unwrap().url = konto.to_owned();
     estate.partners.clear();
     estate.billing.vat_rate = dec("7"); // Wholesale configuration is independent.
+    estate
+}
+
+async fn run_estate(
+    scratch: &Scratch,
+    estate: billd::daemon::Estate,
+    env: Env,
+    now: time::OffsetDateTime,
+) -> billd::daemon::Running {
     // A restart in one process: the previous instance's last connections
     // hold the journal for a moment, and factlog admits one writer.
     for _ in 0..200 {
@@ -175,7 +255,7 @@ async fn run(scratch: &Scratch, provider: &str, env: Env) -> billd::daemon::Runn
                 shutdown: emob_service::Shutdown::new(),
                 identity: emob_service::Identity::new("billd", "test"),
             },
-            Arc::new(|| datetime!(2026-07-01 00:00 UTC)),
+            Arc::new(move || now),
         )
         .await
         {
@@ -507,7 +587,7 @@ async fn json_call(running: &billd::daemon::Running, action: &str, request: &Val
 
 // driver-monthly-invoice/SR-304
 #[tokio::test]
-async fn account_close_replays_without_usage_and_credits_a_late_signed_charge() {
+async fn a_month_closes_once_and_a_late_signed_charge_closes_it_again() {
     let (roster, offer) = fixture();
     let roster = Arc::new(Mutex::new(roster));
     let url = provider(Arc::clone(&roster)).await;
@@ -518,6 +598,17 @@ async fn account_close_replays_without_usage_and_credits_a_late_signed_charge() 
     assert_eq!(ready["state"], "ready", "{ready}");
     assert_eq!(ready["payable"], "23.80");
     assert_eq!(ready["net"], "20.00");
+    assert_eq!(ready["revision"], 1);
+    // The lines are the agreed gross: they sum to the payable, with no rounding line.
+    let lines = ready["lines"].as_array().unwrap();
+    assert_eq!(
+        lines.iter().map(|l| &l["gross"]).collect::<Vec<_>>(),
+        ["11.90", "11.90"]
+    );
+    assert_eq!(
+        lines.iter().map(|l| &l["section"]).collect::<Vec<_>>(),
+        ["laden", "laden-2"]
+    );
     let mut close = june();
     close["review"] = ready["review"].clone();
     assert_eq!(
@@ -530,30 +621,38 @@ async fn account_close_replays_without_usage_and_credits_a_late_signed_charge() 
             .status(),
         StatusCode::UNAUTHORIZED
     );
-    let (issued, retry) = tokio::join!(
+    let (closed, retry) = tokio::join!(
         json_call(&first, "close", &close),
         json_call(&first, "close", &close)
     );
-    assert_eq!(issued, retry);
-    let mut original = june();
-    original["number"] = issued["number"].clone();
-    for token in [WRITER, READER] {
-        assert_eq!(
-            call(&first, "document", token, &original).await.status(),
-            StatusCode::FORBIDDEN
-        );
-    }
-    let file = call(&first, "document", FINANCE, &original)
-        .await
-        .text()
-        .await
-        .unwrap();
-    assert!(!file.contains("CDR ") && !file.contains("ZZ*SUB"));
-    assert!(file.contains("MSP Mobility GmbH") && file.contains("Musterflotte GmbH"));
-    assert_eq!(json_call(&first, "close", &close).await, issued);
+    assert_eq!(closed, retry);
+    assert_eq!(closed["state"], "closed");
+    assert!(closed.get("number").is_none(), "no document is numbered");
+    // No request carries an invoice number, and no document is served.
+    let mut numbered = june();
+    numbered["number"] = json!("MSP-1");
+    assert_eq!(
+        call(&first, "lookup", WRITER, &numbered).await.status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(
+        call(&first, "document", FINANCE, &june()).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(json_call(&first, "close", &close).await, closed);
+    // One commit: the month, its section keys, and holder and month due in that order.
+    let facts = journalled(&first);
+    assert_eq!(
+        facts.matches("\"fact\":\"month_closed\"").count(),
+        1,
+        "{facts}"
+    );
+    let holder = facts.find("\"kind\":\"holder\"").unwrap();
+    assert!(holder < facts.find("\"kind\":\"month\"").unwrap());
+    assert!(facts.contains("month/PAYER-FLEET/2026-06/1"));
     first.kill().await;
     let second = run(&dir, &url, env).await;
-    assert_eq!(json_call(&second, "lookup", &june()).await, issued);
+    assert_eq!(json_call(&second, "lookup", &june()).await, closed);
     assert_eq!(deliver(&second, &offer, 1, true).await, StatusCode::OK);
     assert_eq!(deliver(&second, &offer, 1, true).await, StatusCode::OK);
     assert_eq!(
@@ -562,37 +661,28 @@ async fn account_close_replays_without_usage_and_credits_a_late_signed_charge() 
     );
     let revised = json_call(&second, "review", &june()).await;
     assert_eq!(revised["payable"], "30.10", "{revised}");
-    assert_eq!(revised["supersedes"], issued["number"]);
+    assert_eq!(revised["revision"], 2);
     let mut correction = june();
     correction["review"] = revised["review"].clone();
     let corrected = json_call(&second, "close", &correction).await;
-    assert!(corrected["credit"].is_string());
-    assert_ne!(issued["number"], corrected["number"]);
+    assert_eq!(corrected["revision"], 2);
+    // An agreement keeps its section; the earlier close is still read by its revision.
+    assert_eq!(corrected["lines"][0]["section"], "laden");
+    let mut original = june();
+    original["revision"] = json!(1);
+    assert_eq!(json_call(&second, "lookup", &original).await, closed);
+    assert_eq!(json_call(&second, "lookup", &june()).await, corrected);
     assert_eq!(
-        call(&second, "document", FINANCE, &original)
-            .await
-            .text()
-            .await
-            .unwrap(),
-        file
+        call(&second, "close", WRITER, &close).await.status(),
+        StatusCode::CONFLICT,
+        "the first close's token closes nothing again"
     );
     let mut other = original.clone();
     other["account"] = Value::from("PAYER-PRIVATE");
     assert_eq!(
-        call(&second, "document", FINANCE, &other).await.status(),
+        call(&second, "lookup", WRITER, &other).await.status(),
         StatusCode::NOT_FOUND
     );
-    let mut credit = june();
-    credit["number"] = corrected["credit"].clone();
-    assert!(
-        call(&second, "document", FINANCE, &credit)
-            .await
-            .text()
-            .await
-            .unwrap()
-            .contains("CreditNote")
-    );
-    assert_eq!(json_call(&second, "close", &close).await, issued);
     assert_eq!(deliver(&second, &offer, 2, false).await, StatusCode::OK);
     let held = json_call(&second, "review", &june()).await;
     assert_eq!(held["state"], "held");
@@ -688,7 +778,7 @@ async fn unrelated_card_is_excluded_and_unsigned_meter_data_holds_the_native_per
 }
 
 #[tokio::test]
-async fn confirmed_result_and_archived_xml_survive_provider_unavailability() {
+async fn a_closed_month_survives_provider_unavailability() {
     let (profile, _) = fixture();
     let roster = Arc::new(Mutex::new(profile));
     let url = provider(Arc::clone(&roster)).await;
@@ -697,35 +787,31 @@ async fn confirmed_result_and_archived_xml_survive_provider_unavailability() {
     let ready = json_call(&running, "review", &june()).await;
     let mut close = june();
     close["review"] = ready["review"].clone();
-    let issued = json_call(&running, "close", &close).await;
-    let before = call(&running, "document", FINANCE, &june())
-        .await
-        .bytes()
-        .await
-        .unwrap();
+    let closed = json_call(&running, "close", &close).await;
     *roster.lock().unwrap() = Value::Null;
     assert_eq!(
         call(&running, "review", WRITER, &june()).await.status(),
         StatusCode::SERVICE_UNAVAILABLE
     );
-    assert_eq!(json_call(&running, "close", &close).await, issued);
-    assert_eq!(json_call(&running, "lookup", &june()).await, issued);
-    assert_eq!(
-        call(&running, "document", FINANCE, &june())
-            .await
-            .bytes()
-            .await
-            .unwrap(),
-        before
-    );
+    assert_eq!(json_call(&running, "close", &close).await, closed);
+    assert_eq!(json_call(&running, "lookup", &june()).await, closed);
     running.kill().await;
 }
 
 #[path = "customer.rs"]
 mod customer;
 
-#[path = "feed.rs"]
-mod feed;
+#[path = "account_system.rs"]
+mod account_system;
+
+#[path = "a_month_reaches_the_account_system.rs"]
+mod a_month_reaches_the_account_system;
+
+#[path = "the_feed_is_read.rs"]
+mod the_feed_is_read;
+
+#[path = "a_clerk_resends.rs"]
+mod a_clerk_resends;
 
 #[path = "withdrawal.rs"]
 mod withdrawal;
@@ -801,7 +887,7 @@ async fn hand_over(
                 json!({
                     "cdr": record,
                     "token": {"issuer": offer.terms.provider, "contract_id": "driver-r"},
-                    "partner": "DE*PRT", "stated_gross": "3.57", "currency": "EUR",
+                    "partner": "DE*PRT", "stated_net": "3.00", "stated_gross": "3.57", "currency": "EUR",
                     "signed_values": [{"nature": "End", "signed_data": format!("OCMF|{id}")}],
                 }),
             )
@@ -903,29 +989,27 @@ async fn sr_030_a_charge_at_a_partner_point_bills_the_offer_and_keeps_the_partne
 
 // 043-roaming-retail-close/SR-031
 #[tokio::test]
-async fn sr_031_the_payer_reads_the_roamed_invoice_and_nobody_sees_the_partners_claim() {
+async fn sr_031_the_driver_reads_the_roamed_charge_and_nobody_sees_the_partners_claim() {
     let (roster, offer, agreement) = roaming_fixture();
-    let access = CustomerAccess::default();
+    let access = CustomerAccess::start().await;
     // A driver's grant names its home point; a partner's record is theirs by
     // the agreement's reference and their contract, wherever they charged.
     let grant = |agreement: &str, emaid: &str| {
         json!({"agreement": agreement, "emaid": emaid,
                "reference": offer.reference, "point": "DE*ABC*E00001"})
     };
-    {
-        let mut users = access.lock().unwrap();
-        users.insert(
-            "payer-session".into(),
-            json!({"subject":"driver-r", "accounts":[FLEET],
-                   "agreements":[grant(&agreement, "driver-r")]}),
-        );
-        users.insert(
-            "stranger-session".into(),
-            json!({"subject":"other", "accounts":["PAYER-PRIVATE"],
-                   "agreements":[grant(&agreement, "driver-x"), grant(&"s".repeat(64), "driver-r")]}),
-        );
-    }
-    let url = provider_with_customers(Arc::new(Mutex::new(roster)), Arc::clone(&access)).await;
+    access.grant(
+        "payer",
+        json!({"subject":"driver-r", "accounts":[FLEET],
+               "agreements":[grant(&agreement, "driver-r")]}),
+    );
+    access.grant(
+        "stranger",
+        json!({"subject":"other", "accounts":["PAYER-PRIVATE"],
+               "agreements":[grant(&agreement, "driver-x"), grant(&"s".repeat(64), "driver-r")]}),
+    );
+    let (payer, stranger) = (access.token("payer"), access.token("stranger"));
+    let url = provider_with_customers(Arc::new(Mutex::new(roster)), access.clone()).await;
     let dir = Scratch::new("retail-roaming-read");
     let running = run(&dir, &url, env()).await;
     let reference = emob_service::estate::roaming_reference(&agreement);
@@ -938,7 +1022,8 @@ async fn sr_031_the_payer_reads_the_roamed_invoice_and_nobody_sees_the_partners_
     let issued = json_call(&running, "close", &close).await;
     assert_eq!(issued["gross"], "4.76", "{issued}");
 
-    let read = |session: &'static str, route: &'static str, body: Value| {
+    let read = |session: &str, route: &'static str, body: Value| {
+        let session = session.to_owned();
         let http = running.http;
         async move {
             reqwest::Client::new()
@@ -950,22 +1035,13 @@ async fn sr_031_the_payer_reads_the_roamed_invoice_and_nobody_sees_the_partners_
                 .unwrap()
         }
     };
-    let number = json!({"number": issued["number"]});
-
-    // The payer finds it in their history and opens it.
-    let history: Value = read("payer-session", "history", json!({}))
+    // The bill is the account system's: the history lists charges, no document.
+    let history: Value = read(&payer, "history", json!({}))
         .await
         .json()
         .await
         .unwrap();
-    assert!(
-        history["invoices"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|row| row["number"] == issued["number"]),
-        "{history}"
-    );
+    assert!(history.get("invoices").is_none(), "{history}");
     // The charge is in the driver's history with the partner's signed values.
     let session = &history["receipts"][0];
     assert_eq!(session["source"], "DE*PRT/PRT-1", "{history}");
@@ -975,30 +1051,26 @@ async fn sr_031_the_payer_reads_the_roamed_invoice_and_nobody_sees_the_partners_
         json!([{"nature": "End", "signed_data": "OCMF|PRT-1"}])
     );
     assert!(session.get("receipt").is_none(), "{session}");
-    let document = read("payer-session", "document", number.clone()).await;
-    assert_eq!(document.status(), StatusCode::OK);
-    let xml = document.text().await.unwrap();
-    assert!(xml.contains("4.76"), "the retail amount");
     assert!(
-        !xml.contains("3.57"),
+        !history.to_string().contains("3.57"),
         "the partner's wholesale claim is finance's, never the customer's"
+    );
+    assert_eq!(
+        read(&payer, "document", json!({})).await.status(),
+        StatusCode::NOT_FOUND,
+        "no document is served"
     );
 
     // Another payer gets nothing, not even that it exists.
-    let stranger: Value = read("stranger-session", "history", json!({}))
+    let stranger: Value = read(&stranger, "history", json!({}))
         .await
         .json()
         .await
         .unwrap();
-    assert_eq!(stranger["invoices"], json!([]), "{stranger}");
     assert_eq!(
         stranger["receipts"],
         json!([]),
         "neither another contract on the agreement nor the contract on another agreement sees it"
-    );
-    assert_eq!(
-        read("stranger-session", "document", number).await.status(),
-        StatusCode::NOT_FOUND
     );
     running.kill().await;
 }

@@ -19,7 +19,7 @@
 //!   distinction the wire cannot carry, by JSON Pointer into the document the
 //!   partner will be reading.
 //! - [`ocpi`] — the wire itself: CDRs, tariffs and the location the national
-//!   access point publishes, onto OCPI 2.3.0 and down to 2.2.1, and back.
+//!   access point publishes, onto OCPI 2.3.0 and back.
 //!   [`ocpi::preflight`] asks OCPI's own questions of the document that
 //!   arrived — before [`ocpi::inbound`] converts it, because every conversion
 //!   repairs something and the pre-flight exists to find what would be
@@ -84,8 +84,8 @@
 //! let registry = PartnerRegistry::new("DE*CPO".parse()?)
 //!     .with(Partner::emsp("NL*TNM".parse()?).on_signed_data());
 //!
-//! // Routed by what the contract itself says, not by a map somebody edits.
-//! let Some(Reach::Direct(party)) = registry.route(&"NL-TNM-000122045-U".parse()?) else {
+//! // Routed to the party whose card it was.
+//! let Some(Reach::Direct(party)) = registry.reach(&"NL*TNM".parse()?) else {
 //!     unreachable!()
 //! };
 //! let partner = registry.get(&party).unwrap();
@@ -101,6 +101,7 @@
 #![warn(missing_docs, clippy::pedantic)]
 #![allow(clippy::module_name_repetitions)]
 
+pub mod collision;
 pub mod crossing;
 pub mod error;
 pub mod ocpi;
@@ -117,6 +118,6 @@ pub use ocpi::preflight::{Finding, Report, Severity, SignedDataPolicy, preflight
 // OCPI wire, and two enums for one concept is a conversion table between two
 // vocabularies that agree.
 pub use emob_core::Role;
-pub use partner::{DEFAULT_SETTLEMENT_WINDOW, OcpiVersion, Partner, PartnerRegistry, Reach, Wire};
+pub use partner::{DEFAULT_SETTLEMENT_WINDOW, Partner, PartnerRegistry, Reach, Wire};
 pub use signed::SignedPayload;
 pub use token::{RoamingToken, TokenType};

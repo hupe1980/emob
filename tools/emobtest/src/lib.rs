@@ -332,7 +332,7 @@ const TYPES: [(&str, &str); 4] = [
 const ENVELOPE: &str = "https://hupe1980.github.io/emob/schemas/events/v1/envelope.json";
 
 /// Every published schema, by `$id`: emob's own and the role contracts it emits.
-const DOCUMENTS: [(&str, &str); 6] = [
+const DOCUMENTS: [(&str, &str); 10] = [
     (ENVELOPE, include_str!("../../../schemas/events/v1/envelope.json")),
     (
         "https://hupe1980.github.io/emob/schemas/events/v1/de.emob.cdr.issued.json",
@@ -345,6 +345,22 @@ const DOCUMENTS: [(&str, &str); 6] = [
     (
         "urn:open-utility-stack:erasure:1",
         include_str!("../../../schemas/contracts/erasure@1.schema.json"),
+    ),
+    (
+        "urn:open-utility-stack:rated-charge:1",
+        include_str!("../../../schemas/contracts/rated-charge@1.schema.json"),
+    ),
+    (
+        "urn:open-utility-stack:bill-section:1",
+        include_str!("../../../schemas/contracts/bill-section@1.schema.json"),
+    ),
+    (
+        "urn:open-utility-stack:account-holder:1",
+        include_str!("../../../schemas/contracts/account-holder@1.schema.json"),
+    ),
+    (
+        "urn:open-utility-stack:common:money:1",
+        include_str!("../../../schemas/contracts/common-money.schema.json"),
     ),
     (
         "urn:open-utility-stack:common:time:1",

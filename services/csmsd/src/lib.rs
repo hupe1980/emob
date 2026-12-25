@@ -55,6 +55,7 @@ use ocpp_kit::types::{DateTime, Identity};
 use ocpp_kit::{RawValue, Version, v1_6, v2_0_1, v2_1};
 use tracing::Instrument as _;
 
+pub mod agent;
 pub mod authorize;
 pub mod carrier;
 pub mod daemon;
@@ -363,7 +364,8 @@ impl<J: Journal> Csmsd<J> {
     /// simulated estate's, so its "today" is the page's.
     #[must_use]
     pub fn with_clock(mut self, clock: emob_service::Clock) -> Self {
-        self.publication_since = clock();
+        self.started = clock();
+        self.publication_since = self.started;
         self.clock = clock;
         self
     }
@@ -601,7 +603,8 @@ impl<J: Journal> Csmsd<J> {
     /// # Errors
     ///
     /// When the journal refuses the fact.
-    pub fn sweep(&self, now: time::OffsetDateTime) -> Result<usize, CallError> {
+    pub fn sweep(&self) -> Result<usize, CallError> {
+        let now = self.now();
         let threshold = time::Duration::seconds(i64::from(HEARTBEAT_SECS));
         let heard = lock(&self.presence).clone();
         let silent: Vec<(String, time::OffsetDateTime)> = lock(&self.folded)

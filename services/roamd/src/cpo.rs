@@ -14,6 +14,10 @@
 //! from the held list, `ALLOWED` and `ALLOWED_OFFLINE` by the issuer in real
 //! time with the held list behind it, `NEVER` by the issuer only
 //! `[OCPI 2.3.0 §mod_tokens_whitelisttype_enum]`.
+//!
+//! A uid two partners hold is a collision (spec 064): every holder is asked
+//! at once, and the tap is the card of the one that allowed it. No list is
+//! read, and nobody charges on a guess.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, RwLock};
@@ -35,7 +39,9 @@ use ocpi_kit::v2_3_0::commands::{Command, CommandResponse, CommandResult, Comman
 use ocpi_kit::v2_3_0::locations::{Connector, Evse, Location, Status};
 use ocpi_kit::v2_3_0::sessions::{ChargingPreferences, ChargingPreferencesResponse, Session};
 use ocpi_kit::v2_3_0::tariffs::Tariff;
-use ocpi_kit::v2_3_0::tokens::{AllowedType, LocationReferences, Token, WhitelistType};
+use ocpi_kit::v2_3_0::tokens::{
+    AllowedType, AuthorizationInfo, LocationReferences, Token, WhitelistType,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -48,6 +54,8 @@ pub const COMMANDS_PER_MINUTE: u32 = 10;
 pub const PRE_AUTHORISED: time::Duration = time::Duration::minutes(5);
 /// The longest a real-time authorisation at the issuer may take (SR-392).
 pub const REAL_TIME: Duration = Duration::from_millis(1500);
+/// What `csmsd` needs of its own budget to read the answer (SR-449).
+pub const MARGIN: Duration = Duration::from_millis(100);
 /// How long a completed session stays listed for the issuer's `GET`.
 pub const KEPT: time::Duration = time::Duration::days(31);
 
@@ -135,11 +143,50 @@ pub struct Held {
     /// Sessions by station and transaction: two stations may reuse a
     /// transaction id, which is the OCPI session id.
     sent: BTreeMap<(String, String), Sent>,
+    /// Uids two partners hold, by the position each was raised at.
+    collisions: BTreeMap<u64, Collision>,
+    /// Each collision's position, by the card's keyed digest.
+    collision_of: BTreeMap<String, u64>,
+    /// The next position.
+    raised: u64,
 }
 
-/// Two partners claim one uid: the tap cannot tell whose card it is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Ambiguous;
+/// A uid two or more partners hold a valid card of (SR-450).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Collision {
+    /// The keyed digest of the uid.
+    pub card: String,
+    /// The uid.
+    pub uid: String,
+    /// Every partner holding a valid card of it.
+    pub holders: Vec<PartyId>,
+    /// When the second holder appeared.
+    pub since: time::OffsetDateTime,
+    /// The last tap.
+    pub last: Option<Tap>,
+}
+
+/// What came of a tap on a shared uid.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Tap {
+    /// Whether it may charge.
+    pub outcome: TapOutcome,
+    /// The partner whose card it was, when accepted.
+    pub party: Option<PartyId>,
+    /// When.
+    #[serde(with = "time::serde::rfc3339")]
+    pub at: time::OffsetDateTime,
+}
+
+/// Whether a tap on a shared uid may charge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TapOutcome {
+    /// Exactly one holder allowed it.
+    Accepted,
+    /// Nobody did, or more than one.
+    Refused,
+}
 
 impl Held {
     pub(crate) fn hold(&mut self, peer_id: String, token: Token) {
@@ -152,12 +199,96 @@ impl Held {
         }
     }
 
-    pub(crate) fn drop_partner(&mut self, peer_id: &str) {
+    /// Keep, of the cards `peer_id` handed over, those of the issuers `kept`
+    /// names. Its card list is read from the start again: what it registered
+    /// for may have changed.
+    pub(crate) fn keep_cards(&mut self, peer_id: &str, kept: impl Fn(&PartyId) -> bool) {
         for held in self.cards.values_mut() {
-            held.retain(|_, card| card.peer_id != peer_id);
+            held.retain(|issuer, card| card.peer_id != peer_id || kept(issuer));
         }
         self.cards.retain(|_, held| !held.is_empty());
         self.pulled.remove(peer_id);
+        // A collision the partner was half of ends with it.
+        let ended: Vec<String> = self
+            .collisions
+            .values()
+            .filter(|collision| self.valid_holders(&collision.uid).len() < 2)
+            .map(|collision| collision.card.clone())
+            .collect();
+        for card in ended {
+            self.collision_ended(&card);
+        }
+        let holders: Vec<Vec<PartyId>> = self
+            .collisions
+            .values()
+            .map(|collision| self.valid_holders(&collision.uid))
+            .collect();
+        for (collision, holders) in self.collisions.values_mut().zip(holders) {
+            collision.holders = holders;
+        }
+    }
+
+    pub(crate) fn collision_raised(
+        &mut self,
+        card: String,
+        uid: String,
+        holders: Vec<PartyId>,
+        at: time::OffsetDateTime,
+    ) {
+        if let Some(collision) = self
+            .collision_of
+            .get(&card)
+            .and_then(|position| self.collisions.get_mut(position))
+        {
+            collision.holders = holders;
+            return;
+        }
+        self.collision_of.insert(card.clone(), self.raised);
+        self.collisions.insert(
+            self.raised,
+            Collision {
+                card,
+                uid,
+                holders,
+                since: at,
+                last: None,
+            },
+        );
+        self.raised += 1;
+    }
+
+    pub(crate) fn collision_tapped(&mut self, card: &str, tap: Tap) {
+        if let Some(collision) = self
+            .collision_of
+            .get(card)
+            .and_then(|position| self.collisions.get_mut(position))
+        {
+            collision.last = Some(tap);
+        }
+    }
+
+    pub(crate) fn collision_ended(&mut self, card: &str) {
+        if let Some(position) = self.collision_of.remove(card) {
+            self.collisions.remove(&position);
+        }
+    }
+
+    /// The collisions raised before `position`, oldest first, with their
+    /// positions.
+    #[must_use]
+    pub fn collisions_before(
+        &self,
+        position: u64,
+    ) -> impl DoubleEndedIterator<Item = (u64, &Collision)> {
+        self.collisions
+            .range(..position)
+            .map(|(position, collision)| (*position, collision))
+    }
+
+    /// How many uids are shared now.
+    #[must_use]
+    pub fn collision_count(&self) -> usize {
+        self.collisions.len()
     }
 
     pub(crate) fn command(&mut self, command: Commanded) {
@@ -196,17 +327,23 @@ impl Held {
         );
     }
 
-    /// The card a uid names, if exactly one partner holds it.
-    ///
-    /// # Errors
-    ///
-    /// [`Ambiguous`] when two issuers hold the same uid.
-    pub fn card(&self, uid: &str) -> Result<Option<&HeldCard>, Ambiguous> {
-        match self.cards.get(&uid.trim().to_uppercase()) {
-            Some(held) if held.len() > 1 => Err(Ambiguous),
-            Some(held) => Ok(held.values().next()),
-            None => Ok(None),
-        }
+    /// Every partner's card of a uid.
+    #[must_use]
+    pub fn holders(&self, uid: &str) -> Vec<&HeldCard> {
+        self.cards
+            .get(&uid.trim().to_uppercase())
+            .map(|held| held.values().collect())
+            .unwrap_or_default()
+    }
+
+    /// The partners holding a valid card of a uid.
+    #[must_use]
+    pub fn valid_holders(&self, uid: &str) -> Vec<PartyId> {
+        self.holders(uid)
+            .into_iter()
+            .filter(|card| card.token.valid)
+            .filter_map(HeldCard::issuer)
+            .collect()
     }
 
     /// How many cards a platform has handed over.
@@ -225,15 +362,14 @@ impl Held {
         self.cards.get(&uid.trim().to_uppercase())?.get(issuer)
     }
 
-    /// A live start or hold that pre-authorised `uid` at `evse`.
-    #[must_use]
-    pub fn pre_authorised(
-        &self,
-        uid: &str,
-        evse: Option<&str>,
+    /// The live starts and holds that pre-authorised `uid` at `evse`.
+    pub fn pre_authorised<'a>(
+        &'a self,
+        uid: &'a str,
+        evse: Option<&'a str>,
         at: time::OffsetDateTime,
-    ) -> Option<&Commanded> {
-        self.commands.values().find(|command| {
+    ) -> impl Iterator<Item = &'a Commanded> {
+        self.commands.values().filter(move |command| {
             matches!(command.kind.as_str(), "START_SESSION" | "RESERVE_NOW")
                 && command
                     .uid
@@ -561,6 +697,32 @@ impl<J: emob_service::journal::Journal> Cpo<J> {
         }
     }
 
+    /// PUT a session with its Location: OCPI 2.1.1 embeds the one later
+    /// versions name.
+    async fn push_session(
+        &self,
+        partner: &ocpi_kit::client::PeerSession<'_>,
+        sent: &Session,
+    ) -> Result<(), OcpiError> {
+        let sessions = partner.sessions_receiver();
+        match self.place(sent.location_id.as_str()) {
+            Some(place) => sessions.put_session_at(&self.inner.me, sent, &place).await,
+            None => sessions.put_session(&self.inner.me, sent).await,
+        }
+    }
+
+    /// The published Location `id` names, for a partner whose version embeds it.
+    #[must_use]
+    pub fn place(&self, id: &str) -> Option<Location> {
+        self.inner
+            .published
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .locations
+            .get(id)
+            .cloned()
+    }
+
     /// What partners read now.
     #[must_use]
     pub fn published(&self) -> Published {
@@ -791,12 +953,22 @@ impl<J: emob_service::journal::Journal> Cpo<J> {
                 .as_deref()
                 .and_then(|reference| held.command_of(reference))
                 .is_some();
-            let method = if commanded {
-                "COMMAND"
-            } else if card.is_some_and(|c| c.token.whitelist == WhitelistType::Always) {
-                "WHITELIST"
+            // The method is the tap's: what the issuer was told first stands,
+            // whoever pushes or withdraws the uid while it charges.
+            let told = held
+                .sent
+                .get(&(changed.station.clone(), changed.session.clone()))
+                .map(|sent| sent.session.auth_method.as_str().to_owned());
+            // A shared uid is settled by asking, whatever its list says.
+            let shared = held.valid_holders(&changed.card.uid).len() > 1;
+            let method = if let Some(told) = told {
+                told
+            } else if commanded {
+                "COMMAND".to_owned()
+            } else if !shared && card.is_some_and(|c| c.token.whitelist == WhitelistType::Always) {
+                "WHITELIST".to_owned()
             } else {
-                "AUTH_REQUEST"
+                "AUTH_REQUEST".to_owned()
             };
             let peer = node
                 .state()
@@ -871,7 +1043,7 @@ impl<J: emob_service::journal::Journal> Cpo<J> {
                 continue;
             };
             let key = self.node().key();
-            let peer = match registration.as_client_peer(&key) {
+            let peer = match registration.as_client_peer(&key, &self.inner.me) {
                 Ok(peer) => peer,
                 Err(error) => {
                     self.failed(&peer_id, error.to_string());
@@ -928,9 +1100,7 @@ impl<J: emob_service::journal::Journal> Cpo<J> {
                     Push::Tariff(tariff) => {
                         session.tariffs_receiver().put_tariff(&owner, tariff).await
                     }
-                    Push::Session(sent) => {
-                        session.sessions_receiver().put_session(&owner, sent).await
-                    }
+                    Push::Session(sent) => self.push_session(&session, sent).await,
                 };
                 match sent {
                     Ok(()) => {
@@ -1023,7 +1193,7 @@ impl<J: emob_service::journal::Journal> Cpo<J> {
                 .await
                 .map_err(anyhow::Error::msg)?;
         }
-        let peer = registration.as_client_peer(&self.node().key())?;
+        let peer = registration.as_client_peer(&self.node().key(), &self.inner.me)?;
         let session = self.inner.client.peer(&peer, self.inner.me.clone());
         let query = PageQuery {
             date_from: since.and_then(|at| {
@@ -1058,13 +1228,7 @@ impl<J: emob_service::journal::Journal> Cpo<J> {
             if unchanged {
                 continue;
             }
-            self.node().note(
-                &Actor::partner(&issuer),
-                Event::CardHeld {
-                    peer_id: registration.peer_id.clone(),
-                    card: Personal::new(format!("{issuer}/{}", card.uid.as_str()), Box::new(card)),
-                },
-            )?;
+            self.hold(&issuer, &registration.peer_id, card)?;
             held += 1;
         }
         self.node().note(
@@ -1076,6 +1240,48 @@ impl<J: emob_service::journal::Journal> Cpo<J> {
         )?;
         tracing::info!(peer = %registration.peer_id, held, "a partner's cards were read");
         Ok(())
+    }
+
+    /// Hold a partner's card, and journal the collision it raises or ends:
+    /// a uid is shared while two partners hold a valid card of it (SR-450).
+    fn hold(
+        &self,
+        issuer: &PartyId,
+        peer_id: &str,
+        card: Token,
+    ) -> Result<(), crate::node::NodeError> {
+        let uid = card.uid.as_str().to_uppercase();
+        let mut node = self.node();
+        let before = node.state().cpo.valid_holders(&uid);
+        node.note(
+            &Actor::partner(issuer),
+            Event::CardHeld {
+                peer_id: peer_id.to_owned(),
+                card: Personal::new(format!("{issuer}/{}", card.uid.as_str()), Box::new(card)),
+            },
+        )?;
+        let holders = node.state().cpo.valid_holders(&uid);
+        if holders == before {
+            return Ok(());
+        }
+        let at = time::OffsetDateTime::now_utc();
+        let card = node.key().digest(CARD, uid.as_bytes()).hex().to_owned();
+        if holders.len() > 1 {
+            tracing::warn!(%card, holders = holders.len(), "two partners hold one uid");
+            node.note(
+                &Actor::partner(issuer),
+                Event::CollisionRaised {
+                    card,
+                    uid: Personal::new(uid.clone(), uid),
+                    holders,
+                    at,
+                },
+            )
+        } else if before.len() > 1 {
+            node.note(&Actor::partner(issuer), Event::CollisionEnded { card, at })
+        } else {
+            Ok(())
+        }
     }
 
     fn within_budget(&self, peer: &str) -> bool {
@@ -1255,20 +1461,14 @@ impl<J: emob_service::journal::Journal> TokensReceiver for Cpo<J> {
                     == Some(party)
             })
             .ok_or_else(|| remote(2001, "this partner did not declare that eMSP"))?;
-        let mut node = self.node();
-        let created = node
+        let created = self
+            .node()
             .state()
             .cpo
             .card_of(&issuer, token.uid.as_str())
             .is_none();
-        node.note(
-            &Actor::partner(&issuer),
-            Event::CardHeld {
-                peer_id: context.peer.peer_id.clone(),
-                card: Personal::new(format!("{issuer}/{}", token.uid.as_str()), Box::new(token)),
-            },
-        )
-        .map_err(|error| remote(3000, error.to_string()))?;
+        self.hold(&issuer, &context.peer.peer_id, token)
+            .map_err(|error| remote(3000, error.to_string()))?;
         Ok(Created::from(created))
     }
 
@@ -1716,7 +1916,7 @@ impl<J: emob_service::journal::Journal> Cpo<J> {
             return;
         };
         let key = self.node().key();
-        let Ok(peer) = registration.as_client_peer(&key) else {
+        let Ok(peer) = registration.as_client_peer(&key, &self.inner.me) else {
             return;
         };
         // The kit's typed post: through the client's URL policy and egress
@@ -1740,7 +1940,11 @@ fn result(kind: CommandResultType, text: &str) -> CommandResult {
     .unwrap_or_else(|_| unreachable!("a command result with a message is well-formed"))
 }
 
-/// What `csmsd` asks: `{ uid, evse }`.
+/// The purpose a uid is digested under: the session's reference and the
+/// collision's name.
+const CARD: &str = "roamd/card";
+
+/// What `csmsd` asks: `{ uid, evse, within_ms }`.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Ask {
@@ -1749,6 +1953,20 @@ pub struct Ask {
     /// The point.
     #[serde(default)]
     pub evse: Option<String>,
+    /// What `csmsd` has left of its budget for this authorisation.
+    pub within_ms: u64,
+}
+
+impl Ask {
+    /// How long an issuer may take: `min(1.5 s, within_ms − 100 ms)`, or
+    /// `None` when no time is left (SR-449).
+    #[must_use]
+    pub fn real_time(&self) -> Option<Duration> {
+        Duration::from_millis(self.within_ms)
+            .checked_sub(MARGIN)
+            .filter(|left| !left.is_zero())
+            .map(|left| left.min(REAL_TIME))
+    }
 }
 
 /// One answer in the empd contract: the card and both references only when
@@ -1790,30 +2008,43 @@ pub async fn authorize<J: emob_service::journal::Journal>(
     cpo: &Cpo<J>,
     ask: &Ask,
 ) -> serde_json::Value {
+    let started = tokio::time::Instant::now();
     let now = time::OffsetDateTime::now_utc();
-    let (card, commanded) = {
+    let (holders, commanded, key) = {
         let node = cpo.node();
         let held = &node.state().cpo;
-        let commanded = held
-            .pre_authorised(&ask.uid, ask.evse.as_deref(), now)
-            .cloned();
         (
-            held.card(&ask.uid).map(Option::<&HeldCard>::cloned),
-            commanded,
+            held.holders(&ask.uid)
+                .into_iter()
+                .filter(|card| node.state().issues_here(card))
+                .cloned()
+                .collect::<Vec<HeldCard>>(),
+            held.pre_authorised(&ask.uid, ask.evse.as_deref(), now)
+                .cloned()
+                .collect::<Vec<Commanded>>(),
+            node.key(),
         )
     };
-    let key = cpo.node().key();
     let digest = |uid: &str| {
-        key.digest("roamd/card", uid.to_uppercase().as_bytes())
+        key.digest(CARD, uid.trim().to_uppercase().as_bytes())
             .hex()
             .to_owned()
     };
-    let card = match card {
-        Err(Ambiguous) => {
-            let why = "two roaming partners hold this uid, so whose card it is cannot be told";
-            return answered("Invalid", why, None, None, digest);
-        }
-        Ok(None) => {
+    let valid: Vec<&HeldCard> = holders.iter().filter(|card| card.token.valid).collect();
+    if valid.len() > 1 {
+        let shared = Shared {
+            card: digest(&ask.uid),
+            cards: valid,
+            commanded,
+            deadline: ask.real_time().map(|within| started + within),
+        };
+        return cpo.settle(&shared, ask.evse.as_deref(), digest).await;
+    }
+    // A holder that marks its card invalid is no second claim on the uid.
+    let card = match (valid.first(), holders.as_slice()) {
+        (Some(card), _) => *card,
+        (None, [card]) => card,
+        (None, []) => {
             return answered(
                 "Unknown",
                 "no roaming partner holds this card",
@@ -1822,20 +2053,30 @@ pub async fn authorize<J: emob_service::journal::Journal>(
                 digest,
             );
         }
-        Ok(Some(card)) => card,
+        (None, _) => {
+            let why = "every partner that holds this uid marks it invalid";
+            return answered("Blocked", why, None, None, digest);
+        }
     };
     let issuer = card.issuer().map(|p| p.to_string()).unwrap_or_default();
-    let (status, reason, authorization) = if let Some(command) = commanded {
+    // Only the card's own issuer starts a charge on it: a command of anybody
+    // else settles nothing (SR-448).
+    let own = commanded
+        .into_iter()
+        .find(|command| card.issuer().as_ref() == Some(&command.partner));
+    let (status, reason, authorization) = if let Some(command) = own {
         (
             "Accepted",
             "the issuer started this charge by command".to_owned(),
             Some(command.reference),
         )
     } else if card.token.whitelist == WhitelistType::Always {
-        let (status, reason) = from_the_list(&card);
+        let (status, reason) = from_the_list(card);
         (status, reason.to_owned(), None)
-    } else {
-        match tokio::time::timeout(REAL_TIME, cpo.ask_issuer(&card, ask.evse.as_deref())).await {
+    } else if let Some(within) = ask.real_time() {
+        let asked =
+            tokio::time::timeout_at(started + within, cpo.ask_issuer(card, ask.evse.as_deref()));
+        match asked.await {
             Ok(Ok(info)) => (
                 match info.allowed {
                     AllowedType::Allowed => "Accepted",
@@ -1853,10 +2094,17 @@ pub async fn authorize<J: emob_service::journal::Journal>(
                 None,
             ),
             _ => {
-                let (status, reason) = from_the_list(&card);
+                let (status, reason) = from_the_list(card);
                 (status, format!("the issuer did not answer: {reason}"), None)
             }
         }
+    } else {
+        (
+            "Invalid",
+            "no time was left to ask the issuer, so the card is refused rather than waved through"
+                .to_owned(),
+            None,
+        )
     };
     tracing::info!(peer = %card.peer_id, %issuer, status, %reason, "partner authorisation");
     // The held card names the person, not the issuer's echo of it: its
@@ -1864,12 +2112,234 @@ pub async fn authorize<J: emob_service::journal::Journal>(
     answered(status, &reason, Some(&card.token), authorization, digest)
 }
 
+/// A tap on a uid two or more partners hold a valid card of.
+struct Shared<'a> {
+    /// The uid's keyed digest: the collision's name.
+    card: String,
+    /// Each holder's card.
+    cards: Vec<&'a HeldCard>,
+    /// The live commands that pre-authorised the uid at this point.
+    commanded: Vec<Commanded>,
+    /// When every issuer's answer is due; `None` when no time is left.
+    deadline: Option<tokio::time::Instant>,
+}
+
+impl Shared<'_> {
+    /// `two partners hold this uid`, or how many do.
+    fn held(&self) -> String {
+        match self.cards.len() {
+            2 => "two partners hold this uid".to_owned(),
+            holders => format!("{holders} partners hold this uid"),
+        }
+    }
+
+    fn card_of(&self, party: &PartyId) -> Option<&HeldCard> {
+        self.cards
+            .iter()
+            .copied()
+            .find(|card| card.issuer().as_ref() == Some(party))
+    }
+
+    /// The command of the one holder that started this charge; none when two
+    /// holders did, which are asked like any tap (SR-448).
+    fn commander(&self) -> Option<&Commanded> {
+        let mut by_holder = BTreeMap::new();
+        for command in &self.commanded {
+            if self.card_of(&command.partner).is_some() {
+                by_holder.insert(&command.partner, command);
+            }
+        }
+        match by_holder.len() {
+            1 => by_holder.into_values().next(),
+            _ => None,
+        }
+    }
+}
+
+impl<J: emob_service::journal::Journal> Cpo<J> {
+    /// Settle a tap on a shared uid by asking every holder at once, under one
+    /// deadline: exactly one `ALLOWED` is the card, anything else refuses. No
+    /// whitelist entry is read, also for `ALWAYS` (SR-447 to SR-450).
+    async fn settle(
+        &self,
+        shared: &Shared<'_>,
+        evse: Option<&str>,
+        digest: impl Fn(&str) -> String,
+    ) -> serde_json::Value {
+        let held = shared.held();
+        let two = shared.cards.len() == 2;
+        let mut asked = Vec::new();
+        let mut allowed = Vec::new();
+        let mut reference = None;
+        let settled: Result<PartyId, String> = if let Some(command) = shared.commander() {
+            reference = Some(command.reference.clone());
+            Ok(command.partner.clone())
+        } else if let Some(deadline) = shared.deadline {
+            let answers = self.ask_holders(&shared.cards, deadline, evse).await;
+            asked = answers.iter().map(|(party, _)| party.clone()).collect();
+            allowed = answers
+                .iter()
+                .filter(|(_, info)| info.is_some())
+                .map(|(party, _)| party.clone())
+                .collect();
+            match emob_roam::collision::settle(
+                answers.iter().map(|(party, info)| (party, info.is_some())),
+            ) {
+                Ok(party) => {
+                    reference = answers
+                        .into_iter()
+                        .find(|(asked, _)| *asked == party)
+                        .and_then(|(_, info)| info?.authorization_reference)
+                        .map(|reference| reference.as_str().to_owned());
+                    Ok(party)
+                }
+                Err(_) if asked.is_empty() => Err(format!(
+                    "{held} and {} can be asked",
+                    if two { "neither" } else { "none" }
+                )),
+                Err(emob_roam::collision::Unsettled::Several) => Err(format!(
+                    "{held} and {} allowed it",
+                    if two { "both" } else { "more than one" }
+                )),
+                Err(emob_roam::collision::Unsettled::Nobody) => Err(format!(
+                    "{held} and {} allowed it",
+                    if two { "neither" } else { "none" }
+                )),
+            }
+        } else {
+            Err(format!("{held} and no time was left to ask them"))
+        };
+        let commanded = settled.is_ok() && asked.is_empty();
+        let (party, reason) = match settled {
+            Ok(party) if commanded => (
+                Some(party),
+                "the issuer started this charge by command".to_owned(),
+            ),
+            Ok(party) => {
+                let reason = format!("{held}; {party} allowed it");
+                (Some(party), reason)
+            }
+            Err(reason) => (None, reason),
+        };
+        tracing::info!(card = %shared.card, ?party, %reason, "a tap on a shared uid");
+        // Journalled before it is answered: a tap that charges and is not in
+        // the journal is one nobody can account for (SR-450).
+        let noted = self.node().note(
+            &Actor::service("csmsd"),
+            Event::CollisionTapped {
+                card: shared.card.clone(),
+                asked,
+                allowed,
+                outcome: if party.is_some() {
+                    TapOutcome::Accepted
+                } else {
+                    TapOutcome::Refused
+                },
+                party: party.clone(),
+                reason: reason.clone(),
+                commanded,
+                at: time::OffsetDateTime::now_utc(),
+            },
+        );
+        if let Err(error) = noted {
+            return answered("Invalid", &error.to_string(), None, None, digest);
+        }
+        match party.as_ref().and_then(|party| shared.card_of(party)) {
+            Some(card) => answered("Accepted", &reason, Some(&card.token), reference, digest),
+            None => answered("Invalid", &reason, None, None, digest),
+        }
+    }
+
+    /// Ask every holder with a Tokens endpoint at once: each with what it
+    /// answered, when that was `ALLOWED` before the deadline. Silence, a
+    /// failure and a late answer are each one `not allowed` (SR-449).
+    ///
+    /// The question names no party `[OCPI 2.3.0 §mod_tokens]`, so a platform
+    /// is asked once for all its parties that hold the uid, and its `ALLOWED`
+    /// counts for the holder its answer's token names, or for nobody.
+    async fn ask_holders(
+        &self,
+        cards: &[&HeldCard],
+        deadline: tokio::time::Instant,
+        evse: Option<&str>,
+    ) -> Vec<(PartyId, Option<AuthorizationInfo>)> {
+        // One question per platform and token type, with every holder it is for.
+        let mut questions: Vec<(&HeldCard, Vec<PartyId>)> = Vec::new();
+        {
+            let node = self.node();
+            let peers = node.state().peers();
+            for card in cards {
+                let askable = peers
+                    .registered()
+                    .any(|r| r.peer_id == card.peer_id && r.endpoint("tokens", "SENDER").is_some());
+                let Some(party) = card.issuer().filter(|_| askable) else {
+                    continue;
+                };
+                match questions.iter_mut().find(|(asked, _)| {
+                    asked.peer_id == card.peer_id && asked.token.token_type == card.token.token_type
+                }) {
+                    Some((_, parties)) => parties.push(party),
+                    None => questions.push((card, vec![party])),
+                }
+            }
+        }
+        let answers = futures_util::future::join_all(
+            questions
+                .iter()
+                .map(|(card, _)| tokio::time::timeout_at(deadline, self.ask_issuer(card, evse))),
+        )
+        .await;
+        let mut heard = Vec::new();
+        for ((card, parties), answer) in questions.into_iter().zip(answers) {
+            let peer = &card.peer_id;
+            let info = match answer {
+                Ok(Ok(info)) => Some(info).filter(|info| info.allowed == AllowedType::Allowed),
+                Ok(Err(error)) => {
+                    tracing::warn!(%peer, why = %unanswered(&error), "a holder of a shared uid did not answer");
+                    None
+                }
+                Err(_) => {
+                    tracing::warn!(%peer, why = "no answer inside the deadline", "a holder of a shared uid did not answer");
+                    None
+                }
+            };
+            let named = info.as_ref().and_then(|info| {
+                party_of(
+                    info.token.country_code.as_str(),
+                    info.token.party_id.as_str(),
+                )
+            });
+            if info.is_some() && !named.as_ref().is_some_and(|named| parties.contains(named)) {
+                tracing::warn!(%peer, "an ALLOWED for a party that was not asked counts for nobody");
+            }
+            for party in parties {
+                let own = info.clone().filter(|_| named.as_ref() == Some(&party));
+                heard.push((party, own));
+            }
+        }
+        heard
+    }
+}
+
+/// Why a holder gave no answer, without the URL that ends in the uid.
+fn unanswered(error: &OcpiError) -> String {
+    match error {
+        OcpiError::Remote { .. }
+        | OcpiError::Unauthorized(_)
+        | OcpiError::MalformedJson(_)
+        | OcpiError::Status { .. }
+        | OcpiError::Decode { .. }
+        | OcpiError::Invalid(_) => crate::inbound::clause(error),
+        _ => "the partner could not be reached".to_owned(),
+    }
+}
+
 impl<J: emob_service::journal::Journal> Cpo<J> {
     async fn ask_issuer(
         &self,
         card: &HeldCard,
         evse: Option<&str>,
-    ) -> Result<ocpi_kit::v2_3_0::tokens::AuthorizationInfo, OcpiError> {
+    ) -> Result<AuthorizationInfo, OcpiError> {
         let registration = self
             .node()
             .state()
@@ -1887,7 +2357,7 @@ impl<J: emob_service::journal::Journal> Cpo<J> {
         }
         let key = self.node().key();
         let peer = registration
-            .as_client_peer(&key)
+            .as_client_peer(&key, &self.inner.me)
             .map_err(|error| OcpiError::Transport(error.to_string()))?;
         let location = evse.and_then(|evse| {
             let published = self.published();

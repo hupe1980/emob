@@ -2,16 +2,12 @@
 //!
 //! # The bytes that go out are the bytes the account describes
 //!
-//! `ocpi-kit` will translate a canonical 2.3.0 record onto a peer's version by
-//! itself, and this does not use that path. `emob_roam::ocpi::cdr::for_partner`
-//! has already produced the partner's copy **and the account of what carrying
-//! it there cost**, by JSON Pointer *into that copy*. A second downgrade at the
-//! wire would send a document the account does not describe — pointers into a
-//! copy nobody received — and both documents are valid, both validate, and only
-//! one of them is the one the note is about.
-//!
-//! So the request carries the bytes the outbox holds, and the version is
-//! whatever `Outbound` says it is.
+//! The outbox holds a record as OCPI 2.3.0. [`Dispatcher::render`] writes it in
+//! the version its partner is registered in **when it is sent**, through the
+//! kit's conversions, and returns the bytes, their SHA-256 and what both crossings
+//! lost. The journal takes that before the bytes leave, and [`Dispatcher`]
+//! sends those bytes and no others, so a partner that registers again in
+//! another version gets its next record, and a queued one, in that version.
 //!
 //! # A failure to reach a partner is not a refusal
 //!
@@ -27,13 +23,14 @@
 //! is required to treat the second as the first.
 
 use emob_core::PartyId;
-use emob_roam::ocpi::cdr::Outbound;
+use emob_roam::crossing::AbsorbLossy as _;
 
 use crate::peering::Registration;
-use ocpi_kit::ModuleId;
 use ocpi_kit::client::{ClientConfig, OcpiClient, OcpiRequest};
+use ocpi_kit::convert::{legacy::Parties, wire::ObjectKind};
 use ocpi_kit::transport::{OcpiError, RoutingHeaders, header_str, headers};
 use ocpi_kit::types::{PartyRef, Url};
+use ocpi_kit::{ModuleId, VersionNumber};
 
 /// What a partner said, or did not say.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,6 +63,30 @@ pub enum Answer {
         /// What went wrong on this side of the wire.
         why: String,
     },
+}
+
+/// A record as it leaves: the bytes, and the account the journal takes first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rendered {
+    /// The request body.
+    pub body: Vec<u8>,
+    /// Its version, its digest and what the crossings lost.
+    pub sent: crate::Sent,
+}
+
+/// Where a partner takes records, and the peer it takes them from.
+#[derive(Debug)]
+pub struct Route {
+    endpoint: String,
+    peer: ocpi_kit::client::Peer,
+}
+
+impl Route {
+    /// The URL the partner published for its CDRs Receiver.
+    #[must_use]
+    pub fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
 }
 
 /// Why a node could not even attempt a delivery.
@@ -101,8 +122,11 @@ pub enum DispatchSetupError {
 /// `OcpiError::was_answered` is that question, and it is the kit's: it is
 /// `false` only for a failure on this side of the wire — a dead socket, a
 /// timeout, a URL the policy refused, a document this build could not encode.
+///
+/// A refused **token** is an answer about the connection: the receiver judged
+/// no record, so the record stays owed until the credentials are right again.
 fn classify(error: &OcpiError) -> Answer {
-    if error.was_answered() {
+    if error.was_answered() && !matches!(error, OcpiError::Unauthorized(_)) {
         Answer::Refused {
             reason: error.to_string(),
         }
@@ -148,71 +172,102 @@ impl Dispatcher {
         })
     }
 
-    /// `POST` one record to the platform that registered for it.
+    /// Write a record's 2.3.0 document in the version `to` is registered in.
+    /// `place` is the Location it names, where this party publishes one: OCPI
+    /// 2.1.1 embeds it and a record holds only part of it.
     ///
-    /// The document is sent **as this workspace wrote it** — see the module
-    /// documentation — and the answer is one of three things, never two.
-    pub async fn deliver(
+    /// # Errors
+    ///
+    /// The sentence to log for a document the version has no honest form for;
+    /// the record stays queued.
+    pub fn render(
+        &self,
+        document: &emob_roam::Crossing<ocpi_kit::v2_3_0::Cdr>,
+        to: &Registration,
+        place: Option<&ocpi_kit::v2_3_0::locations::Location>,
+    ) -> Result<Rendered, String> {
+        use sha2::Digest as _;
+
+        let unencodable =
+            |error: serde_json::Error| format!("the record could not be encoded: {error}");
+        let mut account = emob_roam::Crossing::lossless(());
+        account.absorb_notes("", document.notes().iter().cloned());
+        let body = if to.version == VersionNumber::V2_3_0 {
+            serde_json::to_vec(&document.value)
+        } else {
+            // A 2.1.1 record names neither party, so its crossing is told both.
+            let mut parties = Parties::cpo(self.me.clone());
+            if let Some(partner) = to.party_as(emob_core::Role::Emsp) {
+                parties = parties.with_peer(partner);
+            }
+            if let Some(place) = place {
+                parties = parties.at(place);
+            }
+            let older = ObjectKind::Cdr
+                .bridge_with(
+                    &VersionNumber::V2_3_0,
+                    &to.version,
+                    serde_json::to_value(&document.value).map_err(unencodable)?,
+                    Some(&parties),
+                )
+                .map_err(|error| format!("OCPI {} cannot hold it: {error}", to.version))?;
+            account.absorb("", &older.lossy);
+            serde_json::to_vec(&older.value)
+        }
+        .map_err(unencodable)?;
+        Ok(Rendered {
+            sent: crate::Sent {
+                version: to.version.clone(),
+                digest: hex::encode(sha2::Sha256::digest(&body)),
+                loss: account.notes().to_vec(),
+            },
+            body,
+        })
+    }
+
+    /// Where a record for `to` goes and as whom, or why it cannot go: settled
+    /// before the journal says it left.
+    ///
+    /// # Errors
+    ///
+    /// The sentence to log; the record stays queued.
+    pub fn route(
         &self,
         to: &Registration,
         key: &emob_service::vault::DataKey,
-        document: &Outbound,
-    ) -> Answer {
-        let Some(endpoint) = to.endpoint("cdrs", "RECEIVER") else {
-            return Answer::Unreached {
-                why: format!(
-                    "{} published no Receiver interface for the CDRs module when it registered, \
-                     so there is nowhere to push a record `[OCPI 2.3.0 §mod_cdrs]`",
-                    to.peer_id
-                ),
-            };
-        };
-        let peer = match to.as_client_peer(key) {
-            Ok(peer) => peer,
-            Err(error) => {
-                return Answer::Unreached {
-                    why: format!("{} cannot be described as a peer: {error}", to.peer_id),
-                };
-            }
-        };
+    ) -> Result<Route, String> {
+        let endpoint = to.endpoint("cdrs", "RECEIVER").ok_or_else(|| {
+            format!(
+                "{} published no Receiver interface for the CDRs module when it registered, \
+                 so there is nowhere to push a record `[OCPI 2.3.0 §mod_cdrs]`",
+                to.peer_id
+            )
+        })?;
+        let peer = to
+            .as_client_peer(key, &self.me)
+            .map_err(|error| format!("{} cannot be described as a peer: {error}", to.peer_id))?;
+        Ok(Route {
+            endpoint: endpoint.to_owned(),
+            peer,
+        })
+    }
 
-        let request = OcpiRequest::new(
+    /// `POST` one record to the platform that registered for it.
+    ///
+    /// The body is the one [`Self::render`] hashed, and the answer is one of three
+    /// things, never two.
+    pub async fn deliver(&self, route: &Route, record: &Rendered) -> Answer {
+        let peer = &route.peer;
+        let mut request = OcpiRequest::new(
             http::Method::POST,
-            Url::new_lenient(endpoint),
+            Url::new_lenient(&route.endpoint),
             ModuleId::Cdrs,
         )
         .routed(RoutingHeaders {
             to: peer.default_party().cloned(),
             from: self.me.clone(),
         });
-
-        // One `with_body` per version, because the body is the document this
-        // side produced and its type differs. Everything after this point is
-        // the same request.
-        let request = match document {
-            Outbound::V2_3_0(cdr) => request.with_body(cdr.as_ref()),
-            Outbound::V2_2_1(cdr) => request.with_body(cdr.as_ref()),
-            // `Outbound` is `#[non_exhaustive]`: a version the kit adds and
-            // this build has never encoded is **not** something to send with a
-            // guessed body.
-            other => {
-                return Answer::Unreached {
-                    why: format!(
-                        "this build cannot write an OCPI {} document, so the record stays \
-                         queued rather than going out in a version nothing here produced",
-                        other.version()
-                    ),
-                };
-            }
-        };
-        let request = match request {
-            Ok(request) => request,
-            Err(error) => {
-                return Answer::Unreached {
-                    why: format!("the record could not be encoded for the wire: {error}"),
-                };
-            }
-        };
+        request.body = Some(record.body.clone());
 
         match self
             .client

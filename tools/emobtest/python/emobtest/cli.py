@@ -138,12 +138,12 @@ def _ocpi(args: argparse.Namespace) -> int:
     from . import ocpi
 
     if args.role == "cpo":
-        with ocpi.Cpo(party=args.party) as cpo:
+        with ocpi.Cpo(party=args.party, version=args.ocpi) as cpo:
             report = cpo.rehearse(
                 args.versions, args.token_a, allowed=args.allowed, blocked=args.blocked
             )
     elif args.probe:
-        report = ocpi.probe_partner(args.versions, args.token_a)
+        report = ocpi.probe_partner(args.versions, args.token_a, args.ocpi)
     else:
         host, _, port = args.listen.rpartition(":")
         cards = {uid: True for uid in args.card} | {uid: False for uid in args.blocked_card}
@@ -153,6 +153,7 @@ def _ocpi(args: argparse.Namespace) -> int:
             listen=(host or "127.0.0.1", int(port or 0)),
             public_url=args.public_url,
             whitelist=args.whitelist,
+            version=args.ocpi,
         ) as emsp:
             report = emsp.rehearse(
                 args.versions, args.token_a, wait=args.wait, keep=args.keep, start=args.start
@@ -264,6 +265,13 @@ def main(argv: list[str] | None = None) -> int:
         choices=["ALWAYS", "ALLOWED", "ALLOWED_OFFLINE", "NEVER"],
         help="how the CPO may let the cards charge without asking",
     )
+    for side in (cpo, emsp):
+        side.add_argument(
+            "--version",
+            dest="ocpi",
+            choices=["2.3.0", "2.2.1"],
+            help="speak this OCPI version only (default: the newest both speak)",
+        )
     emsp.add_argument("--start", metavar="EVSE", help="start a charge at this EVSE by command")
 
     p = sub.add_parser("recover", help="retrieve and authenticate one originally addressed event")

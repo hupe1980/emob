@@ -42,6 +42,34 @@ pub const CHARGE_POINTS: [ChargePoint; 3] = [
     },
 ];
 
+/// The `[[agents]]` block: the agent `support` of the operator's own party,
+/// its key file and manifest beside the estate (spec 064).
+#[must_use]
+pub fn agent(public_key: &str) -> String {
+    format!(
+        "\n[[agents]]\nname = \"{name}\"\nparty = \"DE*MUS\"\ntoken_env = \"{token}\"\n\
+         key_file = \"{name}.key\"\npublic_key = \"{public_key}\"\nmanifest = \"{name}.yaml\"\n",
+        name = super::agent::NAME,
+        token = super::agent::TOKEN_ENV,
+    )
+}
+
+/// The `[[partners]]` block of the second eMSP, which holds a card uid the
+/// first holds too (spec 064).
+#[must_use]
+pub fn second_partner() -> String {
+    let who = super::shared_card::SECOND;
+    format!(
+        "\n[[partners]]\nparty = \"{country}*{id}\"\ntoken_a_env = \"{token_a}\"\n\
+         billing = {{ name = \"{name}\", street = \"Kade 1\", post_code = \"1011AA\", \
+         city = \"Amsterdam\", country = \"NL\", vat_id = \"NL123456789B01\" }}\n",
+        country = who.country,
+        id = who.id,
+        name = who.name,
+        token_a = super::shared_card::TOKEN_A_ENV,
+    )
+}
+
 /// The card the partner's contract carries, and the one it blocked.
 pub const GOOD_CARD: &str = "04A1B2C3D4E5F6";
 /// See [`GOOD_CARD`].
@@ -61,20 +89,18 @@ pub mod env {
     /// The partner's bootstrap token.
     pub const TOKEN_A: &str = "EMOB_PARTNER_DE_MSP_TOKEN_A";
     /// One data key per private journal.
-    pub const DATA_KEYS: [&str; 5] = [
+    pub const DATA_KEYS: [&str; 4] = [
         "CSMSD_DATA_KEY",
         "ROAMD_DATA_KEY",
         "EMPD_DATA_KEY",
         "BILLD_DATA_KEY",
-        "ACCOUNTINGD_DATA_KEY",
     ];
     /// The head-signing keys (spec 008), one per journalled daemon.
-    pub const SIGNING_KEYS: [&str; 5] = [
+    pub const SIGNING_KEYS: [&str; 4] = [
         "CSMSD_SIGNING_KEY",
         "ROAMD_SIGNING_KEY",
         "EMPD_SIGNING_KEY",
         "BILLD_SIGNING_KEY",
-        "ACCOUNTINGD_SIGNING_KEY",
     ];
 }
 
@@ -93,8 +119,8 @@ pub struct Ports {
     pub empd: SocketAddr,
     /// deskd, Heute.
     pub deskd: SocketAddr,
-    /// Finance ledger.
-    pub accountingd: SocketAddr,
+    /// The account system's receiver.
+    pub account_system: SocketAddr,
     /// Customer portal.
     pub portald: SocketAddr,
 }
@@ -109,6 +135,10 @@ pub fn meters(seed: u64) -> Vec<VirtualStation> {
         .map(|index| VirtualStation::new(index, &mut rng))
         .collect()
 }
+
+/// The issuer the estate is written with until the demo's identity provider
+/// has its port: `demo` puts the provider's own in its place.
+pub const ISSUER: &str = "http://127.0.0.1:1";
 
 /// The estate's text.
 ///
@@ -227,6 +257,14 @@ creditor_id = "DE98ZZZ09999999999"
 contact = {{ name = "Rechnungswesen", phone = "+49 3601 4711-0", email = "rechnung@stadtwerke-musterstadt.example" }}
 public_url = "http://{billd}"
 
+# The account system that issues the customers' bills (konto). `billd` hands
+# closed retail months to it; both secrets are named, never written here.
+[account_system]
+url = "http://{account_system}/v1"
+signing_secret_env = "EMOB_KONTO_SIGNING_SECRET"   # whsec_<base64>, konto's alone
+producer_token_env = "EMOB_KONTO_PRODUCER_TOKEN"
+portal_url = "http://{account_system}/"
+
 # Unissued RFID for the standalone driver-enrolment walkthrough.
 [[retail_accounts]]
 id = "PAYER-PRIVATE"
@@ -288,6 +326,7 @@ name = "desk reader"
 token_env = "{desk_read}"
 
 [csms]
+agent_store = "agents.redb"
 tls_cert = "{cert}"
 tls_key = "{key}"
 client_ca = "{ca}"
@@ -299,20 +338,21 @@ idle_timeout_secs = 900
 token_env = "{desk_read}"
 time_zone = "Europe/Berlin"
 
-[[portal_users]]
-subject = "mika"
-secret_env = "EMOB_PORTAL_MIKA"
-
 [portal]
 public_url = "http://{portald}"
 imprint_url = "https://stadtwerke-musterstadt.example/impressum"
 privacy_url = "https://stadtwerke-musterstadt.example/datenschutz"
 
+[portal.sign_in]
+issuer = "{issuer}"
+client_id = "emob-portal"
+client_secret_env = "EMOB_PORTAL_CLIENT_SECRET"
+audience = "https://emob.example/customer"
+
 [receipts]
 public_url = "http://{csmsd}"
 
 [services]
-accountingd = "http://{accountingd}"
 billd = "http://{billd}"
 roamd = "http://{roamd}"
 empd = "http://{empd}"
@@ -343,7 +383,8 @@ reach_back_allow = ["127.0.0.1", "::1", "localhost"]
         key = tls("server.key"),
         ca = tls("ca.pem"),
         portald = ports.portald,
-        accountingd = ports.accountingd,
+        issuer = ISSUER,
+        account_system = ports.account_system,
         csmsd = ports.csmsd,
         billd = ports.billd,
         roamd = ports.roamd,
@@ -367,7 +408,7 @@ mod tests {
             empd: at(9585),
             deskd: at(9587),
             portald: at(9589),
-            accountingd: at(9591),
+            account_system: at(9591),
         }
     }
 
@@ -390,6 +431,10 @@ mod tests {
         assert_eq!(csmsd.meter_keys.len(), 3);
         let _: billd::daemon::Estate = estate::from_str(&text).expect("billd's");
         let _: roamd::daemon::Estate = estate::from_str(&text).expect("roamd's");
+        let both = format!("{text}{}", second_partner());
+        let roamd: roamd::daemon::Estate = estate::from_str(&both).expect("roamd's, with two");
+        assert_eq!(roamd.partners.len(), 2);
+        let _: billd::daemon::Estate = estate::from_str(&both).expect("billd's, with two");
         let _: empd::daemon::Estate = estate::from_str(&text).expect("empd's");
         let _: deskd::Estate = estate::from_str(&text).expect("deskd's");
     }

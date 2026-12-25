@@ -3,18 +3,18 @@
 //!
 //! # What it decides, and what it must not
 //!
-//! Both crossings are built and proven. [`emob_roam::ocpi::cdr::for_partner`]
-//! carries a canonical record onto the OCPI version the registry records a peer
-//! as speaking; [`emob_roam::oicp::cdr::to_oicp`] carries it onto Hubject's
-//! wire, where it carries no money at all; [`emob_roam::from_ocpi`] reads
+//! Both crossings are built and proven. [`emob_roam::ocpi::cdr::to_ocpi`]
+//! carries a canonical record onto OCPI 2.3.0, and [`dispatch::Dispatcher::render`]
+//! onto the version its partner registered in; [`emob_roam::oicp::cdr::to_oicp`]
+//! carries it onto Hubject's wire, where it carries no money at all; [`emob_roam::from_ocpi`] reads
 //! a partner's document back, **unpriced**. None of that is here, and none of it
 //! could be: a document is what a domain crate says it is.
 //!
 //! What is here is the half a domain crate cannot have — a **ledger of what was
 //! sent to whom, and what came back** — and the four questions that need it:
 //!
-//! 1. **Who is owed this record?** [`Roamd::consign`], routed out of the
-//!    contract identifier's own issuer rather than a map somebody maintains.
+//! 1. **Who is owed this record?** [`Roamd::consign`], routed to the card's
+//!    issuer, the partner that allowed the charge.
 //! 2. **May it be sent at all?** A record a partner has already accepted is
 //!    sealed: `[OCPI 2.3.0 §mod_cdrs]` says *"it cannot be changed or replaced
 //!    once sent to the eMSP. Changes are simply not allowed. Instead, a Credit
@@ -74,7 +74,6 @@ pub use peering::{Peers, Registration, Registry};
 
 use emob_cdr::{Cdr, CdrKey, CdrLedger};
 use emob_core::{Money, PartyId};
-use emob_roam::ocpi::cdr::Outbound;
 use emob_roam::{
     Inbound, Partner, PartnerRegistry, Reach, RoamError, RoamingToken, SignedDataPolicy, Wire,
 };
@@ -118,6 +117,18 @@ impl Delivery {
     pub const fn is_accepted(&self) -> bool {
         matches!(self, Self::Accepted { .. })
     }
+}
+
+/// One body a record left as (SR-453).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Sent {
+    /// The OCPI version it was written in.
+    pub version: ocpi_kit::VersionNumber,
+    /// The SHA-256 of the bytes, in hex.
+    pub digest: String,
+    /// What the crossings lost: `to_ocpi`'s notes, then the kit's for the
+    /// version.
+    pub loss: Vec<emob_roam::Note>,
 }
 
 /// One record on its way to one partner.
@@ -238,27 +249,6 @@ pub enum DispatchError {
         offered: Wire,
     },
 
-    /// The contract identifier is in a scheme this build cannot read a provider
-    /// out of, and no partner claims it explicitly.
-    ///
-    /// A **different** operational problem from
-    /// [`RoamError::NoRoute`], which the registry
-    /// cannot tell apart on its own because both arrive as "no route". There the
-    /// contract names a provider and nobody peers with it — a partner is
-    /// missing. Here the identifier is in an eMSP's own scheme, which
-    /// `[OCPI 2.3.0 §mod_tokens]` permits, and the registry needs the explicit
-    /// `Partner::issuing` entry that says which namespace it covers. One message
-    /// for the two would send an operator looking for the wrong thing.
-    #[error(
-        "no provider can be read out of the contract {contract} and no partner claims it: an \
-         eMSP may issue under its own scheme, and the registry needs a `Partner::issuing` \
-         entry naming the namespace rather than a route by prefix"
-    )]
-    UnroutableContract {
-        /// The identifier, as it arrived.
-        contract: String,
-    },
-
     /// A re-rating produced a record with no price on it.
     ///
     /// Unreachable through [`Roamd::settle`], which prices through
@@ -270,6 +260,14 @@ pub enum DispatchError {
     /// nobody queries.
     #[error("re-rating {key} produced no price, and a price of zero is a statement")]
     NotRated {
+        /// Which record.
+        key: String,
+    },
+
+    /// The partner's record states no tax, as an OCPI 2.1.1 one cannot, so
+    /// what it is owed gross is not in it.
+    #[error("{key} states no tax, so what its CPO is owed gross is not known from it")]
+    NoGross {
         /// Which record.
         key: String,
     },
@@ -413,7 +411,7 @@ pub enum Verdict {
 pub struct Settlement {
     /// Which record.
     pub key: CdrKey,
-    /// What the partner's own document says the session came to.
+    /// What the partner's own document says the session came to, gross.
     pub owed_to_partner: Money,
     /// What this side's retail tariff makes of the same periods, gross.
     pub owed_by_driver: Money,
@@ -452,16 +450,17 @@ pub struct Roamd {
     position_of: BTreeMap<CdrKey, u64>,
     /// The next position.
     filed: u64,
-    /// The **document** for each of those, as it will go on the wire.
+    /// The **document** for each of those: OCPI 2.3.0, with what `to_ocpi`
+    /// lost.
     ///
-    /// A transactional outbox holds the message, not a recipe for one. The
-    /// crossing that produced it also produced the account of what carrying it
-    /// there cost, by JSON Pointer *into this copy* — so a second rendering,
-    /// from a session that has since been re-rated or a registry that has since
-    /// changed, would send a document the account does not describe. Rendered
-    /// once, recorded with the decision, and sent verbatim however many times
-    /// the wire takes.
-    outbox: BTreeMap<CdrKey, emob_roam::ocpi::cdr::Outbound>,
+    /// A transactional outbox holds the message, not a recipe for one: rendered
+    /// once from the session, recorded with the decision, and never from a
+    /// session that has since been re-rated. The partner's **version** is not
+    /// part of it. That is whatever the partner is registered in when the
+    /// record is sent, and [`dispatch::render`] writes those bytes then.
+    outbox: BTreeMap<CdrKey, emob_roam::Crossing<ocpi_kit::v2_3_0::Cdr>>,
+    /// What left for each record: version, digest and loss, once per digest.
+    sent: BTreeMap<CdrKey, Vec<Sent>>,
     /// The records partners have sent, for the idempotency a receiver owes.
     inbound: CdrLedger,
     /// …and the original documents, indexed by owner and case-folded OCPI CDR id.
@@ -517,10 +516,7 @@ impl Roamd {
     /// (spec 051).
     pub fn sent_records(&self) -> impl Iterator<Item = (&PartyId, &ocpi_kit::v2_3_0::Cdr)> {
         self.outbox.iter().filter_map(|(key, document)| {
-            let emob_roam::ocpi::cdr::Outbound::V2_3_0(cdr) = document else {
-                return None;
-            };
-            Some((self.outbound.get(key)?.recipient(), cdr.as_ref()))
+            Some((self.outbound.get(key)?.recipient(), &document.value))
         })
     }
 
@@ -556,6 +552,7 @@ impl Roamd {
             position_of: BTreeMap::new(),
             filed: 0,
             outbox: BTreeMap::new(),
+            sent: BTreeMap::new(),
             peers: crate::peering::Peers::new(),
             inbound: CdrLedger::new(),
             received: BTreeMap::new(),
@@ -672,18 +669,16 @@ impl Roamd {
 
     /// Address a record to the party that will pay it.
     ///
-    /// Routed out of the **contract identifier's own issuer**, so a record goes
-    /// to the provider the driver actually holds a contract with rather than to
-    /// whoever a map says. A direct peer claiming that namespace wins; failing
-    /// that, a hub; failing that, this is [`RoamError::NoRoute`] — a record sent
-    /// to a party that never had the driver is settlement money leaving for the
-    /// wrong company.
+    /// Routed by the **token's issuer**: the partner whose card it was, which
+    /// is the one that allowed the charge. A direct peer claiming that issuer
+    /// wins; failing that, a hub; failing that, this is [`RoamError::NoRoute`]
+    /// — a record sent to a party that never had the driver is settlement
+    /// money leaving for the wrong company.
     ///
     /// # Errors
     ///
-    /// [`RoamError::NoRoute`] where nobody claims the contract's namespace,
-    /// [`DispatchError::UnroutableContract`] where no provider can be read out
-    /// of the identifier at all, [`DispatchError::AlreadyAccepted`] for a record
+    /// [`RoamError::NoRoute`] where nobody claims the token's issuer,
+    /// [`DispatchError::AlreadyAccepted`] for a record
     /// its partner has already taken — which is sealed
     /// `[OCPI 2.3.0 §mod_cdrs]` — and [`DispatchError::CreditNotAcceptedYet`]
     /// for a replacement sent before the reversal it depends on.
@@ -732,21 +727,13 @@ impl Roamd {
             });
         }
 
-        // Two causes, two messages. `route` answers `None` both for a contract
-        // whose provider nobody peers with and for one in a scheme this build
-        // reads no provider out of at all, and an operator told "no partner
-        // routes a contract issued by …" for the second goes looking for a
-        // partner that is not the problem (D268).
-        let Some(reach) = self.registry.route(&token.contract_id) else {
-            return Err(match emob_roam::partner::issuer_of(&token.contract_id) {
-                Some(issuer) => RoamError::NoRoute {
-                    issuer: issuer.to_string(),
-                }
-                .into(),
-                None => DispatchError::UnroutableContract {
-                    contract: token.contract_id.to_string(),
-                },
-            });
+        // The card's issuer is the partner that allowed the charge: of two
+        // partners holding one uid, only that one is sent the record (SR-448).
+        let Some(reach) = self.registry.reach(&token.issuer) else {
+            return Err(RoamError::NoRoute {
+                issuer: token.issuer.to_string(),
+            }
+            .into());
         };
         let wire = self
             .registry
@@ -799,22 +786,21 @@ impl Roamd {
         Ok(self.file(consignment))
     }
 
-    /// Build the OCPI document for a consignment, in the version its partner
-    /// speaks.
+    /// Build the OCPI 2.3.0 document for a consignment.
     ///
     /// # Errors
     ///
     /// [`DispatchError::NotConsigned`], [`DispatchError::WrongWire`] for a
     /// partner reached over OICP, and everything
-    /// [`emob_roam::ocpi::cdr::for_partner`] refuses.
+    /// [`emob_roam::ocpi::cdr::to_ocpi`] refuses.
     pub fn prepare(
         &self,
         key: &CdrKey,
         cdr: &Cdr,
         context: &emob_roam::ocpi::cdr::Context<'_>,
-    ) -> Result<emob_roam::Crossing<Outbound>, DispatchError> {
+    ) -> Result<emob_roam::Crossing<ocpi_kit::v2_3_0::Cdr>, DispatchError> {
         let partner = self.partner_for(key, Wire::Ocpi)?;
-        Ok(emob_roam::ocpi::cdr::for_partner(cdr, partner, context)?)
+        Ok(emob_roam::ocpi::cdr::to_ocpi(cdr, partner, context)?)
     }
 
     /// Build the OICP document for a consignment reached through a broker.
@@ -883,14 +869,41 @@ impl Roamd {
     /// routed, and `Node::consign` is where that happens. A caller that could
     /// replace a document after the account was written would be replacing the
     /// thing the account is about.
-    pub(crate) fn hold_document(&mut self, key: &CdrKey, document: emob_roam::ocpi::cdr::Outbound) {
+    pub(crate) fn hold_document(
+        &mut self,
+        key: &CdrKey,
+        document: emob_roam::Crossing<ocpi_kit::v2_3_0::Cdr>,
+    ) {
         self.outbox.insert(key.clone(), document);
+    }
+
+    /// What left for a record, oldest first: one entry per digest (SR-453).
+    #[must_use]
+    pub fn sent(&self, key: &CdrKey) -> &[Sent] {
+        self.sent.get(key).map_or(&[], Vec::as_slice)
+    }
+
+    pub(crate) fn hold_sent(&mut self, key: &CdrKey, sent: Sent) {
+        let held = self.sent.entry(key.clone()).or_default();
+        if !held.iter().any(|earlier| earlier.digest == sent.digest) {
+            held.push(sent);
+        }
     }
 
     /// The complete accepted OCPI document under its owner and receiver identity.
     #[must_use]
     pub fn document_received(&self, key: &CdrKey) -> Option<&ocpi_kit::v2_3_0::Cdr> {
         self.received.get(key).map(Box::as_ref)
+    }
+
+    /// Whether the estate still names the issuer of `card` as an eMSP: a card
+    /// handed over under a grant since withdrawn starts nothing.
+    pub(crate) fn issues_here(&self, card: &crate::cpo::HeldCard) -> bool {
+        card.issuer().is_some_and(|issuer| {
+            self.registry
+                .get(&issuer)
+                .is_some_and(|grant| grant.has_role(emob_core::Role::Emsp))
+        })
     }
 
     /// The platforms registered with this node.
@@ -904,13 +917,13 @@ impl Roamd {
         &mut self.peers
     }
 
-    /// The document for a record, as it was rendered when the record was
-    /// routed.
+    /// The OCPI 2.3.0 document for a record, as it was rendered when the
+    /// record was routed, with what that crossing lost.
     ///
     /// `None` for a record consigned without one, which is the OICP path and a
     /// test that is only about routing.
     #[must_use]
-    pub fn document(&self, key: &CdrKey) -> Option<&emob_roam::ocpi::cdr::Outbound> {
+    pub fn document(&self, key: &CdrKey) -> Option<&emob_roam::Crossing<ocpi_kit::v2_3_0::Cdr>> {
         self.outbox.get(key)
     }
 
@@ -1015,6 +1028,7 @@ impl Roamd {
                     inbound.cdr.key.to_string(),
                     Box::new(document.clone()),
                 ),
+                loss: Vec::new(),
                 owed: None,
             });
         }
@@ -1119,7 +1133,8 @@ impl Roamd {
     ///
     /// Every gate that door applies, and [`DispatchError::NotRated`] for the
     /// price it cannot produce — which it always can, and which is a refusal
-    /// rather than a zero because a zero is a statement.
+    /// rather than a zero because a zero is a statement. And
+    /// [`DispatchError::NoGross`] for a record that states no tax.
     pub fn settle(
         &self,
         inbound: &Inbound,
@@ -1136,7 +1151,9 @@ impl Roamd {
         };
         Ok(Settlement {
             key: inbound.cdr.key.clone(),
-            owed_to_partner: inbound.stated_total,
+            owed_to_partner: inbound.stated_gross.ok_or_else(|| DispatchError::NoGross {
+                key: inbound.cdr.key.to_string(),
+            })?,
             owed_by_driver,
         })
     }

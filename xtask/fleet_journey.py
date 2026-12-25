@@ -2,59 +2,38 @@
 
 import argparse
 import base64
+import json
 from concurrent.futures import ThreadPoolExecutor
-from html.parser import HTMLParser
 from http.client import HTTPConnection
 from math import ceil
 from pathlib import Path
 from time import perf_counter
-from urllib.parse import parse_qs, urlsplit
-
-
-class Links(HTMLParser):
-    def __init__(self):
-        super().__init__()
-        self.hrefs = []
-        self.in_main = False
-
-    def handle_starttag(self, tag, attrs):
-        if tag == "main":
-            self.in_main = True
-        elif self.in_main and tag == "a":
-            self.hrefs.append(dict(attrs).get("href", ""))
-
-    def handle_endtag(self, tag):
-        if tag == "main":
-            self.in_main = False
-
-    def link(self, path):
-        return next(href for href in self.hrefs if urlsplit(href).path == path)
+from urllib.parse import urlsplit
 
 
 def measure(estate, headers):
-    def page(path):
-        # Pin every request to this demo, including links read from its HTML.
+    def ask(path):
         connection = HTTPConnection("127.0.0.1", estate.port, timeout=10)
         try:
             connection.request("GET", path, headers=headers)
             response = connection.getresponse()
-            html = response.read().decode()
+            body = response.read()
             if response.status != 200:
                 raise ValueError(f"demo returned HTTP {response.status}")
         finally:
             connection.close()
-        links = Links()
-        links.feed(html)
-        return links
+        return json.loads(body)
+
+    def search():
+        found = ask("/api/stations?q=CP-3")
+        return [station["identity"] for station in found["items"]]
 
     started = perf_counter()
-    search = "/stations?q=CP-3&lang=en"
-    station = page(search).link("/station/CP-3")
-    results = page(station).link("/stations")
-    if parse_qs(urlsplit(results).query) != parse_qs(urlsplit(search).query):
-        raise ValueError("station detail lost the search")
-    if page(results).link("/station/CP-3") != station:
-        raise ValueError("returned list lost the station")
+    if search() != ["CP-3"]:
+        raise ValueError("the search did not find the station alone")
+    ask("/api/stations/CP-3")
+    if search() != ["CP-3"]:
+        raise ValueError("the returned list lost the station")
     return (perf_counter() - started) * 1000
 
 

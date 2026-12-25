@@ -1,40 +1,34 @@
 use std::time::Duration;
 
-use axum::body::Body;
-use axum::http::{StatusCode, header};
+use axum::http::StatusCode;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use reqwest::{Client, RequestBuilder};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, de::DeserializeOwned};
 
+use emob_service::Clock;
+use emob_service::estate::Env;
+
+use crate::session::SignIn;
 use crate::{Estate, origin};
 
 pub(crate) struct Owners {
     client: Client,
     empd: String,
     billd: String,
-    pub(crate) accounting: Option<String>,
+    /// The account system's portal: where the customer reads bills and balance.
+    pub(crate) bills: Option<String>,
     pub(crate) origin: String,
     receipt_origin: Option<String>,
-    pub(crate) secure: bool,
+    /// The provider's client, and everyone signed in.
+    pub(crate) sign_in: SignIn,
     /// The operator's imprint and privacy notice, linked from every page.
     pub(crate) imprint: Option<String>,
     pub(crate) privacy: Option<String>,
 }
 
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Login {
-    pub subject: String,
-    pub secret: String,
-}
-
-#[derive(Deserialize)]
-struct Session {
-    session: String,
-}
-
 #[derive(Deserialize)]
 pub(crate) struct Customer {
+    /// How the provider names this person; the desk finds them by it.
     pub subject: String,
     pub agreements: Vec<Agreement>,
     pub accounts: Vec<String>,
@@ -63,42 +57,8 @@ pub(crate) enum WithdrawalStatus {
 
 #[derive(Deserialize)]
 pub(crate) struct History {
-    pub invoices: Vec<Invoice>,
     pub receipts: Vec<Receipt>,
     pub next_page: Option<u32>,
-}
-
-#[derive(Deserialize)]
-pub(crate) struct Invoice {
-    pub account: String,
-    pub period: String,
-    pub number: String,
-    pub payable: String,
-    pub currency: String,
-    pub kind: DocumentKind,
-    pub supersedes: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub(crate) enum DocumentKind {
-    Invoice,
-    Credit,
-    Replacement,
-    #[serde(rename = "line_credit")]
-    LineCredit,
-}
-
-#[derive(Deserialize)]
-pub(crate) struct Balance {
-    pub number: String,
-    pub currency: emob_core::Currency,
-    pub amount_minor: u64,
-    pub credited_minor: u64,
-    pub paid_minor: u64,
-    pub incoming_minor: u64,
-    pub outgoing_minor: u64,
-    pub due_minor: i64,
 }
 
 #[derive(Deserialize)]
@@ -126,7 +86,8 @@ pub(crate) struct SignedValue {
     pub signed_data: String,
 }
 
-pub(crate) fn valid_session(token: &str) -> bool {
+/// 32 bytes in lower-case hex: an offer reference, a session id.
+pub(crate) fn valid_reference(token: &str) -> bool {
     token.len() == 64
         && token
             .bytes()
@@ -166,11 +127,18 @@ async fn json<T: DeserializeOwned>(request: RequestBuilder) -> Result<T, StatusC
 }
 
 impl Owners {
-    pub(crate) fn new(estate: &Estate) -> anyhow::Result<Self> {
+    pub(crate) fn new(estate: &Estate, env: &Env, clock: Clock) -> anyhow::Result<Self> {
         let origin = origin(&estate.portal.public_url)?
             .origin()
             .ascii_serialization();
-        let secure = origin.starts_with("https://");
+        let section = &estate.portal.sign_in;
+        let sign_in = SignIn::new(
+            section,
+            section.client_secret(env)?,
+            &origin,
+            &estate.portal.public_url,
+            clock,
+        );
         Ok(Self {
             client: Client::builder()
                 .connect_timeout(Duration::from_secs(2))
@@ -179,45 +147,20 @@ impl Owners {
                 .no_proxy()
                 .build()?,
             empd: estate.services.empd.trim_end_matches('/').to_owned(),
-            accounting: estate
-                .services
-                .accountingd
-                .as_deref()
-                .map(|s| s.trim_end_matches('/').to_owned()),
+            bills: estate
+                .account_system
+                .as_ref()
+                .map(|system| system.portal_url.clone()),
             billd: estate.services.billd.trim_end_matches('/').to_owned(),
             origin,
             receipt_origin: estate
                 .receipts
                 .as_ref()
                 .map(|r| r.public_url.trim_end_matches('/').to_owned()),
-            secure,
+            sign_in,
             imprint: estate.portal.imprint_url.clone(),
             privacy: estate.portal.privacy_url.clone(),
         })
-    }
-
-    pub(crate) async fn login(&self, input: &Login) -> Result<String, StatusCode> {
-        let issued: Session = json(
-            self.client
-                .post(format!("{}/v1/empd/customer/login", self.empd))
-                .json(input),
-        )
-        .await?;
-        if !valid_session(&issued.session) {
-            return Err(StatusCode::SERVICE_UNAVAILABLE);
-        }
-        Ok(issued.session)
-    }
-
-    pub(crate) async fn logout(&self, token: &str) -> Result<(), StatusCode> {
-        send(
-            self.client
-                .post(format!("{}/v1/empd/customer/logout", self.empd))
-                .bearer_auth(token)
-                .json(&serde_json::json!({})),
-        )
-        .await?;
-        Ok(())
     }
 
     pub(crate) async fn customer(&self, token: &str) -> Result<Customer, StatusCode> {
@@ -240,46 +183,22 @@ impl Owners {
         .await
     }
 
-    pub(crate) async fn balance(&self, token: &str, number: &str) -> Result<Balance, StatusCode> {
-        let base = self
-            .accounting
-            .as_ref()
-            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-        let result: Balance = json(
+    /// Redeem an invitation code for the person the access token names.
+    pub(crate) async fn redeem(&self, token: &str, code: &str) -> Result<(), StatusCode> {
+        send(
             self.client
-                .post(format!("{base}/v1/accountingd/customer/balance"))
+                .post(format!("{}/v1/empd/customer/invitations/redeem", self.empd))
                 .bearer_auth(token)
-                .json(&serde_json::json!({"number":number})),
+                .timeout(Duration::from_secs(5))
+                .json(&serde_json::json!({ "code": code })),
         )
         .await?;
-        if result.number != number {
-            return Err(StatusCode::SERVICE_UNAVAILABLE);
-        }
-        Ok(result)
-    }
-
-    pub(crate) async fn document(&self, token: &str, number: &str) -> Result<Body, StatusCode> {
-        let response = send(
-            self.client
-                .post(format!("{}/v1/billd/customer/document", self.billd))
-                .bearer_auth(token)
-                .json(&serde_json::json!({ "number": number })),
-        )
-        .await?;
-        let is_xml = response
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|value| value.split(';').next() == Some("application/xml"));
-        if !is_xml {
-            return Err(StatusCode::SERVICE_UNAVAILABLE);
-        }
-        Ok(Body::new(reqwest::Body::from(response)))
+        Ok(())
     }
 
     pub(crate) fn terms(&self, reference: &str) -> Option<String> {
         let base = self.receipt_origin.as_deref()?;
-        valid_session(reference).then(|| format!("{base}/p/offers/{reference}"))
+        valid_reference(reference).then(|| format!("{base}/p/offers/{reference}"))
     }
 
     pub(crate) fn receipt_allowed(&self, link: &str) -> bool {

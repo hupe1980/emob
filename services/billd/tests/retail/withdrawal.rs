@@ -1,164 +1,122 @@
-//! A case decision and an invoicing decision have separate owners and financial effects.
+//! A case decision and a credit have separate owners: the credit of a line
+//! after a withdrawal needs the approved case and a finance writer.
+use super::a_month_reaches_the_account_system::{close, until};
+use super::account_system::Konto;
+use super::adjustment::post;
 use super::{
-    CustomerAccess, DUAL, FINANCE, FLEET, READER, Scratch, WRITER, call, cdr, deliver, env,
-    fixture, json_call, june, provider_with_case, run,
+    CustomerAccess, DUAL, FINANCE, FLEET, Scratch, WRITER, env, fixture, provider_with_case,
+    run_with,
 };
 use axum::http::StatusCode;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
+use time::macros::datetime;
 
-async fn post(
-    owner: &billd::daemon::Running,
-    route: &str,
-    token: &str,
-    input: &Value,
-) -> (StatusCode, Value) {
-    let resp = reqwest::Client::new()
-        .post(format!("http://{}/v1/billd/withdrawal/{route}", owner.http))
-        .bearer_auth(token)
-        .json(input)
-        .send()
-        .await
-        .unwrap();
-    let status = resp.status();
-    assert_eq!(resp.headers()["cache-control"], "private, no-store");
-    (status, resp.json().await.unwrap_or(Value::Null))
-}
-
-async fn issue(owner: &billd::daemon::Running) -> Value {
-    let mut input = june();
-    input["review"] = json_call(owner, "review", &input).await["review"].clone();
-    json_call(owner, "close", &input).await
-}
-
+// 064-the-estate-among-others/SR-425
 #[tokio::test]
-async fn withdrawal_credit_requires_approved_case_and_replays_one_linked_document() {
-    let (mut roster, offer) = fixture();
-    roster["agreements"].as_array_mut().unwrap().truncate(1);
+async fn sr_425_a_withdrawal_credit_needs_the_approved_case_and_is_a_negative_line() {
+    let (roster, _) = fixture();
     let agreement = "a".repeat(64);
     let case = Arc::new(Mutex::new(
         json!({"agreement":agreement,"account":FLEET,"stage":"held","decision":null}),
     ));
     let url = provider_with_case(
         Arc::new(Mutex::new(roster)),
-        CustomerAccess::default(),
+        CustomerAccess::start().await,
         Arc::clone(&case),
     )
     .await;
+    let konto = Konto::start().await;
     let dir = Scratch::new("withdrawal-credit");
-    let keys = env();
-    let owner = run(&dir, &url, Arc::clone(&keys)).await;
-    assert_eq!(deliver(&owner, &offer, 1, true).await, StatusCode::OK);
-    let invoice = issue(&owner).await;
-    let mut selection = json!({"agreement":agreement,"number":invoice["number"]});
-    let evidence = post(&owner, "evidence", WRITER, &selection).await;
-    assert_eq!(evidence.0, StatusCode::OK);
-    assert!(
-        evidence.1["lines"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|l| l["source"] == cdr(&offer, 1).key.to_string())
-    );
+    let owner = run_with(
+        &dir,
+        &url,
+        env(),
+        &konto.url,
+        datetime!(2026-07-01 00:00 UTC),
+    )
+    .await;
+    close(&owner).await;
+    until(&owner, "month/", "accepted").await;
+
+    let scope = json!({"agreement": agreement, "account": FLEET, "period": "2026-06"});
+    let (status, evidence) = post(&owner, "withdrawal/evidence", WRITER, &scope).await;
+    assert_eq!(status, StatusCode::OK);
+    let lines = evidence["lines"].as_array().unwrap();
+    assert_eq!(lines.len(), 1, "only the agreement's own line: {evidence}");
     assert_eq!(
-        post(&owner, "evidence", READER, &selection).await.0,
-        StatusCode::FORBIDDEN
+        (&lines[0]["left"], &lines[0]["credit"]),
+        (&json!("11.90"), &Value::Null)
     );
-    for token in [FINANCE, WRITER] {
-        assert_eq!(
-            post(&owner, "review", token, &selection).await.0,
-            StatusCode::FORBIDDEN
-        );
-    }
+    let line = lines[0]["line"].clone();
+    let ask = |amount: &str| json!({"agreement": agreement, "account": FLEET, "period": "2026-06", "line": line, "amount": amount});
+
+    // No approved case, no credit; a writer without finance, none either.
     assert_eq!(
-        post(&owner, "review", DUAL, &selection).await.0,
+        post(&owner, "withdrawal/review", DUAL, &ask("11.90"))
+            .await
+            .0,
         StatusCode::CONFLICT
     );
     *case.lock().unwrap() = json!({"agreement":agreement,"account":FLEET,"stage":"approved","decision":{"billing":"review_required","operation":"b".repeat(64)}});
-    let (status, draft) = post(&owner, "review", DUAL, &selection).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(draft["state"], "ready");
-    assert_eq!(draft["payable"], invoice["payable"]);
-    selection["review"] = draft["review"].clone();
+    assert_eq!(
+        post(&owner, "withdrawal/review", WRITER, &ask("11.90"))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        post(&owner, "withdrawal/review", FINANCE, &ask("11.90"))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        post(&owner, "withdrawal/review", DUAL, &ask("11.91"))
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
+    // Another agreement's line is not this withdrawal's.
+    let other = json!({"agreement": "b".repeat(64), "account": FLEET, "period": "2026-06", "line": line, "amount": "1.00"});
+    assert_ne!(
+        post(&owner, "withdrawal/review", DUAL, &other).await.0,
+        StatusCode::OK
+    );
+
+    let (status, ready) = post(&owner, "withdrawal/review", DUAL, &ask("11.90")).await;
+    assert_eq!((status, &ready["left"]), (StatusCode::OK, &json!("0.00")));
+    let mut confirm = ask("11.90");
+    confirm["review"] = ready["review"].clone();
+    // The case changed since the review: the token no longer confirms.
     case.lock().unwrap()["decision"]["operation"] = json!("c".repeat(64));
     assert_eq!(
-        post(&owner, "confirm", DUAL, &selection).await.0,
+        post(&owner, "withdrawal/confirm", DUAL, &confirm).await.0,
         StatusCode::CONFLICT
     );
     case.lock().unwrap()["decision"]["operation"] = json!("b".repeat(64));
-    let (one, two) = tokio::join!(
-        post(&owner, "confirm", DUAL, &selection),
-        post(&owner, "confirm", DUAL, &selection)
-    );
-    assert_eq!(one, two);
-    assert_eq!(one.0, StatusCode::OK);
-    assert_eq!(one.1["state"], "credited");
-    let credit = &one.1["credit"];
-    assert_ne!(credit, &invoice["number"]);
-    for (number, kind) in [(&invoice["number"], "<Invoice "), (credit, "<CreditNote ")] {
-        let mut request = june();
-        request["number"] = number.clone();
-        let xml = call(&owner, "document", FINANCE, &request)
-            .await
-            .text()
-            .await
-            .unwrap();
-        assert!(xml.contains(kind), "{kind}");
-        assert!(xml.contains(invoice["number"].as_str().unwrap()));
-    }
-    assert_eq!(json_call(&owner, "review", &june()).await["state"], "held");
-    owner.kill().await;
-    // The committed receipt is local, even when the provider is unreachable after restart.
-    let restored = run(&dir, "http://127.0.0.1:1", keys).await;
-    assert_eq!(post(&restored, "confirm", DUAL, &selection).await, one);
-    let feed: Value = reqwest::Client::new()
-        .get(format!("http://{}/v1/billd/receivables", restored.http))
-        .bearer_auth(FINANCE)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(feed["documents"].as_array().unwrap().len(), 2);
-    assert_eq!(feed["documents"][1]["kind"], "credit");
+    let (status, done) = post(&owner, "withdrawal/confirm", DUAL, &confirm).await;
     assert_eq!(
-        feed["documents"][1]["amount_minor"],
-        feed["documents"][0]["amount_minor"]
+        (status, &done["state"]),
+        (StatusCode::OK, &json!("credited"))
     );
-    assert_eq!(feed["documents"][1]["predecessor"], invoice["number"]);
-    restored.kill().await;
-}
+    assert_eq!(
+        post(&owner, "withdrawal/confirm", DUAL, &confirm).await.1,
+        done
+    );
 
-#[tokio::test]
-async fn withdrawal_evidence_excludes_other_drivers_and_holds_a_mixed_invoice() {
-    let (roster, _) = fixture();
-    let url = provider_with_case(
-        Arc::new(Mutex::new(roster)),
-        CustomerAccess::default(),
-        Arc::new(Mutex::new(Value::Null)),
-    )
-    .await;
-    let dir = Scratch::new("mixed-withdrawal");
-    let owner = run(&dir, &url, env()).await;
-    let document = issue(&owner).await;
-    let input = json!({"number":document["number"],"agreement":"a".repeat(64)});
-    let (_, view) = post(&owner, "review", DUAL, &input).await;
-    assert_eq!(view["state"], "mixed");
-    assert_eq!(view["lines"].as_array().unwrap().len(), 1);
-    assert_eq!(view["lines"][0]["source"], input["agreement"]);
-    assert_eq!(view["review"], Value::Null);
-    let mut forged = input.clone();
-    forged["review"] = json!("c".repeat(64));
+    until(&owner, "credit/", "accepted").await;
+    let negative = konto.takes(3).await[2].json()[0]["data"].clone();
+    assert_eq!(negative["corrects"], line);
+    assert_eq!(negative["gross_amount"]["value"], "-11.90");
+    let (_, evidence) = post(&owner, "withdrawal/evidence", WRITER, &scope).await;
+    assert_eq!(evidence["lines"][0]["left"], "0.00");
+    assert_eq!(evidence["lines"][0]["credit"], done["credit"]);
     assert_eq!(
-        post(&owner, "confirm", DUAL, &forged).await.0,
+        post(&owner, "withdrawal/review", DUAL, &ask("0.01"))
+            .await
+            .0,
         StatusCode::CONFLICT
-    );
-    let mut wrong = input;
-    wrong["agreement"] = json!("d".repeat(64));
-    assert_eq!(
-        post(&owner, "evidence", WRITER, &wrong).await.0,
-        StatusCode::NOT_FOUND
     );
     owner.kill().await;
 }

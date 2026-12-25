@@ -25,34 +25,6 @@ let cdr = CdrBuilder::from_session(&session, Direction::Import)?
 assert_eq!(cdr.total_cost().unwrap().to_string(), "8.82 EUR");
 ```
 
-## Local statement import
-
-Finance staff import a UTF-8 JSON statement into Heute's **Receivables**
-workspace. A file names one source (the same bank account across imports), one
-payer account and one currency; amounts are integers in the currency's minor
-unit.
-
-```json
-{
-  "version": 1,
-  "source": "LOCAL-BANK",
-  "account": "PAYER-PRIVATE",
-  "currency": "EUR",
-  "entries": [
-    {"reference": "EXAMPLE-0002", "status": "booked", "direction": "credit", "amount_minor": 500}
-  ]
-}
-```
-
-Try it with the [sample statement](../../examples/payment-statement-v1.json).
-A repeated entry leaves cash unchanged; retry with the same source and reference.
-A conflicting reference, missing identity, pending booking, debit or reversal is
-held for review. Finance picks the invoice and amount in a separate confirmation
-step, against the payable amount, credits and replacement links `billd` supplies.
-Accounting keeps allocations through corrections and reports excess customer
-credit apart from unapplied payments. The import records cash locally.
-[Operator walkthrough](@/docs/run-the-estate.md#allocate-a-payment)
-
 ## The quarter-hour split that conserves energy exactly
 
 Germany's pass-through model (*Durchleitung*) settles a session against the
@@ -532,42 +504,33 @@ cancel-and-re-bill — and checks after every call that the journal balances,
 contains nothing the recipient refused, and holds one document's gross as the
 receivable.
 
-### Credits on a shared invoice
+### The handover to the account system
 
-Monthly retail and partner closes group completed sessions by their end time;
-the document's service period covers the actual dates of its lines, including a
-session that began the previous month.
+A driver or fleet payer gets one bill for charging and everything else the
+provider sells, so emob does not issue it. `billd` closes the payer's month,
+rates each session at the agreed price and hands the lines to the account system
+([konto](https://github.com/hupe1980/konto)), which numbers the bill, takes the
+bank import, holds the receivable and keeps the balance.
 
-A credit note can adjust one agreement's line, at the original line's VAT
-treatment and within the remaining credit budget, and references the preceding
-invoice. Accounting posts the gross credit against that invoice and keeps its
-payment history. A withdrawal whose invoice belongs entirely to the affected
-agreement produces a separately reviewed full credit that leaves the original
-invoice and its recorded payment in place.
-[Credit one line](@/docs/run-the-estate.md#credit-one-invoice-line) ·
-[Review a withdrawal](@/docs/run-the-estate.md#review-a-withdrawal) ·
-[UBL credit note lines](https://docs.peppol.eu/poacc/billing/3.0/syntax/ubl-creditnote/cac-CreditNoteLine/)
+| What | Contract | How |
+|---|---|---|
+| Who the bill is addressed to and how it is delivered | `account-holder@1` | `POST {url}/accounts/{account}/holder` with an `Idempotency-Key`, over REST only: names and addresses never go on the bus |
+| The month's heading and each rated line | `bill-section@1`, `rated-charge@1` | CloudEvents batches to `POST {url}/events`, signed per Standard Webhooks |
+| A credit | `rated-charge@1` with a negative amount | names the line it corrects |
+| Delivery changes and what was paid | `de.konto.holder.changed`, `payment-outcome@1` | read from the account system's feed |
 
-### Apply credit across invoices
+- **In order, per account.** The holder goes first, then months and credits as
+  they were closed. A refusal stops that account until a finance writer resends it;
+  the others go on.
+- **Once.** The delivery id is the handover's own reference, so a repeat after a
+  lost answer is the same delivery.
+- **To the cent.** Each line carries net, VAT and gross as the session was
+  rated; `just accounts` runs the released konto image against the demo's months
+  and compares each bill with what emob closed.
 
-A fleet pays €100 against a €100 invoice, then receives a €30 line credit; a
-second invoice has €80 due. Applying €20 of the credit leaves €10 on the first
-invoice and €60 due on the second. Net debt is €50 before and after, and the bank
-payment stays €100.
-
-Accounting records one offset naming the finance operator and both invoices; a
-later replacement inherits the affected cash and offsets once. The issued UBL and
-its payable amount stay the billing evidence. A payer sees credit received or
-used on an authorised invoice separately from cash payments. [Peppol invoice amount rule](https://docs.peppol.eu/poacc/billing/3.0/rules/ubl-tc434/BR-CO-16/) · [Desk walkthrough](@/docs/run-the-estate.md#apply-an-invoice-credit)
-
-### Native driver and fleet invoices
-
-Each native agreement belongs to a billing account. In **Retail invoices**,
-staff review the account's verified usage at the accepted retail price and its
-recurring fees. The billing journal keeps the original UBL and links later
-credits and replacements; finance staff and customers with an active payer grant
-can download it. The station receipt and the partner invoice stay independently
-reconcilable. [Operator walkthrough](@/docs/run-the-estate.md#close-a-driver-or-fleet-billing-month)
+Ad-hoc card payments at the station `[AFIR Art. 5(1)]` and roaming settlement
+stay in emob. [Close a month](@/docs/run-the-estate.md#close-a-driver-or-fleet-billing-month) ·
+[Credit one line](@/docs/run-the-estate.md#credit-one-billed-line)
 
 ### The monthly partner invoice in the running estate
 
@@ -674,7 +637,7 @@ assert!(books.balances());     // before a single account is named
 - `billd` writes no pain.008: an invoice states the direct-debit mandate
   (BG-19) or the transfer account (BG-17), and `payment::instruct` is a library
   call only.
-- `Empd::fees_for` has no daemon caller; retail invoices take recurring fees
+- `Empd::fees_for` has no daemon caller; a customer's month takes recurring fees
   from the accepted offer.
 - No ZUGFeRD: emob writes the CII payload, not the PDF envelope around it.
 

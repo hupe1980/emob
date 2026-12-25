@@ -1,0 +1,26 @@
+# What the agent `support` of deploy/estate.example.toml may ask a station for.
+# `csmsd` and `cargo xtask check` refuse any other shape: the agent's own name
+# and capability, tools out of these three, each with exactly these fields.
+apiVersion: agentplane.hupe1980.github.io/v1alpha1
+kind: Agent
+metadata: { name: support, version: "1.0.0" }
+spec:
+  capabilities: { provides: [station.act.support] }
+  # One call is one command to one station.
+  budgets: { max_effects: 1 }
+  tools:
+    - ref: "tool://csmsd/reset"
+      mutates: true
+      protected_fields:
+        - path: ""
+          allowed_sources: ["peer:agent:support"]
+    - ref: "tool://csmsd/unlock_connector"
+      mutates: true
+      protected_fields:
+        - path: ""
+          allowed_sources: ["peer:agent:support"]
+    - ref: "tool://csmsd/trigger_message"
+      mutates: true
+      protected_fields:
+        - path: /message
+          one_of: [StatusNotification, Heartbeat, MeterValues, BootNotification]

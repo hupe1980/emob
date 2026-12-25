@@ -1,4 +1,5 @@
-//! Agreement-scoped evidence and separately reviewed full credit of an issued invoice.
+//! Agreement-scoped evidence and the separately reviewed credit of a
+//! handed-over line after an approved withdrawal.
 use std::sync::Arc;
 
 use axum::{
@@ -7,50 +8,30 @@ use axum::{
     http::{HeaderMap, StatusCode},
     routing::post,
 };
-use emob_billing::{Specification, Syntax};
+use emob_billing::handover;
 use emob_core::{Currency, PartyId};
 use emob_service::{Actor, Operators, authority::OperatorAccess, journal::Journal};
 use serde::{Deserialize, Serialize};
 
-use super::{Issue, Ledger, http::Shared};
-
-/// An immutable credit linked to the approved agreement decision and its original invoice.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct WithdrawalCredit {
-    pub(crate) number: String,
-    pub(crate) original: String,
-    agreement: String,
-    operation: String,
-    review: String,
-    actor: Actor,
-    pub(super) xml: String,
-}
-
-impl Ledger {
-    pub(crate) fn apply_credit(&mut self, credit: WithdrawalCredit) {
-        // Only issued facts can be credited. Both events are folded in journal order.
-        // An original past its retention was erased with it; so is the credit.
-        let Some(original) = self.issues.get(&credit.original) else {
-            return;
-        };
-        self.document_numbers.push(credit.number.clone());
-        self.account_documents
-            .entry((original.provider.clone(), original.summary.account.clone()))
-            .or_default()
-            .push(credit.number.clone());
-        self.credited_invoices
-            .insert(credit.original.clone(), credit.number.clone());
-        self.withdrawals.insert(credit.number.clone(), credit);
-    }
-}
+use super::adjustment::{Choice, Decision, Withdrawal, decide};
+use super::{Ledger, http::Shared, money};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Selection {
     agreement: String,
-    number: String,
+    account: String,
+    period: String,
     #[serde(default)]
     page: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Command {
+    agreement: String,
+    #[serde(flatten)]
+    choice: Choice,
     review: Option<String>,
 }
 
@@ -62,98 +43,73 @@ fn handle(text: &str) -> bool {
 }
 
 #[derive(Serialize)]
-struct Line {
+struct Row {
+    line: String,
     source: String,
     kind: String,
     gross: String,
+    left: String,
+    /// The withdrawal's credit on this line, once confirmed.
+    credit: Option<String>,
 }
 
 #[derive(Serialize)]
 struct Evidence {
     account: String,
     period: String,
+    revision: u32,
     agreement: String,
-    number: String,
     currency: Currency,
-    payable: String,
-    state: &'static str,
-    lines: Vec<Line>,
+    lines: Vec<Row>,
     next_page: Option<u32>,
-    review: Option<String>,
-    credit: Option<String>,
 }
 
 type Result<T> = std::result::Result<T, StatusCode>;
 
 impl Selection {
-    fn already_confirmed(&self, ledger: &Ledger, actor: &Actor) -> bool {
-        ledger
-            .credited_invoices
-            .get(&self.number)
-            .and_then(|n| ledger.withdrawals.get(n))
-            .is_some_and(|c| {
-                &c.actor == actor
-                    && self.review.as_ref() == Some(&c.review)
-                    && c.agreement == self.agreement
-            })
-    }
-
     fn evidence(&self, ledger: &Ledger, issuer: &PartyId) -> Result<Evidence> {
-        if !handle(&self.agreement) || self.number.is_empty() || self.number.len() > 96 {
+        if !handle(&self.agreement) || !emob_service::estate::valid_account_id(&self.account) {
             return Err(StatusCode::BAD_REQUEST);
         }
-        let issue = ledger
-            .issues
-            .get(&self.number)
-            .filter(|i| &i.provider == issuer)
+        let month = ledger
+            .month(issuer, &self.account, &self.period, None)
             .ok_or(StatusCode::NOT_FOUND)?;
-        let mut selected = issue
+        let contract = handover::contract(&self.agreement);
+        let mut selected = month
             .summary
             .lines
             .iter()
-            .filter(|l| l.agreement == self.agreement)
+            .zip(ledger.standing(month))
+            .filter(|(_, (line, _))| line.contract == contract)
             .peekable();
         if selected.peek().is_none() {
             return Err(StatusCode::NOT_FOUND);
         }
-        let offset = (self.page as usize).saturating_mul(50);
-        let mut selected = selected.skip(offset);
+        let mut selected = selected.skip((self.page as usize).saturating_mul(50));
         let lines = selected
             .by_ref()
             .take(50)
-            .map(|l| Line {
-                source: l.source.clone(),
-                kind: l.kind.clone(),
-                gross: l.gross.clone(),
+            .map(|(shown, (line, left))| Row {
+                credit: ledger
+                    .credits
+                    .of_withdrawal(&line.reference, &self.agreement)
+                    .map(|credit| credit.reference.clone()),
+                line: line.reference,
+                source: shown.source.clone(),
+                kind: shown.kind.clone(),
+                gross: money(line.gross),
+                left: money(left),
             })
             .collect();
         let next_page = selected.next().and_then(|_| self.page.checked_add(1));
-        let credit = ledger.credited_invoices.get(&self.number).cloned();
-        let summary = &issue.summary;
-        let current = ledger.latest(issuer, &summary.account, &summary.period);
-        let state = if credit.is_some() {
-            "credited"
-        } else if ledger.adjustments.has_credits(&self.number) {
-            "line_adjusted"
-        } else if current.is_none_or(|i| i.document.number != self.number) {
-            "superseded"
-        } else if summary.lines.iter().any(|l| l.agreement != self.agreement) {
-            "mixed"
-        } else {
-            "evidence"
-        };
         Ok(Evidence {
-            account: summary.account.clone(),
-            period: summary.period.clone(),
+            account: self.account.clone(),
+            period: self.period.clone(),
+            revision: month.revision,
             agreement: self.agreement.clone(),
-            number: self.number.clone(),
-            currency: summary.currency,
-            payable: summary.payable.clone(),
+            currency: Currency::EUR,
             lines,
             next_page,
-            state,
-            review: None,
-            credit,
         })
     }
 }
@@ -163,40 +119,42 @@ struct Case {
     agreement: String,
     account: String,
     stage: String,
-    decision: Option<Decision>,
+    decision: Option<Approved>,
 }
 
 #[derive(Deserialize)]
-struct Decision {
+struct Approved {
     billing: String,
     operation: String,
 }
 
-struct Approval {
-    account: String,
-    operation: String,
-}
-
 impl<J: Journal> Shared<J> {
-    async fn approval(&self, req: &Selection, headers: &HeaderMap) -> Result<Approval> {
+    /// The approved withdrawal of `agreement` on `account`, from its owner.
+    async fn approval(
+        &self,
+        agreement: &str,
+        account: &str,
+        headers: &HeaderMap,
+    ) -> Result<Withdrawal> {
         let case: Case = self
             .provider_json(
                 &self.case_url,
                 headers,
-                &serde_json::json!({"agreement":req.agreement}),
+                &serde_json::json!({"agreement":agreement}),
             )
             .await?;
         let decision = case
             .decision
             .filter(|d| {
                 case.stage == "approved"
-                    && case.agreement == req.agreement
+                    && case.agreement == agreement
+                    && case.account == account
                     && d.billing == "review_required"
                     && handle(&d.operation)
             })
             .ok_or(StatusCode::CONFLICT)?;
-        Ok(Approval {
-            account: case.account,
+        Ok(Withdrawal {
+            agreement: agreement.to_owned(),
             operation: decision.operation,
         })
     }
@@ -206,9 +164,6 @@ async fn evidence<J: Journal>(
     State(owner): State<Arc<Shared<J>>>,
     Json(req): Json<Selection>,
 ) -> Result<Json<Evidence>> {
-    if req.review.is_some() {
-        return Err(StatusCode::BAD_REQUEST);
-    }
     let books = owner.books();
     if books.is_halted() {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
@@ -217,111 +172,33 @@ async fn evidence<J: Journal>(
         .map(Json)
 }
 
-fn xml(issue: &Issue, number: &str, day: time::Date) -> Result<String> {
-    let doc = issue
-        .document
-        .cancellation(
-            number,
-            day,
-            "Credit following reviewed contract withdrawal.",
-        )
-        .map_err(|_| StatusCode::CONFLICT)?;
-    emob_billing::en16931::write(&doc, Specification::Core, Syntax::Ubl)
-        .map(|out| out.value)
-        .map_err(|_| StatusCode::CONFLICT)
-}
-
 async fn evaluate<J: Journal>(
     owner: &Shared<J>,
-    req: Selection,
+    req: Command,
     headers: HeaderMap,
     actor: Actor,
     access: OperatorAccess,
     confirm: bool,
-) -> Result<Json<Evidence>> {
+) -> Result<Json<Decision>> {
     if !access.can_finance() {
         return Err(StatusCode::FORBIDDEN);
     }
-    if req.page != 0
-        || (confirm && req.review.as_deref().is_none_or(|r| !handle(r)))
-        || (!confirm && req.review.is_some())
-    {
+    if !handle(&req.agreement) || confirm != req.review.as_deref().is_some_and(handle) {
         return Err(StatusCode::BAD_REQUEST);
     }
-    {
-        let books = owner.books();
-        if books.is_halted() {
-            return Err(StatusCode::SERVICE_UNAVAILABLE);
-        }
-        let ledger = &books.state().retail;
-        let result = req.evidence(ledger, &owner.provider)?;
-        if result.state != "evidence" {
-            return if !confirm || req.already_confirmed(ledger, &actor) {
-                Ok(Json(result))
-            } else {
-                Err(StatusCode::CONFLICT)
-            };
-        }
-    }
-    let approval = owner.approval(&req, &headers).await?;
-    let mut books = owner.books();
-    if books.is_halted() {
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
-    }
-    let ledger = &books.state().retail;
-    let mut result = req.evidence(ledger, &owner.provider)?;
-    if result.account != approval.account {
-        return Err(StatusCode::CONFLICT);
-    }
-    if confirm && req.already_confirmed(ledger, &actor) {
-        return Ok(Json(result));
-    }
-    if result.state != "evidence" {
-        return Err(StatusCode::CONFLICT);
-    }
-    let issue = &ledger.issues[&result.number];
-    let bytes = serde_json::to_vec(&(
+    let approval = owner
+        .approval(&req.agreement, &req.choice.account, &headers)
+        .await?;
+    decide(
+        owner,
         &actor,
-        &issue.provider,
-        &issue.content,
-        &result.number,
-        &req.agreement,
-        &approval.operation,
-    ))
-    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    let review = owner
-        .key
-        .digest("billd/withdrawal-credit/v1", &bytes)
-        .hex()
-        .to_owned();
-    if !confirm {
-        result.state = "ready";
-        result.review = Some(review);
-        return Ok(Json(result));
-    }
-    if req.review.as_ref() != Some(&review) {
-        return Err(StatusCode::CONFLICT);
-    }
-    let number = ledger.number(&owner.provider, 1);
-    let credit = WithdrawalCredit {
-        xml: xml(
-            issue,
-            &number,
-            (owner.clock)().to_offset(time::UtcOffset::UTC).date(),
-        )?,
-        number: number.clone(),
-        original: result.number.clone(),
-        agreement: req.agreement,
-        operation: approval.operation,
-        actor: actor.clone(),
-        review,
-    };
-    books
-        .withdrawal_credit(&actor, credit)
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    result.state = "credited";
-    result.credit = Some(number);
-    Ok(Json(result))
+        req.choice,
+        req.review.as_deref(),
+        "billd/withdrawal-credit/v2",
+        None,
+        Some(approval),
+    )
+    .map(Json)
 }
 
 async fn review<J: Journal>(
@@ -329,8 +206,8 @@ async fn review<J: Journal>(
     Extension(actor): Extension<Actor>,
     Extension(access): Extension<OperatorAccess>,
     headers: HeaderMap,
-    Json(req): Json<Selection>,
-) -> Result<Json<Evidence>> {
+    Json(req): Json<Command>,
+) -> Result<Json<Decision>> {
     evaluate(&owner, req, headers, actor, access, false).await
 }
 async fn confirm<J: Journal>(
@@ -338,8 +215,8 @@ async fn confirm<J: Journal>(
     Extension(actor): Extension<Actor>,
     Extension(access): Extension<OperatorAccess>,
     headers: HeaderMap,
-    Json(req): Json<Selection>,
-) -> Result<Json<Evidence>> {
+    Json(req): Json<Command>,
+) -> Result<Json<Decision>> {
     evaluate(&owner, req, headers, actor, access, true).await
 }
 

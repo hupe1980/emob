@@ -27,6 +27,8 @@ rmcp           = { version = "3.12", default-features = false, features = ["macr
 schemars       = { workspace = true }
 serde          = { workspace = true }
 serde_json     = { workspace = true }
+rust_decimal   = { workspace = true }
+time           = { workspace = true }
 tokio          = { workspace = true, features = ["rt", "macros", "io-std"] }
 
 [dev-dependencies]
@@ -35,4 +37,3 @@ hex            = { workspace = true }
 ocmf           = { workspace = true }
 p256           = { workspace = true }
 sha2           = { workspace = true }
-time           = { workspace = true }

@@ -1,10 +1,10 @@
 # billd
 
-The billing daemon: EN 16931 / XRechnung invoices (UBL and CII) for CPO roaming partners and eMSP retail customers, built from charge detail records, numbered once and kept in a sealed journal.
+The billing daemon: EN 16931 / XRechnung invoices (UBL and CII) for CPO roaming partners, and the closed months of eMSP retail customers handed to the account system that bills them. Both are built from charge detail records and kept in a sealed journal.
 
-The CPO closes each partner’s month from its charge detail records. The mobility provider issues separate invoices for native drivers and fleet accounts. The billing journal retains the numbered documents and their corrections.
+The CPO closes each partner’s month from its charge detail records and issues the numbered invoice. For native drivers and fleet accounts the mobility provider closes the month and hands its lines to the account system (konto), which issues the bill, takes the payment and keeps the balance.
 
-The customer portal reads `POST /v1/billd/customer/history` and downloads XML from `POST /v1/billd/customer/document`. Both require a customer session. Receivables checks the same live payer grant through `POST /v1/billd/customer/balance-basis` before showing the balance on a current invoice. Billing reads current grants from the provider before returning agreement receipts or the payer’s archived invoice, credit or replacement.
+The customer portal reads `POST /v1/billd/customer/history` with a customer session. Billing reads the current grants from the provider before it returns an agreement’s receipts.
 
 ## Status
 
@@ -14,7 +14,8 @@ The customer portal reads `POST /v1/billd/customer/history` and downloads XML fr
 | ✅ journal | on start the daemon folds its hash-chained journal (`billd` under `EMOB_JOURNAL_DIR`) and resumes the number series from it before reporting ready. Record bodies — received CDRs carry a card UID, invoices an IBAN — are sealed under `BILLD_DATA_KEY`; every record names its actor; the head is signed under `BILLD_SIGNING_KEY` after every append, and a journal shorter than its signed head refuses the start |
 | ✅ deliveries | `POST /v1/deliveries` takes the `de.emob.cdr.issued` CloudEvents `csmsd` emits and the `de.emob.cdr.received` records `roamd` hands over for this provider's own contracts (any other type or source is refused): 1 MiB cap, Standard-Webhooks signature and 300 s freshness, id = CDR key, issuer must be the configured native provider or an estate partner; journalled as `received`, then answered. A duplicate is answered `200 duplicate`; a signed sample marked `emobtest` is `202` and never booked, so a replacement and this one pass the same `emobtest conformance receiver` |
 | ✅ month close | an hourly calendar closes each partner's previous month once: one EN 16931 invoice per partner and calendar month from the records received, seller from `[billing]`, buyer from the partner, in the partner's `specification` (EN 16931 or XRechnung). A document that specification rejects is refused at the close, while it is only a spent number. Each line carries the driver's receipt link |
-| ✅ retail | `POST /v1/billd/retail/{review,close,lookup,document}` serves named staff. Review a completed UTC month by account, confirm its digest with a writer, and download the archived UBL by account, period and number with a finance grant. Late eligible usage requires a new review, credit and replacement. |
+| ✅ retail | `POST /v1/billd/retail/{review,close,lookup}` serves named staff. Review a completed UTC month by account and confirm its digest with a writer: the month closes without a document and its lines are due at the account system. A month is named by account, period and revision; late eligible usage closes a new revision. More than 100 agreements on one account, or a plan name over 80 characters, hold the month at review. |
+| ✅ handover | each closed month goes to `[account_system]` as signed `de.emob.bill-section.stated` and `de.emob.charge.rated` batches, after the account’s `account-holder@1`; a credit is a negative line on its original. `GET /v1/billd/handovers` shows where each stands. |
 | ✅ invoice page | every issued partner invoice has a page at `/i/{token}` with its UBL and CII files |
 | ✅ delivery | with `[billing.delivery]`, each issued partner invoice is posted, signed, to the operator's ERP or Peppol provider until it answers; an accepted one is booked |
 | — not wired | SEPA collection runs: an invoice to a partner with a mandate names the debit, the library builds the pain.008, the daemon sends none |
@@ -174,21 +175,28 @@ and books.
 | `401`, `408`, `429`, `5xx`, no answer | nothing — retried every `retry_secs` | a secret being rotated, a system starting, a system down |
 | any other `4xx` | rejected, with a reason of up to 512 characters plus a truncation marker | the system read it and said no; the number stays spent |
 
-## Receivables feed
+## Handover to the account system
 
-A named operator with a finance grant can read `GET /v1/billd/receivables?after=0&limit=50`. Pass the returned `next_after` to continue. Each position identifies one issued retail document. A correction emits the credit first, then its replacement. Both reference the original invoice. The page carries the issuer, payer account, currency and exact nonnegative payable amount in minor units. Receivables uses the document kind to distinguish debts from credits. A billing restart reproduces the same order.
+With `[account_system]` set, billd sends per account and in journal order: the holder (`POST {url}/accounts/{account}/holder`, `account-holder@1`, bearer `producer_token_env`), then each closed month and credit (`POST {url}/events`, CloudEvents batches of at most 1 000, sections before charges, signed under `signing_secret_env`). The `webhook-id` is the handover's reference, so a repeat is the same delivery.
 
-## Credit one invoice line
+| Answer | Handover | Then |
+|---|---|---|
+| `2xx` | `accepted` | the account's next one goes |
+| none, `401`, `403`, `429`, `502`–`504` | `waiting` | the pass stops and tries again, backing off to five minutes |
+| `408`, `425`, another `5xx`, `409` with `Retry-After` | `waiting` | this one is tried again, backing off to five minutes |
+| anything else | `refused`, with the problem's title | the account stops until a finance writer sends it again |
 
-Use a named finance writer. `POST /v1/billd/adjustment/lookup` takes the invoice number and agreement. Each row identifies the original UBL line, its source, VAT rate and remaining net amount in minor units. Post the line ID, proposed net amount and reason to `/v1/billd/adjustment/review`. Confirm the same selection and returned review at `/v1/billd/adjustment/confirm`. The issuer checks the remaining net, VAT and payable before issuing a numbered credit.
+`GET /v1/billd/handovers?state=&after=` (finance) lists them newest first, 50 a page; a month's item carries `settled`, what the payment outcomes say was paid. `POST /v1/billd/handovers/{reference}/resend` (finance writer; the reference percent-encoded as one segment) makes a refused one due again. `GET /v1/billd/today` counts the refused and those waiting for over a day under `handovers`, and lists them for a finance grant only.
 
-The receipt identifies the credit for download through the archive. Retrying a confirmed review returns the original receipt. The finance feed carries a `line_credit` with its gross amount and original invoice number. After a partial credit, a changed month is held for reconciliation before any full reversal.
+billd reads `GET {url}/feed`: `de.konto.holder.changed` updates how the holder's bills are delivered, `de.konto.payment.outcome` is kept per settled charge. Anything else on the feed is journalled as ignored, with its reason.
+
+## Credit one billed line
+
+Use a named finance writer. `POST /v1/billd/adjustment/lookup` takes `account` and `period` and answers the closed month's lines, 50 a page: each with its reference, agreement, source, gross and what is left to credit. Post `account`, `period`, `line`, the gross `amount` and a `reason` (`billing_error`, `service_dispute`, `goodwill`) to `/v1/billd/adjustment/review`, then the same fields and the returned `review` to `/v1/billd/adjustment/confirm`. The credit is a negative line that names its original and is handed over like a month; no credit takes a line past zero. Retrying a confirmed review returns the original answer.
 
 ## Withdrawal credit
 
-Enter an issued retail invoice number in the withdrawal case to inspect that agreement’s charging records and monthly fees. A named writer can request evidence at `POST /v1/billd/withdrawal/evidence` with `agreement` and `number`. An optional zero-based `page` selects up to 50 matching lines. Each session line identifies its CDR.
-
-A writer with a finance grant can review a full credit at `POST /v1/billd/withdrawal/review`. Billing checks the approved case and its financial disposition with the agreement owner. The invoice must be current and every line must belong to the agreement. Confirm the same fields and the returned `review` at `POST /v1/billd/withdrawal/confirm`. The original XML remains available. The numbered credit references the original invoice, and the finance feed records its exact payable amount. Shared invoices and further changes to a fully credited month require separate review.
+A named writer reads an agreement's lines of one closed month at `POST /v1/billd/withdrawal/evidence` with `agreement`, `account` and `period`; an optional zero-based `page` selects up to 50. A writer with a finance grant credits one line at `POST /v1/billd/withdrawal/review` and `/confirm` with `agreement`, `account`, `period`, `line` and `amount`. Billing checks the approved case and its financial disposition with the agreement owner before each.
 
 ## Configuration
 
@@ -198,6 +206,7 @@ A writer with a finance grant can review a full credit at `POST /v1/billd/withdr
 | `BILLD_DATA_KEY` | **required** | 32 bytes, base64; seals the journal |
 | `BILLD_SIGNING_KEY` | **required** | 32 random bytes, base64 (an Ed25519 seed); signs the journal head |
 | the variable `[billing.delivery] secret_env` names | with `[billing.delivery]` | `whsec_<base64>`: signs the handover to the operator system |
+| the variables `[account_system]` names | with `[[retail_accounts]]` | `signing_secret_env` (`whsec_<base64>`) signs the batches, `producer_token_env` is the bearer of the holder and the feed; both are the account system's alone |
 | `EMOB_WEBHOOK_SECRET`, `EMOB_OPERATOR_TOKEN`, `EMOB_DESK_READ_TOKEN` | **required** | the variables the estate names: delivery signatures, the example estate’s named operator and background read credentials |
 | `BILLD_HTTP_BIND` / `EMOB_HTTP_BIND` | `127.0.0.1:9584` | the shell |
 | `EMOB_JOURNAL_DIR` | `var` | journal directory — deliberately not a temp directory, so a reboot does not empty the ledger |
@@ -213,6 +222,7 @@ The invoicing keys of the estate:
 | `[billing] contact` | `{ name, phone, email }`, the seller's contact (BG-6), which XRechnung requires |
 | `[billing] public_url` | the origin invoice pages are linked at: `<public_url>/i/<token>` |
 | `[billing.delivery]` | `url`, `secret_env`, `syntax` (`ubl`, default, or `cii`) |
+| `[account_system]` | `url` (the account system's `/v1`), `signing_secret_env`, `producer_token_env`, `portal_url` (where a customer reads bills and balance) |
 | `[[partners]] specification` | `en16931` (default) or `xrechnung` (BT-24) |
 | `[[partners]] buyer_reference` | the partner's reference for our invoices — a Leitweg-ID for a public buyer (BT-10) |
 | `[[partners]] mandate` | `{ reference, iban }`: a SEPA direct-debit mandate; without one, the partner pays by transfer |
@@ -234,7 +244,8 @@ shell on `localhost:8082`, journal on a named volume).
 | `POST /v1/deliveries` | a `de.emob.cdr.issued` CloudEvent from `csmsd` or a `de.emob.cdr.received` from `roamd`, signed and fresh; an `emobtest` sample is `202`, not booked |
 | `GET /i/{token}`, `/i/{token}/ubl.xml`, `/i/{token}/cii.xml` | unauthenticated, behind the token: the invoice page and its two files |
 | `GET /v1/billd/head` | operator token: the journal's signed head, `text/plain`, verifier key in `Emob-Verifier-Key` |
-| `GET /v1/billd/today?limit=&invoices=` | operator token: counts of records received and refused deliveries, and the documents waiting on the recipient (`submission` issued or rejected with the reason) — each list `{ total, items, older }` — the newest `limit` (default 50, max 200; anything else is `400`), with `older` the cursor for the next page |
+| `GET /v1/billd/today?limit=&invoices=&handovers=` | operator token: counts of records received and refused deliveries, the documents waiting on the recipient (`submission` issued or rejected with the reason) and the handovers the account system refused or has not taken for a day (their items for a finance grant, the total for anybody else) — each list `{ total, items, older }` — the newest `limit` (default 50, max 200; anything else is `400`), with `older` the cursor for the next page |
+| `GET /v1/billd/handovers`, `POST /v1/billd/handovers/{reference}/resend` | finance; resend a finance writer: see [the handover](#handover-to-the-account-system) |
 | `GET /livez` (operations port) | `200` while the process runs |
 | `GET /readyz` (operations port) | `200` once the number series is folded from the journal; `503` listing `numbering` until then |
 | `GET /about` | name and version |

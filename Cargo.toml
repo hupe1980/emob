@@ -19,7 +19,6 @@ members = [
     "crates/emob-service",
     "crates/emob-verify",
     "crates/emob",
-    "services/accountingd",
     "services/agentd",
     "services/billd",
     "services/csmsd",
@@ -36,7 +35,7 @@ members = [
 exclude = ["tools/emobtest"]
 
 [workspace.package]
-version      = "0.18.0"
+version      = "0.19.0"
 authors      = ["hupe1980"]
 edition      = "2024"
 license      = "MIT OR Apache-2.0"
@@ -77,7 +76,7 @@ rust_decimal = { version = "1", features = ["macros", "serde-with-str"] }
 ocpp-kit = { version = "0.13", default-features = false }
 
 # Enable explicit version conversion and exact JSON prices. The daemon adds transport.
-ocpi-kit = { version = "0.11", default-features = false, features = ["v2_3_0", "v2_2_1", "convert", "exact-json"] }
+ocpi-kit = { version = "0.12.2", default-features = false, features = ["v2_3_0", "v2_2_1", "v2_1_1", "convert", "exact-json"] }
 
 # Hubject CPO and EMP wire models with Eichrecht CDR checks.
 oicp-kit = { version = "0.2", default-features = false, features = ["cpo", "emp", "eichrecht"] }
@@ -112,23 +111,23 @@ hex       = "0.4"
 base64    = "0.23"
 
 # ── Internal (path + version so the domain crates can be published) ─────────
-emob-core      = { path = "crates/emob-core",      version = "0.18" }
-emob-eichrecht = { path = "crates/emob-eichrecht", version = "0.18" }
-emob-session   = { path = "crates/emob-session",   version = "0.18" }
-emob-cdr       = { path = "crates/emob-cdr",       version = "0.18" }
-emob-tariff    = { path = "crates/emob-tariff",    version = "0.18" }
-emob-ocpp      = { path = "crates/emob-ocpp",      version = "0.18" }
-emob-eebus     = { path = "crates/emob-eebus",     version = "0.18" }
-emob-pnc       = { path = "crates/emob-pnc",       version = "0.18" }
-emob-poi       = { path = "crates/emob-poi",       version = "0.18" }
-emob-sim       = { path = "crates/emob-sim",       version = "0.18" }
-emob-smart     = { path = "crates/emob-smart",     version = "0.18" }
-emob-roam      = { path = "crates/emob-roam",      version = "0.18" }
-emob-billing   = { path = "crates/emob-billing",   version = "0.18" }
-emob-thg       = { path = "crates/emob-thg",       version = "0.18" }
-emob-verify    = { path = "crates/emob-verify",    version = "0.18" }
-emob-events    = { path = "crates/emob-events",    version = "0.18" }
-emob-service   = { path = "crates/emob-service",   version = "0.18" }
+emob-core      = { path = "crates/emob-core",      version = "0.19" }
+emob-eichrecht = { path = "crates/emob-eichrecht", version = "0.19" }
+emob-session   = { path = "crates/emob-session",   version = "0.19" }
+emob-cdr       = { path = "crates/emob-cdr",       version = "0.19" }
+emob-tariff    = { path = "crates/emob-tariff",    version = "0.19" }
+emob-ocpp      = { path = "crates/emob-ocpp",      version = "0.19" }
+emob-eebus     = { path = "crates/emob-eebus",     version = "0.19" }
+emob-pnc       = { path = "crates/emob-pnc",       version = "0.19" }
+emob-poi       = { path = "crates/emob-poi",       version = "0.19" }
+emob-sim       = { path = "crates/emob-sim",       version = "0.19" }
+emob-smart     = { path = "crates/emob-smart",     version = "0.19" }
+emob-roam      = { path = "crates/emob-roam",      version = "0.19" }
+emob-billing   = { path = "crates/emob-billing",   version = "0.19" }
+emob-thg       = { path = "crates/emob-thg",       version = "0.19" }
+emob-verify    = { path = "crates/emob-verify",    version = "0.19" }
+emob-events    = { path = "crates/emob-events",    version = "0.19" }
+emob-service   = { path = "crates/emob-service",   version = "0.19" }
 
 # ── The daemon shell ────────────────────────────────────────────────────────
 # Only `emob-service` and the daemons see these; domain crates stay sans-I/O.
@@ -155,12 +154,16 @@ aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"]
 # Station passwords use Argon2id hashes.
 argon2    = { version = "0.5", default-features = false, features = ["alloc", "password-hash"] }
 
+# Signed tokens of the customers' identity provider: verified with `aws-lc-rs`, no RSA of its own.
+jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"] }
+
 # ── The policy an operator writes ───────────────────────────────────────────
 # Only `emob-service`'s `policy` feature (off by default; roamd turns it on).
 cedar-policy = { version = "4.12", default-features = false, features = ["datetime"] }
 
 # ── The agent plane ─────────────────────────────────────────────────────────
-# Only `agentd`: effects performed at most once, journalled; `manifest` for reviewable agents.
+# Only `agentd` and `csmsd`: effects performed at most once, journalled; `manifest` for
+# reviewable agents. `csmsd` adds `signing` for the records of its agent gate.
 agentplane = { version = "0.66", default-features = false, features = ["redb", "manifest"] }
 
 # Optimise the elliptic-curve crates in debug builds: the simulator's reference day is 5x faster.

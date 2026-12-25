@@ -182,6 +182,8 @@ pub struct Backend {
     client: reqwest::Client,
     url: String,
     token: Secret,
+    /// Whether the ask says how long the answer may take (`within_ms`).
+    budgeted: bool,
 }
 
 impl core::fmt::Debug for Backend {
@@ -204,11 +206,14 @@ impl Backend {
             "empd",
             format!("{}/v1/authorize", base.trim_end_matches('/')),
             token,
+            false,
         )
     }
 
     /// `roamd` at `base`: `POST /v1/roamd/authorize`, which answers for the
-    /// cards roaming partners issued (spec 051).
+    /// cards roaming partners issued (spec 051). It is told what is left of
+    /// the budget, so it stops asking a partner before the station stops
+    /// waiting (SR-449).
     ///
     /// # Errors
     ///
@@ -218,15 +223,22 @@ impl Backend {
             "roamd",
             format!("{}/v1/roamd/authorize", base.trim_end_matches('/')),
             token,
+            true,
         )
     }
 
-    fn new(name: &'static str, url: String, token: Secret) -> Result<Self, reqwest::Error> {
+    fn new(
+        name: &'static str,
+        url: String,
+        token: Secret,
+        budgeted: bool,
+    ) -> Result<Self, reqwest::Error> {
         Ok(Self {
             name,
             client: reqwest::Client::builder().build()?,
             url,
             token,
+            budgeted,
         })
     }
 
@@ -237,12 +249,16 @@ impl Backend {
                 "no time was left to ask {name}, so the token is refused rather than waved through"
             ));
         }
+        let mut ask = serde_json::json!({ "uid": uid, "evse": evse });
+        if self.budgeted {
+            ask["within_ms"] = u64::try_from(within.as_millis()).unwrap_or(u64::MAX).into();
+        }
         let response = self
             .client
             .post(&self.url)
             .timeout(within)
             .bearer_auth(self.token.expose())
-            .json(&serde_json::json!({ "uid": uid, "evse": evse }))
+            .json(&ask)
             .send()
             .await;
         let response = match response {
@@ -475,6 +491,74 @@ mod tests {
         assert!(
             took < Duration::from_millis(1100),
             "the budget held: {took:?}"
+        );
+    }
+
+    // 064-the-estate-among-others/SR-449
+    #[tokio::test]
+    async fn sr_449_roamd_is_told_what_is_left_of_the_budget() {
+        let (empd, _) = authority(says("Unknown"), Duration::from_millis(700)).await;
+        let asks = std::sync::Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let seen = std::sync::Arc::clone(&asks);
+        let app =
+            axum::Router::new().fallback(move |axum::Json(ask): axum::Json<serde_json::Value>| {
+                seen.lock().unwrap().push(ask);
+                async { axum::Json(partner_card()) }
+            });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let roamd = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let ordered = Ordered::new(
+            Backend::empd(&empd, Secret::new("t")).unwrap(),
+            Some(Backend::roamd(&roamd, Secret::new("t")).unwrap()),
+            Duration::from_secs(2),
+        );
+        let answer = ordered.ask("04C0FFEE000001", None).await;
+
+        let asks = asks.lock().unwrap();
+        let [ask] = asks.as_slice() else {
+            panic!("roamd is asked once: {asks:?}");
+        };
+        let within = ask["within_ms"]
+            .as_u64()
+            .expect("the ask says what is left");
+        assert!(
+            (1..=1300).contains(&within),
+            "empd took 700 ms of 2000: {within}"
+        );
+        // The station hears what roamd answered.
+        assert_eq!(answer.status, Status::Accepted, "{answer:?}");
+        assert_eq!(answer.reason, "the issuer allows it");
+        assert!(answer.is_accepted());
+    }
+
+    // 064-the-estate-among-others/SR-449
+    #[tokio::test]
+    async fn sr_449_empd_is_not_told_a_budget_it_would_refuse() {
+        let asks = std::sync::Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let seen = std::sync::Arc::clone(&asks);
+        let app =
+            axum::Router::new().fallback(move |axum::Json(ask): axum::Json<serde_json::Value>| {
+                seen.lock().unwrap().push(ask);
+                async { axum::Json(says("Blocked")) }
+            });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let empd = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let ordered = Ordered::new(
+            Backend::empd(&empd, Secret::new("t")).unwrap(),
+            None,
+            Duration::from_secs(2),
+        );
+        assert_eq!(
+            ordered.ask("04C0FFEE000001", None).await.status,
+            Status::Blocked
+        );
+        assert_eq!(
+            asks.lock().unwrap().as_slice(),
+            [serde_json::json!({ "uid": "04C0FFEE000001", "evse": null })]
         );
     }
 

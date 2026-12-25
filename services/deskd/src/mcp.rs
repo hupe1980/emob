@@ -47,15 +47,47 @@ const BODY_LIMIT: usize = 64 * 1024;
 /// The most rows any list returns.
 const MAX_ROWS: usize = 50;
 
-/// `_meta` for a tool: its level, as AUT-1 asks.
+/// `_meta` for a tool: its level, as AUT-1 asks. [`served`] refuses the start
+/// for a tool that has none.
 fn level(tool: &str) -> MetaObject {
-    let level = LEVELS
-        .iter()
-        .find(|(name, _)| *name == tool)
-        .map_or("undeclared", |(_, level)| *level);
     let mut meta = JsonObject::new();
-    meta.insert("x-mcp".into(), json!({ "tool": tool, "level": level }));
+    if let Some((_, level)) = LEVELS.iter().find(|(name, _)| *name == tool) {
+        meta.insert("x-mcp".into(), json!({ "tool": tool, "level": level }));
+    }
     MetaObject::from(meta)
+}
+
+/// Whether every tool in `tools` has a level in `levels`.
+///
+/// # Errors
+///
+/// The tools without a level, by name.
+pub(crate) fn declared<'a>(
+    tools: impl IntoIterator<Item = &'a str>,
+    levels: &[(&str, &str)],
+) -> Result<(), String> {
+    let without: Vec<&str> = tools
+        .into_iter()
+        .filter(|tool| !levels.iter().any(|(name, _)| name == tool))
+        .collect();
+    if without.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "the MCP surface would serve {} without a declared level",
+            without.join(", ")
+        ))
+    }
+}
+
+/// Whether every tool this surface serves has a level; asked at start.
+///
+/// # Errors
+///
+/// As [`declared`].
+pub(crate) fn served() -> Result<(), String> {
+    let tools = Desk::tool_router().list_all();
+    declared(tools.iter().map(|tool| tool.name.as_ref()), LEVELS)
 }
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
@@ -342,6 +374,17 @@ mod tests {
                 "interfaces.md does not list {tool} at {level}"
             );
         }
+    }
+
+    // 064-the-estate-among-others/SR-463
+    #[test]
+    fn sr_463_a_tool_without_a_level_refuses_the_start_and_is_named() {
+        assert_eq!(served(), Ok(()));
+        assert_eq!(declared(["session", "faults"], LEVELS), Ok(()));
+        let refused = declared(["session", "reset_station", "faults"], LEVELS).unwrap_err();
+        assert!(refused.contains("reset_station"), "{refused}");
+        assert!(!refused.contains("session") && !refused.contains("faults"));
+        assert!(level("reset_station").get("x-mcp").is_none());
     }
 
     // 046-agent-read-tools/SR-119

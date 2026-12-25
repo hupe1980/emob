@@ -7,7 +7,7 @@ description = "Run the emob EV charging estate: just demo, one estate.toml, OCPP
 nav = "Run the estate"
 +++
 
-The standalone demo starts seven services, three simulated charging stations and a loopback OCPI peer. Its seeded morning includes a signed meter record that billing refuses. You can investigate that refusal with the same operator desk and receipt pages used on a persistent estate. Use `just dev` to run all eleven services from one estate file.
+The standalone demo starts six services, three simulated charging stations and two loopback OCPI partners. Its seeded morning includes a signed meter record that billing refuses. You can investigate that refusal with the same operator desk and receipt pages used on a persistent estate. Use `just dev` to run all ten services from one estate file.
 
 ## Try it: `just demo`
 
@@ -22,7 +22,8 @@ eMobility* — one site, three stations on OCPP 1.6, 2.0.1 and 2.1 connecting
 over `wss://` with security profile 2, each with a simulated calibrated meter
 signing genuine OCMF — registers an OCPI partner, and plays a morning at 60×:
 seven sessions billed, one signed value tampered with and refused with its
-paragraph, one blocked card, and the month's invoice. Within a minute it prints
+paragraph, one blocked card, a card two partners hold, an agent refused a
+start, and the month's invoice. Within a minute it prints
 its links:
 
 | Link | What it opens |
@@ -60,9 +61,9 @@ demo exercises the code you deploy.
 
 ### Investigate a refused session
 
-1. Open **Heute** from the demo output. In the refused row, select the transaction. **Vorgangsnachweis** shows the station, the billing decision and the observations the station supplied. Select English on Heute before opening the row to read the English view.
+1. Open **Heute** from the demo output. In the refused row, select the transaction. Its page shows the station, the billing decision and the observations the station supplied. The language switch is at the foot of the workspace list.
 2. Follow the station link to its asset card or open the driver's receipt. A session with missing messages shows the gap. A station may decline a card before a session exists.
-3. Open the card action to see the provider's current card status. To look up the sample separately, use the private lookup form and choose the printed card number `MOB-1001`. The result shows the same emob reference. A current block and a historical billing refusal answer different questions.
+3. Open the card to see the provider's current status. To look up the sample separately, open **Search** and enter the printed card number `MOB-1001`. The result shows the same emob reference. A current block and a historical billing refusal answer different questions.
 
 4. For a transaction someone reported by phone, search its exact reference. When several stations have used it, choose by station and decision time.
 
@@ -71,13 +72,13 @@ demo exercises the code you deploy.
 <figcaption>The station supplies the transaction times. The CSMS records when it makes the billing decision.</figcaption>
 </figure>
 
-The timeline and search work with JavaScript disabled. Printing the timeline preserves the station, decision and recorded times. A station's evidence stays readable if the operator later retires it.
+Printing the page keeps the station, the decision and the recorded times. A station's evidence stays readable if the operator later retires it.
 
 ### Block a lost card and reverse the decision
 
 1. Sign in with a named operator whose estate entry grants `write = true`. Open the exact card from the investigation or search for the example printed number `MOB-1001` and open its result. A read-only operator can see its state and recent history.
-2. Select **Reported lost** and choose **Review block**. Check the card label, reason, expiry and effect. Going back leaves the card as it was.
-3. Choose **Confirm block**. The provider records the reason, operator and time. The next online authorization for that card is refused. Offline stations may still accept a cached authorization, and a charge already in progress continues.
+2. Select **Reported lost** and choose **Review**. Check the card label, reason, expiry and effect. Going back leaves the card as it was.
+3. Choose **Confirm the block**. The provider records the reason, operator and time. The next online authorization for that card is refused. Offline stations may still accept a cached authorization, and a charge already in progress continues.
 4. When the card is found, select **Card recovered**, review and confirm the unblock. The provider resumes checking contract standing and credit on the next request. The card history shows the ten most recent actions, newest first. If confirmation times out, reopen history and match the operation reference before trying again.
 
 <figure class="shot">
@@ -88,8 +89,8 @@ The timeline and search work with JavaScript disabled. Printing the timeline pre
 ### Enrol a driver and issue a card
 
 1. In **Heute**, open **Driver contracts** with the example writer. Choose the private or fleet billing account, select the **standard** offer at the demo point and enter the sleeve code `STOCK-1004`. Use a different stock code for each additional driver under the same payer.
-2. Select **Review contract**. Check the charging point, provider, gross component prices, monthly fee, validity and offer reference. The card is still unissued at this stage.
-3. Select **Confirm enrolment**. Keep the agreement reference from the receipt. It reopens the original terms, eMAID, masked card label and issuing operator. If the provider’s reply is lost, use the same operation or reopen the agreement.
+2. Select **Review the agreement**. Check the charging point, provider, gross component prices, monthly fee, validity and offer reference. The card is still unissued at this stage.
+3. Select **Create the agreement**. Keep the agreement reference from the receipt. It reopens the original terms, eMAID, masked card label and issuing operator. If the provider’s reply is lost, use the same operation or reopen the agreement.
 4. The new card can start an online charge at the selected point while that offer remains current. A different point or a withdrawn offer refuses the card. Open its agreement to review and confirm a replacement card or termination. Replacing preserves the eMAID and payer. Ending retires the active card. A read-only operator can use **Open agreement**.
 
 The agreement receipt documents card issuance and the agreed price. The driver's charging receipt reports the station-side meter and price evidence. To replay the issuance and charge using simulated equipment, run `just e2e`. To provision your own unissued card, add a unique uppercase inventory code and its hexadecimal RFID UID to `[[card_stock]]`. Protect the estate file containing those identifiers.
@@ -101,11 +102,15 @@ The agreement receipt documents card issuance and the agreed price. The driver's
 
 ### Close a driver or fleet billing month
 
-1. Open **Retail invoices**, select the billing account and a completed UTC calendar month, then choose **Review charges**. Each session shows its agreement, source record, offer and retail amount. The issuer re-prices verified usage at the agreed rate.
-2. Check net, VAT, rounding and payable. Each agreement with a full month of coverage contributes its agreed monthly fee once. A positive fee with unspecified partial-month pricing holds the close. Resolve any listed holds before issuing.
-3. A writer selects **Issue invoice**. Staff can use **Open issued invoice** to inspect the closed month. A named operator with `finance = true` can download the original UBL, including after a restart. If late usage changes a closed month, review again before issuing the credit and replacement.
+1. Open **Month close**, select the billing account and a completed UTC calendar month, then choose **Review the charges**. Each session shows its agreement, source record, offer and retail amount, re-priced at the agreed rate.
+2. Check net, VAT and gross. A full month of coverage contributes the agreed monthly fee once; a fee with unspecified partial-month pricing holds the close. Resolve any listed holds first.
+3. A writer confirms the close. The month's lines go to the [account system](@/docs/settlement.md#the-handover-to-the-account-system), which issues the bill, takes the payment and keeps the balance. If usage arrives late, review and close the month again: the difference is handed over as a new revision.
 
-Configure the provider in `[billing.retail_seller]` and each bill-to party in `[[retail_accounts]]`. The native workflow supports domestic German EUR invoices. A staff download records neither delivery to the customer nor consent to electronic delivery.
+**Handovers** lists what the account system took, newest first: the account holder, each closed month and each credit, with its last answer. A finance writer sends a refused one again from its row.
+
+<picture><source media="(prefers-color-scheme: dark)" srcset="../../img/handovers-dark.webp"><img src="../../img/handovers-light.webp" width="1280" height="800" loading="lazy" alt="Handovers to the account system: account holders and closed months with their state and the last answer"></picture>
+
+Configure the provider in `[billing.retail_seller]`, each payer in `[[retail_accounts]]` and the receiver in `[account_system]`. The native workflow supports domestic German EUR bills.
 
 ## Without Rust: the `emob-tools` image
 
@@ -137,46 +142,26 @@ says so and skips; in CI a missing tool fails it.
 
 Every page takes its look from the stack's `stack.css` and its icons from
 `icons.svg`, copied unchanged into `emob-service`; status is always the word,
-an icon and the tint. Each page daemon serves `/ui/gallery` (deskd behind the
-operator's sign-in), every shared part in light and dark side by side.
+an icon and the tint. Each page daemon serves `/ui/gallery`, and the desk its own behind the
+operator's sign-in: every shared part in light and dark side by side.
 `just ui-check` runs everything `just a11y` does plus axe-core (WCAG 2.2 A and
 AA, zero violations) on every page and gallery — the gallery also under "more
 contrast" — and writes Heute at 1440×900 in light and dark to
 `target/ui-screenshots/`. CI runs it.
 
-## Allocate a payment
+## Credit one billed line
 
-In `just demo`, open **Receivables** from Heute, enter `PAYER-PRIVATE` and choose EUR. The invoice comes from the same simulated charge the driver sees in the customer portal. The demo includes a EUR 5.00 payment with source `LOCAL-BANK` and reference `DEMO-PAYMENT`.
+1. Sign in to Heute with both `finance = true` and `write = true`. In **Month close**, open a closed month and choose **Credit a line**. In `just demo`, the last lines name the fleet account and its month.
+2. Select the line, enter the **gross** amount in EUR and the reason, and review what is left on the line. No credit takes a line below zero.
+3. Confirm. The credit goes to the account system as a negative line that names its original, and the customer sees it on the next bill there.
 
-1. Open the account. Read the amount outstanding and the unapplied cash.
-2. Select the payment and the issued invoice. Enter `1.00` and choose **Review allocation**. The review shows the remaining invoice amount and the payment left after allocation.
-3. Confirm and reopen the balance. The remaining cash is EUR 4.00. The allocation names the operator who confirmed it.
-
-<picture><source media="(prefers-color-scheme: dark)" srcset="../../img/payment-review-dark.webp"><img src="../../img/payment-review-light.webp" width="1280" height="800" loading="lazy" alt="Finance review showing one euro allocated to an invoice, with the remaining invoice and payment balances before confirmation."></picture>
-
-To import another payment, open **Receivables**, choose the [sample statement](../../examples/payment-statement-v1.json) or another local version 1 JSON file and select **Import file**. The report counts booked and duplicate rows and explains held entries. For a persistent estate enable a named `[[operators]]` entry with `finance = true` and a distinct `token_env`. For an existing estate starting its first accounting journal, add fresh 32-byte base64 `ACCOUNTINGD_DATA_KEY` and `ACCOUNTINGD_SIGNING_KEY` values to its private environment. A restored journal requires its original keys. The operator’s ordinary write permission is independent. [Statement format](@/docs/settlement.md#local-statement-import)
-
-## Credit one invoice line
-
-1. Sign in to Heute with both `finance = true` and `write = true`. Open **Retail invoices** and the line credit form. In `just demo`, use the fleet invoice and agreement printed together in the terminal.
-2. Select the original line and reason, enter the **net** credit amount and review. Check the VAT, gross credit and net amount still available on that line. **Confirm and issue credit** creates a separate numbered UBL document.
-3. Open the account balance to reconcile the credit with cash already applied. The authorized payer can download both documents and select **View invoice balance** in the customer portal. A credit exceeding the unpaid amount leaves a credit balance.
-
-<picture><source media="(prefers-color-scheme: dark)" srcset="../../img/line-credit-review-dark.webp"><img src="../../img/line-credit-review-light.webp" width="1280" height="800" loading="lazy" alt="Line credit review showing the original invoice and line, selected reason, net amount, VAT and gross credit before confirmation."></picture>
-
-If the requested split cannot reconcile the original VAT to the cent, return to the source line and review the amount. Once a line credit has been issued, billing holds whole-invoice cancellation and automatic month replacement to prevent a second credit for the same charge.
-
-## Apply an invoice credit
-
-Sign in to Heute with finance and write access. Open **Receivables** and select the payer and currency. When an invoice has available credit and another has unpaid debt, select **Invoice with available credit** and **Invoice to pay**, enter the amount, then choose **Review credit offset**. You can type an invoice number from another page. Check both resulting amounts and choose **Confirm credit offset**.
-
-If a colleague posts first, review the new figures before submitting again. A lost confirmation response can be retried with the same review. The account history identifies the writer and both invoices. The customer portal shows the credit used or received on the selected invoice. [Reconciliation example](@/docs/settlement.md#apply-credit-across-invoices)
+<picture><source media="(prefers-color-scheme: dark)" srcset="../../img/line-credit-review-dark.webp"><img src="../../img/line-credit-review-light.webp" width="1280" height="800" loading="lazy" alt="Line credit review showing the closed month, the selected line, the reason and what is left to credit before confirmation"></picture>
 
 ## Erase customer portal access
 
-1. In Heute, sign in with a named operator whose estate entry has `privacy = true`. Select **Customer erasure** and enter the customer’s sign-in ID. In the disposable demo, use **mika**.
-2. Review the agreement and payer grant counts and the retained records. **Permanently erase portal access** ends the customer’s sessions and destroys the key for those links. Open the same sign-in ID again for the dated receipt.
-3. Remove the obsolete `[[portal_users]]` entry and its credential from your identity configuration. Review any separate requests concerning the agreement, charging evidence or finance records. The card can still charge under an active agreement.
+1. In Heute, sign in with a named operator whose estate entry has `privacy = true`. Select **Customer erasure** and enter the customer ID the portal shows the customer. The demo prints it.
+2. Review the agreement and payer grant counts and the retained records. **Permanently erase the portal access** removes the grants and open invitations and destroys the key they were sealed under. The person can still sign in and sees nothing. Open the same ID again for the dated receipt.
+3. The account at the identity provider and the bills at the account system are theirs to erase: a clerk repeats the erasure there. An erasure decided in the account system reaches `empd` as `erasure@1` when it is a [`[[senders]]`](@/docs/interfaces.md) entry. The card can still charge under an active agreement.
 
 <picture><source media="(prefers-color-scheme: dark)" srcset="../../img/erasure-review-dark.webp"><img src="../../img/erasure-review-light.webp" width="1280" height="800" loading="lazy" alt="Customer erasure review showing one agreement grant, one billing grant and the invoice and contract records that will be retained."></picture>
 
@@ -184,29 +169,27 @@ For recovery, stop the provider, restore the journal and signed head, and mount 
 
 ## Review a withdrawal
 
-1. Copy the private driver’s agreement reference from their contract receipt. In the demo, sign in as **mika** to find it under **Charging agreements**. In Heute, open **Driver contracts → Manage a withdrawal** and enter the reference.
+1. Copy the private driver’s agreement reference from their contract receipt. In the demo, sign in as **mika** to find it under **Charging agreements**. In Heute, open **Driver contracts → Handle a withdrawal** and enter the reference.
 2. Record when the declaration arrived (UTC), its channel and your intake reference. Review the archived terms and the case file. A hold keeps the existing entitlement. Approving the withdrawal blocks the current card on its next online authorization. The driver sees the status on their agreement.
-3. If the invoice needs review, select that billing disposition. Open the case with a named operator who has both `write` and `finance` grants. Enter the issued invoice number to inspect its billed lines and payment allocations. Review the amount and original number, then confirm a full credit only when justified. For a shared invoice, [review the attributable line](#credit-one-invoice-line).
+3. If the invoice needs review, select that billing disposition. Open the case with a named operator who has both `write` and `finance` grants, choose the closed month and credit the agreement’s lines one at a time.
 
 <picture><source media="(prefers-color-scheme: dark)" srcset="../../img/withdrawal-review-dark.webp"><img src="../../img/withdrawal-review-light.webp" width="1280" height="800" loading="lazy" alt="Review of a held withdrawal with its evidence reference, the effect on charging and a separate billing decision."></picture>
 
 A held case can be reviewed again. Approval or decline closes the case. For each agreement the owner retains a single case and its confirmed decisions.
 
-A confirmed credit appears in the payer’s archive. Its billing reference points to the original invoice. Allocated cash stays recorded and can leave the payer with a credit balance. A bank refund is a separate operation.
+The account system books the credit and pays out any balance.
 
 ## Customer portal
 
-Open the portal URL printed by `just demo`. Sign in as **mika** using the access key in the local file named beside the URL. The overview shows the agreed price, the receipt for a simulated charge and the issued monthly invoice. Download the UBL to get the original XML.
+Open the portal URL printed by `just demo` and sign in as **Mika** at the demo's identity provider. The overview shows the agreed price, the receipt for each simulated charge, and a link to the account system for bills and balance.
 
-<picture><source media="(prefers-color-scheme: dark)" srcset="../../img/customer-overview-dark.webp"><img src="../../img/customer-overview-light.webp" width="1280" height="800" loading="lazy" alt="Customer overview with a driver agreement, an issued monthly invoice and its charging receipt."></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="../../img/customer-overview-dark.webp"><img src="../../img/customer-overview-light.webp" width="1280" height="800" loading="lazy" alt="Customer overview with a driver agreement, its charging receipts and the link to bills and balance"></picture>
 
-For a persistent estate, set `[portal].public_url` to the browser origin. Use a dedicated HTTPS hostname outside loopback. Enable a `[[portal_users]]` entry and set its `secret_env` variable in the provider environment to 32 random bytes encoded as 64 hex characters. For the Compose example with an existing private `.env`, append the new key once with `printf 'EMOB_PORTAL_MIKA=%s\n' "$(openssl rand -hex 32)" >> .env`. Reload the provider and deliver the key privately to the customer.
+Customers sign in at your own OpenID Connect provider; emob keeps no customer password. [Customer sign-in](@/docs/sign-in.md) has the settings the provider needs and the invitation that gives a person access to an agreement or a payer account.
 
 Set `[portal].imprint_url` and `privacy_url` to the operator's own pages: every portal page links them in its footer [DDG § 5], beside `/accessibility`, emob's accessibility information with the market-surveillance authority [BFSG § 14]. Without them the portal still serves, and `/readyz` names what is missing.
 
-In Heute, open **Customer access** with a named writer account. Enter the sign-in ID, select an agreement for charging receipts or a payer account for invoices, then review and confirm. A private customer may need both grants. Fleet drivers can each receive their own agreement while finance receives the account. Removing a grant applies to the next request, including downloads from an open browser tab. The provider expires sessions after 30 idle minutes or eight hours and ends them on restart.
-
-## What runs: eleven daemons
+## What runs: ten daemons
 
 Each daemon also answers `/livez`, `/readyz` and `/metrics` on its operations
 port — the public port plus 100 on loopback (`:9101` for `csmsd`), `:8180` in
@@ -216,15 +199,14 @@ a container (published as `:818x`) — and never on the public one.
 |---|---|---|---|
 | `csmsd` | the CSMS stations connect to; settles sessions; serves receipts | OCPP `:9000`, shell `:9001` | `:9000`, `:8080` |
 | `roamd` | the OCPI roaming node | `:9583` | `:8081` |
-| `billd` | receives CDRs, closes each partner's month into an EN 16931 invoice | `:9584` | `:8082` |
+| `billd` | receives CDRs, closes each partner's month into an EN 16931 invoice, hands each customer's month to the account system | `:9584` | `:8082` |
 | `empd` | the provider: contracts, tokens, authorisation | `:9585` | `:8083` |
 | `poid` | the charge point inventory for the national access point | `:9582` | `:8084` |
 | `tariffd` | publishes the estate's tariffs | `:9581` | `:8085` |
 | `agentd` | advisory specialists; cannot move money | `:9580` | `:8086` |
 | `sited` | the § 14a site controller | `:9586` | `:8087` |
 | `deskd` | the operator page Heute; the witness | `:9587` | `:8088` |
-| `accountingd` | retail receivables and payment allocation | `:9591` | `:8090` |
-| `portald` | customer sign-in, charging agreements, receipts and invoice downloads | `:9589` | `:8089` |
+| `portald` | customer sign-in, charging agreements and receipts | `:9589` | `:8089` |
 
 ```mermaid
 flowchart LR
@@ -235,9 +217,9 @@ flowchart LR
     CSMS & BILL -.->|"CloudEvents"| SUB["your subscribers"]
     ROAM <-->|"OCPI: credentials, tokens, sessions, CDRs"| P["roaming partner"]
     ROAM -->|"tokens · authorise"| EMP
-    DESK --> CASH["accountingd · Receivables"]
-    CASH -->|"issued retail documents"| BILL
-    PORTAL["portald · Customer portal"] -->|"customer session"| EMP & BILL
+    BILL -->|"customers' closed months"| ACC["account system"]
+    PORTAL["portald · Customer portal"] -->|"customer's access token"| EMP & BILL
+    AGENT["your agent"] -->|"the gate"| CSMS
     DESK["deskd · Heute"] -.->|"read models"| CSMS & BILL & ROAM
     DESK -->|"named card decisions"| EMP
     DRV["driver's phone"] -->|"/r/token"| CSMS
@@ -248,8 +230,8 @@ timeout or an unreachable `empd` answers `Invalid` — it fails closed. Each
 settled session with a provider is delivered to `billd` and `roamd` as a
 `de.emob.cdr.issued` CloudEvent signed per Standard Webhooks, retried until
 acknowledged and recorded in `csmsd`'s journal, so a restart loses nothing. `csmsd`, `billd` and `roamd` expose bounded operator views at
-`GET /v1/<daemon>/today`. The six journal owners (`csmsd`, `billd`, `roamd`,
-`empd`, `poid` and `accountingd`) also serve their
+`GET /v1/<daemon>/today`. The five journal owners (`csmsd`, `billd`, `roamd`,
+`empd` and `poid`) also serve their
 signed head at `GET /v1/<daemon>/head`.
 
 ## The estate file
@@ -284,11 +266,13 @@ complete keys, show what each means and flag a typo as you type.
 | `[[contracts]]` | `empd` | contracts and their tokens, seeded once |
 | `[[card_stock]]` | `empd` | unissued RFID inventory. Enrolling one creates the agreement and activates the card together. |
 | `[[public_plans]]` | `csmsd`, `empd` | the provider's offers per point, with dated price schedules |
-| `[[retail_accounts]]`, `[billing.retail_seller]` | `billd`, `empd`, `accountingd` | private and fleet payers; the provider as retail seller |
-| `[portal]`, `[[portal_users]]` | `portald`, `empd` | the portal's public URL, the operator's `imprint_url` and `privacy_url` [DDG § 5]; customer sign-in subjects and their secret variables |
+| `[[retail_accounts]]`, `[billing.retail_seller]` | `billd`, `empd` | private and fleet payers and how their bills are delivered; the provider as retail seller |
+| `[account_system]` | `billd`, `portald` | where customers' closed months go: `url`, `signing_secret_env`, `producer_token_env`, and the `portal_url` customers read bills at |
+| `[portal]`, `[portal.sign_in]` | `portald`, `empd` | the portal's public URL, the operator's `imprint_url` and `privacy_url` [DDG § 5]; the [customers' identity provider](@/docs/sign-in.md) |
+| `[[agents]]` | `csmsd` | software agents that may act on stations [through the gate](@/docs/agents.md) |
 | `[[subscribers]]`, `[[senders]]` | emitting daemons; `empd` | event recipients; platforms that send `erasure@1` or `order@1` |
 | `[mobilithek]` | `poid` | the national access point's offer URLs and client certificate |
-| `[[operators]]` | all | named accounts that may read the desk; `write = true` grants card and station actions, `finance = true` receivables and UBL downloads, `privacy = true` customer erasure. Every operator fact records the account name |
+| `[[operators]]` | all | named accounts that may read the desk; `write = true` grants card and station actions, `finance = true` month amounts, handovers and credits, `privacy = true` customer erasure. Every operator fact records the account name |
 | `[csms]`, `[[csms.plug_and_charge]]` | `csmsd` | TLS certificate, key and client CA; `max_connections`, `messages_per_minute`, `idle_timeout_secs`; Plug & Charge pools, their root PEM files and OCSP responders ([Plug & Charge](@/docs/plug-and-charge.md#how-does-csmsd-authorise-a-plug-charge-contract)) |
 | `[receipts]` | `csmsd` | `public_url`, where a driver's phone reaches the receipts |
 | `[desk]` | `deskd` | the CSMS address, the dedicated read-only token variable and the page’s time zone |
@@ -306,9 +290,11 @@ variable:
 | `EMOB_OPERATOR_TOKEN` | the example named writer’s password for Heute and bearer for authorized owner APIs |
 | `EMOB_DESK_READ_TOKEN` | the dedicated read-only credential for background queries |
 | `EMOB_PARTNER_DE_MSP_TOKEN_A` | the Token A the example partner registers with |
-| `CSMSD_DATA_KEY`, `ROAMD_DATA_KEY`, `EMPD_DATA_KEY`, `BILLD_DATA_KEY`, `ACCOUNTINGD_DATA_KEY` | 32 random bytes, base64: each daemon's data key |
-| `CSMSD_SIGNING_KEY`, `ROAMD_SIGNING_KEY`, `EMPD_SIGNING_KEY`, `BILLD_SIGNING_KEY`, `POID_SIGNING_KEY`, `ACCOUNTINGD_SIGNING_KEY` | 32 random bytes, base64: the Ed25519 seed that signs where each journal ends |
+| `CSMSD_DATA_KEY`, `ROAMD_DATA_KEY`, `EMPD_DATA_KEY`, `BILLD_DATA_KEY` | 32 random bytes, base64: each daemon's data key |
+| `CSMSD_SIGNING_KEY`, `ROAMD_SIGNING_KEY`, `EMPD_SIGNING_KEY`, `BILLD_SIGNING_KEY`, `POID_SIGNING_KEY` | 32 random bytes, base64: the Ed25519 seed that signs where each journal ends |
 | the variable `[billing.delivery] secret_env` names | `whsec_<base64>`: signs each invoice `billd` hands to the operator system |
+| `EMOB_KONTO_SIGNING_SECRET`, `EMOB_KONTO_PRODUCER_TOKEN` | the account system's: the key it knows emob's events by, and its bearer for emob |
+| `EMOB_PORTAL_CLIENT_SECRET` | the portal's client secret at the customers' identity provider |
 | `POID_NAP_IDENTIFIER` | the identifier the national access point issued; `poid` refuses to start without it |
 | `LOG_FORMAT` | `text` for a terminal; JSON lines otherwise |
 
@@ -394,7 +380,7 @@ refuses to start on any other.
 A hash chain proves nothing was rewritten or removed from the middle, but not
 that nothing was cut off the end — a journal missing its last record looks like
 one whose process was killed mid-append. So after **every** append, each
-journalled daemon (`csmsd`, `billd`, `roamd`, `empd`, `poid`, `accountingd`) signs its head —
+journalled daemon (`csmsd`, `billd`, `roamd`, `empd`, `poid`) signs its head —
 the position and the hash there — with its Ed25519 signing key, and keeps it in
 `head.note` beside the journal. The same key signs every append inside the
 journal, so a record written without it is never read. The head is a [C2SP signed note](https://c2sp.org/signed-note),
@@ -425,7 +411,7 @@ that went **backwards** (regressed), one at the same position with another hash
 record in the witness's own journal, so an alarm stays until somebody moves
 that journal aside.
 
-`deskd` witnesses `csmsd`, `billd`, `roamd`, `empd` and the configured `accountingd` every 30 seconds into
+`deskd` witnesses `csmsd`, `billd`, `roamd` and `empd` every 30 seconds into
 the journal `witness/` beside the others (in compose, its own `deskd` volume).
 Anyone else can run one from their own machine — including for `poid`, which
 `deskd` does not read:
@@ -546,27 +532,27 @@ In that estate, `CP-1` is profile 2 with the `AuthorizationKey`
 <!-- screenshot: heute-light/dark (generated by just screenshots) -->
 <figure class="shot">
 <picture><source media="(prefers-color-scheme: dark)" srcset="../../img/heute-dark.webp"><img src="../../img/heute-light.webp" width="1280" height="800" loading="lazy" alt="Heute: 77.8 % charging success, seven of nine sessions billed, causes authorisation and evidence, the weakest charge points, a refused session with its paragraph, and an invoice awaiting acceptance"></picture>
-<figcaption>Heute from <code>just demo</code>, in German (<code>?lang=en</code> switches to English).</figcaption>
+<figcaption>Heute from <code>just demo</code>, in German (the desk switches to English).</figcaption>
 </figure>
 
-**Heute** ("today") is what needs a person today, in order. `deskd` renders it
-on the server from the read models of the daemons that made each decision; it
-decides nothing, and the only thing it keeps is the witness file.
+**Heute** ("today") is what needs a person today, in order. It is the first of
+the desk's workspaces: a React app that `deskd` serves and feeds from the
+daemons that made each decision. `deskd` decides nothing, and the only thing it
+keeps is the witness file. `Ctrl`/`⌘ K` opens commands and search, `?` the
+shortcuts.
 
 - **Charging success rate** (*Ladeerfolg*) — records settled ÷ sessions
   attempted, counted from the ledger that bills, for **today** and the **last
   7 days** in the estate's time zone, for the estate and per charge point, with
   failures by cause: authorisation, evidence, station fault, cancelled. Uptime
-  says a station answered; success says a driver charged. *Monatsbericht*
-  opens the month view below.
+  says a station answered; success says a driver charged.
 - **Refused sessions, with "Warum?"** — the evidence chain's typed findings,
   worded, each with the paragraph that refused the session and what would have
   made it billable.
 - **Silent stations** beyond their heartbeat, **records a partner has not
   taken**, **invoices awaiting acceptance**, and the compliance calendar's
   duties for the next 90 days.
-- **Journale** — for `csmsd`, `billd`, `roamd`, `empd` and a configured
-  `accountingd`: the last witnessed
+- **Journale** — for `csmsd`, `billd`, `roamd` and `empd`: the last witnessed
   position, when, and where the key came from (*Schlüssel aus dem Estate* or
   *beim ersten Mal gemerkt*, pinned at first sight). A regression, fork or rekey
   is a red row naming both positions; it stays until the witness file is moved
@@ -609,9 +595,8 @@ without a restart:
   model, serial, firmware, state, mobile network — in pages, at ten thousand
   stations as at three. Above the list, a **map** of what the search found:
   a dot per station, coloured by state, or — above 300 — circles per area,
-  each opening the search narrowed to that area. It is drawn by `deskd` over a
-  bundled Natural Earth outline: no tiles, no script, nothing fetched from a
-  third party. **+ Station hinzufügen** is one form; its answer is an **installer
+  each opening the search narrowed to that area. It is drawn over a
+  bundled Natural Earth outline: no tiles, nothing fetched from a third party. **Station hinzufügen** is one form; its answer is an **installer
   sheet**: the CSMS address (`[desk] ocpp_url`), the identity, the security
   profile and the password, minted for this station and shown **only now**
   (the registry keeps its Argon2id hash). The station can connect at once.
@@ -683,8 +668,7 @@ today and over seven days; reboots; its last twenty sessions with their receipts
 
 A daemon that does not answer is named in its section with since when, and the
 rest of the page renders. Sign in with HTTP Basic: any user name, an
-`[[operators]]` token as the password. The page works without JavaScript; a
-small script refreshes it while it is visible. Keep the example’s HTTP desk on loopback. A remote browser needs HTTPS because Basic carries the credential on each request. Keep the public Host and browser Fetch Metadata headers intact through a reverse proxy. [HTTP Basic authentication](https://www.rfc-editor.org/rfc/rfc7617#section-4) Run it on its own with `just
+`[[operators]]` token as the password. Heute refreshes every 15 seconds while it is visible. Keep the example’s HTTP desk on loopback. A remote browser needs HTTPS because Basic carries the credential on each request. Keep the public Host and browser Fetch Metadata headers intact through a reverse proxy. [HTTP Basic authentication](https://www.rfc-editor.org/rfc/rfc7617#section-4) Run it on its own with `just
 desk` (or `cargo run -p deskd`) on `127.0.0.1:9587`.
 
 ## The price page
@@ -967,8 +951,8 @@ The sender posts to `POST /v1/empd/orders`, signed with its key, the
 The same `client_reference` and body answer the same; another body under it is
 `409`. `extensions["de.emob"].probe = true` is assessed, answered, and leaves
 nothing behind. On the desk, **Driver contracts** lists the orders waiting for a
-card. **Enrol for this order** carries the order through the review, and
-**Confirm enrolment** fulfils it and tells the sender. Over the API, name the
+card. **Enrol card** carries the order through the review, and
+**Create the agreement** fulfils it and tells the sender. Over the API, name the
 order on `POST /v1/empd/contracts/confirm` as
 `{"operation": …, "order": {"sender", "client_reference", "item"}}`;
 `GET /v1/empd/orders` lists the ones waiting.
@@ -1004,7 +988,7 @@ From source, with the example estate, in three commands:
 ```console
 just dev-keys > .env     # every secret the estate names, fresh, for this machine (gitignored)
 just dev-ca              # loopback TLS for csmsd
-just dev                 # checks the estate, starts all eleven, waits until each is ready
+just dev                 # checks the estate, starts all ten, waits until each is ready
 ```
 
 `just dev` prints where Heute is (user `demo operator`, password
@@ -1021,7 +1005,7 @@ In containers, with a named volume per journal:
 ```console
 just up           # the released images of this version; `just up --build` builds them here
 just demo-down   # stop and forget the journals
-just images      # build the eleven daemon images, emob and emob-tools from one Dockerfile
+just images      # build the ten daemon images, emob and emob-tools from one Dockerfile
 ```
 
 `just up` refuses without the data and signing keys and mints the TLS
@@ -1038,7 +1022,7 @@ SHIP/EEBUS session for § 14a. The libraries do each of these and are tested.
 
 ## Rehearse a recovery
 
-Rehearse a cold restore of the standalone estate with the included synthetic records and local receiver. Use physical directory paths for the inputs and the new report. On macOS, use `pwd -P` inside the report directory to resolve the system’s `/var` or `/tmp` symlink. The drill compares the six signed journal heads belonging to csmsd, billd, roamd, empd, poid and accountingd with a separately held witness history. It then checks a settled session, a refusal, the issued invoice, two card decisions, a roaming consignment, the accepted facility versions and the restored receivables state. Finally, a receiver that already booked a delivery receives the original event twice inside the isolated worker. Its financial effect must stay at one.
+Rehearse a cold restore of the standalone estate with the included synthetic records and local receiver. Use physical directory paths for the inputs and the new report. On macOS, use `pwd -P` inside the report directory to resolve the system’s `/var` or `/tmp` symlink. The drill compares the five signed journal heads of csmsd, billd, roamd, empd and poid with a separately held witness history. It then checks a settled session, a refusal, the issued invoice, two card decisions, a roaming consignment, the accepted facility versions and the handed-over months. Finally, a receiver that already booked a delivery receives the original event twice inside the isolated worker. Its financial effect must stay at one.
 
 Run from a checkout with Python 3 and a local Linux Docker engine connected by Unix socket, including Docker Desktop on macOS. The launcher refuses remote Docker contexts. Use one CLI image for both capture and recovery. The build digest is part of the cut. The temporary directory below contains private synthetic material and the report is created exclusively.
 
@@ -1056,10 +1040,10 @@ python3 deploy/recovery-drill.py --image emob-recovery:pilot \
 
 From a checkout, `cargo xtask recovery-drill` accepts the same arguments. Use `--scratch` to supply a fresh private scratch directory, or let the launcher allocate a disposable memory filesystem.
 
-The fixture writer stops all six writers before capturing the cut. For the custody rehearsal, place the copy, independent witness and expectations, and escrowed keys in separately controlled locations and supply their real directory paths to the launcher. Three sibling folders on a single disk only exercise the mechanics. The launcher mounts inputs read-only and uses a private, network-isolated container. The replay and both retries run entirely in memory. A receipt-link key, invoice-page key, external partner state, station TLS configuration and access to real card or payment systems are outside the six-journal result. Portal grant erasure has a separate cold-restore test in `just e2e`.
+The fixture writer stops all five writers before capturing the cut. For the custody rehearsal, place the copy, independent witness and expectations, and escrowed keys in separately controlled locations and supply their real directory paths to the launcher. Three sibling folders on a single disk only exercise the mechanics. The launcher mounts inputs read-only and uses a private, network-isolated container. The replay and both retries run entirely in memory. A receipt-link key, invoice-page key, external partner state, station TLS configuration and access to real card or payment systems are outside the five-journal result. Portal grant erasure has a separate cold-restore test in `just e2e`.
 
 Exit 0 means every check passed, 1 means a contradiction or unsafe input, and 2 means evidence, isolation or a completed run is missing. A fresh output path is required for each attempt. Share only the redacted report. It records the measured duration and the witnessed cutoff. To set recovery objectives for an installation, measure restore time on its hardware using a representative backup and record the age of its last independently held witness.
 
-**Related:** [Getting started](@/docs/getting-started.md) ·
+**Related:** [Customer sign-in](@/docs/sign-in.md) · [Agents on stations](@/docs/agents.md) · [Getting started](@/docs/getting-started.md) ·
 [The Eichrecht chain](@/docs/eichrecht.md) · [OCPP](@/docs/ocpp.md) ·
 [Architecture](@/docs/architecture.md)

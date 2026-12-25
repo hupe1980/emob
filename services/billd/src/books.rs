@@ -88,12 +88,55 @@ pub enum Event {
         /// Which document.
         number: String,
     },
-    /// Immutable retail invoice, with the credit document when a late record corrected an issue.
-    RetailIssued(Personal<Box<crate::retail::Issue>>),
-    /// A separately authorized credit against one fully attributable retail invoice.
-    WithdrawalCredited(Personal<Box<crate::retail::WithdrawalCredit>>),
-    /// A numbered, reviewed credit against one attributable original UBL line.
-    LineCredited(Personal<Box<crate::retail::LineCredit>>),
+    /// A clerk closed a retail month. The section keys it gives and the
+    /// handovers it makes due are in the same commit.
+    MonthClosed {
+        /// The month; it names the payer.
+        month: Personal<Box<crate::retail::Closed>>,
+        /// Section keys given for the first time (`SectionKeyed`).
+        sections: Personal<Vec<crate::retail::SectionKey>>,
+        /// The handovers now due (`HandoverDue`): a holder first where one is, then the month.
+        due: Vec<crate::handover::Due>,
+    },
+    /// A reviewed credit on one handed-over line, after an approved withdrawal.
+    WithdrawalCredited {
+        /// The credit.
+        credit: Personal<Box<crate::retail::Credit>>,
+        /// Its handover.
+        due: crate::handover::Due,
+    },
+    /// A reviewed credit on one handed-over line.
+    LineCredited {
+        /// The credit.
+        credit: Personal<Box<crate::retail::Credit>>,
+        /// Its handover.
+        due: crate::handover::Due,
+    },
+    /// The account system answered a handover, or it was answered without
+    /// sending. A superseded holder makes the next one due in the same commit.
+    HandoverAnswered {
+        /// The answer.
+        answer: crate::handover::Answered,
+        /// The holder due in place of a superseded one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next: Option<crate::handover::Due>,
+    },
+    /// A clerk sent a refused handover again; the commit's actor is the clerk.
+    HandoverResent {
+        /// Which handover.
+        reference: String,
+    },
+    /// The payer changed in the account system's portal how bills reach them.
+    DeliveryChanged(crate::handover::feed::DeliveryChange),
+    /// A payment outcome settled, or took back, part of a handed-over line.
+    PaymentReported(crate::handover::feed::Payment),
+    /// A feed entry that was not taken, by name.
+    FeedIgnored(crate::handover::feed::Ignored),
+    /// The feed was read up to here.
+    FeedRead {
+        /// The cursor of the next read.
+        after: String,
+    },
     /// A rated record arrived from `csmsd`, owed by `partner` for `period`.
     Received {
         /// Authorization binding supplied only to the private billing receiver.
@@ -121,9 +164,15 @@ pub enum Event {
 impl Kinded for Event {
     fn kind(&self) -> &'static str {
         match self {
-            Self::RetailIssued(_) => "retail_issued",
-            Self::LineCredited(_) => "line_credited",
-            Self::WithdrawalCredited(_) => "withdrawal_credited",
+            Self::MonthClosed { .. } => "month_closed",
+            Self::LineCredited { .. } => "line_credited",
+            Self::WithdrawalCredited { .. } => "withdrawal_credited",
+            Self::HandoverAnswered { .. } => "handover_answered",
+            Self::HandoverResent { .. } => "handover_resent",
+            Self::DeliveryChanged(_) => "delivery_changed",
+            Self::PaymentReported(_) => "payment_reported",
+            Self::FeedIgnored(_) => "feed_ignored",
+            Self::FeedRead { .. } => "feed_read",
             Self::Issued { .. } => "issued",
             Self::Submitted { .. } => "submitted",
             Self::Announced { .. } => "announced",
@@ -604,48 +653,49 @@ impl<J: Journal> Books<J> {
         Ok(true)
     }
 
-    pub(crate) fn issue_retail(
+    /// Record a retail fact and fold it.
+    pub(crate) fn retail(&mut self, by: &Actor, event: Event, key: &str) -> Result<(), BooksError> {
+        self.guard()?;
+        self.commit(by, &event, key)?;
+        self.folded.state_mut().apply(event);
+        Ok(())
+    }
+
+    /// Close a retail month: the month, its new section keys and the
+    /// handovers it makes due, in one commit.
+    pub(crate) fn close_month(
         &mut self,
         by: &Actor,
-        issue: crate::retail::Issue,
+        month: crate::retail::Closed,
+        sections: Vec<crate::retail::SectionKey>,
+        due: Vec<crate::handover::Due>,
     ) -> Result<(), BooksError> {
-        self.guard()?;
-        let number = issue.document.number.clone();
-        // It names the payer: kept for the voucher's retention, then erased.
-        let event = Event::RetailIssued(Personal::new(issue.account().to_owned(), Box::new(issue)));
-        self.commit(by, &event, &number)?;
-        self.folded.state_mut().apply(event);
-        Ok(())
+        let account = month.account().to_owned();
+        let key = emob_billing::handover::reference(&account, month.period(), month.revision);
+        // Both name the payer: kept for the voucher's retention, then erased.
+        let event = Event::MonthClosed {
+            month: Personal::new(account.clone(), Box::new(month)),
+            sections: Personal::new(account, sections),
+            due,
+        };
+        self.retail(by, event, &key)
     }
 
-    pub(crate) fn line_credit(
+    pub(crate) fn credit(
         &mut self,
         actor: &Actor,
-        credit: crate::retail::LineCredit,
-        number: &str,
+        credit: crate::retail::Credit,
+        due: crate::handover::Due,
     ) -> Result<(), BooksError> {
-        self.guard()?;
-        let event = Event::LineCredited(Personal::new(
-            credit.original().to_owned(),
-            Box::new(credit),
-        ));
-        self.commit(actor, &event, number)?;
-        self.folded.state_mut().apply(event);
-        Ok(())
-    }
-
-    pub(crate) fn withdrawal_credit(
-        &mut self,
-        actor: &Actor,
-        credit: crate::retail::WithdrawalCredit,
-    ) -> Result<(), BooksError> {
-        self.guard()?;
-        let number = credit.number.clone();
-        let event =
-            Event::WithdrawalCredited(Personal::new(credit.original.clone(), Box::new(credit)));
-        self.commit(actor, &event, &number)?;
-        self.folded.state_mut().apply(event);
-        Ok(())
+        let key = due.reference.clone();
+        let withdrawal = credit.is_withdrawal();
+        let credit = Personal::new(credit.account().to_owned(), Box::new(credit));
+        let event = if withdrawal {
+            Event::WithdrawalCredited { credit, due }
+        } else {
+            Event::LineCredited { credit, due }
+        };
+        self.retail(actor, event, &key)
     }
 
     /// Close one partner's month from the records received for it.
@@ -723,6 +773,24 @@ impl<J: Journal> Books<J> {
 }
 
 impl Billd {
+    /// Handovers that need a person: refused ones, and those open since before `since`.
+    #[must_use]
+    pub fn handovers_needing(
+        &self,
+        since: time::OffsetDateTime,
+    ) -> impl DoubleEndedIterator<Item = (u64, crate::handover::Item)> + '_ {
+        use crate::handover::State;
+        let queue = &self.retail.handovers;
+        queue
+            .all()
+            .filter(move |(_, h)| match h.state {
+                State::Refused => true,
+                State::Due | State::Waiting => h.due.at < since,
+                State::Accepted | State::Superseded => false,
+            })
+            .map(|(at, h)| (at, crate::handover::Item::of(h, queue)))
+    }
+
     /// Fold one recorded fact back in.
     ///
     /// Total by construction: a fact that was decided once is not re-decided,
@@ -733,22 +801,39 @@ impl Billd {
     /// ruled out by checking the chain.
     pub(crate) fn apply(&mut self, event: Event) {
         match event {
-            // Past its retention a document is erased, and folds to nothing.
-            Event::RetailIssued(issue) => {
-                if let Some(issue) = issue.into_value() {
-                    self.retail.apply(*issue);
+            // Past its retention a month is erased, and folds to nothing; the
+            // handovers it made due name nobody and stay.
+            Event::MonthClosed {
+                month,
+                sections,
+                due,
+            } => {
+                self.retail.apply(
+                    month.into_value().map(|month| *month),
+                    sections.into_value().unwrap_or_default(),
+                );
+                for due in due {
+                    self.retail.due(due);
                 }
             }
-            Event::LineCredited(credit) => {
+            Event::LineCredited { credit, due } | Event::WithdrawalCredited { credit, due } => {
                 if let Some(credit) = credit.into_value() {
-                    self.retail.apply_line_credit(*credit);
+                    self.retail.apply_credit(*credit, &due.reference);
+                }
+                self.retail.due(due);
+            }
+            Event::HandoverAnswered { answer, next } => {
+                let superseded = answer.reference.clone();
+                self.retail.handovers.answered(answer);
+                if let Some(next) = next {
+                    self.retail.handovers.due_instead(&superseded, next);
                 }
             }
-            Event::WithdrawalCredited(credit) => {
-                if let Some(credit) = credit.into_value() {
-                    self.retail.apply_credit(*credit);
-                }
-            }
+            Event::HandoverResent { reference } => self.retail.handovers.resent(&reference),
+            Event::DeliveryChanged(change) => self.retail.handovers.delivery_changed(change),
+            Event::PaymentReported(payment) => self.retail.handovers.paid(&payment),
+            Event::FeedIgnored(ignored) => self.retail.handovers.ignored(&ignored),
+            Event::FeedRead { after } => self.retail.handovers.read_to(after),
             Event::Issued {
                 period,
                 number,

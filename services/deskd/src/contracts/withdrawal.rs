@@ -1,100 +1,40 @@
 //! Staff handle a received withdrawal against the original agreement.
-mod invoice;
-mod views;
 
 use std::sync::Arc;
 
-use axum::extract::{DefaultBodyLimit, Form, Query, Request, State};
-use axum::http::{Method, StatusCode};
-use axum::middleware::{self, Next};
-use axum::response::Response;
-use axum::routing::{get, post};
-use axum::{Extension, Router};
-use emob_service::authority::OperatorAccess;
-use emob_service::ui::{Lang, escape};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use axum::extract::State;
+use axum::routing::post;
+use axum::{Json, Router};
+use schemars::JsonSchema;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use time::OffsetDateTime;
 
+use super::{Lookup, endpoint};
+use crate::Page;
+use crate::api::{Answer, Body, Operator, Problem, Writer, valid_reference};
 use crate::fetch::Why;
-use crate::investigation::{Params, shell, valid_reference, with_status};
-use crate::{Page, language, stations};
-
-const PATH: &str = "/contracts/withdrawal";
+use crate::retail::valid_account;
 
 pub(super) fn routes() -> Router<Arc<Page>> {
     Router::new()
-        .route(PATH, get(index))
         .route("/contracts/withdrawal/lookup", post(lookup))
         .route("/contracts/withdrawal/intake", post(intake))
         .route("/contracts/withdrawal/review", post(review))
         .route("/contracts/withdrawal/confirm", post(confirm))
-        .route("/contracts/withdrawal/evidence", post(invoice::evidence))
-        .route("/contracts/withdrawal/credit-review", post(invoice::review))
-        .route(
-            "/contracts/withdrawal/credit-confirm",
-            post(invoice::confirm),
-        )
-        .layer(DefaultBodyLimit::max(4096))
-        .route_layer(middleware::from_fn(authorize))
 }
 
-#[derive(Clone)]
-struct Staff {
-    token: String,
-    lang: Lang,
-    finance: bool,
-}
-
-async fn authorize(mut req: Request, next: Next) -> Response {
-    let params = Query::<Params>::try_from_uri(req.uri()).ok();
-    let lang = language(
-        params.as_ref().and_then(|p| p.lang.as_deref()),
-        req.headers(),
-    );
-    let Some(access) = req.extensions().get::<OperatorAccess>().copied() else {
-        return problem(lang, Why::Refused, None);
-    };
-    if !access.can_write()
-        || (req.method() == Method::POST && !stations::same_origin(req.headers()))
-    {
-        return problem(lang, Why::Refused, None);
-    }
-    let Some(token) = stations::operator_token(req.headers()) else {
-        return problem(lang, Why::Refused, None);
-    };
-    req.extensions_mut().insert(Staff {
-        token,
-        lang,
-        finance: access.can_finance(),
-    });
-    let response = next.run(req).await;
-    if !response
-        .headers()
-        .contains_key(axum::http::header::CACHE_CONTROL)
-        && matches!(response.status().as_u16(), 400 | 413 | 415 | 422)
-    {
-        return problem(lang, Why::Status(response.status().as_u16()), None);
-    }
-    response
-}
-
-impl Staff {
-    async fn provider<T: DeserializeOwned>(
-        &self,
-        desk: &Page,
-        endpoint: &str,
-        input: &Value,
-    ) -> Result<T, Why> {
-        let url = super::endpoint(desk, &format!("withdrawal/{endpoint}"));
-        desk.reader.operator_action(&url, &self.token, input).await
-    }
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct Agreement {
-    agreement: String,
+async fn provider<T: DeserializeOwned>(
+    desk: &Page,
+    operator: &Operator,
+    action: &str,
+    input: &Value,
+) -> Result<T, Why> {
+    let url = endpoint(desk, &format!("withdrawal/{action}"));
+    desk.reader
+        .operator_action(&url, &operator.token, input)
+        .await
 }
 
 #[derive(Deserialize, Serialize)]
@@ -102,33 +42,141 @@ struct Agreement {
 struct Intake {
     agreement: String,
     request_ref: String,
-    received_at: String,
+    #[serde(with = "time::serde::rfc3339")]
+    received_at: OffsetDateTime,
     channel: Channel,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+/// How a declaration arrived.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-enum Channel {
+pub enum Channel {
+    /// By email.
     Email,
+    /// By letter.
     Letter,
+    /// On the telephone.
     Phone,
+    /// In person.
     InPerson,
+    /// Some other way.
     Other,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+/// What staff decide.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
-enum Outcome {
+pub enum Outcome {
+    /// Evidence is missing.
     Hold,
+    /// The withdrawal stands.
     Approve,
+    /// It does not.
     Decline,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+/// Whether somebody has to look at what was billed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-enum Billing {
+pub enum Billing {
+    /// No.
     Unaffected,
+    /// Yes.
     ReviewRequired,
+}
+
+/// Where a case stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum Stage {
+    /// Recorded.
+    Received,
+    /// Waiting for evidence.
+    Held,
+    /// Approved.
+    Approved,
+    /// Declined.
+    Declined,
+}
+
+/// One withdrawal.
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+pub struct WithdrawalCase {
+    /// The agreement.
+    pub agreement: String,
+    /// Who pays.
+    pub account: String,
+    /// The terms it was accepted under.
+    pub offer_reference: String,
+    /// When the agreement was accepted.
+    #[serde(with = "time::serde::rfc3339")]
+    #[schemars(with = "String")]
+    pub accepted_at: OffsetDateTime,
+    /// The declaration's reference.
+    pub request_ref: String,
+    /// When it arrived.
+    #[serde(with = "time::serde::rfc3339")]
+    #[schemars(with = "String")]
+    pub received_at: OffsetDateTime,
+    /// How.
+    pub channel: Channel,
+    /// Who recorded it.
+    pub recorded_by: String,
+    /// Where it stands.
+    pub stage: Stage,
+    /// The last decision.
+    pub decision: Option<WithdrawalDecision>,
+}
+
+/// A decision that took effect.
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+pub struct WithdrawalDecision {
+    /// The agreement.
+    pub agreement: String,
+    /// What was decided.
+    pub outcome: Outcome,
+    /// On which evidence.
+    pub evidence_ref: String,
+    /// Whether billing has to be looked at.
+    pub billing: Billing,
+    /// Who.
+    pub actor: String,
+    /// When.
+    #[serde(with = "time::serde::rfc3339")]
+    #[schemars(with = "String")]
+    pub at: OffsetDateTime,
+    /// Its reference.
+    pub operation: String,
+}
+
+/// What a decision would do.
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+pub struct WithdrawalReview {
+    /// The reference to confirm with.
+    pub operation: String,
+    /// The agreement.
+    pub agreement: String,
+    /// What would be decided.
+    pub outcome: Outcome,
+    /// On which evidence.
+    pub evidence_ref: String,
+    /// Whether billing has to be looked at.
+    pub billing: Billing,
+    /// The next online authorization would be refused.
+    pub blocks_online: bool,
+    /// Until when it can be confirmed.
+    #[serde(with = "time::serde::rfc3339")]
+    #[schemars(with = "String")]
+    pub expires_at: OffsetDateTime,
+}
+
+/// `POST /api/contracts/withdrawal/lookup`: the agreement's case, or none yet.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct WithdrawalFile {
+    /// The agreement, which exists.
+    pub agreement: String,
+    /// Its withdrawal.
+    pub case: Option<WithdrawalCase>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -142,58 +190,12 @@ struct Proposal {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Confirmation {
+struct Confirm {
     agreement: String,
     operation: String,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub(super) enum Stage {
-    Received,
-    Held,
-    Approved,
-    Declined,
-}
-
-#[derive(Deserialize)]
-struct Case {
-    agreement: String,
-    account: String,
-    offer_reference: String,
-    #[serde(with = "time::serde::rfc3339")]
-    accepted_at: OffsetDateTime,
-    request_ref: String,
-    #[serde(with = "time::serde::rfc3339")]
-    received_at: OffsetDateTime,
-    channel: Channel,
-    recorded_by: String,
-    stage: Stage,
-    decision: Option<Decision>,
-}
-
-#[derive(Deserialize)]
-struct Decision {
-    agreement: String,
-    outcome: Outcome,
-    evidence_ref: String,
-    billing: Billing,
-    actor: String,
-    #[serde(with = "time::serde::rfc3339")]
-    at: OffsetDateTime,
-    operation: String,
-}
-
-#[derive(Deserialize)]
-struct Review {
-    operation: String,
-    #[serde(flatten)]
-    proposal: Proposal,
-    blocks_online: bool,
-    #[serde(with = "time::serde::rfc3339")]
-    expires_at: OffsetDateTime,
-}
-
+/// A reference to a message or a case file.
 fn dossier(value: &str) -> bool {
     value.len() <= 96
         && value
@@ -205,11 +207,11 @@ fn dossier(value: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || b"._/:-".contains(&c))
 }
 
-impl Case {
+impl WithdrawalCase {
     fn valid(&self, agreement: &str) -> bool {
         self.agreement == agreement
             && valid_reference(&self.offer_reference)
-            && crate::retail::valid_account(&self.account)
+            && valid_account(&self.account)
             && dossier(&self.request_ref)
             && match (&self.decision, self.stage) {
                 (None, Stage::Received) => true,
@@ -229,63 +231,6 @@ impl Case {
     }
 }
 
-fn hidden(name: &str, value: &str) -> String {
-    format!(
-        r#"<input type="hidden" name="{name}" value="{}">"#,
-        escape(value)
-    )
-}
-
-fn button(path: &str, fields: &str, label: &str, lang: Lang) -> String {
-    format!(
-        r#"<form method="post" action="{path}?lang={}">{fields}<button class="btn ghost">{label}</button></form>"#,
-        lang.tag()
-    )
-}
-
-pub(super) fn link(lang: Lang) -> String {
-    format!(
-        r#"<p><a class="btn ghost" href="{PATH}?lang={}">{}</a></p>"#,
-        lang.tag(),
-        lang.pick("Widerruf bearbeiten", "Manage a withdrawal")
-    )
-}
-
-pub(super) fn open_case(agreement: &str, lang: Lang) -> String {
-    button(
-        "/contracts/withdrawal/lookup",
-        &hidden("agreement", agreement),
-        lang.pick("Widerruf öffnen", "Open withdrawal"),
-        lang,
-    )
-}
-
-fn problem(lang: Lang, why: Why, agreement: Option<&str>) -> Response {
-    let (code, message) = match why {
-        Why::Refused | Why::Status(403) => (StatusCode::FORBIDDEN,lang.pick("Öffnen Sie den Widerruf mit einem berechtigten Schreibzugang auf dieser Seite.", "Open the withdrawal on this site with an authorized writer account.")),
-        Why::Status(404) => (StatusCode::NOT_FOUND,lang.pick("Unter dieser Referenz ist kein passender Vertrag oder Beleg verfügbar.", "No matching agreement or document is available under this reference.")),
-        Why::Status(409) => (StatusCode::CONFLICT,lang.pick("Der Vorgang hat sich geändert oder diese Referenz ist schon vergeben. Öffnen Sie den Fall erneut.", "The case has changed or this reference is already in use. Reopen the case.")),
-        Why::Status(422) => (StatusCode::UNPROCESSABLE_ENTITY,lang.pick("Prüfen Sie die Angaben und ob es sich um einen Privatvertrag handelt.", "Check the details and confirm that this is a private agreement.")),
-        Why::Status(n @ (400 | 413 | 415)) => (StatusCode::from_u16(n).unwrap_or(StatusCode::BAD_REQUEST),lang.pick("Prüfen Sie Referenzen, Eingabeformat und Empfangszeit.", "Check the references, input format and time of receipt.")),
-        _ => (StatusCode::SERVICE_UNAVAILABLE,lang.pick("Der zuständige Dienst ist nicht erreichbar. Prüfen Sie den Beleg oder Fallstatus, bevor Sie erneut bestätigen.", "The service is unavailable. Check the document or case status before confirming again.")),
-    };
-    let back = agreement
-        .filter(|a| valid_reference(a))
-        .map_or_else(|| link(lang), |a| open_case(a, lang));
-    with_status(
-        shell(
-            lang,
-            views::title(lang),
-            &format!(r#"<p role="alert">{message}</p>{back}"#),
-        ),
-        code,
-    )
-}
-
-async fn index(Extension(staff): Extension<Staff>) -> Response {
-    views::index(staff.lang)
-}
-
 #[derive(Deserialize)]
 struct AgreementId {
     agreement: String,
@@ -293,129 +238,107 @@ struct AgreementId {
 
 async fn lookup(
     State(desk): State<Arc<Page>>,
-    Extension(staff): Extension<Staff>,
-    Form(input): Form<Agreement>,
-) -> Response {
-    if !valid_reference(&input.agreement) {
-        return problem(staff.lang, Why::Status(400), None);
+    Writer(operator): Writer,
+    Body(asked): Body<Lookup>,
+) -> Answer<WithdrawalFile> {
+    if !valid_reference(&asked.agreement) {
+        return Err(Problem::invalid());
     }
-    match staff.provider::<Case>(&desk, "lookup", &json!(input)).await {
-        Ok(case) if case.valid(&input.agreement) => views::case(&desk, &case, &staff),
+    let input = json!(asked);
+    let case = match provider::<WithdrawalCase>(&desk, &operator, "lookup", &input).await {
+        Ok(case) if case.valid(&asked.agreement) => Some(case),
+        // No case yet: one can be recorded when the agreement itself exists.
         Err(Why::Status(404)) => {
-            let result = desk
+            let id = desk
                 .reader
-                .operator_action::<AgreementId>(
-                    &super::endpoint(&desk, "lookup"),
-                    &staff.token,
-                    &json!(input),
-                )
-                .await;
-            match result {
-                Ok(id) if id.agreement == input.agreement => {
-                    views::intake(staff.lang, &input.agreement)
-                }
-                Ok(_) => problem(staff.lang, Why::Unreadable, None),
-                Err(why) => problem(staff.lang, why, None),
+                .operator_action::<AgreementId>(&endpoint(&desk, "lookup"), &operator.token, &input)
+                .await
+                .map_err(|why| Problem::asked("empd", why))?;
+            if id.agreement != asked.agreement {
+                return Err(Problem::unavailable("empd"));
             }
+            None
         }
-        Err(why) => problem(staff.lang, why, Some(&input.agreement)),
-        Ok(_) => problem(staff.lang, Why::Unreadable, Some(&input.agreement)),
-    }
-}
-
-fn received_time(raw: &str) -> Option<String> {
-    // The native datetime-local field is explicitly labelled UTC. API clients may supply an offset.
-    let utc = match raw.len() {
-        16 => format!("{raw}:00Z"),
-        19 => format!("{raw}Z"),
-        _ => raw.to_owned(),
+        Ok(_) => return Err(Problem::unavailable("empd")),
+        Err(why) => return Err(Problem::asked("empd", why)),
     };
-    OffsetDateTime::parse(&utc, &Rfc3339)
-        .ok()?
-        .format(&Rfc3339)
-        .ok()
+    Ok(Json(WithdrawalFile {
+        agreement: asked.agreement,
+        case,
+    }))
 }
 
 async fn intake(
     State(desk): State<Arc<Page>>,
-    Extension(staff): Extension<Staff>,
-    Form(mut input): Form<Intake>,
-) -> Response {
-    let lang = staff.lang;
-    if !valid_reference(&input.agreement) || !dossier(&input.request_ref) {
-        return problem(lang, Why::Status(400), None);
+    Writer(operator): Writer,
+    Body(asked): Body<Intake>,
+) -> Answer<WithdrawalCase> {
+    if !valid_reference(&asked.agreement) {
+        return Err(Problem::invalid());
     }
-    let Some(at) = received_time(&input.received_at) else {
-        return problem(lang, Why::Status(400), Some(&input.agreement));
-    };
-    input.received_at = at;
-    match staff.provider::<Case>(&desk, "intake", &json!(input)).await {
+    if !dossier(&asked.request_ref) {
+        return Err(Problem::invalid().at("request_ref"));
+    }
+    match provider::<WithdrawalCase>(&desk, &operator, "intake", &json!(asked)).await {
         Ok(case)
-            if case.valid(&input.agreement)
-                && case.request_ref == input.request_ref
-                && case.channel == input.channel
-                && OffsetDateTime::parse(&input.received_at, &Rfc3339).ok()
-                    == Some(case.received_at) =>
+            if case.valid(&asked.agreement)
+                && case.request_ref == asked.request_ref
+                && case.channel == asked.channel
+                && case.received_at == asked.received_at =>
         {
-            views::case(&desk, &case, &staff)
+            Ok(Json(case))
         }
-        Ok(_) => problem(lang, Why::Unreadable, Some(&input.agreement)),
-        Err(why) => problem(lang, why, Some(&input.agreement)),
+        Ok(_) => Err(Problem::confirmed("empd", Why::Unreadable)),
+        Err(why) => Err(Problem::confirmed("empd", why)),
     }
 }
 
 async fn review(
     State(desk): State<Arc<Page>>,
-    Extension(staff): Extension<Staff>,
-    Form(input): Form<Proposal>,
-) -> Response {
-    let lang = staff.lang;
-    if !valid_reference(&input.agreement) || !dossier(&input.evidence_ref) {
-        return problem(lang, Why::Status(400), None);
+    Writer(operator): Writer,
+    Body(asked): Body<Proposal>,
+) -> Answer<WithdrawalReview> {
+    if !valid_reference(&asked.agreement) {
+        return Err(Problem::invalid());
     }
-    match staff
-        .provider::<Review>(&desk, "review", &json!(input))
+    if !dossier(&asked.evidence_ref) {
+        return Err(Problem::invalid().at("evidence_ref"));
+    }
+    let review = provider::<WithdrawalReview>(&desk, &operator, "review", &json!(asked))
         .await
-    {
-        Ok(r)
-            if r.proposal.agreement == input.agreement
-                && r.proposal.outcome == input.outcome
-                && r.proposal.billing == input.billing
-                && r.proposal.evidence_ref == input.evidence_ref
-                && valid_reference(&r.operation)
-                && r.blocks_online == (input.outcome == Outcome::Approve) =>
-        {
-            views::review(&r, &desk.zone, lang)
-        }
-        Ok(_) => problem(lang, Why::Unreadable, Some(&input.agreement)),
-        Err(why) => problem(lang, why, Some(&input.agreement)),
+        .map_err(|why| Problem::asked("empd", why))?;
+    let answers = review.agreement == asked.agreement
+        && review.outcome == asked.outcome
+        && review.billing == asked.billing
+        && review.evidence_ref == asked.evidence_ref
+        && valid_reference(&review.operation)
+        && review.blocks_online == (asked.outcome == Outcome::Approve);
+    if !answers {
+        return Err(Problem::unavailable("empd"));
     }
+    Ok(Json(review))
 }
 
 async fn confirm(
     State(desk): State<Arc<Page>>,
-    Extension(staff): Extension<Staff>,
-    Form(input): Form<Confirmation>,
-) -> Response {
-    let lang = staff.lang;
-    if !valid_reference(&input.agreement) || !valid_reference(&input.operation) {
-        return problem(lang, Why::Status(400), None);
+    Writer(operator): Writer,
+    Body(asked): Body<Confirm>,
+) -> Answer<WithdrawalCase> {
+    if !valid_reference(&asked.agreement) || !valid_reference(&asked.operation) {
+        return Err(Problem::invalid());
     }
-    match staff
-        .provider::<Case>(&desk, "confirm", &json!(input))
-        .await
-    {
+    match provider::<WithdrawalCase>(&desk, &operator, "confirm", &json!(asked)).await {
         Ok(case)
-            if case.valid(&input.agreement)
+            if case.valid(&asked.agreement)
                 && case
                     .decision
                     .as_ref()
-                    .is_some_and(|d| d.operation == input.operation) =>
+                    .is_some_and(|d| d.operation == asked.operation) =>
         {
-            views::case(&desk, &case, &staff)
+            Ok(Json(case))
         }
-        Ok(_) => problem(lang, Why::Unreadable, Some(&input.agreement)),
-        Err(why) => problem(lang, why, Some(&input.agreement)),
+        Ok(_) => Err(Problem::confirmed("empd", Why::Unreadable)),
+        Err(why) => Err(Problem::confirmed("empd", why)),
     }
 }
 
@@ -424,14 +347,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_utc_picker_and_an_explicit_offset_identify_the_same_receipt_time() {
-        let from_input = received_time("2026-10-25T01:30").unwrap();
-        let from_message = received_time("2026-10-25T02:30:00+01:00").unwrap();
+    fn a_time_of_receipt_has_an_offset_or_is_refused() {
+        let intake = |at: &str| {
+            serde_json::from_value::<Intake>(json!({"agreement": "a", "request_ref": "MAIL-42",
+                "received_at": at, "channel": "email"}))
+            .map(|intake| intake.received_at)
+            .ok()
+        };
         assert_eq!(
-            OffsetDateTime::parse(&from_input, &Rfc3339),
-            OffsetDateTime::parse(&from_message, &Rfc3339)
+            intake("2026-10-25T01:30:00Z").unwrap(),
+            intake("2026-10-25T02:30:00+01:00").unwrap()
         );
-        assert!(received_time("2026-02-31T12:00").is_none());
-        assert!(received_time("tomorrow").is_none());
+        for no in ["2026-10-25T01:30", "2026-02-31T12:00:00Z", "tomorrow"] {
+            assert!(intake(no).is_none(), "{no}");
+        }
+    }
+
+    #[test]
+    fn a_case_whose_decision_says_something_else_than_its_stage_is_none() {
+        let agreement = "a".repeat(64);
+        let mut case: WithdrawalCase = serde_json::from_value(json!({
+            "agreement": agreement, "account": "PAYER-1", "offer_reference": "b".repeat(64),
+            "accepted_at": "2026-10-01T08:00:00Z", "request_ref": "MAIL-42",
+            "received_at": "2026-10-05T08:00:00Z", "channel": "email",
+            "recorded_by": "operator:anna", "stage": "approved",
+            "decision": {"agreement": agreement, "outcome": "approve", "evidence_ref": "FILE-1",
+                "billing": "unaffected", "actor": "operator:anna",
+                "at": "2026-10-06T08:00:00Z", "operation": "c".repeat(64)}
+        }))
+        .unwrap();
+        assert!(case.valid(&agreement));
+        case.stage = Stage::Declined;
+        assert!(!case.valid(&agreement));
+        case.stage = Stage::Received;
+        assert!(!case.valid(&agreement));
     }
 }

@@ -10,13 +10,12 @@ use emob_service::webhook::{self, Secret};
 use empd::roles;
 use serde_json::{Value, json};
 
-use super::customer_access::{api, fixture, signin};
+use super::customer_access::{
+    ACCOUNT, People, SUBJECT as DRIVER, WRITER, api, fixture, grant, scopes,
+};
 use super::{journal_path, start_with};
 
-const DRIVER: &str = "driver-test-034";
 const PRIVACY: &str = "privacy-token";
-const WRITER: &str = "operator-token";
-const ACCOUNT: &str = "PAYER-PRIVATE";
 const KONTO_SEND: &str = "whsec_GvZKN+qcJ8DGI6w4AYhHNuBUAJyoxcXr";
 const ESALES_SEND: &str = "whsec_WG6FzUJcaV9z6Y+T+PxbTpKBPKd1oPsK";
 const KONTO_SUB: &str = "whsec_cfKbaU6uYLXt8zu93un87LYNtdNPECiT";
@@ -79,8 +78,9 @@ async fn subscribers() -> (String, Inbox) {
     (base, inbox)
 }
 
-fn estate(base: &str) -> empd::daemon::Estate {
-    let mut estate = fixture();
+async fn people(base: &str) -> People {
+    let mut people = fixture().await;
+    let estate = &mut people.estate;
     estate.operators.push(Operator {
         name: "privacy reviewer".into(),
         token_env: EnvRef::new("PRIVACY_TEST"),
@@ -117,7 +117,7 @@ fn estate(base: &str) -> empd::daemon::Estate {
             dataschemas: vec![roles::ERASURE.into()],
         })
         .collect();
-    estate
+    people
 }
 
 /// An `erasure@1` event as a peer platform would send it. The peer's own
@@ -199,12 +199,12 @@ fn opened(received: &[Received], key: &str) -> Vec<Value> {
 async fn a_peers_erasure_is_answered_reviewed_answered_again_and_announced() {
     let (base, inbox) = subscribers().await;
     let path = journal_path("requested-erasure");
-    let first = start_with(&path, estate(&base)).await;
+    let people = people(&base).await;
+    let first = start_with(&path, people.estate.clone()).await;
     let addr = first.http;
-    assert_eq!(
-        api(addr,"grants",Some(WRITER),json!({"subject":DRIVER,"kind":"account","reference":ACCOUNT,"revision":0,"granted":true})).await.0,
-        200
-    );
+    let session = people.token(DRIVER);
+    let hash = people.subject(DRIVER);
+    grant(addr, &session, "account", ACCOUNT).await;
 
     // SR-106: an unknown key, or a sender's key over another body, is refused.
     let named = erasure(
@@ -220,6 +220,17 @@ async fn a_peers_erasure_is_answered_reviewed_answered_again_and_announced() {
         }),
     );
     assert_eq!(post(addr, KONTO_SUB, &named).await.0, 401);
+    // SR-465: konto's erasure is taken from its `[[senders]]` entry only. The
+    // same document from an operator, with a bearer and no signature, is refused.
+    let unsigned = reqwest::Client::new()
+        .post(format!("http://{addr}/v1/empd/erasures"))
+        .bearer_auth(PRIVACY)
+        .header("content-type", emob_events::envelope::CONTENT_TYPE)
+        .body(serde_json::to_vec(&named).unwrap())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unsigned.status().as_u16(), 401);
 
     // Nothing is held, nothing is reviewed until someone confirms: pending.
     let (status, pending) = post(addr, KONTO_SEND, &named).await;
@@ -239,8 +250,7 @@ async fn a_peers_erasure_is_answered_reviewed_answered_again_and_announced() {
     assert_eq!(post(addr, KONTO_SEND, &named).await, (200, pending.clone()));
     assert_eq!(requested(), 1);
     // SR-106: nothing is erased on a peer's word: the customer still signs in.
-    let session = signin(addr, DRIVER).await;
-    assert_eq!(api(addr, "me", Some(&session), json!({})).await.0, 200);
+    scopes(addr, &session, json!([ACCOUNT])).await;
 
     // Another platform naming nobody emob holds: none-held, to it only.
     let (status, none) = post(
@@ -303,7 +313,7 @@ async fn a_peers_erasure_is_answered_reviewed_answered_again_and_announced() {
     assert_eq!(open.as_array().unwrap().len(), 1, "{open}");
     assert_eq!(open[0]["sender"], "konto");
     assert_eq!(open[0]["client_reference"], "dsar-2026-11-0173");
-    assert_eq!(open[0]["subjects"], json!([DRIVER]));
+    assert_eq!(open[0]["subjects"], json!([hash]));
     assert!(open[0]["days_left"].as_i64().unwrap() >= 28);
 
     // SR-107: the first answers went to each sender's own subscription.
@@ -317,7 +327,7 @@ async fn a_peers_erasure_is_answered_reviewed_answered_again_and_announced() {
         addr,
         "erasure/review",
         Some(PRIVACY),
-        json!({"subject":DRIVER}),
+        json!({"subject":hash}),
     )
     .await;
     assert_eq!(status, 200);
@@ -325,7 +335,7 @@ async fn a_peers_erasure_is_answered_reviewed_answered_again_and_announced() {
         addr,
         "erasure/confirm",
         Some(PRIVACY),
-        json!({"subject":DRIVER,"operation":review["operation"]}),
+        json!({"subject":hash,"operation":review["operation"]}),
     )
     .await;
     assert_eq!((status, erased["state"].as_str()), (200, Some("erased")));
@@ -339,7 +349,7 @@ async fn a_peers_erasure_is_answered_reviewed_answered_again_and_announced() {
     // SR-113: a crash before delivery loses nothing.
     first.kill().await;
     inbox.accepting.store(true, Ordering::SeqCst);
-    let restarted = start_with(&path, estate(&base)).await;
+    let restarted = start_with(&path, people.estate.clone()).await;
     let konto = opened(&inbox.wait_for("konto", 3).await, KONTO_SUB);
     let last = konto
         .iter()
@@ -380,9 +390,11 @@ async fn a_peers_erasure_is_answered_reviewed_answered_again_and_announced() {
 
     // SR-109: the sign-in subject is nowhere in the journal or any event.
     let journal = std::fs::read_to_string(path.join("journal.jsonl")).unwrap();
-    assert!(!journal.contains(DRIVER));
-    for (_, body) in inbox.to("konto").iter().chain(&inbox.to("esales")) {
-        assert!(!body.contains(DRIVER), "{body}");
+    for person in [DRIVER, hash.as_str(), people.idp.issuer.as_str()] {
+        assert!(!journal.contains(person), "{person}");
+        for (_, body) in inbox.to("konto").iter().chain(&inbox.to("esales")) {
+            assert!(!body.contains(person), "{body}");
+        }
     }
 
     // The emitter writes its own events the same way any receiver reads them.
@@ -400,5 +412,84 @@ async fn a_peers_erasure_is_answered_reviewed_answered_again_and_announced() {
         .source()
     );
     restarted.kill().await;
+    std::fs::remove_dir_all(super::fixture_root(&path)).unwrap();
+}
+
+// 064-the-estate-among-others/SR-443
+#[tokio::test]
+async fn a_peer_names_a_person_by_the_providers_sub_and_by_nothing_else() {
+    let (base, inbox) = subscribers().await;
+    let path = journal_path("requested-erasure-party");
+    let people = people(&base).await;
+    let owner = start_with(&path, people.estate.clone()).await;
+    let addr = owner.http;
+    let (session, hash) = (people.token(DRIVER), people.subject(DRIVER));
+    grant(addr, &session, "account", ACCOUNT).await;
+    let issuer = people.idp.issuer.as_str();
+    let asked = |id: &str, party: Value| {
+        let data = json!({"profile":"erasure@1","subject":party,"basis":"request","erased_at":"2026-11-30T09:00:00Z"});
+        erasure(id, data)
+    };
+
+    // Any other party is nobody: another system's id, no scheme, the hash itself, another `sub`.
+    let strangers = [
+        json!({"kind":"party","id":DRIVER,"scheme":"konto"}),
+        json!({"kind":"party","id":DRIVER}),
+        json!({"kind":"party","id":hash,"scheme":"oidc"}),
+        json!({"kind":"party","id":hash}),
+        json!({"kind":"party","id":"somebody-else","scheme":"oidc"}),
+    ];
+    for (n, party) in strangers.into_iter().enumerate() {
+        let event = asked(&format!("stranger-{n}"), party.clone());
+        let (status, answer) = post(addr, ESALES_SEND, &event).await;
+        assert_eq!(
+            (status, &answer["outcome"]),
+            (202, &json!("none-held")),
+            "{party}"
+        );
+    }
+    let named = asked(
+        "esales-erasure-1",
+        json!({"kind":"party","id":DRIVER,"scheme":"oidc"}),
+    );
+    let (status, answer) = post(addr, ESALES_SEND, &named).await;
+    assert_eq!((status, &answer["outcome"]), (202, &json!("pending")));
+    let (_, open) = api(addr, "erasure/requests", Some(PRIVACY), json!({})).await;
+    assert_eq!(open.as_array().unwrap().len(), 1, "{open}");
+    assert_eq!(open[0]["subjects"], json!([hash]));
+
+    let (_, review) = api(
+        addr,
+        "erasure/review",
+        Some(PRIVACY),
+        json!({"subject":hash}),
+    )
+    .await;
+    let confirmation = json!({"subject":hash,"operation":review["operation"]});
+    let (status, _) = api(addr, "erasure/confirm", Some(PRIVACY), confirmation).await;
+    assert_eq!(status, 200);
+    let answers = opened(
+        &inbox.wait_for("esales", 7).await,
+        "whsec_VkMu3R3O7KOZTMe4xZLB+F9+xflIF51p",
+    );
+    let last = answers
+        .iter()
+        .find(|e| e["data"]["erasure"] == "esales-erasure-1" && e["data"]["outcome"] != "pending")
+        .expect("a final answer");
+    assert_eq!(last["data"]["outcome"], "erased");
+    // Asked again, the person is known as erased, and still signs in to nothing.
+    let again = asked(
+        "esales-erasure-2",
+        json!({"kind":"party","id":DRIVER,"scheme":"oidc"}),
+    );
+    assert_eq!(post(addr, ESALES_SEND, &again).await.1["outcome"], "erased");
+    scopes(addr, &session, json!([])).await;
+    owner.kill().await;
+
+    // The journal, with the spooled answers in it, names nobody: neither issuer nor `sub` nor their hash.
+    let journal = std::fs::read_to_string(path.join("journal.jsonl")).unwrap();
+    for person in [DRIVER, hash.as_str(), issuer] {
+        assert!(!journal.contains(person), "{person}");
+    }
     std::fs::remove_dir_all(super::fixture_root(&path)).unwrap();
 }

@@ -73,7 +73,18 @@ vat_rate = "19"
 seller = { name = "ABC Charging GmbH", street = "Invalidenstrasse 1", post_code = "10115", city = "Berlin", country = "DE", vat_id = "DE987654321" }
 retail_seller = { name = "MSP Mobility GmbH", street = "Ring 9", post_code = "10115", city = "Berlin", country = "DE", vat_id = "DE111222333" }
 
-# Payers for private and fleet agreements.
+# The account system that issues the customers' bills (konto). `billd` hands
+# closed retail months to it; both secrets are named, never written here.
+[account_system]
+url = "https://konto.example/v1"
+signing_secret_env = "EMOB_KONTO_SIGNING_SECRET"   # whsec_<base64>, konto's alone
+producer_token_env = "EMOB_KONTO_PRODUCER_TOKEN"
+portal_url = "https://konto.example/"
+
+# Payers for private and fleet agreements. The account system addresses their
+# bills: in `language` (default "de"), by `delivery` = "post" (default), "email",
+# "portal" or "peppol" (with `peppol_id`); `consented_on` is the day the payer
+# agreed to e-mail or the portal [UStG §14(1)].
 [[retail_accounts]]
 id = "PAYER-PRIVATE"
 kind = "private"
@@ -93,6 +104,9 @@ city = "Berlin"
 country = "DE"
 vat_id = "DE111333555"
 electronic_address = "fleet@example.invalid"
+language = "de"
+delivery = "email"
+consented_on = "2026-01-15"
 
 [[card_stock]]
 code = "STOCK-1004"
@@ -160,10 +174,16 @@ public_url = "http://localhost:8089"
 # imprint_url = "https://operator.example/impressum"
 # privacy_url = "https://operator.example/datenschutz"
 
-# Enable a customer by provisioning this secret in the provider environment.
-# [[portal_users]]
-# subject = "mika"
-# secret_env = "EMOB_PORTAL_MIKA"
+# The OpenID Connect provider customers sign in at. Name yours: until it
+# answers, the portal says the sign-in service is unreachable.
+[portal.sign_in]
+issuer            = "https://id.example/realms/kunden"
+client_id         = "emob-portal"
+client_secret_env = "EMOB_PORTAL_CLIENT_SECRET"
+audience          = "https://emob.example/customer"   # an absolute URI, not the client id
+# scopes         = ["openid"]                         # add "offline_access" where the provider wants it
+# idle_minutes   = 30
+# absolute_hours = 8
 
 [receipts]
 # Where a driver's phone reaches csmsd's shell: every receipt link
@@ -172,7 +192,6 @@ public_url = "http://localhost:8089"
 public_url = "http://localhost:8080"
 
 [services]
-accountingd = "http://accountingd:8080"
 billd = "http://billd:8080"
 roamd = "http://roamd:8080"
 empd = "http://empd:8080"

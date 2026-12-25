@@ -6,7 +6,8 @@
 //! partner's record re-rates into this side's invoice. What neither of them
 //! could answer is the half that needs a **ledger of what was sent to whom**:
 //!
-//! 1. **Who is owed it**, routed out of the contract identifier's own issuer.
+//! 1. **Who is owed it**, routed to the card's issuer, the partner that
+//!    allowed the charge.
 //! 2. **Whether it may be sent at all** — `[OCPI 2.3.0 §mod_cdrs]` seals a CDR
 //!    once the eMSP has taken it, and a correction has an order.
 //! 3. **Which records are late**, against the window *that partner* agreed to
@@ -22,8 +23,8 @@ use emob_cdr::{CdrBuilder, CdrKey, EvidenceRef};
 use emob_core::{Currency, Direction, Energy, PartyId};
 use emob_eichrecht::registry::{ComponentRef, RegisteredKey};
 use emob_eichrecht::{Evidence, KeyRegistry};
-use emob_roam::ocpi::cdr::{Context, Outbound, SignedPayload};
-use emob_roam::{OcpiVersion, Partner, PartnerRegistry, Reach, RoamingToken, TokenType, Wire};
+use emob_roam::ocpi::cdr::{Context, SignedPayload};
+use emob_roam::{Partner, PartnerRegistry, Reach, RoamingToken, TokenType, Wire};
 use emob_session::{
     Authorization, EndReason, MeterReading, MeterSeries, ReadingContext, Session, SessionState,
 };
@@ -315,7 +316,7 @@ fn a_record_is_routed_by_the_contract_and_sent_on_the_wire_the_registry_records(
     assert_eq!(consignment.wire, Wire::Ocpi);
     assert_eq!(consignment.delivery, Delivery::Pending);
 
-    // ── The document is the crossing's, in the version the registry records ─
+    // ── The document is the crossing's, in OCPI 2.3.0 ─
     let signed = payloads();
     let context = Context {
         token: &token,
@@ -327,10 +328,7 @@ fn a_record_is_routed_by_the_contract_and_sent_on_the_wire_the_registry_records(
     let crossing = node
         .prepare(&cdr.key, &cdr, &context)
         .expect("a rated import record crosses");
-    assert_eq!(crossing.value.version(), OcpiVersion::V2_3_0);
-    let Outbound::V2_3_0(document) = &crossing.value else {
-        panic!("the registry records 2.3.0");
-    };
+    let document = &crossing.value;
     assert_eq!(document.total_energy.get().to_string(), "29.500");
 
     // ── …and a delivery is recorded after the answer, never before ──────────
@@ -633,38 +631,39 @@ fn the_wire_a_partner_is_reached_on_is_a_field_rather_than_an_inference() {
     assert!(error.to_string().contains("OICP"), "{error}");
 }
 
+// 064-the-estate-among-others/SR-448
 #[test]
-fn the_two_ways_a_record_cannot_be_routed_are_two_messages() {
-    // `PartnerRegistry::route` answers `None` for both, and they are different
-    // operational problems: one wants a partner added, the other wants that
-    // partner's own namespace declared. An operator told the first when it is
-    // the second goes looking for something that is not missing (D268).
+fn sr_448_a_record_is_routed_by_the_cards_issuer_not_by_its_contract_id() {
     let cdr = issued("cdr-77", None);
 
-    // A contract naming a provider nobody peers with: a partner is missing.
+    // Nobody peers as the issuer: a partner is missing, and the refusal names it.
     let mut empty = Roamd::new(PartnerRegistry::new(PartyId::new("DE", "ABC").unwrap()));
     let error = empty
         .consign(&cdr, &token())
         .expect_err("nobody claims NL*TNM");
     assert!(error.to_string().contains("issued by NL*TNM"), "{error}");
 
-    // …and one in an eMSP's own scheme, which OCPI permits: the registry needs
-    // the explicit namespace entry rather than a route by prefix.
-    let own_scheme = RoamingToken::new(
-        PartyId::new("NL", "TNM").unwrap(),
-        "045F2C9A",
-        TokenType::AppUser,
-        "loyalty-9931".parse().unwrap(),
-    )
-    .unwrap();
-    let error = empty
-        .consign(&cdr, &own_scheme)
-        .expect_err("no provider can be read out of it");
-    assert!(
-        matches!(error, DispatchError::UnroutableContract { .. }),
-        "{error}"
-    );
-    assert!(error.to_string().contains("Partner::issuing"), "{error}");
+    // The contract id names another provider's namespace, and one in an
+    // eMSP's own scheme names none: the record goes to the card's issuer.
+    for contract in ["DE-XYZ-C00122045-0", "loyalty-9931"] {
+        let mut node = Roamd::new(
+            PartnerRegistry::new(PartyId::new("DE", "ABC").unwrap())
+                .with(Partner::emsp(PartyId::new("DE", "XYZ").unwrap()))
+                .with(Partner::emsp(PartyId::new("NL", "TNM").unwrap())),
+        );
+        let token = RoamingToken {
+            issuer: PartyId::new("NL", "TNM").unwrap(),
+            uid: "045F2C9A".into(),
+            token_type: TokenType::Rfid,
+            contract_id: contract.parse().unwrap(),
+        };
+        let consignment = node.consign(&cdr, &token).expect("NL*TNM is a partner");
+        assert_eq!(
+            consignment.reach,
+            Reach::Direct(PartyId::new("NL", "TNM").unwrap()),
+            "{contract}"
+        );
+    }
 }
 
 #[test]
@@ -958,6 +957,12 @@ fn dispatcher() -> Dispatcher {
     .expect("a client")
 }
 
+async fn deliver(to: &roamd::Registration, record: &roamd::dispatch::Rendered) -> Answer {
+    let dispatcher = dispatcher();
+    let route = dispatcher.route(to, &data_key()).expect("a CDRs Receiver");
+    dispatcher.deliver(&route, record).await
+}
+
 /// What a completed handshake leaves behind, which is the only description of a
 /// partner this node keeps.
 fn registered_at(addr: std::net::SocketAddr) -> roamd::Registration {
@@ -965,8 +970,9 @@ fn registered_at(addr: std::net::SocketAddr) -> roamd::Registration {
         peer_id: "NL*TNM".to_owned(),
         incoming: data_key().digest(roamd::peering::INCOMING, b"TOKEN-C-THIS-NODE-ISSUED"),
         outgoing: data_key().seal_str(roamd::peering::OUTGOING, "a-test-credentials-token"),
+        raw_token: false,
         versions_url: format!("http://{addr}/ocpi/versions"),
-        version: "2.3.0".to_owned(),
+        version: VersionNumber::V2_3_0,
         endpoints: vec![roamd::peering::Endpoint {
             module: "cdrs".to_owned(),
             role: "RECEIVER".to_owned(),
@@ -977,7 +983,11 @@ fn registered_at(addr: std::net::SocketAddr) -> roamd::Registration {
 }
 
 /// The consigned record, its rendered document, and the node holding both.
-fn queued() -> (Node<Memory>, CdrKey, Outbound) {
+fn queued() -> (
+    Node<Memory>,
+    CdrKey,
+    emob_roam::Crossing<ocpi_kit::v2_3_0::Cdr>,
+) {
     let mut node = Node::open(node(), Memory::new(), data_key()).expect("an empty journal folds");
     let cdr = issued("cdr-77", None);
     let token = token();
@@ -1019,9 +1029,11 @@ async fn a_record_reaches_a_partner_over_a_real_socket_and_is_sealed_after_the_a
             .is_accepted()
     );
 
-    let answer = dispatcher()
-        .deliver(&registered_at(addr), &data_key(), &document)
-        .await;
+    let to = registered_at(addr);
+    let record = dispatcher()
+        .render(&document, &to, None)
+        .expect("2.3.0 holds it");
+    let answer = deliver(&to, &record).await;
     assert_eq!(
         answer,
         Answer::Accepted {
@@ -1031,7 +1043,7 @@ async fn a_record_reaches_a_partner_over_a_real_socket_and_is_sealed_after_the_a
          back what it sent"
     );
 
-    node.answered(&Actor::Timer, &key, &answer, at(40))
+    node.answered(&Actor::Timer, &key, &answer, at(40), &record.sent.digest)
         .expect("recorded");
     assert!(
         node.state()
@@ -1046,12 +1058,9 @@ async fn a_record_reaches_a_partner_over_a_real_socket_and_is_sealed_after_the_a
     // the crossing's account pointing into a copy nobody received.
     let arrived = seen.lock().expect("not poisoned");
     assert_eq!(arrived.len(), 1, "one record, one POST");
-    let Outbound::V2_3_0(sent) = &document else {
-        panic!("this partner speaks 2.3.0");
-    };
     assert_eq!(
         arrived[0],
-        serde_json::to_value(sent.as_ref()).expect("the document serialises"),
+        serde_json::to_value(&document.value).expect("the document serialises"),
         "the wire must carry the document the account describes, byte for byte"
     );
 }
@@ -1073,9 +1082,11 @@ async fn a_receiver_that_refuses_is_a_verdict_and_is_recorded_as_one() {
     .await;
     let (mut node, key, document) = queued();
 
-    let answer = dispatcher()
-        .deliver(&registered_at(addr), &data_key(), &document)
-        .await;
+    let to = registered_at(addr);
+    let record = dispatcher()
+        .render(&document, &to, None)
+        .expect("2.3.0 holds it");
+    let answer = deliver(&to, &record).await;
     let Answer::Refused { reason } = &answer else {
         panic!("a receiver that answered has seen the record: {answer:?}");
     };
@@ -1084,7 +1095,7 @@ async fn a_receiver_that_refuses_is_a_verdict_and_is_recorded_as_one() {
         "the reason a person has to read must survive the wire: {reason}"
     );
 
-    node.answered(&Actor::Timer, &key, &answer, at(40))
+    node.answered(&Actor::Timer, &key, &answer, at(40), &record.sent.digest)
         .expect("recorded");
     let held = node.state().consignment(&key).expect("held");
     assert!(!held.delivery.is_accepted());
@@ -1104,10 +1115,16 @@ async fn nobody_answering_is_not_a_refusal_and_leaves_the_record_owed() {
     let mut silent = registered_at("127.0.0.1:1".parse().expect("an address"));
     silent.endpoints.clear();
 
-    let answer = dispatcher().deliver(&silent, &data_key(), &document).await;
-    assert!(matches!(answer, Answer::Unreached { .. }), "{answer:?}");
+    let why = dispatcher()
+        .route(&silent, &data_key())
+        .expect_err("nowhere to push it");
+    assert!(why.contains("no Receiver interface"), "{why}");
+    let record = dispatcher()
+        .render(&document, &silent, None)
+        .expect("2.3.0 holds it");
+    let answer = Answer::Unreached { why };
 
-    node.answered(&Actor::Timer, &key, &answer, at(40))
+    node.answered(&Actor::Timer, &key, &answer, at(40), &record.sent.digest)
         .expect("an unreachable partner records nothing");
     assert!(
         node.state()
@@ -1165,9 +1182,7 @@ async fn peer_platform() -> std::net::SocketAddr {
             )],
         ),
     );
-    let inner =
-        ocpi_kit::server::OcpiRouter::new(VersionNumber::V2_3_0, KitUrl::new_lenient(base), tokens)
-            .build();
+    let inner = ocpi_kit::server::OcpiRouter::new(KitUrl::new_lenient(base), tokens).build();
     let app = axum::Router::new().nest("/ocpi", inner);
     tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
@@ -1313,7 +1328,7 @@ async fn a_peer_discovers_this_node_registers_with_it_and_then_pushes_a_record()
     )
     .expect("a credentials object");
 
-    let credentials_url = KitUrl::new_lenient(format!("http://{mine}/ocpi/credentials"));
+    let credentials_url = KitUrl::new_lenient(format!("http://{mine}/ocpi/2.3.0/credentials"));
     for method in [http::Method::PUT, http::Method::DELETE] {
         let mut early = OcpiRequest::new(
             method.clone(),
@@ -1405,7 +1420,7 @@ async fn a_peer_discovers_this_node_registers_with_it_and_then_pushes_a_record()
     //    `Token A` valid only until the exchange is finished.
     let repeat = OcpiRequest::new(
         http::Method::POST,
-        KitUrl::new_lenient(format!("http://{mine}/ocpi/credentials")),
+        KitUrl::new_lenient(format!("http://{mine}/ocpi/2.3.0/credentials")),
         ModuleId::Credentials,
     )
     .with_body(&theirs)
@@ -1523,7 +1538,6 @@ async fn a_partner_that_registers_is_reachable_from_that_moment() {
         ),
     );
     let inner = ocpi_kit::server::OcpiRouter::new(
-        VersionNumber::V2_3_0,
         KitUrl::new_lenient(format!("http://{peer_addr}/ocpi")),
         tokens,
     )
@@ -1577,7 +1591,10 @@ async fn a_partner_that_registers_is_reachable_from_that_moment() {
 
     // …and a record reaches it, with no peer configured anywhere.
     let (_, _, document) = queued();
-    let answer = dispatcher().deliver(&to, &data_key(), &document).await;
+    let record = dispatcher()
+        .render(&document, &to, None)
+        .expect("2.3.0 holds it");
+    let answer = deliver(&to, &record).await;
     assert!(
         matches!(answer, Answer::Accepted { .. }),
         "registering is what makes a partner reachable: {answer:?}"
@@ -1697,10 +1714,7 @@ async fn a_pushed_record_can_be_read_back_as_the_document_that_arrived() {
     // refused a step earlier — see the test below.
     let document: ocpi_kit::v2_3_0::cdrs::Cdr = {
         let (_, _, rendered) = queued();
-        let Outbound::V2_3_0(cdr) = rendered else {
-            panic!("this partner speaks 2.3.0");
-        };
-        let mut cdr = *cdr;
+        let mut cdr = rendered.value;
         cdr.country_code = ocpi_kit::types::CiString::new("NL").expect("a country");
         cdr.party_id = ocpi_kit::types::CiString::new("TNM").expect("a party");
         cdr
@@ -1798,9 +1812,7 @@ async fn a_platform_cannot_push_a_record_that_names_another_party() {
 
     // The platform registered for NL*TNM. This record says DE*ABC.
     let (_, _, rendered) = queued();
-    let Outbound::V2_3_0(document) = rendered else {
-        panic!("this partner speaks 2.3.0");
-    };
+    let document = Box::new(rendered.value);
     assert_eq!(document.country_code.as_str(), "DE");
 
     let token_c = CredentialsToken::new("TOKEN-C-FOR-NL*TNM").expect("a token");
@@ -2052,12 +2064,10 @@ async fn scoped_receipts_survive_restart_and_follow_the_current_roles() {
         ocpi_kit::InterfaceRole::Receiver,
     )
     .await;
-    let (_, _, Outbound::V2_3_0(template)) = queued() else {
-        panic!("expected 2.3")
-    };
+    let (_, _, template) = queued();
     let mut receipts = Vec::new();
     for owner in [&nl, &be] {
-        let mut document = (*template).clone();
+        let mut document = template.value.clone();
         document.country_code = owner.country_code().into();
         document.party_id = owner.party_id().into();
         let push = OcpiRequest::new(
@@ -2145,7 +2155,7 @@ async fn scoped_receipts_survive_restart_and_follow_the_current_roles() {
     for url in [
         receipts[0].0.clone(),
         format!("{endpoint}/unknown"),
-        format!("{endpoint}/{}", template.id.as_str()),
+        format!("{endpoint}/{}", template.value.id.as_str()),
     ] {
         let unavailable = client
             .transport()
@@ -2182,9 +2192,8 @@ fn a_failed_journal_append_never_exposes_a_receipt_or_ledger_entry() {
         }
     }
     let mut held = Node::open(node(), Unavailable, data_key()).unwrap();
-    let (_, _, Outbound::V2_3_0(document)) = queued() else {
-        panic!("expected 2.3")
-    };
+    let (_, _, document) = queued();
+    let document = Box::new(document.value);
     let owner = PartyId::new(document.country_code.as_str(), document.party_id.as_str()).unwrap();
     let principal = emob_service::Principal::peer(
         owner.clone(),
@@ -2325,7 +2334,7 @@ async fn a_cpo_partner_reads_cards_is_authorised_and_reports_a_session() {
         .map(|e| e.url.as_str().trim_end_matches('/').to_owned())
         .expect("advertised");
     // SR-150: before registration, Token A reads no cards.
-    let tokens_url = format!("http://{mine}/ocpi/tokens");
+    let tokens_url = format!("http://{mine}/ocpi/2.3.0/tokens");
     let list = OcpiRequest::new(
         http::Method::GET,
         KitUrl::new_lenient(tokens_url.clone()),
@@ -2477,15 +2486,11 @@ async fn answering_partner(advertised_host: &str) -> String {
             )],
         ),
     );
-    let inner = ocpi_kit::server::OcpiRouter::new(
-        VersionNumber::V2_3_0,
-        KitUrl::new_lenient(base.clone()),
-        tokens,
-    )
-    .credentials(Answering {
-        versions: format!("{base}/versions"),
-    })
-    .build();
+    let inner = ocpi_kit::server::OcpiRouter::new(KitUrl::new_lenient(base.clone()), tokens)
+        .credentials(Answering {
+            versions: format!("{base}/versions"),
+        })
+        .build();
     let app = axum::Router::new().nest("/ocpi", inner);
     tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
@@ -2727,7 +2732,7 @@ fn sr_030_a_partner_record_for_this_providers_driver_is_owed_to_billing_with_its
         .receive_handing(
             &by,
             &peer(),
-            &document,
+            &emob_roam::Crossing::lossless(document.clone()),
             Some(ours.clone()),
             at(60),
             |inbound| {
@@ -2750,6 +2755,8 @@ fn sr_030_a_partner_record_for_this_providers_driver_is_owed_to_billing_with_its
     assert_eq!(event["type"], "de.emob.cdr.received");
     assert_eq!(event["id"], inbound.cdr.key.to_string());
     assert_eq!(event["data"]["partner"], "DE*ABC");
+    assert_eq!(event["data"]["stated_net"], "12.15");
+    assert_eq!(event["data"]["stated_gross"], "14.46");
     assert_eq!(event["data"]["cdr"]["evidence"]["energy_billable"], true);
     assert_eq!(event["data"]["token"]["contract_id"], "NL-TNM-C00122045-K");
     assert_eq!(event["dataclassification"], "confidential");
@@ -2795,4 +2802,298 @@ fn sr_030_a_partner_record_for_this_providers_driver_is_owed_to_billing_with_its
         )
         .unwrap();
     assert_eq!(restarted.state().owed().count(), 0);
+}
+
+// ── the version a partner registered in ─────────────────────────────────────
+
+/// A CDRs receiver that keeps the exact bytes and headers it was sent.
+type Received = Arc<StdMutex<Vec<(http::HeaderMap, Vec<u8>)>>>;
+
+async fn raw_receiver() -> (std::net::SocketAddr, Received) {
+    let seen: Received = Arc::default();
+    let recorded = Arc::clone(&seen);
+    let app = axum::Router::new().route(
+        "/ocpi/cdrs",
+        axum::routing::post(move |headers: http::HeaderMap, body: axum::body::Bytes| {
+            recorded.lock().unwrap().push((headers, body.to_vec()));
+            async { axum::Json(ok_envelope()) }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    (addr, seen)
+}
+
+/// `partner` as it is after registering in `version`; a 2.1.1 platform lists
+/// its endpoints without a role, which the kit reads as `SENDER`.
+fn registered_in(addr: std::net::SocketAddr, version: VersionNumber) -> roamd::Registration {
+    let mut to = registered_at(addr);
+    if version == VersionNumber::V2_1_1 {
+        to.endpoints[0].role = "SENDER".to_owned();
+    }
+    to.version = version;
+    to
+}
+
+// 064-the-estate-among-others/SR-453
+#[tokio::test]
+async fn sr_453_a_record_leaves_in_its_partners_version_and_the_journal_holds_that_body() {
+    use sha2::Digest as _;
+
+    for version in roamd::peering::versions() {
+        let (addr, seen) = raw_receiver().await;
+        let (mut node, key, document) = queued();
+        let to = registered_in(addr, version.clone());
+        let record = dispatcher().render(&document, &to, None).unwrap();
+        node.sending(&Actor::Timer, &key, record.sent.clone())
+            .unwrap();
+        let answer = deliver(&to, &record).await;
+        assert!(
+            matches!(answer, Answer::Accepted { .. }),
+            "{version}: {answer:?}"
+        );
+        node.answered(&Actor::Timer, &key, &answer, at(40), &record.sent.digest)
+            .unwrap();
+
+        let arrived = seen.lock().unwrap();
+        let (headers, body) = &arrived[0];
+        let [sent] = node.state().sent(&key) else {
+            panic!("{version}: one body left")
+        };
+        assert_eq!(sent.version, version);
+        assert_eq!(sent.digest, hex::encode(sha2::Sha256::digest(body)));
+        let cdr: serde_json::Value = serde_json::from_slice(body).unwrap();
+        let lost = |pointer: &str| {
+            sent.loss
+                .iter()
+                .any(|note| note.pointer.starts_with(pointer))
+        };
+        match version {
+            VersionNumber::V2_1_1 => {
+                // Flat: no owner, no token, the token header as it was issued.
+                assert!(cdr.get("country_code").is_none() && cdr.get("cdr_token").is_none());
+                assert_eq!(cdr["auth_id"], token().contract_id.to_string());
+                assert!(cdr.get("stop_date_time").is_some());
+                assert_eq!(headers["authorization"], "Token a-test-credentials-token");
+                assert!(!headers.contains_key("ocpi-from-party-id"));
+                assert!(
+                    lost("/signed_data"),
+                    "the signed values 2.1.1 cannot carry are named: {:?}",
+                    sent.loss
+                );
+            }
+            VersionNumber::V2_2_1 => {
+                assert!(cdr["total_cost"].get("excl_vat").is_some(), "{cdr}");
+                assert!(cdr.get("signed_data").is_some(), "{cdr}");
+            }
+            _ => assert!(cdr["total_cost"].get("before_taxes").is_some(), "{cdr}"),
+        }
+    }
+}
+
+// 064-the-estate-among-others/SR-453
+#[test]
+fn sr_453_a_registration_in_another_version_leaves_both_bodies_on_record() {
+    let (mut node, key, document) = queued();
+    let addr = "127.0.0.1:1".parse().unwrap();
+    for version in [
+        VersionNumber::V2_2_1,
+        VersionNumber::V2_2_1,
+        VersionNumber::V2_3_0,
+    ] {
+        let record = dispatcher()
+            .render(&document, &registered_in(addr, version), None)
+            .unwrap();
+        node.sending(&Actor::Timer, &key, record.sent).unwrap();
+    }
+    let versions = |node: &Node<Memory>| -> Vec<VersionNumber> {
+        node.state()
+            .sent(&key)
+            .iter()
+            .map(|sent| sent.version.clone())
+            .collect()
+    };
+    let both = [VersionNumber::V2_2_1, VersionNumber::V2_3_0];
+    assert_eq!(versions(&node), both, "a repeated body is one fact");
+
+    let replay = Memory::new();
+    for record in &node.journal().records().unwrap() {
+        replay
+            .append(&record.kind, &record.actor, &record.body)
+            .unwrap();
+    }
+    let restarted = Node::open(self::node(), replay, data_key()).unwrap();
+    assert_eq!(versions(&restarted), both);
+}
+
+/// A partner's CDRs Receiver that runs `then` on the node when a record
+/// arrives, and answers `status`.
+async fn receiver_that(
+    status: u16,
+    then: impl Fn(&[u8]) + Clone + Send + Sync + 'static,
+) -> std::net::SocketAddr {
+    let app = axum::Router::new().route(
+        "/ocpi/cdrs",
+        axum::routing::post(move |body: axum::body::Bytes| {
+            then(&body);
+            async move {
+                (
+                    http::StatusCode::from_u16(status).unwrap(),
+                    axum::Json(ok_envelope()),
+                )
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    addr
+}
+
+async fn drain(node: &StdMutex<Node<Memory>>) {
+    let reach = roamd::reach::ReachBack::allowing(["127.0.0.1"]);
+    roamd::daemon::drain(node, &dispatcher(), &reach, |_| None).await;
+}
+
+fn kinds(node: &StdMutex<Node<Memory>>) -> Vec<String> {
+    let node = node.lock().unwrap();
+    let records = node.journal().records().unwrap();
+    records.into_iter().map(|record| record.kind).collect()
+}
+
+// 064-the-estate-among-others/SR-453
+#[tokio::test]
+async fn sr_453_the_journal_holds_the_body_before_the_partner_does() {
+    let (node, key, _) = queued();
+    let node = Arc::new(StdMutex::new(node));
+    let known: Arc<StdMutex<Vec<bool>>> = Arc::default();
+    let addr = receiver_that(200, {
+        let (node, known, key) = (Arc::clone(&node), Arc::clone(&known), key.clone());
+        move |body| {
+            let digest = hex::encode(Sha256::digest(body));
+            let node = node.lock().unwrap();
+            let held = node.state().sent(&key).iter().any(|s| s.digest == digest);
+            known.lock().unwrap().push(held);
+        }
+    })
+    .await;
+    node.lock()
+        .unwrap()
+        .register(&Actor::Estate, registered_at(addr))
+        .unwrap();
+
+    drain(&node).await;
+    assert_eq!(*known.lock().unwrap(), [true], "recorded, then sent, once");
+    assert_eq!(
+        kinds(&node),
+        ["consigned", "registered", "sent", "delivered"]
+    );
+    let held = node.lock().unwrap();
+    assert!(
+        held.state()
+            .consignment(&key)
+            .unwrap()
+            .delivery
+            .is_accepted()
+    );
+    // The answer names the body it is an answer to.
+    let delivered = held.journal().records().unwrap().pop().unwrap();
+    let delivered: serde_json::Value = serde_json::from_str(&delivered.body).unwrap();
+    assert_eq!(
+        delivered["digest"].as_str().unwrap(),
+        held.state().sent(&key)[0].digest
+    );
+}
+
+// 064-the-estate-among-others/SR-453
+#[tokio::test]
+async fn sr_453_a_record_with_nowhere_to_go_is_never_written_down_as_sent() {
+    let (mut node, _, _) = queued();
+    let mut silent = registered_at("127.0.0.1:1".parse().unwrap());
+    silent.endpoints.clear();
+    node.register(&Actor::Estate, silent).unwrap();
+    let node = StdMutex::new(node);
+    drain(&node).await;
+    assert_eq!(kinds(&node), ["consigned", "registered"]);
+}
+
+// 064-the-estate-among-others/SR-453
+#[tokio::test]
+async fn sr_453_a_refused_token_is_no_verdict_on_the_record() {
+    let (mut node, _, _) = queued();
+    let addr = receiver_that(401, |_| {}).await;
+    node.register(&Actor::Estate, registered_at(addr)).unwrap();
+    let node = StdMutex::new(node);
+    drain(&node).await;
+    assert_eq!(node.lock().unwrap().state().pending().count(), 1);
+    assert_eq!(kinds(&node), ["consigned", "registered", "sent"]);
+}
+
+// 064-the-estate-among-others/SR-453
+#[tokio::test]
+async fn sr_453_a_refusal_of_a_registration_since_replaced_leaves_the_record_owed() {
+    let (node, key, _) = queued();
+    let node = Arc::new(StdMutex::new(node));
+    let at_hand: Arc<StdMutex<Option<roamd::Registration>>> = Arc::default();
+    let addr = receiver_that(422, {
+        let (node, at_hand) = (Arc::clone(&node), Arc::clone(&at_hand));
+        move |_| {
+            if let Some(anew) = at_hand.lock().unwrap().take() {
+                node.lock().unwrap().register(&Actor::Estate, anew).unwrap();
+            }
+        }
+    })
+    .await;
+    let first = registered_at(addr);
+    let mut anew = first.clone();
+    anew.incoming = data_key().digest(roamd::peering::INCOMING, b"THE-NEXT-TOKEN");
+    *at_hand.lock().unwrap() = Some(anew);
+    node.lock()
+        .unwrap()
+        .register(&Actor::Estate, first)
+        .unwrap();
+
+    drain(&node).await;
+    assert_eq!(node.lock().unwrap().state().pending().count(), 1);
+    // The next one is sent under a registration that stands: a verdict.
+    drain(&node).await;
+    let held = node.lock().unwrap();
+    assert_eq!(held.state().pending().count(), 0);
+    assert!(matches!(
+        held.state().consignment(&key).unwrap().delivery,
+        Delivery::Refused { .. }
+    ));
+}
+
+/// OCPI 2.1.1 states a total without tax: it is handed on as net, and nothing
+/// settles it as gross.
+#[test]
+fn a_record_that_states_no_tax_is_never_read_as_gross() {
+    let (mut document, ours) = crossing();
+    document.total_cost.taxes.clear();
+    let mut node = node();
+    let Verdict::Accepted(inbound) = node.receive(&peer(), &document, Some(ours), at(60)) else {
+        panic!("a coherent document from a known partner is accepted");
+    };
+    assert_eq!(inbound.stated_net.to_string(), "12.15 EUR");
+    assert_eq!(inbound.stated_gross, None);
+    assert!(matches!(
+        node.settle(&inbound, &retail()),
+        Err(DispatchError::NoGross { .. })
+    ));
+    let handoff = roamd::inbound::Handoff {
+        emitter: emob_service::cloudevent::Emitter::new(
+            &emob_service::estate::Deployment::new("https://emob.example", "t").unwrap(),
+            "roamd",
+        ),
+        provider: "NL*TNM".parse().unwrap(),
+        keys: Arc::new(key_registry()),
+    };
+    let owed = handoff
+        .owed(&Actor::Timer, &document, &inbound, at(60))
+        .expect("this provider's driver");
+    let event: serde_json::Value = serde_json::from_str(&owed).unwrap();
+    assert_eq!(event["data"]["stated_net"], "12.15");
+    assert!(event["data"].get("stated_gross").is_none());
 }

@@ -1,89 +1,113 @@
-//! Roaming partners, both ways (spec 050, spec 051): each estate partner's
-//! registration and roles, the cards of an eMSP partner that charge at emob's
-//! stations, the last push to it, what partners read of emob's stations and
-//! prices, and the sessions partner CPOs report. No token is ever on this
-//! page (SR-151), a card shows only its last four characters (SR-155), and a
-//! partner's cards only as a count (SR-396).
+//! Roaming partners, both ways (specs 050, 051): each partner's registration
+//! and roles, the cards of an eMSP partner that charge at emob's stations, the
+//! last push to it, what partners read of emob's stations and prices, the card
+//! uids several partners hold (spec 064), and the sessions partner CPOs report.
+//! No token is ever in this view (SR-151), a card shows only its last four
+//! characters (SR-155), and a partner's cards only as a count (SR-396).
 //!
-//! The one action, **Re-open registration**, hands a partner that left its
-//! Token A again; it goes through [`crate::writer`]: a writing operator, from
-//! this page only (SR-398).
+//! The one action, re-opening a registration, hands a partner that left its
+//! Token A again: a writing operator's, from this desk only (SR-398).
 
-use core::fmt::Write as _;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use axum::Router;
-use axum::extract::{Query, State};
-use axum::http::{HeaderMap, StatusCode};
-use axum::response::{IntoResponse as _, Response};
+use axum::extract::State;
+use axum::http::StatusCode;
 use axum::routing::{get, post};
-use emob_core::TimeZone;
-use emob_service::authority::OperatorAccess;
-use emob_service::ui::{self, Lang, Status, escape};
-use serde::Deserialize;
+use axum::{Json, Router};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use time::OffsetDateTime;
 
-use crate::investigation::{Params, moment, shell};
-use crate::{Page, language};
+use crate::Page;
+use crate::api::{Answer, Body, Problem, Text, Writer, at};
+use crate::fetch::Why;
+use crate::model::{self, Collision};
+use crate::station::segment;
 
-pub(super) fn routes() -> Router<Arc<Page>> {
+pub(crate) fn routes() -> Router<Arc<Page>> {
     Router::new()
         .route("/roaming", get(index))
         .route("/roaming/reopen", post(reopen))
 }
 
 /// The last attempt to register with a partner from emob's side.
-#[derive(Deserialize)]
-struct Attempt {
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+pub struct Attempt {
+    /// When.
     #[serde(with = "time::serde::rfc3339")]
-    at: OffsetDateTime,
-    failed: Option<String>,
+    #[schemars(with = "String")]
+    pub at: OffsetDateTime,
+    /// Why it failed.
+    pub failed: Option<String>,
 }
 
 /// The last push to a partner.
-#[derive(Deserialize, Default)]
-struct Pushed {
+#[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
+pub struct Pushed {
+    /// When one last arrived.
     #[serde(default, with = "time::serde::rfc3339::option")]
-    ok_at: Option<OffsetDateTime>,
-    failed: Option<String>,
+    #[schemars(with = "Option<String>")]
+    pub ok_at: Option<OffsetDateTime>,
+    /// Why the last one did not.
+    pub failed: Option<String>,
+    /// How many wait.
     #[serde(default)]
-    waiting: usize,
+    pub waiting: usize,
 }
 
 /// One estate partner, as `roamd` reports it.
-#[derive(Deserialize)]
-struct Partner {
-    registered: bool,
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+pub struct Partner {
+    /// Its party id.
     #[serde(default)]
-    roles: Vec<String>,
+    pub party: String,
+    /// Both sides hold a token.
+    pub registered: bool,
+    /// The roles it states.
     #[serde(default)]
-    open: bool,
-    attempt: Option<Attempt>,
+    pub roles: Vec<String>,
+    /// Its Token A waits to be used.
     #[serde(default)]
-    cards: usize,
+    pub open: bool,
+    /// The last attempt from emob's side.
+    pub attempt: Option<Attempt>,
+    /// How many of its cards charge here.
+    #[serde(default)]
+    pub cards: usize,
+    /// When they were read.
     #[serde(default, with = "time::serde::rfc3339::option")]
-    cards_read_at: Option<OffsetDateTime>,
-    pushed: Option<Pushed>,
+    #[schemars(with = "Option<String>")]
+    pub cards_read_at: Option<OffsetDateTime>,
+    /// The last push to it.
+    pub pushed: Option<Pushed>,
 }
 
-#[derive(Deserialize)]
-struct Excluded {
-    what: String,
-    reason: String,
+/// Something that cannot cross to a partner without being cut.
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+pub struct Excluded {
+    /// What.
+    pub what: String,
+    /// Why.
+    pub reason: String,
 }
 
 /// What partners read of emob.
-#[derive(Deserialize)]
-struct Published {
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+pub struct Published {
+    /// Locations.
     #[serde(default)]
-    locations: usize,
+    pub locations: usize,
+    /// Charging points.
     #[serde(default)]
-    evses: usize,
+    pub evses: usize,
+    /// Tariffs.
     #[serde(default)]
-    tariffs: usize,
+    pub tariffs: usize,
+    /// What is left out.
     #[serde(default)]
-    excluded: Vec<Excluded>,
+    pub excluded: Vec<Excluded>,
 }
 
 #[derive(Deserialize)]
@@ -98,7 +122,7 @@ struct Session {
     #[serde(default)]
     status: String,
     #[serde(default)]
-    kwh: serde_json::Value,
+    kwh: Value,
     #[serde(default)]
     evse_uid: String,
     #[serde(default)]
@@ -111,295 +135,110 @@ struct Token {
     uid: String,
 }
 
-/// Whether a partner is registered, as a status, and why not.
-fn registration(partner: &Partner, lang: Lang) -> String {
-    if partner.registered {
-        format!(
-            "{}<br><small>{}</small>",
-            ui::status(Status::Done, lang.pick("registriert", "registered")),
-            escape(&partner.roles.join(" · "))
-        )
-    } else {
-        let why = partner
-            .attempt
-            .as_ref()
-            .and_then(|a| a.failed.as_deref())
-            .map(|why| format!("<br><small>{}</small>", escape(why)))
-            .unwrap_or_default();
-        let waiting = if partner.open {
-            lang.pick(
-                "Token A wartet auf den Partner",
-                "Token A waits for the partner",
-            )
-        } else {
-            lang.pick("Token A verbraucht", "Token A spent")
-        };
-        format!(
-            "{} · {waiting}{why}",
-            ui::status(
-                if partner.open {
-                    Status::Info
-                } else {
-                    Status::Critical
-                },
-                lang.pick("nicht registriert", "not registered")
-            )
-        )
-    }
+/// A session at a partner's station.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct PartnerSession {
+    /// The partner.
+    pub owner: String,
+    /// Its id for it.
+    pub id: String,
+    /// Its status for it.
+    pub status: String,
+    /// The energy it states, as decimal text.
+    pub kwh: Option<String>,
+    /// The card's last characters.
+    pub card: String,
+    /// The charging point.
+    pub evse: String,
 }
 
-fn partners(rows: &BTreeMap<String, Partner>, zone: &TimeZone, lang: Lang) -> String {
-    if rows.is_empty() {
-        return format!(
-            "<p>{}</p>",
-            lang.pick(
-                "Die Estate nennt keinen Roaming-Partner.",
-                "The estate names no roaming partner."
-            )
-        );
-    }
-    let mut body = String::new();
-    for (party, partner) in rows {
-        let state = registration(partner, lang);
-        let tried = partner
-            .attempt
-            .as_ref()
-            .map(|a| {
-                format!(
-                    "<br><small>{} {}</small>",
-                    lang.pick("Versuch", "attempt"),
-                    moment(a.at, zone, lang)
-                )
-            })
-            .unwrap_or_default();
-        let cards = match partner.cards_read_at {
-            Some(at) => format!(
-                "{}<br><small>{}</small>",
-                partner.cards,
-                moment(at, zone, lang)
-            ),
-            None if partner.cards > 0 => partner.cards.to_string(),
-            None => "–".to_owned(),
-        };
-        let pushed = partner.pushed.as_ref().map_or_else(
-            || "–".to_owned(),
-            |pushed| {
-                let mut cell = pushed
-                    .ok_at
-                    .map_or_else(|| "–".to_owned(), |at| moment(at, zone, lang));
-                if pushed.waiting > 0 {
-                    let _ = write!(
-                        cell,
-                        "<br><small>{} {}</small>",
-                        pushed.waiting,
-                        lang.pick("warten", "waiting")
-                    );
-                }
-                if let Some(why) = &pushed.failed {
-                    let _ = write!(cell, "<br>{}", ui::status(Status::Critical, why));
-                }
-                cell
+impl From<Reported> for PartnerSession {
+    fn from(Reported { owner, session }: Reported) -> Self {
+        Self {
+            owner,
+            id: session.id,
+            status: session.status,
+            kwh: match session.kwh {
+                Value::Number(kwh) => Some(kwh.to_string()),
+                Value::String(kwh) => Some(kwh),
+                _ => None,
             },
-        );
-        let action = if partner.registered || partner.open {
-            String::new()
-        } else {
-            format!(
-                "<form method=\"post\" class=\"noprint\" action=\"/roaming/reopen?lang={}\"><input type=\"hidden\" name=\"party\" value=\"{}\"><button type=\"submit\" class=\"btn ghost\">{}</button></form>",
-                lang.tag(),
-                escape(party),
-                lang.pick("Registrierung wieder öffnen", "Re-open registration"),
-            )
-        };
-        let _ = write!(
-            body,
-            "<tr><td>{}</td><td>{state}{tried}</td><td>{cards}</td><td>{pushed}</td><td>{action}</td></tr>",
-            escape(party),
-        );
-    }
-    format!(
-        "<table><thead><tr><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th></th></tr></thead><tbody>{body}</tbody></table>",
-        lang.pick("Partner", "Partner"),
-        lang.pick("Stand", "State"),
-        lang.pick("Karten des Partners", "Partner cards"),
-        lang.pick("Letzte Übertragung", "Last push"),
-    )
-}
-
-fn published(view: &Published, lang: Lang) -> String {
-    let mut body = format!(
-        "<p>{} {} · {} {} · {} {}</p>",
-        view.locations,
-        lang.pick("Standorte", "locations"),
-        view.evses,
-        lang.pick("Ladepunkte", "charging points"),
-        view.tariffs,
-        lang.pick("Tarife", "tariffs"),
-    );
-    if !view.excluded.is_empty() {
-        let mut rows = String::new();
-        for excluded in &view.excluded {
-            let _ = write!(
-                rows,
-                "<li><strong>{}</strong>: {}</li>",
-                escape(&excluded.what),
-                escape(&excluded.reason)
-            );
+            card: session.cdr_token.uid,
+            evse: session.evse_uid,
         }
-        let _ = write!(
-            body,
-            "<p class=\"callout\" data-status=\"critical\">{}{}</p><ul>{rows}</ul>",
-            ui::icon(Status::Critical.icon()),
-            lang.pick(
-                "Nicht veröffentlicht, weil es nicht ohne Kürzung übertragbar ist:",
-                "Not published, because it cannot cross without being cut:"
-            )
-        );
     }
-    body
 }
 
-fn sessions(reported: &[Reported], lang: Lang) -> String {
-    if reported.is_empty() {
-        return format!(
-            "<p>{}</p>",
-            lang.pick(
-                "Kein Partner hat eine Sitzung gemeldet.",
-                "No partner has reported a session."
-            )
-        );
-    }
-    let mut rows = String::new();
-    for row in reported.iter().take(200) {
-        let s = &row.session;
-        let kwh = match &s.kwh {
-            serde_json::Value::Number(n) => n.to_string(),
-            serde_json::Value::String(text) => text.clone(),
-            _ => "–".to_owned(),
-        };
-        let _ = write!(
-            rows,
-            "<tr><td>{}</td><td><code>{}</code></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
-            escape(&row.owner),
-            escape(&s.id),
-            escape(&s.status),
-            escape(&kwh),
-            escape(&s.cdr_token.uid),
-            escape(&s.evse_uid),
-        );
-    }
-    format!(
-        "<table><thead><tr><th>CPO</th><th>{}</th><th>{}</th><th>kWh</th><th>{}</th><th>EVSE</th></tr></thead><tbody>{rows}</tbody></table>",
-        lang.pick("Sitzung", "Session"),
-        lang.pick("Status", "Status"),
-        lang.pick("Karte", "Card"),
-    )
+/// `GET /api/roaming`. A part `roamd` did not answer is `None`.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct Roaming {
+    /// The partners.
+    pub partners: Option<Vec<Partner>>,
+    /// Cards several partners hold.
+    pub collisions: Option<model::Page<Collision>>,
+    /// What partners read.
+    pub published: Option<Published>,
+    /// Sessions at partners' stations.
+    pub sessions: Option<Vec<PartnerSession>>,
 }
 
-async fn index(
-    State(desk): State<Arc<Page>>,
-    Query(params): Query<Params>,
-    headers: HeaderMap,
-) -> Response {
-    let lang = language(params.lang.as_deref(), &headers);
-    let base = desk.roamd.trim_end_matches('/');
-    let (registered, reporting, publishing) = (
-        format!("{base}/v1/roamd/registrations"),
-        format!("{base}/v1/roamd/sessions"),
-        format!("{base}/v1/roamd/published"),
+async fn index(State(desk): State<Arc<Page>>) -> Answer<Roaming> {
+    let url = |path: &str| at(&desk.roamd, &format!("/v1/roamd/{path}"));
+    let (registered, today, publishing, reporting) = (
+        url("registrations"),
+        url("today?limit=200"),
+        url("published"),
+        url("sessions"),
     );
-    let (rows, reported, view) = tokio::join!(
+    let (partners, today, published, reported) = tokio::join!(
         desk.reader.fetch::<BTreeMap<String, Partner>>(&registered),
-        desk.reader.fetch::<Vec<Reported>>(&reporting),
+        desk.reader.fetch::<model::Roamd>(&today),
         desk.reader.fetch::<Published>(&publishing),
+        desk.reader.fetch::<Vec<Reported>>(&reporting),
     );
-    let unavailable = format!(
-        "<p role=\"alert\">{}</p>",
-        lang.pick(
-            "roamd ist derzeit nicht erreichbar.",
-            "roamd is currently unreachable."
-        )
-    );
-    let body = format!(
-        "<section class=\"card\"><h2>{}</h2>{}</section><section class=\"card\"><h2>{}</h2>{}</section><section class=\"card\"><h2>{}</h2>{}</section>",
-        lang.pick("Partner", "Partners"),
-        rows.map_or_else(|_| unavailable.clone(), |r| partners(&r, &desk.zone, lang)),
-        lang.pick("Was Partner von emob lesen", "What partners read of emob"),
-        view.map_or_else(|_| unavailable.clone(), |v| published(&v, lang)),
-        lang.pick(
-            "Sitzungen an Partnerstationen",
-            "Sessions at partner stations"
-        ),
-        reported.map_or(unavailable, |r| sessions(&r, lang)),
-    );
-    shell(
-        lang,
-        lang.pick("Roaming-Partner", "Roaming partners"),
-        &body,
-    )
+    if let (Err(why), Err(_), Err(_), Err(_)) = (&partners, &today, &published, &reported) {
+        return Err(Problem::read("roamd", *why));
+    }
+    Ok(Json(Roaming {
+        partners: partners.ok().map(|partners| {
+            partners
+                .into_iter()
+                .map(|(party, partner)| Partner { party, ..partner })
+                .collect()
+        }),
+        collisions: today.ok().map(|today| today.collisions),
+        published: published.ok(),
+        sessions: reported
+            .ok()
+            .map(|sessions| sessions.into_iter().take(200).map(Into::into).collect()),
+    }))
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Reopen {
     party: String,
 }
 
-/// `POST /roaming/reopen` — forwarded with the operator's own token from this
-/// page only (SR-398), then back to the page.
 async fn reopen(
-    axum::Extension(access): axum::Extension<OperatorAccess>,
     State(desk): State<Arc<Page>>,
-    Query(params): Query<Params>,
-    headers: HeaderMap,
-    axum::Form(form): axum::Form<Reopen>,
-) -> Response {
-    let lang = language(params.lang.as_deref(), &headers);
-    let token = match crate::writer(&headers, access) {
-        Ok(token) => token,
-        Err(refusal) => return refusal.into_response(),
-    };
-    let url = format!(
-        "{}/v1/roamd/partners/{}/reopen",
-        desk.roamd.trim_end_matches('/'),
-        form.party.replace('*', "%2A")
+    Writer(operator): Writer,
+    Body(asked): Body<Reopen>,
+) -> Result<StatusCode, Problem> {
+    let url = at(
+        &desk.roamd,
+        &format!("/v1/roamd/partners/{}/reopen", segment(&asked.party)),
     );
-    match desk
+    let (status, answer) = desk
         .reader
-        .write(
-            reqwest::Method::POST,
-            &url,
-            &token,
-            &serde_json::Value::Null,
-        )
+        .write(reqwest::Method::POST, &url, &operator.token, &Value::Null)
         .await
-    {
-        Ok((200, _)) => (
-            StatusCode::SEE_OTHER,
-            [(
-                axum::http::header::LOCATION,
-                format!("/roaming?lang={}", lang.tag()),
-            )],
-        )
-            .into_response(),
-        Ok((_, body)) => shell(
-            lang,
-            lang.pick("Registrierung nicht geöffnet", "Registration not re-opened"),
-            &format!(
-                "<p role=\"alert\">{}</p><p><a class=\"btn ghost\" href=\"/roaming?lang={}\">{}</a></p>",
-                escape(body["reason"].as_str().unwrap_or("refused")),
-                lang.tag(),
-                lang.pick("Zurück", "Back"),
-            ),
-        ),
-        Err(_) => shell(
-            lang,
-            lang.pick("roamd nicht erreichbar", "roamd unreachable"),
-            &format!(
-                "<p><a class=\"btn ghost\" href=\"/roaming?lang={}\">{}</a></p>",
-                lang.tag(),
-                lang.pick("Zurück", "Back")
-            ),
-        ),
+        .map_err(|why| Problem::asked("roamd", why))?;
+    match (status, answer["reason"].as_str()) {
+        (200, _) => Ok(StatusCode::NO_CONTENT),
+        (401 | 403, _) => Err(Problem::asked("roamd", Why::Refused)),
+        (_, Some(reason)) => Err(Problem::refused("roamd", None, Text::of(|_| reason))),
+        (other, None) => Err(Problem::asked("roamd", Why::Status(other))),
     }
 }
 
@@ -408,49 +247,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sr_151_sr_155_the_page_shows_no_token_and_a_masked_card_as_text() {
+    fn sr_151_sr_155_no_token_and_only_a_masked_card_reach_the_desk() {
         let reported: Vec<Reported> = serde_json::from_value(serde_json::json!([{
             "owner": "NL*TNM",
             "session": {
-                "id": "<b>S1</b>",
-                "status": "ACTIVE",
-                "kwh": 12.5,
-                "evse_uid": "EVSE-1",
-                "cdr_token": { "uid": "…E5F6" }
+                "id": "S1", "status": "ACTIVE", "kwh": 12.5, "evse_uid": "EVSE-1",
+                "cdr_token": { "uid": "…E5F6", "contract_id": "NL-TNM-C1" },
+                "authorization_reference": "secret"
             }
         }]))
         .unwrap();
-        for lang in [Lang::De, Lang::En] {
-            let page = sessions(&reported, lang);
-            assert!(page.contains("…E5F6") && page.contains("12.5"));
-            assert!(!page.contains("<b>S1</b>"), "a partner's text is escaped");
-        }
-        let rows: BTreeMap<String, Partner> = serde_json::from_value(serde_json::json!({
-            "NL*TNM": { "registered": false, "open": false, "cards": 0,
-                        "attempt": { "at": "2026-12-03T10:00:00Z", "registered": false,
-                                     "failed": "§ credentials: <script>" } },
-            "DE*EMT": { "registered": true, "roles": ["EMSP DE*EMT"], "open": false,
-                        "cards": 3, "cards_read_at": "2026-12-04T09:00:00Z",
-                        "pushed": { "ok_at": "2026-12-04T09:01:00Z", "waiting": 2 } }
+        let sent = serde_json::to_string(
+            &reported
+                .into_iter()
+                .map(PartnerSession::from)
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        assert!(sent.contains("…E5F6") && sent.contains("\"12.5\""));
+        assert!(!sent.contains("contract") && !sent.contains("secret"));
+
+        let partner: Partner = serde_json::from_value(serde_json::json!({
+            "registered": true, "roles": ["EMSP DE*EMT"], "cards": 3, "token_b": "t0ps3cret"
         }))
         .unwrap();
-        let zone = TimeZone::new("Europe/Berlin").unwrap();
-        let page = partners(&rows, &zone, Lang::En);
-        assert!(page.contains("not registered") && !page.contains("<script>"));
         assert!(
-            page.contains("Re-open registration"),
-            "a spent Token A can be re-opened"
+            !serde_json::to_string(&partner)
+                .unwrap()
+                .contains("t0ps3cret")
         );
-        assert_eq!(
-            page.matches("Re-open registration").count(),
-            1,
-            "not for a registered partner"
-        );
-        assert!(
-            page.contains("EMSP DE*EMT") && page.contains(">3<"),
-            "cards only as a count"
-        );
-        assert!(page.contains("2 waiting"));
-        assert!(sessions(&[], Lang::En).contains("No partner"));
     }
 }

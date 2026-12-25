@@ -28,7 +28,7 @@ function "names" {
 }
 
 variable "DAEMONS" {
-  default = ["csmsd", "roamd", "billd", "empd", "poid", "tariffd", "sited", "agentd", "deskd", "portald", "accountingd"]
+  default = ["csmsd", "roamd", "billd", "empd", "poid", "tariffd", "sited", "agentd", "deskd", "portald"]
 }
 
 group "default" {

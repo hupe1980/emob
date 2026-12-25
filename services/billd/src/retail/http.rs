@@ -3,9 +3,8 @@ use std::sync::{Arc, Mutex};
 
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderMap, StatusCode, header};
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use axum::{Extension, Json, Router, routing::post};
-use emob_billing::{Specification, Syntax};
 use emob_core::PartyId;
 use emob_service::estate::Billing;
 use emob_service::journal::Journal;
@@ -13,7 +12,7 @@ use emob_service::{Actor, Clock, Operators};
 use serde::Deserialize;
 
 use super::calculation::prepare;
-use super::{Issue, Period, Profile, Summary};
+use super::{Closed, Period, Profile, Summary};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -21,7 +20,7 @@ pub(super) struct Request {
     pub account: String,
     pub period: String,
     review: Option<String>,
-    number: Option<String>,
+    revision: Option<u32>,
 }
 
 pub(super) struct Shared<J: Journal> {
@@ -35,6 +34,8 @@ pub(super) struct Shared<J: Journal> {
     pub(super) receipt_prefix: Option<String>,
     pub(super) provider: PartyId,
     seller: Option<Billing>,
+    /// Composes holders; absent without `[account_system]`.
+    holders: Option<crate::handover::holder::Holders>,
 }
 
 impl<J: Journal> Shared<J> {
@@ -110,16 +111,44 @@ fn confirmed_close<J: Journal>(
         .books()
         .state()
         .retail
-        .issues
-        .values()
-        .find(|i| {
-            i.provider == owner.provider
-                && i.summary.account == input.account
-                && i.summary.period == input.period
-                && &i.confirmed_by == actor
-                && i.confirmation == *token
-        })
-        .map(|i| i.summary.clone()))
+        .month(&owner.provider, &input.account, &input.period, None)
+        .filter(|month| &month.confirmed_by == actor && month.confirmation == *token)
+        .map(|month| month.summary.clone()))
+}
+
+/// What a close makes due: the holder first, where the one that stands is no
+/// longer who the holder is, then the month. The account system bills nobody
+/// it does not know.
+fn due(
+    holders: &crate::handover::holder::Holders,
+    ledger: &super::Ledger,
+    input: &Request,
+    new: &[super::SectionKey],
+    revision: u32,
+    at: time::OffsetDateTime,
+) -> Vec<crate::handover::Due> {
+    let contracts: Vec<String> = ledger
+        .sections(&input.account)
+        .iter()
+        .map(|(agreement, _)| agreement.clone())
+        .chain(new.iter().map(|section| section.agreement.clone()))
+        .collect();
+    let today = at.to_offset(time::UtcOffset::UTC).date();
+    let mut due: Vec<_> = holders
+        .due(&ledger.handovers, &input.account, &contracts, today, at)
+        .into_iter()
+        .collect();
+    due.push(crate::handover::Due {
+        reference: emob_billing::handover::reference(&input.account, &input.period, revision),
+        account: input.account.clone(),
+        kind: crate::handover::Kind::Month,
+        period: Some(input.period.clone()),
+        revision: Some(revision),
+        valid_from: None,
+        holder_digest: None,
+        at,
+    });
+    due
 }
 
 async fn evaluate<J: Journal>(
@@ -130,19 +159,19 @@ async fn evaluate<J: Journal>(
     close: bool,
 ) -> Result<Json<Summary>, StatusCode> {
     let period = Shared::<J>::validate(input)?;
-    if input.number.is_some() || (!close && input.review.is_some()) {
+    if input.revision.is_some() || (!close && input.review.is_some()) {
         return Err(StatusCode::BAD_REQUEST);
     }
-    if close && let Some(issued) = confirmed_close(owner, actor, input)? {
-        return Ok(Json(issued));
+    if close && let Some(closed) = confirmed_close(owner, actor, input)? {
+        return Ok(Json(closed));
     }
     if period.next.midnight().assume_utc() > (owner.clock)() {
         return Err(StatusCode::CONFLICT);
     }
-    let seller = owner
-        .seller
-        .as_ref()
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    // A month is closed for the account system to bill: without one, nothing closes.
+    let (Some(seller), Some(holders)) = (owner.seller.as_ref(), owner.holders.as_ref()) else {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    };
     let profile = owner.profile(&input.account, headers).await?;
     if profile.account.id != input.account {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
@@ -151,17 +180,8 @@ async fn evaluate<J: Journal>(
     if books.is_halted() {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
-    let previous = books
-        .state()
-        .retail
-        .latest(&owner.provider, &input.account, &input.period);
-    if let Some(held) = previous.and_then(|prior| credited_month(&books.state().retail, prior)) {
-        return if close {
-            Err(StatusCode::CONFLICT)
-        } else {
-            Ok(Json(held))
-        };
-    }
+    let ledger = &books.state().retail;
+    let previous = ledger.month(&owner.provider, &input.account, &input.period, None);
     let mut candidate = prepare(
         books.state(),
         &owner.provider,
@@ -170,38 +190,27 @@ async fn evaluate<J: Journal>(
         period,
         &profile,
     );
-    if let Some(prior) = previous {
-        if close
-            && &prior.confirmed_by == actor
-            && input.review.as_ref() == Some(&prior.confirmation)
-        {
-            return Ok(Json(prior.summary.clone()));
-        }
-        if candidate.content == prior.content {
-            if close {
-                return Err(StatusCode::CONFLICT);
-            }
-            return Ok(Json(prior.summary.clone()));
-        }
-        if books
-            .state()
-            .retail
-            .adjustments
-            .has_credits(&prior.document.number)
-        {
-            if close {
-                return Err(StatusCode::CONFLICT);
-            }
-            candidate.summary.state = "held".into();
-            candidate
-                .summary
-                .hold(&prior.document.number, "line_credit_issued");
-            return Ok(Json(candidate.summary));
-        }
-        candidate.summary.supersedes = Some(prior.document.number.clone());
+    // Two confirmations of one close: the second is answered with the first.
+    if let Some(prior) = previous
+        && close
+        && &prior.confirmed_by == actor
+        && input.review.as_ref() == Some(&prior.confirmation)
+    {
+        return Ok(Json(prior.summary.clone()));
     }
+    if let Some(prior) = previous
+        && candidate.content == prior.content
+    {
+        return if close {
+            Err(StatusCode::CONFLICT)
+        } else {
+            Ok(Json(prior.summary.clone()))
+        };
+    }
+    let revision = ledger.revision(&input.account, &input.period) + 1;
+    candidate.stamp(revision);
     let ready = candidate.summary.state == "ready";
-    let confirmation = candidate.confirmation(actor, previous.map(|i| i.document.number.as_str()));
+    let confirmation = candidate.confirmation(actor, revision);
     if !close {
         if ready {
             candidate.summary.review = Some(confirmation);
@@ -211,93 +220,23 @@ async fn evaluate<J: Journal>(
     if !ready || input.review.as_ref() != Some(&confirmation) {
         return Err(StatusCode::CONFLICT);
     }
-    let now = (owner.clock)().to_offset(time::UtcOffset::UTC).date();
-    let issue = issue(
-        &books.state().retail,
-        previous,
-        &owner.provider,
-        now,
-        candidate,
-        actor,
-        confirmation,
-    )?;
-    let summary = issue.summary.clone();
-    books
-        .issue_retail(actor, issue)
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    Ok(Json(summary))
-}
-
-fn credited_month(ledger: &super::Ledger, prior: &Issue) -> Option<Summary> {
-    let credit = ledger.credited_invoices.get(&prior.document.number)?;
-    let mut summary = prior.summary.clone();
-    "held".clone_into(&mut summary.state);
-    summary.review = None;
-    summary.credit = Some(credit.clone());
-    summary.hold(&prior.document.number, "withdrawal_credit_issued");
-    Some(summary)
-}
-
-fn issue(
-    ledger: &super::Ledger,
-    previous: Option<&Issue>,
-    provider: &PartyId,
-    now: time::Date,
-    mut candidate: super::calculation::Candidate,
-    actor: &Actor,
-    confirmation: String,
-) -> Result<Issue, StatusCode> {
-    let mut invoice = candidate.doc.ok_or(StatusCode::CONFLICT)?;
-
-    let reversal = previous
-        .map(|i| {
-            i.document.cancellation(
-                ledger.number(provider, 1),
-                now,
-                "Superseded by a reviewed retail-period correction.",
-            )
-        })
-        .transpose()
-        .map_err(|_| StatusCode::CONFLICT)?;
-    let number = ledger.number(provider, if reversal.is_some() { 2 } else { 1 });
-    invoice.number.clone_from(&number);
-    invoice.issued_on = now;
-    let reversal = if let Some(credit) = reversal {
-        invoice
-            .notes
-            .push(emob_billing::invoice::DocumentNote::on_the_document(
-                format!(
-                    "Replaces invoice {} reversed by credit note {}.",
-                    credit.cancels.as_ref().ok_or(StatusCode::CONFLICT)?.number,
-                    credit.number
-                ),
-            ));
-        let xml = emob_billing::en16931::write(&credit, Specification::Core, Syntax::Ubl)
-            .map_err(|_| StatusCode::CONFLICT)?
-            .value;
-        candidate.summary.credit = Some(credit.number.clone());
-        Some(super::ArchivedCredit {
-            number: credit.number,
-            xml,
-        })
-    } else {
-        None
-    };
-    let xml = emob_billing::en16931::write(&invoice, Specification::Core, Syntax::Ubl)
-        .map_err(|_| StatusCode::CONFLICT)?
-        .value;
-    candidate.summary.number = Some(number);
-    "issued".clone_into(&mut candidate.summary.state);
-    Ok(Issue {
-        provider: provider.clone(),
-        document: invoice,
-        xml,
-        reversal,
+    let at = (owner.clock)();
+    let due = due(holders, ledger, input, &candidate.sections, revision, at);
+    "closed".clone_into(&mut candidate.summary.state);
+    let summary = candidate.summary.clone();
+    let month = Closed {
+        provider: owner.provider.clone(),
+        revision,
         summary: candidate.summary,
         content: candidate.content,
         confirmation,
         confirmed_by: actor.clone(),
-    })
+        at,
+    };
+    books
+        .close_month(actor, month, candidate.sections, due)
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    Ok(Json(summary))
 }
 
 async fn review<J: Journal>(
@@ -317,67 +256,27 @@ async fn close<J: Journal>(
     evaluate(&owner, &actor, &headers, &req, true).await
 }
 
-fn stored<'a>(
-    ledger: &'a super::Ledger,
-    provider: &PartyId,
-    input: &Request,
-) -> Option<(&'a Issue, &'a str)> {
-    let latest = ledger.latest(provider, &input.account, &input.period)?;
-    let Some(number) = &input.number else {
-        return Some((latest, &latest.xml));
-    };
-    ledger.archived(number).filter(|(issue, _)| {
-        issue.provider == *provider
-            && issue.summary.account == input.account
-            && issue.summary.period == input.period
-    })
-}
-
+/// A closed month by account, period and revision; the close that stands without one.
 async fn lookup<J: Journal>(
     State(owner): State<Arc<Shared<J>>>,
     Json(input): Json<Request>,
 ) -> Result<Json<Summary>, StatusCode> {
     Shared::<J>::validate(&input)?;
-    let books = owner.books();
-    let (issue, _) =
-        stored(&books.state().retail, &owner.provider, &input).ok_or(StatusCode::NOT_FOUND)?;
-    if input
-        .number
-        .as_ref()
-        .is_some_and(|n| n != &issue.document.number)
-    {
-        return Err(StatusCode::NOT_FOUND);
+    if input.review.is_some() {
+        return Err(StatusCode::BAD_REQUEST);
     }
-    Ok(Json(issue.summary.clone()))
-}
-
-async fn document<J: Journal>(
-    State(owner): State<Arc<Shared<J>>>,
-    Json(input): Json<Request>,
-) -> Result<Response, StatusCode> {
-    Shared::<J>::validate(&input)?;
-    let xml = {
-        let books = owner.books();
-        stored(&books.state().retail, &owner.provider, &input)
-            .ok_or(StatusCode::NOT_FOUND)?
-            .1
-            .to_owned()
-    };
-    Ok(xml_attachment(xml))
-}
-
-pub(super) fn xml_attachment(xml: String) -> Response {
-    (
-        [
-            (header::CONTENT_TYPE, "application/xml; charset=utf-8"),
-            (
-                header::CONTENT_DISPOSITION,
-                "attachment; filename=\"invoice.xml\"",
-            ),
-        ],
-        xml,
-    )
-        .into_response()
+    let books = owner.books();
+    books
+        .state()
+        .retail
+        .month(
+            &owner.provider,
+            &input.account,
+            &input.period,
+            input.revision,
+        )
+        .map(|month| Json(month.summary.clone()))
+        .ok_or(StatusCode::NOT_FOUND)
 }
 
 async fn private(mut response: Response) -> Response {
@@ -444,36 +343,30 @@ pub(crate) fn router<J: Journal>(
         client,
         url,
         customer_url,
-        key,
         case_url,
         receipt_prefix,
         provider: estate.parties.provider.clone(),
         seller: estate.billing.retail_seller.clone(),
+        holders: estate.account_system.as_ref().map(|_| {
+            crate::handover::holder::Holders::new(estate.retail_accounts.clone(), Arc::clone(&key))
+        }),
+        key,
     });
     let adjustments = super::adjustment::routes(Arc::clone(&shared), operators.clone());
-    let feed = super::feed::routes(Arc::clone(&shared), operators.clone());
     let withdrawals = super::withdrawal::routes(Arc::clone(&shared), operators.clone());
     let customers = super::customer::routes(Arc::clone(&shared));
     let reads = Router::new()
         .route("/v1/billd/retail/review", post(review::<J>))
         .route("/v1/billd/retail/lookup", post(lookup::<J>))
         .with_state(Arc::clone(&shared));
-    let archive = Router::new()
-        .route("/v1/billd/retail/document", post(document::<J>))
-        .with_state(Arc::clone(&shared));
     let writes = Router::new()
         .route("/v1/billd/retail/close", post(close::<J>))
         .with_state(shared);
     Ok(emob_service::serve::operator_only(reads, operators.clone())
-        .merge(emob_service::serve::finance_only(
-            archive,
-            operators.clone(),
-        ))
         .merge(emob_service::serve::operator_write(writes, operators))
         .merge(adjustments)
         .merge(customers)
         .merge(withdrawals)
-        .merge(feed)
         .layer(DefaultBodyLimit::max(2048))
         .layer(axum::middleware::map_response(private)))
 }

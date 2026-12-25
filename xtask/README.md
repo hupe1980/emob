@@ -14,7 +14,7 @@ The workspace's own tasks. Each is `cargo xtask <task>` (an alias in
 ```console
 $ just demo            # = just dev-ca (once) + cargo xtask demo
 emob demo — Stadtwerke Musterstadt eMobility · seed 2026 · 60× · from 2026-06-01 10:00 Europe/Berlin
-  ✓ empd billd roamd csmsd deskd portald accountingd up · CP-1 (1.6) CP-2 (2.0.1) CP-3 (2.1) on wss://127.0.0.1:9000 with profile 2 · partner DE*MSP registered
+  ✓ empd billd roamd csmsd deskd portald up · CP-1 (1.6) CP-2 (2.0.1) CP-3 (2.1) on wss://127.0.0.1:9000 with profile 2 · partners DE*MSP and NL*FLX registered
 
   Heute     http://demo:<token>@127.0.0.1:9587/        (operator page, signed in)
   10:22  CP-1 · 1.6    ✓ billed   26.984 kWh · 13.22 EUR · DE*MUS/CP-1-1
@@ -23,22 +23,24 @@ emob demo — Stadtwerke Musterstadt eMobility · seed 2026 · 60× · from 2026
   …
   10:44  CP-2 · 2.0.1  ✕ refused  record 5: signature does not verify against this key [MessEG §33]
   …
+  🪪 card …AB12 held by DE*MSP and NL*FLX · CP-1 answered Accepted — every holder was asked, NL*FLX allowed it
   ⏩ month end (2026-07-01): billd issues invoice R-2026-0001 to MSP Mobility GmbH — 7 lines, 85.78 EUR incl. VAT (72.08 net)
 
   Invoice   http://127.0.0.1:9584/i/<token>   (the bill its receipts are on, with its XRechnung)
+  ✓ account system took 2 of 2 closed months · credit a billed line: PAYER-FLEET 2026-06
   🔏 witness: csmsd ✓ N · billd ✓ N · roamd ✓ N · empd ✓ N
 ```
 
-The customer portal line gives the sign-in ID `mika` and the path to its private temporary key file. The customer can open an invoice for a simulated charge.
+At the customer portal, sign in as Mika at the demo's identity provider. The customer sees the simulated charges and a link to the account system for bills and balance.
 
-The demo prints a two-driver fleet invoice and an agreement for reviewing a line credit. The private payer has a separate issued agreement and invoice. Use the agreement reference in Heute to review a withdrawal. Use **Customer erasure** to retire the demo customer’s portal access and reopen its receipt. [Operator walkthrough](../site/content/docs/run-the-estate.md#review-a-withdrawal)
+The demo closes a two-driver fleet month and a private payer’s month and hands both to the account system; **Handovers** in Heute shows them, and the fleet month has lines to credit. Use the agreement reference in Heute to review a withdrawal. Use **Customer erasure** to retire the demo customer’s portal access and reopen its receipt. [Operator walkthrough](../site/content/docs/run-the-estate.md#review-a-withdrawal)
 
-The seven demo services run in one process on loopback: `empd`, `billd`, `roamd`,
-`csmsd`, `deskd`, `portald` and `accountingd` started through the `daemon::run` their own `main` calls,
-with a generated estate file; three `ocpp-kit` stations — OCPP 1.6, 2.0.1 and
+The six demo services run in one process on loopback: `empd`, `billd`, `roamd`,
+`csmsd`, `deskd` and `portald` started through the `daemon::run` their own `main` calls,
+with a generated estate file; the account system's receiver (below) on `:9591`; three `ocpp-kit` stations — OCPP 1.6, 2.0.1 and
 2.1 — over `wss://` with Basic auth (security profile 2, `just dev-ca`'s
 throwaway CA); `ocpi-kit`'s `MockPeer` as the roaming partner, whose inbox is
-the third link. One simulated clock (`--clock`, `--speed`, default 60×) drives
+the third link, and a second one that holds a card uid the first holds too. One simulated clock (`--clock`, `--speed`, default 60×) drives
 the stations and the page; one seed (`--seed`, default 2026) decides the meters
 and the energies, so the same seed gives the same records and invoice number.
 
@@ -50,8 +52,12 @@ differs:
 
 - seven sessions billed and at the partner, the tampered one refused naming the
   signature, the blocked card;
+- the card uid two partners hold is accepted for the one that allowed it, and
+  `roamd` lists and journals the collision;
 - one invoice holding exactly the billed records, whose page, UBL and CII files
   are fetched and the files validated with `en16931`;
+- the account system took both closed retail months: per payer the holder first,
+  sections before charges, every correction inside its original;
 - CP-3 received each of its receipt links on its display, CP-1 and CP-2 none;
 - every journal record names an actor, and the witness saw every head;
 - every log line is JSON with a request id on each request, and none holds a
@@ -126,6 +132,56 @@ The QR code of a charge point's price page, `<receipts.public_url>/p/<evse>`,
 as SVG with the address in plain text beneath it, for a sign at the point. It
 carries no Preisstand, because that changes with the price; the station's
 display and the page show it.
+
+## `cargo xtask account-system`
+
+```console
+$ EMOB_KONTO_SIGNING_SECRET=whsec_… EMOB_KONTO_PRODUCER_TOKEN=… cargo xtask account-system
+account system on http://127.0.0.1:9591/v1 · what arrived: GET /taken
+```
+
+The receiver `billd` hands closed months to when no konto is at hand: the demo
+runs it in process, a local estate points `[account_system].url` at it. It
+checks the signature and the vendored contracts and refuses what konto
+refuses — a line without its holder, a charge before its section, a correction
+of an unknown line, of a correction or past zero, a source outside `--source`,
+a key unlike `client_reference`, the same key with another body. It keeps what
+it took in memory (`GET /taken`, with the producer token) and issues no bill.
+
+## `cargo xtask idp`
+
+```console
+$ cargo run -q -p xtask --features local-idp -- idp --listen 127.0.0.1:9592
+[portal.sign_in]
+issuer = "http://127.0.0.1:9592"
+…
+EMOB_PORTAL_CLIENT_SECRET=…
+```
+
+The identity provider the demo's and the tests' customers sign in at, on its
+own: discovery, keys made at start, a sign-in page with one button, JWT access
+tokens, refresh, end-session and Back-Channel Logout (`--backchannel <url>`).
+It prints the estate section and the client secret, binds loopback only and is
+built only with xtask's feature `local-idp`, as the `emob-tools` image is. `--clock
+<RFC 3339>` dates its tokens from a fixed instant, for daemons started on
+fixture clocks. The demo runs it in process.
+
+## `just accounts`
+
+```console
+$ just accounts
+🧾 PAYER-PRIVATE …: konto's … is emob's … EUR, to the cent
+🧾 PAYER-FLEET …: konto's … is emob's … EUR, to the cent
+```
+
+The same handover against konto itself (needs Docker): `deploy/konto/` runs the
+released `kontod` image in memory, `xtask/accounts.py` starts the demo with
+`--account-system`, lets a clerk of konto review and confirm each payer's bill
+and compares it with the month emob closed. A holder, a section and a line, as
+`billd` sent them, are held to `../open-utility-stack/contracts/check.py` when
+that checkout and `uv` are there. The demo's clock is simulated and konto
+judges a signature on real time, so the script checks each batch's signature
+and signs it again at the real instant.
 
 ## `cargo xtask witness`
 

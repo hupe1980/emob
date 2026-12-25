@@ -1,8 +1,12 @@
-//! The standalone customer portal. The provider owns sign-in and grants, and billing owns each issued document.
+//! The standalone customer portal. Customers sign in at the operator's identity provider; the provider daemon owns the grants, billing the charging receipts, and the account system the bills.
 #![forbid(unsafe_code)]
 #![warn(missing_docs, clippy::pedantic)]
 mod browser;
 mod client;
+#[cfg(feature = "local-idp")]
+pub mod idp;
+mod session;
+mod signin;
 mod views;
 
 use std::net::{IpAddr, SocketAddr};
@@ -25,6 +29,9 @@ pub struct Estate {
     pub services: Services,
     /// Browser-facing origin of permitted charging receipts.
     pub receipts: Option<ReceiptSection>,
+    /// The account system, whose portal holds the customer's bills and balance.
+    #[serde(default)]
+    pub account_system: Option<emob_service::estate::AccountSystem>,
 }
 
 fn origin(raw: &str) -> Result<Url> {
@@ -43,11 +50,11 @@ fn origin(raw: &str) -> Result<Url> {
 }
 
 impl Estate {
-    /// Validate the browser and owner origins before serving a sign-in form.
+    /// Validate the browser and owner origins and the identity provider before serving.
     ///
     /// # Errors
     ///
-    /// Returns the affected configuration field when a URL is invalid, or when public HTTP leaves loopback.
+    /// Returns the affected configuration field when a URL is invalid, when public HTTP leaves loopback, or what `[portal.sign_in]` refuses.
     pub fn validate(&self) -> Result<()> {
         let portal = origin(&self.portal.public_url).context("portal.public_url")?;
         let loopback = portal.host_str().is_some_and(|host| {
@@ -61,10 +68,11 @@ impl Estate {
             portal.scheme() == "https" || loopback,
             "portal.public_url requires HTTPS outside loopback"
         );
+        self.portal.sign_in.validate()?;
         origin(&self.services.empd).context("services.empd")?;
         origin(&self.services.billd).context("services.billd")?;
-        if let Some(accounting) = &self.services.accountingd {
-            origin(accounting).context("services.accountingd")?;
+        if let Some(system) = &self.account_system {
+            system.validate()?;
         }
         if let Some(receipts) = &self.receipts {
             origin(&receipts.public_url).context("receipts.public_url")?;
@@ -106,6 +114,8 @@ pub struct Options {
     pub ops: SocketAddr,
     /// Customer, receipt and owner origins.
     pub estate: Estate,
+    /// Where the client secret is looked up.
+    pub env: emob_service::estate::Env,
     /// Graceful shutdown signal.
     pub shutdown: Shutdown,
     /// Service name and version.
@@ -142,10 +152,19 @@ impl Running {
 ///
 /// # Errors
 ///
-/// Returns an error for invalid configuration, HTTP client initialization or a bind failure.
+/// Returns an error for invalid configuration, an unset client secret, HTTP client initialization or a bind failure.
 pub async fn run(opts: Options) -> Result<Running> {
+    run_with_clock(opts, emob_service::system_clock()).await
+}
+
+/// [`run`] on a clock a test moves: sessions end by it.
+///
+/// # Errors
+///
+/// As [`run`].
+pub async fn run_with_clock(opts: Options, clock: emob_service::Clock) -> Result<Running> {
     opts.estate.validate()?;
-    let owners = client::Owners::new(&opts.estate)?;
+    let owners = client::Owners::new(&opts.estate, &opts.env, clock)?;
     let ready = Readiness::new().expecting("portal");
     ready.up("portal");
     let service = opts.estate.legal_notes().into_iter().fold(

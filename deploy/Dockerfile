@@ -5,21 +5,27 @@ WORKDIR /src
 # Copy the workspace and the fixtures the estate tools embed.
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY deploy/estate.example.toml deploy/recovery-drill.py ./deploy/
+COPY deploy/agents ./deploy/agents
 COPY crates ./crates
 COPY services ./services
 COPY xtask ./xtask
+# The desk's build is committed; deskd compiles it in, so no image needs Node.
+COPY web/desk/dist ./web/desk/dist
 # empd validates erasure@1 against the vendored contract schemas.
 COPY schemas/events ./schemas/events
 COPY schemas/contracts ./schemas/contracts
 
-# Bake shares this layer across the whole estate. Cargo resolves one feature
-# graph and links each runtime executable once, including the estate tools.
+# Bake shares this layer across the whole estate. The daemons are built and
+# installed without features. The estate tools are built after them, with the
+# demo's loopback identity provider, which no daemon may carry.
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/src/target \
     cargo build --release --locked --workspace --bins \
  && mkdir -p /out/bin \
- && install target/release/emob target/release/xtask /out/bin/ \
- && for service in services/*; do install "target/release/${service##*/}" /out/bin/; done
+ && install target/release/emob /out/bin/ \
+ && for service in services/*; do install "target/release/${service##*/}" /out/bin/; done \
+ && cargo build --release --locked -p xtask --features local-idp \
+ && install target/release/xtask /out/bin/
 
 # New named volumes inherit this ownership for the nonroot runtime.
 RUN mkdir -p /out/var/lib/emob && chown -R 65532:65532 /out/var/lib

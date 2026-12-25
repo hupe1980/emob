@@ -1,6 +1,6 @@
 //! `POST /v1/deliveries` — the `CloudEvents` `csmsd` emits, routed by
 //! `dataschema`: a `de.emob.cdr.issued` is consigned to the partner whose
-//! contract it was charged under; a `de.emob.session.changed` goes to the
+//! card it was charged with; a `de.emob.session.changed` goes to the
 //! card's issuer as an OCPI Session, and a `de.emob.point.changed` to every
 //! partner as an EVSE status (spec 051).
 //!
@@ -299,6 +299,8 @@ pub struct Params {
     pub limit: Option<usize>,
     /// Consignments strictly older than this position.
     pub consignments: Option<u64>,
+    /// Shared uids raised strictly before this position.
+    pub collisions: Option<u64>,
 }
 
 /// The bounded read model (spec 007): the partners, and the newest
@@ -313,6 +315,24 @@ pub struct Today {
     pub refused_deliveries: u64,
     /// Consignments no partner has accepted, newest first.
     pub consignments: Page<ConsignmentView>,
+    /// Uids two partners hold, newest first (SR-450).
+    pub collisions: Page<CollisionView>,
+}
+
+/// One uid two partners hold. The uid itself stays in the journal.
+#[derive(Debug, Serialize)]
+pub struct CollisionView {
+    /// The keyed digest of the uid.
+    pub card: String,
+    /// The uid's last four characters.
+    pub last4: String,
+    /// Every partner that holds it.
+    pub holders: Vec<String>,
+    /// When the second holder appeared.
+    #[serde(with = "time::serde::rfc3339")]
+    pub since: time::OffsetDateTime,
+    /// The last tap, when there was one.
+    pub last: Option<crate::cpo::Tap>,
 }
 
 /// One partner.
@@ -368,6 +388,28 @@ impl Today {
             state.unaccepted_count() as u64,
             limit,
         );
+        let collisions = Page::newest(
+            state
+                .cpo()
+                .collisions_before(params.collisions.unwrap_or(u64::MAX))
+                .map(|(position, collision)| {
+                    // Four characters, and never more than half of a short uid.
+                    let length = collision.uid.chars().count();
+                    let shown = length.saturating_sub(4).max(length.div_ceil(2));
+                    (
+                        position,
+                        CollisionView {
+                            card: collision.card.clone(),
+                            last4: collision.uid.chars().skip(shown).collect(),
+                            holders: collision.holders.iter().map(ToString::to_string).collect(),
+                            since: collision.since,
+                            last: collision.last.clone(),
+                        },
+                    )
+                }),
+            state.cpo().collision_count() as u64,
+            limit,
+        );
         Ok(Self {
             limit,
             partners: state
@@ -381,6 +423,7 @@ impl Today {
                 .collect(),
             refused_deliveries: refused,
             consignments,
+            collisions,
         })
     }
 }

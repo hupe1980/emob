@@ -76,6 +76,8 @@ pub struct Running {
     pub csmsd: Arc<Csmsd<Journal>>,
     /// The readiness the shell reports.
     pub readiness: Readiness,
+    /// The agents' gate, when the estate lists an agent.
+    pub gate: Option<Arc<crate::agent::Gate<Journal>>>,
     /// The station edge: what it refused, counted.
     pub edge: Arc<Edge>,
     /// Set when another instance took the journal over and this one stopped.
@@ -413,7 +415,7 @@ pub async fn run(options: Options) -> Result<Running> {
         loop {
             tokio::select! {
                 _ = ticker.tick() => {
-                    if let Err(error) = presence.sweep(time::OffsetDateTime::now_utc()) {
+                    if let Err(error) = presence.sweep() {
                         tracing::error!(%error, "the presence sweep could not record a fact");
                     }
                     // Spec 025: a held point frees on time, whatever the station says.
@@ -477,6 +479,38 @@ pub async fn run(options: Options) -> Result<Running> {
         }
     }));
 
+    // The agents: refused here, by name, before anything listens.
+    let agents = crate::agent::configured(
+        &estate.agents,
+        Some(&estate.csms),
+        &estate.csms.dir,
+        &env,
+        &operators,
+        Some(&service_token),
+    )?;
+    let agent_tokens = agents
+        .iter()
+        .map(|agent| {
+            Ok((
+                emob_service::Actor::agent(&agent.credential.name)?,
+                agent.credential.token.clone(),
+            ))
+        })
+        .collect::<Result<Vec<_>, emob_service::ActorError>>()?;
+    let gate = match &estate.csms.agent_store {
+        Some(store) if !agents.is_empty() => Some(Arc::new(
+            crate::agent::Gate::open(
+                Arc::clone(&csmsd),
+                agents,
+                &estate.csms.dir.join(store),
+                estate.csms.agent_actions_per_hour,
+            )
+            .map_err(anyhow::Error::msg)
+            .context("opening the agents' gate")?,
+        )),
+        _ => None,
+    };
+
     let http_listener = tokio::net::TcpListener::bind(http)
         .await
         .with_context(|| format!("binding the shell {http}"))?;
@@ -502,6 +536,7 @@ pub async fn run(options: Options) -> Result<Running> {
             Arc::clone(&csmsd),
             emob_service::Token::new(service_token.expose()),
         ))
+        .with(crate::agent::router(gate.clone(), agent_tokens))
         .with(crate::receipt::router(Arc::clone(&csmsd), sites))
         .with(crate::reliability::router(Arc::clone(&csmsd)))
         .with(crate::price::router(Arc::clone(&csmsd), estate.operator()))
@@ -520,6 +555,7 @@ pub async fn run(options: Options) -> Result<Running> {
         http: http_addr,
         ops,
         csmsd,
+        gate,
         readiness,
         edge,
         deposed,

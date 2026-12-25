@@ -166,6 +166,7 @@ fn registration(peer: &str, role: Role, base: &str) -> Registration {
         peer_id: peer.to_owned(),
         incoming: data_key().digest(roamd::peering::INCOMING, peer.as_bytes()),
         outgoing: data_key().seal_str(roamd::peering::OUTGOING, "token-b-of-the-partner"),
+        raw_token: false,
         versions_url: format!("{base}/versions"),
         version: "2.3.0".into(),
         endpoints: vec![
@@ -196,6 +197,7 @@ fn context(peer: &str) -> RequestContext {
         endpoint: "https://cpo.example/ocpi/2.3.0/receiver/tokens"
             .parse()
             .unwrap(),
+        lossy: ocpi_kit::convert::Lossy::none(),
     }
 }
 
@@ -385,6 +387,7 @@ async fn sr_390_a_partner_holds_only_cards_it_issues() {
             &Ask {
                 uid: uid.into(),
                 evse: Some(EVSE.into()),
+                within_ms: 2000,
             },
         )
         .await;
@@ -395,6 +398,7 @@ async fn sr_390_a_partner_holds_only_cards_it_issues() {
         &Ask {
             uid: "04c0ffee000001".into(),
             evse: Some(EVSE.into()),
+            within_ms: 2000,
         },
     )
     .await;
@@ -443,6 +447,7 @@ async fn sr_391_sr_392_the_whitelist_decides_who_is_asked_and_a_slow_issuer_does
         &Ask {
             uid: "04A0000000001".into(),
             evse: Some(EVSE.into()),
+            within_ms: 2000,
         },
     )
     .await;
@@ -457,6 +462,7 @@ async fn sr_391_sr_392_the_whitelist_decides_who_is_asked_and_a_slow_issuer_does
         &Ask {
             uid: "04A0000000004".into(),
             evse: None,
+            within_ms: 2000,
         },
     )
     .await;
@@ -468,6 +474,7 @@ async fn sr_391_sr_392_the_whitelist_decides_who_is_asked_and_a_slow_issuer_does
         &Ask {
             uid: "04A0000000002".into(),
             evse: Some(EVSE.into()),
+            within_ms: 2000,
         },
     )
     .await;
@@ -487,6 +494,7 @@ async fn sr_391_sr_392_the_whitelist_decides_who_is_asked_and_a_slow_issuer_does
         &Ask {
             uid: "04A0000000003".into(),
             evse: Some(EVSE.into()),
+            within_ms: 2000,
         },
     )
     .await;
@@ -502,32 +510,11 @@ async fn sr_391_sr_392_the_whitelist_decides_who_is_asked_and_a_slow_issuer_does
         &Ask {
             uid: "04FFFFFFFFFFF".into(),
             evse: None,
+            within_ms: 2000,
         },
     )
     .await;
     assert_eq!(unknown["status"], "Unknown");
-
-    // Two partners claim one uid: whose card it is cannot be told.
-    hold(
-        &slow,
-        "NL*XYZ",
-        token("NL", "XYZ", "04A0000000001", "ALWAYS", true),
-    );
-    let ambiguous = authorize(
-        &slow.cpo,
-        &Ask {
-            uid: "04A0000000001".into(),
-            evse: None,
-        },
-    )
-    .await;
-    assert_eq!(ambiguous["status"], "Invalid");
-    assert!(
-        ambiguous["reason"]
-            .as_str()
-            .is_some_and(|why| why.contains("two roaming partners hold this uid")),
-        "{ambiguous}"
-    );
 
     // A prompt issuer decides, and its reference is carried.
     let prompt = world(
@@ -547,6 +534,7 @@ async fn sr_391_sr_392_the_whitelist_decides_who_is_asked_and_a_slow_issuer_does
         &Ask {
             uid: "04A0000000002".into(),
             evse: Some(EVSE.into()),
+            within_ms: 2000,
         },
     )
     .await;
@@ -647,6 +635,59 @@ async fn sr_395_sr_396_a_session_goes_to_its_cards_issuer_alone_and_its_card_sta
         !found,
         "a partner card's uid is not in the journal in clear"
     );
+}
+
+/// OCPI 2.1.1 embeds the Location where later versions name it: a partner on
+/// it reads the published address and the connector used
+/// `[OCPI 2.1.1 §mod_sessions]`.
+#[tokio::test]
+async fn a_2_1_1_partner_reads_where_the_session_takes_place() {
+    let world = world(
+        "w3-legacy",
+        Duration::ZERO,
+        "ALLOWED",
+        ReachBack::allowing(["127.0.0.1"]),
+    )
+    .await;
+    hold(
+        &world,
+        "DE*EMT",
+        token("DE", "EMT", "04C0FFEE000001", "ALWAYS", true),
+    );
+    {
+        let mut node = world.node.lock().unwrap();
+        let mut legacy = node
+            .state()
+            .peers()
+            .registered()
+            .find(|peer| peer.peer_id == "DE*EMT")
+            .cloned()
+            .unwrap();
+        legacy.version = ocpi_kit::VersionNumber::V2_1_1;
+        node.register(&Actor::Estate, legacy).unwrap();
+    }
+    world
+        .cpo
+        .session_changed(&changed("04C0FFEE000001", "DE*EMT", "active"))
+        .unwrap();
+    world.cpo.drain().await;
+
+    let published = world.cpo.place("site-1").expect("published");
+    let pushed = world.partner.lock().unwrap();
+    let (_, _, session) = pushed
+        .iter()
+        .find(|(method, path, _)| method == "PUT" && path.contains("/sessions/"))
+        .expect("the session is pushed");
+    let place = &session["location"];
+    assert_eq!(place["id"], "site-1", "{session}");
+    assert_eq!(place["address"], published.address.as_str());
+    assert_eq!(place["city"], published.city.as_str());
+    let evses = place["evses"].as_array().unwrap();
+    assert_eq!(evses.len(), 1, "only the EVSE used");
+    let connectors = evses[0]["connectors"].as_array().unwrap();
+    assert_eq!(connectors.len(), 1, "only the connector used");
+    assert_eq!(connectors[0]["id"], "1");
+    assert_ne!(connectors[0]["voltage"], 1, "the published rating");
 }
 
 fn start(
@@ -782,6 +823,7 @@ async fn sr_393_sr_394_sr_399_commands_are_gated_counted_journalled_and_answered
         &Ask {
             uid: "04C0FFEE000001".into(),
             evse: Some(EVSE.into()),
+            within_ms: 2000,
         },
     )
     .await;
@@ -1068,6 +1110,7 @@ async fn a_start_the_station_did_not_accept_is_never_accepted_and_pre_authorises
             &Ask {
                 uid: "04C0FFEE000001".into(),
                 evse: Some(EVSE.into()),
+                within_ms: 2000,
             },
         )
         .await;

@@ -22,8 +22,10 @@
 //!   and a decimal are written in each;
 //! - [`operator_page`], the door an operator's browser comes through — HTTP
 //!   Basic over the estate's operator tokens, so a page needs no login form,
-//!   no session store and no script;
-//! - [`script`], a page's own same-origin script, served with the same headers.
+//!   no session store and no script.
+//!
+//! The operator desk is a React app (`web/desk`); it takes [`hardened`],
+//! [`nonce`] and [`operator_page`] from here and draws itself.
 
 use axum::Router;
 use axum::http::{HeaderValue, header};
@@ -55,23 +57,22 @@ pub const STYLESHEET_PATH: &str = "/ui/emob.css";
 
 /// The content security policy every page carries.
 ///
-/// Nothing loads from another origin, nothing frames the page, nothing writes
-/// HTML into the DOM except
-/// through the `emob-heute` Trusted Types policy, and a page that needs
-/// WebAssembly says so with [`CSP_WITH_WASM`]. Inside a daemon's server
-/// [`hardened`] adds the answer's nonce and `'strict-dynamic'`, so only the
-/// page's own script tags run; `'self'` stays for a browser without CSP 3.
+/// Nothing loads from another origin, nothing frames the page, no script writes
+/// HTML into the DOM, and a page that needs WebAssembly says so with
+/// [`CSP_WITH_WASM`]. Inside a daemon's server [`hardened`] adds the answer's
+/// nonce and `'strict-dynamic'`, so only the page's own script tags run;
+/// `'self'` stays for a browser without CSP 3.
 pub const CSP: &str = "default-src 'self'; img-src 'self' data:; style-src 'self'; \
                        script-src 'self'; connect-src 'self'; object-src 'none'; \
                        frame-ancestors 'none'; base-uri 'none'; form-action 'self'; \
-                       require-trusted-types-for 'script'; trusted-types emob-heute";
+                       require-trusted-types-for 'script'; trusted-types 'none'";
 
 /// [`CSP`] plus the one permission WebAssembly compilation needs.
 pub const CSP_WITH_WASM: &str = "default-src 'self'; img-src 'self' data:; style-src 'self'; \
                                  script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'; \
                                  object-src 'none'; frame-ancestors 'none'; base-uri 'none'; \
                                  form-action 'self'; require-trusted-types-for 'script'; \
-                                 trusted-types emob-heute";
+                                 trusted-types 'none'";
 
 tokio::task_local! {
     /// The answer's CSP nonce, set by the server for the request it serves.
@@ -300,19 +301,13 @@ pub struct Shell<'a> {
 /// built with [`escape`]; nothing else is interpolated unescaped.
 #[must_use]
 pub fn page(shell: &Shell<'_>, body: &str) -> String {
-    page_with_navigation(shell, body, "")
+    page_with(shell, body, "")
 }
 
-/// Render trusted navigation markup in the header, outside the skip-to-content target.
-#[must_use]
-pub fn page_with_navigation(shell: &Shell<'_>, body: &str, navigation: &str) -> String {
-    page_with(shell, body, navigation, "")
-}
-
-/// [`page_with_navigation`] with trusted footer markup after `main`: a
+/// [`page`] with trusted footer markup after `main`: a
 /// consumer page's imprint, privacy and accessibility links.
 #[must_use]
-pub fn page_with(shell: &Shell<'_>, body: &str, navigation: &str, footer: &str) -> String {
+pub fn page_with(shell: &Shell<'_>, body: &str, footer: &str) -> String {
     let script = shell.script.map_or_else(String::new, |src| {
         let nonce = nonce().map_or_else(String::new, |nonce| format!(" nonce=\"{nonce}\""));
         format!(
@@ -327,7 +322,7 @@ pub fn page_with(shell: &Shell<'_>, body: &str, navigation: &str, footer: &str) 
          <meta name=\"robots\" content=\"noindex\">\
          <title>{title} · emob</title><link rel=\"stylesheet\" href=\"{css}\">{script}</head>\
          <body><a class=\"skip\" href=\"#main\">{skip}</a>\
-         <header class=\"bar\"><span class=\"brand\">emob</span><span class=\"where\">{place}</span>{navigation}</header>\
+         <header class=\"bar\"><span class=\"brand\">emob</span><span class=\"where\">{place}</span></header>\
          <main id=\"main\"{class}>{body}</main>{footer}</body></html>",
         lang = shell.lang.tag(),
         title = escape(shell.title),
@@ -368,28 +363,6 @@ pub fn hardened(mut response: Response, csp: &'static str) -> Response {
     headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
-}
-
-/// A page's own script at `path`, with the headers every page carries.
-///
-/// Same origin by construction — the source is compiled in — so the policy's
-/// `script-src 'self'` admits it and nothing else.
-pub fn script(path: &'static str, source: &'static str) -> Router {
-    Router::new().route(
-        path,
-        get(move || async move {
-            let mut response = hardened(source.into_response(), CSP);
-            response.headers_mut().insert(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("text/javascript; charset=utf-8"),
-            );
-            response.headers_mut().insert(
-                header::CACHE_CONTROL,
-                HeaderValue::from_static("public, max-age=3600"),
-            );
-            response
-        }),
-    )
 }
 
 /// Put pages behind the estate's operator tokens, for a browser.
@@ -557,7 +530,7 @@ fn gallery_states(lang: Lang) -> [String; 3] {
     ];
     let [mut statuses, mut verdicts, mut rows] = [String::new(), String::new(), String::new()];
     for (state, word) in words {
-        let _ = write!(statuses, "<li>{}</li>", status(state, word));
+        let _ = write!(statuses, "{} ", status(state, word));
         let _ = write!(
             verdicts,
             "<div class=\"verdict\" data-status=\"{name}\">{icon}<div><h4>{word}</h4><p>{says}</p></div></div>",
@@ -588,7 +561,7 @@ fn gallery_states(lang: Lang) -> [String; 3] {
 fn gallery_parts(lang: Lang) -> String {
     let [statuses, verdicts, rows] = gallery_states(lang);
     format!(
-        "<h3>{status_h}</h3><ul class=\"chips\">{statuses}</ul>\
+        "<h3>{status_h}</h3><p>{statuses}</p>\
          <h3>{verdict_h}</h3>{verdicts}\
          <h3>{stats_h}</h3><div class=\"card\"><div class=\"stats\">\
          <div class=\"stat\"><span class=\"muted\">{energy}</span><span class=\"value\">26,984 kWh</span></div>\
@@ -606,19 +579,9 @@ fn gallery_parts(lang: Lang) -> String {
          <input id=\"bad\" name=\"amount\" type=\"text\" value=\"1,2,3\" aria-invalid=\"true\" aria-describedby=\"bad-err\"></p>\
          <p class=\"status\" data-status=\"critical\" id=\"bad-err\" role=\"alert\">{bad_icon}{bad_says}</p>\
          <p class=\"card-controls\"><button class=\"btn\" type=\"button\">{primary}</button>\
-         <button class=\"btn ghost\" type=\"button\">{secondary}</button>\
-         <button class=\"btn danger\" type=\"button\">{danger}</button></p></form>\
-         <h3>{map_h}</h3><figure class=\"map\"><svg viewBox=\"0 0 120 60\" role=\"img\" aria-label=\"{map_label}\">\
-         <rect class=\"land\" x=\"4\" y=\"4\" width=\"112\" height=\"52\" rx=\"6\"/>\
-         <circle class=\"dot\" data-status=\"done\" cx=\"30\" cy=\"30\" r=\"6\"/>\
-         <circle class=\"dot\" data-status=\"critical\" cx=\"60\" cy=\"24\" r=\"6\"/>\
-         <circle class=\"dot\" cx=\"90\" cy=\"36\" r=\"6\"/></svg>\
-         <figcaption>{online} {offline} <span>{never}</span></figcaption></figure>\
-         <h3>{callout_h}</h3><p class=\"callout\" data-status=\"soon\">{soon_icon}{callout}</p>\
-         <ol class=\"notes\"><li><span class=\"muted\">ops · 08:15</span><p class=\"text\">{note}</p></li></ol>\
+         <button class=\"btn ghost\" type=\"button\">{secondary}</button></p></form>\
          <h3>{states_h}</h3><p class=\"empty\">{empty}</p>\
-         <div class=\"verdict\" data-status=\"critical\" role=\"alert\">{bad_icon}<div><p>{error}</p></div></div>\
-         <p class=\"callout\" data-status=\"info\">{info_icon}{partial}</p>",
+         <div class=\"verdict\" data-status=\"critical\" role=\"alert\">{bad_icon}<div><p>{error}</p></div></div>",
         status_h = lang.pick("Status", "Status"),
         verdict_h = lang.pick("Ergebnis", "Verdict"),
         stats_h = lang.pick("Kennzahlen", "Figures"),
@@ -643,23 +606,7 @@ fn gallery_parts(lang: Lang) -> String {
         ),
         primary = lang.pick("Gutschrift prüfen", "Review the credit"),
         secondary = lang.pick("Zurück zur Liste", "Back to the list"),
-        danger = lang.pick("Außer Betrieb nehmen", "Retire"),
-        map_h = lang.pick("Karte mit Legende", "Map with legend"),
-        map_label = lang.pick(
-            "Drei Stationen: eine online, eine still, eine nie gehört",
-            "Three stations: one online, one silent, one never heard"
-        ),
-        online = status(Status::Done, lang.pick("online", "online")),
-        offline = status(Status::Critical, lang.pick("still", "silent")),
-        never = lang.pick("nie gehört", "never heard"),
-        callout_h = lang.pick("Hinweis und Notiz", "Callout and note"),
-        soon_icon = icon(Status::Soon.icon()),
-        callout = lang.pick(
-            "Die Eichfrist endet in 14 Tagen.",
-            "The calibration period ends in 14 days."
-        ),
-        note = lang.pick("Zugang über Tor 3.", "Access through gate 3."),
-        states_h = lang.pick("Leer, Fehler, unvollständig", "Empty, error, partial"),
+        states_h = lang.pick("Leer und Fehler", "Empty and error"),
         empty = lang.pick(
             "Noch kein Ladevorgang. Sobald eine Station lädt, steht er hier.",
             "No session yet. Once a station charges, it appears here."
@@ -667,11 +614,6 @@ fn gallery_parts(lang: Lang) -> String {
         error = lang.pick(
             "billd antwortet nicht, darum fehlen die Rechnungen. Der Rest der Seite ist aktuell.",
             "billd is not answering, so the invoices are missing. The rest of the page is current."
-        ),
-        info_icon = icon(Status::Info.icon()),
-        partial = lang.pick(
-            "20 von 143 gezeigt; die übrigen liegen auf der nächsten Seite.",
-            "20 of 143 shown; the rest are on the next page."
         ),
     )
 }

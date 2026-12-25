@@ -6,8 +6,9 @@
 //! eMSP, a station, a customer. The estate runs in-process — `empd`, `billd`,
 //! `roamd`, `csmsd` on loopback over the demo estate — with two partners,
 //! `DE*AAA` and `DE*BBB` (each an eMSP and a CPO), a hub `DE*HUB` that declares
-//! `DE*AAA` alone, two stations and two customers, and an `agentd` principal
-//! delegated over `DE*AAA`.
+//! `DE*AAA` alone, two stations and two customers, an `agentd` principal
+//! delegated over `DE*AAA`, and two agents at `csmsd`'s gate: one of the CPO's
+//! own party and one of `DE*AAA`'s.
 //!
 //! B's objects are put in place through B's own credentials, then every
 //! credential kind that is not B's tries every resource family of B's it can
@@ -29,8 +30,8 @@ use std::time::Duration;
 use emob_core::{PartyId, Role};
 use emob_service::authority::caps;
 use emob_service::estate::{self, Env};
+use emob_service::journal::Journal as _;
 use emob_service::{Actor, Capabilities, Identity, PartyScope, Principal, Shutdown};
-use ocpi_kit::VersionNumber;
 use ocpi_kit::client::{ClientConfig, OcpiClient};
 use ocpi_kit::server::{InMemoryTokenStore, OcpiRouter};
 use ocpi_kit::transport::CredentialsToken;
@@ -53,8 +54,14 @@ const TOKEN_A_UNUSED: &str = "token-a-for-de-msp";
 const TOKEN_B: &str = "token-b-of-the-partner-platforms";
 const CUSTOMER_A: &str = "customer-a";
 const CUSTOMER_B: &str = "customer-b";
+const MANIFEST: &str = include_str!("../../../deploy/agents/support.yaml");
+/// The gate's agents: name, party, bearer, key seed.
+const GATE_AGENTS: [(&str, &str, &str, [u8; 32]); 2] = [
+    ("support", "DE*ABC", "support-agent-token", [7; 32]),
+    ("field", "DE*AAA", "field-agent-token", [8; 32]),
+];
 
-/// The partners and customers this test adds to the demo estate.
+/// The partners this test adds to the demo estate.
 const ADDED: &str = r#"
 [[partners]]
 party = "DE*AAA"
@@ -74,14 +81,6 @@ party = "DE*HUB"
 cdr_owners = ["DE*AAA"]
 token_a_env = "EMOB_PARTNER_DE_HUB_TOKEN_A"
 billing = { name = "Hub GmbH", street = "Weg 3", post_code = "10115", city = "Berlin", country = "DE", vat_id = "DE123456782" }
-
-[[portal_users]]
-subject = "customer-a"
-secret_env = "CUSTOMER_A_KEY"
-
-[[portal_users]]
-subject = "customer-b"
-secret_env = "CUSTOMER_B_KEY"
 "#;
 
 // ── the table's axes ────────────────────────────────────────────────────────
@@ -97,8 +96,8 @@ enum Kind {
     BootstrapToken,
     /// A station's HTTP Basic password on the OCPP socket.
     StationPassword,
-    /// A customer's portal session.
-    CustomerSession,
+    /// A customer's access token from the identity provider.
+    CustomerToken,
     /// A driver's receipt link, `/r/{token}`.
     ReceiptLink,
     /// An invoice link, `/i/{token}`.
@@ -109,20 +108,23 @@ enum Kind {
     ServiceToken,
     /// An `agentd` principal, attenuated from a party's.
     Agent,
+    /// An `[[agents]]` bearer at `csmsd`'s gate (spec 064).
+    GateAgent,
 }
 
 impl Kind {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 11] = [
         Self::PeerToken,
         Self::HubToken,
         Self::BootstrapToken,
         Self::StationPassword,
-        Self::CustomerSession,
+        Self::CustomerToken,
         Self::ReceiptLink,
         Self::InvoiceLink,
         Self::OperatorToken,
         Self::ServiceToken,
         Self::Agent,
+        Self::GateAgent,
     ];
 
     /// Exhaustive on purpose: a kind added to the enum fails to compile here,
@@ -133,12 +135,13 @@ impl Kind {
             Self::HubToken => 1,
             Self::BootstrapToken => 2,
             Self::StationPassword => 3,
-            Self::CustomerSession => 4,
+            Self::CustomerToken => 4,
             Self::ReceiptLink => 5,
             Self::InvoiceLink => 6,
             Self::OperatorToken => 7,
             Self::ServiceToken => 8,
             Self::Agent => 9,
+            Self::GateAgent => 10,
         }
     }
 }
@@ -270,7 +273,7 @@ const UNREACHABLE: &[(Kind, &[Family], &str)] = &[
          and what it sends is filed under that identity (the Sessions row)",
     ),
     (
-        Kind::CustomerSession,
+        Kind::CustomerToken,
         &[
             Family::Sessions,
             Family::Commands,
@@ -590,16 +593,22 @@ fn env() -> Env {
             "BILLD_DATA_KEY",
             "BAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ=",
         ),
+        (
+            "EMOB_KONTO_SIGNING_SECRET",
+            "whsec_a29udG8tc2lnbmluZy1zZWNyZXQtMDAwMQ==",
+        ),
+        ("EMOB_KONTO_PRODUCER_TOKEN", "konto-producer-token-0001"),
         ("EMOB_PARTNER_DE_MSP_TOKEN_A", TOKEN_A_UNUSED),
         ("EMOB_PARTNER_DE_AAA_TOKEN_A", TOKEN_A_OF_A),
         ("EMOB_PARTNER_DE_BBB_TOKEN_A", TOKEN_A_OF_B),
         ("EMOB_PARTNER_DE_HUB_TOKEN_A", TOKEN_A_OF_HUB),
+        ("EMOB_AGENT_SUPPORT_TOKEN", GATE_AGENTS[0].2),
+        ("EMOB_AGENT_FIELD_TOKEN", GATE_AGENTS[1].2),
     ]
     .into_iter()
     .map(|(name, value)| (name, value.to_owned()))
     .collect();
-    values.insert("CUSTOMER_A_KEY", "9a".repeat(32));
-    values.insert("CUSTOMER_B_KEY", "b3".repeat(32));
+    values.insert("EMOB_PORTAL_CLIENT_SECRET", "local-idp-secret".to_owned());
     static SIGNING: std::sync::OnceLock<[(&str, String); 4]> = std::sync::OnceLock::new();
     let signing = SIGNING.get_or_init(|| {
         [
@@ -648,7 +657,24 @@ impl Estate {
             .replace(r#"tls_cert = "../target/dev-tls/server.pem""#, "")
             .replace(r#"tls_key = "../target/dev-tls/server.key""#, "")
             .replace(r#"client_ca = "../target/dev-tls/ca.pem""#, "")
-            .replace("\n[billing]\n", &format!("{ADDED}\n[billing]\n"));
+            .replace("\n[billing]\n", &format!("{ADDED}\n[billing]\n"))
+            .replace("[csms]\n", "[csms]\nagent_store = \"agents.redb\"\n");
+        // Each gate agent's key and manifest lie beside the estate.
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut text = text;
+        for (name, party, _, seed) in GATE_AGENTS {
+            std::fs::write(dir.join(format!("{name}.key")), hex::encode(seed)).unwrap();
+            std::fs::write(
+                dir.join(format!("{name}.yaml")),
+                MANIFEST.replace("support", name),
+            )
+            .unwrap();
+            text += &format!(
+                "\n[[agents]]\nname = \"{name}\"\nparty = \"{party}\"\ntoken_env = \"EMOB_AGENT_{}_TOKEN\"\nkey_file = \"{name}.key\"\npublic_key = \"{}\"\nmanifest = \"{name}.yaml\"\n",
+                name.to_uppercase(),
+                estate::agent_public_key(&seed).unwrap(),
+            );
+        }
         Self {
             dir,
             text,
@@ -732,12 +758,7 @@ async fn partner_platform() -> SocketAddr {
     );
     let app = axum::Router::new().nest(
         "/ocpi",
-        OcpiRouter::new(
-            VersionNumber::V2_3_0,
-            KitUrl::new_lenient(format!("http://{addr}/ocpi")),
-            tokens,
-        )
-        .build(),
+        OcpiRouter::new(KitUrl::new_lenient(format!("http://{addr}/ocpi")), tokens).build(),
     );
     tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
@@ -944,7 +965,14 @@ const NOT_DECLARED: Expect = Expect::Status(404, 2000);
 // N72
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn n72_no_credential_reaches_another_partys_stations_sessions_records_or_bills() {
-    let estate = Estate::new();
+    let mut estate = Estate::new();
+    // Customers sign in at a local identity provider, which signs their tokens.
+    let idp = portald::idp::start(portald::idp::Options::local(emob_service::system_clock()))
+        .await
+        .unwrap();
+    estate.text = estate
+        .text
+        .replace("https://id.example/realms/kunden", &idp.issuer);
     let empd = empd::daemon::run(empd::daemon::Options {
         http: estate.empd,
         ops: "127.0.0.1:0".parse().unwrap(),
@@ -973,7 +1001,11 @@ async fn n72_no_credential_reaches_another_partys_stations_sessions_records_or_b
         http: estate.csmsd,
         ops: "127.0.0.1:0".parse().unwrap(),
         journal: estate.dir.join("journals/csmsd"),
-        estate: estate.sections(),
+        estate: {
+            let mut sections: csmsd::estate::Estate = estate.sections();
+            sections.csms.dir.clone_from(&estate.dir);
+            sections
+        },
         env: env(),
         shutdown: Shutdown::new(),
         identity: Identity::new("csmsd", "test"),
@@ -1202,34 +1234,30 @@ async fn n72_no_credential_reaches_another_partys_stations_sessions_records_or_b
         .unwrap()
         .to_owned();
 
-    // Two customers, each granted its own payer.
+    // Two customers, each invited to its own payer, each redeeming with its own token.
     for (subject, account) in [(CUSTOMER_A, "PAYER-PRIVATE"), (CUSTOMER_B, "PAYER-FLEET")] {
-        let granted = http(
+        let invited = http(
             reqwest::Method::POST,
-            &format!("http://{}/v1/empd/customer/grants", estate.empd),
+            &format!("http://{}/v1/empd/customer/invitations", estate.empd),
             Some(OPERATOR),
-            Some(
-                json!({ "subject": subject, "kind": "account", "reference": account,
-                         "granted": true, "revision": 0 }),
-            ),
+            Some(json!({ "kind": "account", "reference": account })),
+        )
+        .await;
+        assert_eq!(invited.http, 200, "an invitation to {account}: {invited:?}");
+        let code = serde_json::from_str::<Value>(&invited.body).unwrap()["code"].clone();
+        let redeemed = http(
+            reqwest::Method::POST,
+            &format!("http://{}/v1/empd/customer/invitations/redeem", estate.empd),
+            Some(&idp.access_token(subject)),
+            Some(json!({ "code": code })),
         )
         .await;
         assert_eq!(
-            granted.http, 200,
-            "{subject} is granted {account}: {granted:?}"
+            redeemed.http, 204,
+            "{subject} is granted {account}: {redeemed:?}"
         );
     }
-    let login = http(
-        reqwest::Method::POST,
-        &format!("http://{}/v1/empd/customer/login", estate.empd),
-        None,
-        Some(json!({ "subject": CUSTOMER_A, "secret": "9a".repeat(32) })),
-    )
-    .await;
-    let customer_a = serde_json::from_str::<Value>(&login.body).unwrap()["session"]
-        .as_str()
-        .expect("customer A signs in")
-        .to_owned();
+    let customer_a = idp.access_token(CUSTOMER_A);
 
     // What B holds now, to hold it to after the attempts.
     // (B's reservation is answered by the station first, so it stands still.)
@@ -1481,12 +1509,12 @@ async fn n72_no_credential_reaches_another_partys_stations_sessions_records_or_b
         .await,
     );
     table.row(
-        "A's token on billd's receivables",
+        "A's token on billd's handovers",
         (Kind::PeerToken, Family::Invoices, Attempt::Read),
         Expect::Http(401),
         http(
             reqwest::Method::GET,
-            &format!("http://{}/v1/billd/receivables", estate.billd),
+            &format!("http://{}/v1/billd/handovers", estate.billd),
             Some(a.trim_start_matches("Token ")),
             None,
         )
@@ -1595,9 +1623,14 @@ async fn n72_no_credential_reaches_another_partys_stations_sessions_records_or_b
             "the service token",
         ),
         (
-            Kind::CustomerSession,
-            token_header(&customer_a),
-            "a customer session",
+            Kind::CustomerToken,
+            // Longer than any OCPI token, so it is encoded by hand as one would be.
+            {
+                use base64::Engine as _;
+                let encoded = base64::engine::general_purpose::STANDARD.encode(&customer_a);
+                format!("Token {encoded}")
+            },
+            "a customer's access token",
         ),
     ] {
         table.row(
@@ -1684,10 +1717,10 @@ async fn n72_no_credential_reaches_another_partys_stations_sessions_records_or_b
         Answer::verdict(still_open),
     );
 
-    // ── a customer session ──────────────────────────────────────────────────
+    // ── a customer's token ──────────────────────────────────────────────────
     table.row(
         "customer A asks to be customer B",
-        (Kind::CustomerSession, Family::Customers, Attempt::Read),
+        (Kind::CustomerToken, Family::Customers, Attempt::Read),
         Expect::Http(400),
         http(
             reqwest::Method::POST,
@@ -1697,30 +1730,22 @@ async fn n72_no_credential_reaches_another_partys_stations_sessions_records_or_b
         )
         .await,
     );
-    let document = |number: &'static str| {
-        let (url, session) = (
-            format!("http://{}/v1/billd/customer/document", estate.billd),
-            customer_a.clone(),
-        );
-        async move {
-            http(
-                reqwest::Method::POST,
-                &url,
-                Some(&session),
-                Some(json!({ "number": number })),
-            )
-            .await
-        }
-    };
+    // billd reads the payer from the session's grants; a request cannot name one.
     table.row(
-        "customer A reads a document of another payer: the answer to one that does not exist",
-        (Kind::CustomerSession, Family::Invoices, Attempt::Read),
-        Expect::SameAs(document("NO-SUCH-DOCUMENT").await),
-        document("R-2026-000001").await,
+        "customer A names another payer on billd's history",
+        (Kind::CustomerToken, Family::Invoices, Attempt::Read),
+        Expect::Http(422),
+        http(
+            reqwest::Method::POST,
+            &format!("http://{}/v1/billd/customer/history", estate.billd),
+            Some(&customer_a),
+            Some(json!({ "page": 0, "account": "PAYER-FLEET" })),
+        )
+        .await,
     );
     table.row(
         "customer A's session on csmsd's station read",
-        (Kind::CustomerSession, Family::Stations, Attempt::Read),
+        (Kind::CustomerToken, Family::Stations, Attempt::Read),
         Expect::Http(401),
         http(
             reqwest::Method::GET,
@@ -1732,7 +1757,7 @@ async fn n72_no_credential_reaches_another_partys_stations_sessions_records_or_b
     );
     table.row(
         "customer A's session on roamd's partner sessions",
-        (Kind::CustomerSession, Family::Cdrs, Attempt::List),
+        (Kind::CustomerToken, Family::Cdrs, Attempt::List),
         Expect::Http(401),
         http(
             reqwest::Method::GET,
@@ -1821,6 +1846,128 @@ async fn n72_no_credential_reaches_another_partys_stations_sessions_records_or_b
                 .attenuate(agent.capabilities.clone(), PartyScope::just(&b_party))
                 .is_none(),
         ),
+    );
+
+    // ── an agent at csmsd's gate ────────────────────────────────────────────
+    let gate = |token: &'static str, tool: &'static str, arguments: Value| {
+        let url = format!("http://{}/v1/csmsd/agent/calls", estate.csmsd);
+        let call =
+            json!({ "case": "N72", "tool": tool, "station": "CP-2", "arguments": arguments });
+        async move {
+            let answer = http(reqwest::Method::POST, &url, Some(token), Some(call)).await;
+            let body: Value = serde_json::from_str(&answer.body).unwrap_or(Value::Null);
+            (
+                answer.http,
+                body["outcome"].as_str().unwrap_or_default().to_owned(),
+                body["reason"].as_str().unwrap_or_default().to_owned(),
+            )
+        }
+    };
+    let gate_facts = |kind: &str| {
+        csmsd.csmsd.with_journal(|journal| {
+            let records = journal.records().unwrap();
+            records.iter().filter(|record| record.kind == kind).count()
+        })
+    };
+    let (own, other) = (GATE_AGENTS[0].2, GATE_AGENTS[1].2);
+    // CP-2 answers every command NotSupported: sent, answered, nothing held.
+    let asked = gate(own, "trigger_message", json!({ "message": "Heartbeat" })).await;
+    table.row(
+        "control: the CPO's gate agent triggers a heartbeat on the CPO's CP-2",
+        (Kind::GateAgent, Family::Commands, Attempt::Command),
+        Expect::Allowed,
+        Answer::verdict(
+            asked != (200, "not_supported".to_owned(), String::new())
+                || csmsd
+                    .csmsd
+                    .with_state(|state| !state.agents.holds.is_empty()),
+        ),
+    );
+    let (sent, refusals) = (gate_facts("agent_sent"), gate_facts("agent_refused"));
+    let asked = gate(other, "trigger_message", json!({ "message": "Heartbeat" })).await;
+    table.row(
+        "DE*AAA's gate agent triggers a heartbeat on the CPO's CP-2",
+        (Kind::GateAgent, Family::Commands, Attempt::Command),
+        Expect::Refused,
+        Answer::verdict(
+            asked == (200, "refused".to_owned(), "other_party".to_owned())
+                && gate_facts("agent_sent") == sent
+                && gate_facts("agent_refused") == refusals + 1,
+        ),
+    );
+    table.row(
+        "a gate agent's bearer on csmsd's remote start",
+        (Kind::GateAgent, Family::Commands, Attempt::Post),
+        Expect::Http(401),
+        http(
+            reqwest::Method::POST,
+            &format!("http://{}/v1/csmsd/stations/CP-2/start", estate.csmsd),
+            Some(own),
+            Some(json!({})),
+        )
+        .await,
+    );
+    // Good on the gate's route and on no other, on any daemon.
+    for (family, url) in [
+        (
+            Family::Stations,
+            format!("http://{}/v1/csmsd/stations/CP-1", estate.csmsd),
+        ),
+        (
+            Family::Sessions,
+            format!("http://{}/v1/csmsd/sessions/search", estate.csmsd),
+        ),
+        (
+            Family::Evidence,
+            format!("http://{}/v1/csmsd/sessions/0", estate.csmsd),
+        ),
+        (
+            Family::Cdrs,
+            format!("http://{}/v1/roamd/sessions", estate.roamd),
+        ),
+        (
+            Family::Invoices,
+            format!("http://{}/v1/billd/handovers", estate.billd),
+        ),
+    ] {
+        table.row(
+            &format!("a gate agent's bearer reads {family:?}"),
+            (Kind::GateAgent, family, Attempt::Read),
+            Expect::Http(401),
+            http(reqwest::Method::GET, &url, Some(own), None).await,
+        );
+    }
+    for (family, url) in [
+        (Family::Cards, format!("{cards}/DE/BBB/B-CARD")),
+        (Family::Tariffs, tariffs.clone()),
+        (Family::Locations, locations.clone()),
+        (Family::Registrations, credentials_url.clone()),
+    ] {
+        table.row(
+            &format!("a gate agent's bearer as an OCPI token reads {family:?}"),
+            (Kind::GateAgent, family, Attempt::Read),
+            Expect::Http(401),
+            get(url, token_header(own)).await,
+        );
+    }
+    table.row(
+        "a gate agent's bearer as a customer session",
+        (Kind::GateAgent, Family::Customers, Attempt::Read),
+        Expect::Http(401),
+        http(
+            reqwest::Method::POST,
+            &format!("http://{}/v1/empd/customer/me", estate.empd),
+            Some(own),
+            Some(json!({})),
+        )
+        .await,
+    );
+    let receipt = format!("http://{}/r/{guessed}", estate.csmsd);
+    table.row(
+        "a gate agent's bearer on a receipt link",
+        (Kind::GateAgent, Family::Receipts, Attempt::Read),
+        Expect::SameAs(http(reqwest::Method::GET, &receipt, None, None).await),
+        http(reqwest::Method::GET, &receipt, Some(own), None).await,
     );
 
     // ── B's objects are what they were ──────────────────────────────────────

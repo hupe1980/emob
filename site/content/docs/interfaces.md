@@ -1,6 +1,6 @@
 +++
 title = "Interfaces: replace an integration"
-description = "emob's HTTP, CloudEvents and MCP contracts — authorization, tariffs, CDR and invoice events, erasure — who serves each, and how to test a replacement."
+description = "emob's HTTP, CloudEvents and MCP contracts for authorization, tariffs, CDRs, invoices and erasure: who serves each, and how to test a replacement."
 weight = 13
 +++
 
@@ -14,6 +14,9 @@ Download the [OpenAPI document](../../schemas/openapi.json) to inspect the endpo
 | Supply a public driver tariff | `GET /v1/driver-tariffs/{id}`, optionally followed by its version fingerprint | `tariffd` |
 | Receive a settled charge detail record | Signed `de.emob.cdr.issued` at the configured callback URL | `csmsd` sends to subscribers, `billd` and `roamd` |
 | Receive an issued invoice | Signed `de.emob.invoice.issued`, with the XML document in `data` | `billd` sends to subscribers |
+| Bill emob's customers | `account-holder@1` at `POST /accounts/{account}/holder`; signed `bill-section@1` and `rated-charge@1` batches at `POST /events`; your `GET /feed` with delivery changes and payment outcomes ([handover](@/docs/settlement.md#the-handover-to-the-account-system)) | `billd` sends; [konto](https://github.com/hupe1980/konto) receives |
+| Sign customers in | OpenID Connect with JWT access tokens ([sign-in](@/docs/sign-in.md)) | your provider |
+| Let a software agent act on a station | `POST /v1/csmsd/agent/calls` with the agent's own token ([agents](@/docs/agents.md)) | `csmsd` |
 | Erase a person you sent emob | Signed `erasure@1` to `POST /v1/empd/erasures`; the answer is `de.emob.erasure.answered` at your own subscription | `empd` |
 | Learn that emob erased a customer | Signed `de.emob.customer.erased` (`erasure@1`) | `empd` sends to subscribers |
 | Recover one missed delivery | Signed `POST /v1/subscriber-events/recover` with its original event ID | `csmsd` for charge records, `billd` for invoices |
@@ -59,7 +62,7 @@ Give each subscriber a distinct secret and stable name. Rotate its key when cred
 
 ## Connect an MCP client
 
-emob serves two MCP servers. Every tool declares its level in `_meta["x-mcp"]`, and every tool is `read`. No tool moves money, changes a contract or card, or switches a station, so an assistant cannot do any of that whatever it is told. emob runs no language model itself. Whoever puts an assistant in front of a person owes them the AI notice.
+emob serves two MCP servers. Every tool declares its level in `_meta["x-mcp"]`, and every tool is `read`: no tool moves money, changes a contract or card, or switches a station. An agent that acts on stations goes through [its own gate](@/docs/agents.md), not through MCP. emob runs no language model itself. Whoever puts an assistant in front of a person owes them the AI notice.
 
 **The desk**, for an operator's assistant: Streamable HTTP at `https://<desk>/mcp`, with `Authorization: Bearer <operator token>`, the operator's own credential. The assistant sees what that operator sees on the desk, and nothing that identifies a card. Set `[desk] public_url` to the address operators use; requests for any other host are refused (DNS rebinding).
 

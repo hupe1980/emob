@@ -86,18 +86,22 @@
         }
       ]
     },
+    "account_system": {
+      "description": "The account system closed retail months are handed to (`billd`).",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/AccountSystem"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "contracts": {
       "description": "Driver contracts `empd` seeds.",
       "type": "array",
       "items": {
         "$ref": "#/$defs/ContractSeed"
-      }
-    },
-    "portal_users": {
-      "description": "Customer sign-in subjects. Grants are held in the provider journal.",
-      "type": "array",
-      "items": {
-        "$ref": "#/$defs/PortalUser"
       }
     },
     "retail_accounts": {
@@ -120,6 +124,13 @@
       "type": "array",
       "items": {
         "$ref": "#/$defs/Operator"
+      }
+    },
+    "agents": {
+      "description": "Agents that reach a station through `csmsd`'s gate.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Agent"
       }
     },
     "csms": {
@@ -845,8 +856,15 @@
           "type": "string",
           "pattern": "^[A-Z]{2}\\*?[A-Z0-9]{3}$"
         },
+        "roles": {
+          "description": "What the party itself is: `emsp` where nothing is said. A partner on\nOCPI 2.1.1 is one of the two, because that version carries one role.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PartnerRole"
+          }
+        },
         "cdr_owners": {
-          "description": "CPO parties this platform may represent when sending or reading charge records.",
+          "description": "Further CPO parties this platform may represent when sending or reading charge records.",
           "type": "array",
           "items": {
             "type": "string"
@@ -914,6 +932,21 @@
         "party",
         "token_a_env",
         "billing"
+      ]
+    },
+    "PartnerRole": {
+      "description": "A role a roaming partner holds.",
+      "oneOf": [
+        {
+          "description": "It operates charge points and sends emob its records.",
+          "type": "string",
+          "const": "cpo"
+        },
+        {
+          "description": "It holds the drivers' contracts and takes emob's records.",
+          "type": "string",
+          "const": "emsp"
+        }
       ]
     },
     "EnvRef": {
@@ -1037,7 +1070,7 @@
           "$ref": "#/$defs/Billing"
         },
         "retail_seller": {
-          "description": "The mobility provider issuing native retail invoices.",
+          "description": "The mobility provider that sells to retail customers.",
           "anyOf": [
             {
               "$ref": "#/$defs/Billing"
@@ -1168,6 +1201,35 @@
         }
       ]
     },
+    "AccountSystem": {
+      "description": "`[account_system]`: the system that keeps the customers' accounts and issues their bills.\n\n`billd` hands closed retail months to it and reads its feed; `portald`\nlinks the customer to its portal. Both secrets are named by variable.",
+      "type": "object",
+      "properties": {
+        "url": {
+          "description": "Its API base, such as `https://konto.example/v1`. `https`, or `http` on loopback.",
+          "type": "string"
+        },
+        "signing_secret_env": {
+          "description": "The variable holding the Standard Webhooks secret (`whsec_…`) that signs handed-over months.",
+          "$ref": "#/$defs/EnvRef"
+        },
+        "producer_token_env": {
+          "description": "The variable holding the producer token for holders and the feed.",
+          "$ref": "#/$defs/EnvRef"
+        },
+        "portal_url": {
+          "description": "Where a customer reads bills and balance.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "url",
+        "signing_secret_env",
+        "producer_token_env",
+        "portal_url"
+      ]
+    },
     "ContractSeed": {
       "description": "`[[contracts]]` — a driver contract `empd` seeds once.",
       "type": "object",
@@ -1233,26 +1295,6 @@
         "whitelist"
       ]
     },
-    "PortalUser": {
-      "description": "A stable customer subject and the environment variable holding its sign-in key.",
-      "type": "object",
-      "properties": {
-        "subject": {
-          "description": "Immutable opaque subject, distinct from a payer, agreement or staff login.",
-          "type": "string",
-          "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
-        },
-        "secret_env": {
-          "description": "Variable holding a separately generated 32-byte hexadecimal key.",
-          "$ref": "#/$defs/EnvRef"
-        }
-      },
-      "additionalProperties": false,
-      "required": [
-        "subject",
-        "secret_env"
-      ]
-    },
     "RetailAccount": {
       "description": "Private invoice particulars configured by the provider.",
       "type": "object",
@@ -1300,6 +1342,32 @@
             "string",
             "null"
           ]
+        },
+        "language": {
+          "description": "The language of bills and letters: `de`, `de-DE`, `en`.",
+          "type": "string",
+          "pattern": "^[a-z]{2,3}(-[A-Z]{2})?$",
+          "default": "de"
+        },
+        "delivery": {
+          "description": "How bills reach the payer.",
+          "$ref": "#/$defs/Delivery",
+          "default": "post"
+        },
+        "consented_on": {
+          "description": "The day the payer agreed to electronic bills `[UStG §14(1)]`; with\n`email` and `portal` only, never in the future.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "peppol_id": {
+          "description": "The PEPPOL participant id as `<scheme>:<id>`, with `delivery = \"peppol\"` only.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9]{4}:\\S{1,128}$"
         }
       },
       "additionalProperties": false,
@@ -1325,6 +1393,31 @@
           "description": "A business that pays for its drivers.",
           "type": "string",
           "const": "fleet"
+        }
+      ]
+    },
+    "Delivery": {
+      "description": "How bills reach the payer, as the account system knows it.",
+      "oneOf": [
+        {
+          "description": "On paper, to the postal address.",
+          "type": "string",
+          "const": "post"
+        },
+        {
+          "description": "By e-mail, to `electronic_address`.",
+          "type": "string",
+          "const": "email"
+        },
+        {
+          "description": "In the account system's portal.",
+          "type": "string",
+          "const": "portal"
+        },
+        {
+          "description": "Over PEPPOL, to `peppol_id`.",
+          "type": "string",
+          "const": "peppol"
         }
       ]
     },
@@ -1367,7 +1460,7 @@
           "default": false
         },
         "finance": {
-          "description": "Permit finance reads, statement imports and reviewed allocations.",
+          "description": "Permit finance reads: the handovers to the account system, the partner invoices, the credits.",
           "type": "boolean",
           "default": false
         },
@@ -1381,6 +1474,48 @@
       "required": [
         "name",
         "token_env"
+      ]
+    },
+    "Agent": {
+      "description": "`[[agents]]`: an agent that reaches a station through `csmsd`'s gate.\n\nIts bearer token is good on `POST /v1/csmsd/agent/calls` and nowhere else;\nwhat it may ask for is the manifest's to say.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "description": "Who this is: the name its journal records carry (`agent:<name>`), the\nmanifest's `metadata.name`. Lowercase letters, digits and `_`, 1 to 32.",
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]{0,31}$"
+        },
+        "party": {
+          "description": "The party whose stations it may act on.",
+          "type": "string",
+          "pattern": "^[A-Z]{2}\\*?[A-Z0-9]{3}$"
+        },
+        "token_env": {
+          "description": "The variable holding its bearer token.",
+          "$ref": "#/$defs/EnvRef"
+        },
+        "key_file": {
+          "description": "The file holding its Ed25519 signing key: the 32-byte seed in hex.",
+          "type": "string"
+        },
+        "public_key": {
+          "description": "The key's public half in hex, as whoever verifies the records holds it.",
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "manifest": {
+          "description": "The agentplane manifest that grants its tools.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "party",
+        "token_env",
+        "key_file",
+        "public_key",
+        "manifest"
       ]
     },
     "Csms": {
@@ -1440,6 +1575,21 @@
           "items": {
             "$ref": "#/$defs/PlugAndChargePool"
           }
+        },
+        "agent_store": {
+          "description": "The file the agents' signed records are kept in; required with `[[agents]]`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "agent_actions_per_hour": {
+          "description": "The most actions agents may send one station in an hour.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "default": 4
         }
       },
       "additionalProperties": false
@@ -1539,11 +1689,69 @@
             "null"
           ],
           "default": null
+        },
+        "sign_in": {
+          "description": "The identity provider customers sign in at.",
+          "$ref": "#/$defs/SignIn"
         }
       },
       "additionalProperties": false,
       "required": [
-        "public_url"
+        "public_url",
+        "sign_in"
+      ]
+    },
+    "SignIn": {
+      "description": "`[portal.sign_in]`: the `OpenID` Connect provider customers sign in at.\n\n`portald` is its confidential client and keeps the tokens; `empd` checks\nthe access token against `issuer` and `audience`.",
+      "type": "object",
+      "properties": {
+        "issuer": {
+          "description": "The provider's issuer, as its discovery document names it. `https`, or `http` on loopback.",
+          "type": "string"
+        },
+        "client_id": {
+          "description": "The portal's client at the provider.",
+          "type": "string"
+        },
+        "client_secret_env": {
+          "description": "The variable holding the client's secret.",
+          "$ref": "#/$defs/EnvRef"
+        },
+        "audience": {
+          "description": "Whom the access token is for: an absolute URI, never the client id [RFC 8707 §2].",
+          "type": "string"
+        },
+        "scopes": {
+          "description": "The scopes asked for; `openid` is among them.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "openid"
+          ]
+        },
+        "idle_minutes": {
+          "description": "A session ends after this long without a request.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "default": 30
+        },
+        "absolute_hours": {
+          "description": "A session ends this long after sign-in, whatever happened since.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "default": 8
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "issuer",
+        "client_id",
+        "client_secret_env",
+        "audience"
       ]
     },
     "ReceiptSection": {
@@ -1567,13 +1775,6 @@
         "billd": {
           "description": "`billd`'s base URL.",
           "type": "string"
-        },
-        "accountingd": {
-          "description": "Optional receivables owner used by the finance desk.",
-          "type": [
-            "string",
-            "null"
-          ]
         },
         "roamd": {
           "description": "`roamd`'s base URL.",

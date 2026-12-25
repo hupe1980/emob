@@ -15,7 +15,7 @@ emob-billing = { workspace = true }
 emob-core    = { workspace = true }
 emob-roam    = { workspace = true }
 emob-events = { workspace = true, features = ["envelope"] }
-emob-service = { workspace = true, features = ["webhook-client", "dataschema"] }
+emob-service = { workspace = true, features = ["webhook-client", "dataschema", "oidc"] }
 jsonschema   = { workspace = true }
 emob-session = { workspace = true }
 emob-tariff  = { workspace = true }
@@ -35,5 +35,8 @@ tokio        = { workspace = true, features = ["rt-multi-thread", "macros", "sig
 tracing      = { workspace = true }
 
 [dev-dependencies]
+# The local identity provider signs the customers' tokens in tests.
+portald = { path = "../portald", features = ["local-idp"] }
+base64 = { workspace = true }
 time  = { workspace = true, features = ["macros"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "time", "io-util"] }

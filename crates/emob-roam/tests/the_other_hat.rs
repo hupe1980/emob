@@ -272,7 +272,7 @@ fn a_partners_record_becomes_this_sides_invoice() {
     let inbound = from_ocpi(&wire, Some(EvidenceRef::from_evidence(&verified, "OCMF")))
         .expect("the document is one this side can read")
         .into_value_discarding_notes();
-    let theirs_says = inbound.stated_total;
+    let theirs_says = inbound.stated_gross.expect("a 2.3.0 record states its tax");
     assert!(
         inbound.cdr.cost.is_none(),
         "a partner's record arrives unpriced: rebuilding a `Rated` from totals \

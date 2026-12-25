@@ -1,5 +1,5 @@
-//! The roaming partner: `ocpi-kit`'s `MockPeer` standing in for the eMSP
-//! `DE*MSP`'s platform, and a page showing what it received.
+//! A roaming partner: `ocpi-kit`'s `MockPeer` standing in for an eMSP's
+//! platform, and a page showing what it received.
 //!
 //! The peer is the kit's; the page is the demo's own window onto the kit's
 //! store — what a partner's back office would list as its inbox. It renders
@@ -23,6 +23,42 @@ use ocpi_kit::transport::CredentialsToken;
 use ocpi_kit::types::{CiString, OcpiString, PartyRef, Url as KitUrl};
 use serde_json::Value;
 
+/// Who a partner is.
+#[derive(Clone, Copy)]
+pub struct Who {
+    /// Its country code.
+    pub country: &'static str,
+    /// Its party id.
+    pub id: &'static str,
+    /// Its name.
+    pub name: &'static str,
+    /// The OCPI version its platform speaks.
+    pub version: &'static str,
+}
+
+/// The partner every session's CDR goes to.
+pub const MSP: Who = Who {
+    country: "DE",
+    id: "MSP",
+    name: "MSP Mobility GmbH",
+    version: "2.2.1",
+};
+
+impl Who {
+    /// The party as the kit names it.
+    ///
+    /// # Errors
+    ///
+    /// The kit refuses the party.
+    pub fn party(&self) -> Result<PartyRef> {
+        PartyRef::new(self.country, self.id).context("the partner's party")
+    }
+
+    fn version(&self) -> VersionNumber {
+        VersionNumber::from(self.version)
+    }
+}
+
 /// The partner's platform, listening.
 pub struct Partner {
     /// The kit's peer and its stores.
@@ -36,18 +72,18 @@ struct Params {
     lang: Option<String>,
 }
 
-/// Start the partner's platform on `listener`: OCPI under `/ocpi`, the inbox
-/// at `/`. `token_b` is what it issues to the operator's node.
+/// Start `who`'s platform on `listener`: OCPI under `/ocpi`, the inbox at
+/// `/`. `token_b` is what it issues to the operator's node.
 ///
 /// # Errors
 ///
 /// The kit refuses the party or the token.
-pub fn start(listener: tokio::net::TcpListener, token_b: &str) -> Result<Partner> {
+pub fn start(listener: tokio::net::TcpListener, who: Who, token_b: &str) -> Result<Partner> {
     let addr = listener.local_addr()?;
     let base = KitUrl::new_lenient(format!("http://{addr}/ocpi"));
     let peer = MockPeer::new(
         base.clone(),
-        PartyRef::new("DE", "MSP").context("the partner's party")?,
+        who.party()?,
         ocpi_kit::v2_3_0::types::Role::Emsp,
     );
     let tokens = Arc::new(InMemoryTokenStore::new());
@@ -59,18 +95,26 @@ pub fn start(listener: tokio::net::TcpListener, token_b: &str) -> Result<Partner
                 PartyRef::new("DE", "MUS").context("the operator's party")?,
                 ocpi_kit::v2_3_0::types::Role::Cpo,
             )],
-        ),
-    );
-    let app = axum::Router::new()
-        .nest(
-            "/ocpi",
-            peer.mount(OcpiRouter::new(VersionNumber::V2_3_0, base, tokens))
-                .build(),
         )
+        .with_version(who.version()),
+    );
+    let router = OcpiRouter::new(base, tokens);
+    let router = if who.version() == VersionNumber::V2_1_1 {
+        router
+            .versions([])
+            .serve_2_1_1_as(ocpi_kit::v2_3_0::credentials::PartyRole::new(
+                who.party()?,
+                ocpi_kit::v2_3_0::types::Role::Emsp,
+            ))
+    } else {
+        router.versions([who.version()])
+    };
+    let app = axum::Router::new()
+        .nest("/ocpi", peer.mount(router).build())
         .merge(
             axum::Router::new()
                 .route("/", get(inbox))
-                .with_state(peer.clone()),
+                .with_state((peer.clone(), who)),
         )
         .merge(ui::assets());
     tokio::spawn(async move {
@@ -79,8 +123,9 @@ pub fn start(listener: tokio::net::TcpListener, token_b: &str) -> Result<Partner
     Ok(Partner { peer, addr })
 }
 
-/// The partner registers with roamd with the `Token A` the estate handed it out
-/// of band — the OCPI credentials handshake, as a real eMSP runs it.
+/// `who` registers with roamd with the `Token A` the estate handed it out of
+/// band — the OCPI credentials handshake, as a real eMSP runs it. The answer
+/// is roamd as that partner reaches it from then on.
 ///
 /// # Errors
 ///
@@ -88,9 +133,10 @@ pub fn start(listener: tokio::net::TcpListener, token_b: &str) -> Result<Partner
 pub async fn register(
     roamd: SocketAddr,
     partner: SocketAddr,
+    who: Who,
     token_a: &str,
     token_b: &str,
-) -> Result<()> {
+) -> Result<ocpi_kit::client::Peer> {
     let client = OcpiClient::with_config(ClientConfig::for_testing())?;
     let theirs = ocpi_kit::v2_3_0::credentials::Credentials::builder()
         .token(OcpiString::<64>::new(token_b)?)
@@ -102,11 +148,11 @@ pub async fn register(
                 .role(ocpi_kit::v2_3_0::types::Role::Emsp)
                 .business_details(
                     ocpi_kit::v2_3_0::locations::BusinessDetails::builder()
-                        .name("MSP Mobility GmbH")
+                        .name(who.name)
                         .build(),
                 )
-                .party_id(CiString::new("MSP")?)
-                .country_code(CiString::new("DE")?)
+                .party_id(CiString::new(who.id)?)
+                .country_code(CiString::new(who.country)?)
                 .build(),
         ])
         .build();
@@ -117,17 +163,16 @@ pub async fn register(
     .discover(client.transport())
     .await
     .context("roamd's versions")?
-    .select_best(client.transport())
+    .select(client.transport(), &who.version())
     .await
     .context("roamd's version details")?
     .register(client.transport(), &theirs)
     .await
-    .context("the credentials handshake")?;
-    Ok(())
+    .context("the credentials handshake")
 }
 
 async fn inbox(
-    State(peer): State<MockPeer>,
+    State((peer, who)): State<(MockPeer, Who)>,
     Query(params): Query<Params>,
     headers: HeaderMap,
 ) -> Response {
@@ -143,11 +188,11 @@ async fn inbox(
         .iter()
         .filter_map(|cdr| serde_json::to_value(cdr).ok())
         .collect();
-    ui::html(render(&cdrs, lang))
+    ui::html(render(&cdrs, who, lang))
 }
 
 /// The page, from the CDRs as the partner holds them.
-fn render(cdrs: &[Value], lang: Lang) -> String {
+fn render(cdrs: &[Value], who: Who, lang: Lang) -> String {
     let text = |value: &Value, path: &[&str]| {
         path.iter()
             .try_fold(value, |at, key| at.get(key))
@@ -158,8 +203,12 @@ fn render(cdrs: &[Value], lang: Lang) -> String {
             .unwrap_or_default()
     };
     let mut body = format!(
-        "<div class=\"head\"><h1>{h1}</h1><p class=\"when\">MSP Mobility GmbH · DE*MSP · OCPI 2.3.0</p></div>\
+        "<div class=\"head\"><h1>{h1}</h1><p class=\"when\">{name} · {country}*{id} · OCPI {version}</p></div>\
          <p class=\"muted\">{lead}</p>",
+        name = escape(who.name),
+        country = who.country,
+        version = who.version,
+        id = who.id,
         h1 = lang.pick("Posteingang", "Inbox"),
         lead = lang.pick(
             "Was die Plattform des Roaming-Partners von Stadtwerke Musterstadt erhalten hat: jeder Ladevorgang als CDR, mit dem signierten Messwert, den der Fahrer selbst prüfen kann.",
@@ -228,7 +277,7 @@ mod tests {
     #[test]
     fn what_a_partner_sent_is_escaped_not_rendered() {
         let cdr = serde_json::json!({ "id": "<script>x</script>", "total_energy": 1 });
-        let page = render(&[cdr], Lang::De);
+        let page = render(&[cdr], MSP, Lang::De);
         assert!(!page.contains("<script>x"));
         assert!(page.contains("&lt;script&gt;"));
     }

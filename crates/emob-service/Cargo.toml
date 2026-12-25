@@ -28,6 +28,7 @@ emob-tariff = { workspace = true, optional = true }
 
 # Off by default: the policy engine adds about a hundred crates.
 cedar-policy = { workspace = true, optional = true }
+jsonwebtoken = { workspace = true, optional = true }
 
 # Off by default: only `cargo xtask check` and the schema test need these.
 schemars = { workspace = true, optional = true }
@@ -72,6 +73,8 @@ webhook-client = ["dep:reqwest", "serde"]
 serde = ["dep:serde_json", "dep:emob-tariff", "emob-core/serde", "emob-tariff/serde", "time/serde-well-known"]
 ## Operator-authored Cedar policies over the authority model's own entity types.
 policy = ["dep:cedar-policy"]
+# Access, ID and logout tokens of an OpenID Connect provider (`portald`, `empd`).
+oidc = ["serde", "dep:jsonwebtoken", "dep:reqwest"]
 ## Validators for emob's own event schemas, and for others a caller bundles (tests).
 dataschema = ["serde", "dep:jsonschema"]
 ## The estate's meter keys as the registry signed values are verified against.

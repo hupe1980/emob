@@ -1,25 +1,21 @@
 //! Customer reads use current grants from the agreement owner on every request.
-use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
-use axum::response::Response;
 use axum::{Json, Router, routing::post};
 use base64::Engine as _;
 use emob_core::{EvseId, PartyId};
 use emob_service::journal::Journal;
 use serde::{Deserialize, Serialize};
 
-use super::Document;
-use super::http::{Shared, xml_attachment};
+use super::http::Shared;
 
 const PAGE_SIZE: usize = 25;
 
 #[derive(Deserialize)]
 struct Access {
     subject: String,
-    accounts: BTreeSet<String>,
     agreements: Vec<AgreementGrant>,
 }
 
@@ -38,15 +34,8 @@ struct HistoryRequest {
     page: u32,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct DocumentRequest {
-    number: String,
-}
-
 #[derive(Serialize)]
 struct History {
-    invoices: Vec<Document>,
     receipts: Vec<ChargingSession>,
     next_page: Option<u32>,
 }
@@ -99,20 +88,6 @@ impl Access {
     ) -> History {
         let offset = (index as usize).saturating_mul(PAGE_SIZE);
         let ledger = &state.retail;
-        let numbers = self
-            .accounts
-            .iter()
-            .filter_map(|account| {
-                ledger
-                    .account_documents
-                    .get(&(provider.clone(), account.clone()))
-            })
-            .flat_map(|numbers| numbers.iter().rev());
-        let (numbers, more_docs) = page(numbers, offset);
-        let invoices = numbers
-            .into_iter()
-            .filter_map(|n| ledger.document_row(n))
-            .collect();
         let rows = self.agreements.iter().flat_map(|grant| {
             let own = ledger
                 .agreement_receipts
@@ -163,9 +138,8 @@ impl Access {
             })
             .collect();
         History {
-            invoices,
             receipts,
-            next_page: (more_docs || more_receipts).then(|| index.saturating_add(1)),
+            next_page: more_receipts.then(|| index.saturating_add(1)),
         }
     }
 }
@@ -211,75 +185,8 @@ async fn history<J: Journal>(
     )))
 }
 
-fn granted_document<'a>(
-    owner: &emob_core::PartyId,
-    ledger: &'a super::Ledger,
-    access: &Access,
-    number: &str,
-) -> Result<(&'a super::Issue, &'a str), StatusCode> {
-    ledger
-        .archived(number)
-        .filter(|(issue, _)| {
-            &issue.provider == owner && access.accounts.contains(&issue.summary.account)
-        })
-        .ok_or(StatusCode::NOT_FOUND)
-}
-
-#[derive(Serialize)]
-struct BalanceBasis {
-    replacement: bool,
-    number: String,
-    account: String,
-    currency: emob_core::Currency,
-    amount_minor: i64,
-    credited_minor: i64,
-}
-
-async fn basis<J: Journal>(
-    State(owner): State<Arc<Shared<J>>>,
-    headers: HeaderMap,
-    Json(req): Json<DocumentRequest>,
-) -> Result<Json<BalanceBasis>, StatusCode> {
-    let access = authorize(&owner, &headers).await?;
-    let books = owner.books();
-    if books.is_halted() {
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
-    }
-    let ledger = &books.state().retail;
-    let (issue, _) = granted_document(&owner.provider, ledger, &access, &req.number)?;
-    if req.number != issue.document.number || !ledger.current_debit(issue) {
-        return Err(StatusCode::CONFLICT);
-    }
-    let currency = issue.document.currency;
-    Ok(Json(BalanceBasis {
-        replacement: issue.summary.supersedes.is_some(),
-        credited_minor: ledger.adjustments.gross(&req.number),
-        number: req.number,
-        account: issue.summary.account.clone(),
-        currency,
-        amount_minor: super::feed::minor_units(currency, issue.document.payable_total().amount())
-            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?,
-    }))
-}
-
-async fn document<J: Journal>(
-    State(owner): State<Arc<Shared<J>>>,
-    headers: HeaderMap,
-    Json(req): Json<DocumentRequest>,
-) -> Result<Response, StatusCode> {
-    let access = authorize(&owner, &headers).await?;
-    let books = owner.books();
-    if books.is_halted() {
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
-    }
-    let (_, xml) = granted_document(&owner.provider, &books.state().retail, &access, &req.number)?;
-    Ok(xml_attachment(xml.to_owned()))
-}
-
 pub(super) fn routes<J: Journal>(owner: Arc<Shared<J>>) -> Router {
     Router::new()
         .route("/v1/billd/customer/history", post(history::<J>))
-        .route("/v1/billd/customer/balance-basis", post(basis::<J>))
-        .route("/v1/billd/customer/document", post(document::<J>))
         .with_state(owner)
 }

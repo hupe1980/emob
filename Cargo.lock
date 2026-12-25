@@ -3,24 +3,8 @@
 version = 4
 
 [[package]]
-name = "accountingd"
-version = "0.18.0"
-dependencies = [
- "anyhow",
- "axum",
- "emob-core",
- "emob-service",
- "hex",
- "reqwest",
- "serde",
- "serde_json",
- "sha2",
- "tokio",
-]
-
-[[package]]
 name = "agentd"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "agentplane",
  "anyhow",
@@ -44,6 +28,7 @@ checksum = "1717882d4cc6f4c224870f38b75a687cbdbf2b8b1b0ac24f9d1f0121d2e1dcb1"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
+ "ed25519-dalek",
  "futures-core",
  "futures-util",
  "hex",
@@ -205,6 +190,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "048006790404103c488e6c5616b3e7e702a71292aadda08e8f7698a9e0d2eb53"
 dependencies = [
  "aws-lc-sys",
+ "untrusted 0.7.1",
  "zeroize",
 ]
 
@@ -240,7 +226,6 @@ dependencies = [
  "matchit",
  "memchr",
  "mime",
- "multer",
  "percent-encoding",
  "pin-project-lite",
  "serde_core",
@@ -298,7 +283,7 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
 name = "billd"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -320,6 +305,7 @@ dependencies = [
  "jsonschema 0.61.2",
  "ocmf",
  "p256",
+ "portald",
  "reqwest",
  "rust_decimal",
  "serde",
@@ -670,7 +656,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e75b2483e97a5a7da73ac68a05b629f9c53cff58d8ed1c77866079e18b00dba5"
 dependencies = [
  "digest 0.10.7",
- "spin 0.10.1",
+ "spin",
 ]
 
 [[package]]
@@ -712,9 +698,10 @@ dependencies = [
 
 [[package]]
 name = "csmsd"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "agentd",
+ "agentplane",
  "anyhow",
  "argon2",
  "aws-lc-rs",
@@ -744,6 +731,7 @@ dependencies = [
  "ocmf",
  "ocpi-kit",
  "ocpp-kit",
+ "portald",
  "reqwest",
  "roamd",
  "rust_decimal",
@@ -751,6 +739,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
  "thiserror",
  "time",
  "tokio",
@@ -866,9 +855,8 @@ dependencies = [
 
 [[package]]
 name = "deskd"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
- "accountingd",
  "anyhow",
  "axum",
  "base64 0.23.1",
@@ -881,8 +869,8 @@ dependencies = [
  "emob-sim",
  "emob-tariff",
  "empd",
- "form_urlencoded",
  "ocpp-kit",
+ "portald",
  "reqwest",
  "rmcp",
  "roamd",
@@ -991,6 +979,7 @@ version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29fcf32e6c73d1079f83ab4d782de2d81620346a5f38c6237a86a22f8368980a"
 dependencies = [
+ "pkcs8",
  "signature",
 ]
 
@@ -1002,7 +991,9 @@ checksum = "6ebaa1a2bf1290ab3bfe5a7b771d050ebffab2711c19a81691c683a5144a25de"
 dependencies = [
  "curve25519-dalek",
  "ed25519",
+ "serde",
  "sha2",
+ "signature",
  "subtle",
  "zeroize",
 ]
@@ -1067,7 +1058,7 @@ dependencies = [
 
 [[package]]
 name = "emob"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "anyhow",
  "emob-eichrecht",
@@ -1077,6 +1068,7 @@ dependencies = [
  "ocmf",
  "p256",
  "rmcp",
+ "rust_decimal",
  "schemars 1.2.3",
  "serde",
  "serde_json",
@@ -1087,7 +1079,7 @@ dependencies = [
 
 [[package]]
 name = "emob-billing"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "emob-cdr",
  "emob-core",
@@ -1110,7 +1102,7 @@ dependencies = [
 
 [[package]]
 name = "emob-cdr"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "emob-core",
  "emob-eichrecht",
@@ -1129,7 +1121,7 @@ dependencies = [
 
 [[package]]
 name = "emob-core"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "iso15118",
  "jiff 1.1.0",
@@ -1143,7 +1135,7 @@ dependencies = [
 
 [[package]]
 name = "emob-eebus"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "eebus",
  "emob-core",
@@ -1157,7 +1149,7 @@ dependencies = [
 
 [[package]]
 name = "emob-eichrecht"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "emob-core",
  "hex",
@@ -1173,7 +1165,7 @@ dependencies = [
 
 [[package]]
 name = "emob-events"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "cloudevents-kit",
  "emob-core",
@@ -1186,7 +1178,7 @@ dependencies = [
 
 [[package]]
 name = "emob-ocpp"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "emob-cdr",
  "emob-core",
@@ -1205,7 +1197,7 @@ dependencies = [
 
 [[package]]
 name = "emob-pnc"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "base64 0.23.1",
  "emob-cdr",
@@ -1228,7 +1220,7 @@ dependencies = [
 
 [[package]]
 name = "emob-poi"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "datex2",
  "emob-core",
@@ -1242,7 +1234,7 @@ dependencies = [
 
 [[package]]
 name = "emob-roam"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "emob-billing",
  "emob-cdr",
@@ -1267,7 +1259,7 @@ dependencies = [
 
 [[package]]
 name = "emob-service"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "aws-lc-rs",
  "axum",
@@ -1284,6 +1276,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "jsonschema 0.61.2",
+ "jsonwebtoken",
  "object_store",
  "ocmf",
  "opentelemetry",
@@ -1313,7 +1306,7 @@ dependencies = [
 
 [[package]]
 name = "emob-session"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "emob-core",
  "rust_decimal",
@@ -1325,7 +1318,7 @@ dependencies = [
 
 [[package]]
 name = "emob-sim"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "emob-cdr",
  "emob-core",
@@ -1346,7 +1339,7 @@ dependencies = [
 
 [[package]]
 name = "emob-smart"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "emob-core",
  "rust_decimal",
@@ -1358,7 +1351,7 @@ dependencies = [
 
 [[package]]
 name = "emob-tariff"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "emob-core",
  "rust_decimal",
@@ -1371,7 +1364,7 @@ dependencies = [
 
 [[package]]
 name = "emob-thg"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "emob-cdr",
  "emob-core",
@@ -1391,7 +1384,7 @@ dependencies = [
 
 [[package]]
 name = "emob-verify"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "emob-eichrecht",
  "ocmf",
@@ -1401,11 +1394,12 @@ dependencies = [
 
 [[package]]
 name = "empd"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
  "axum",
+ "base64 0.23.1",
  "emob-billing",
  "emob-core",
  "emob-events",
@@ -1415,6 +1409,7 @@ dependencies = [
  "emob-tariff",
  "hex",
  "jsonschema 0.61.2",
+ "portald",
  "reqwest",
  "rust_decimal",
  "serde",
@@ -2465,6 +2460,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "jsonwebtoken"
+version = "12.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f347a975eb5fa8f5c4eadce6c1152c11c326cf32cf839fb64ff12d5cb8f4ce8b"
+dependencies = [
+ "aws-lc-rs",
+ "base64 0.23.1",
+ "getrandom 0.4.3",
+ "js-sys",
+ "serde",
+ "serde_json",
+ "signature",
+ "zeroize",
+]
+
+[[package]]
 name = "k256"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2710,23 +2721,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "multer"
-version = "3.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "83e87776546dc87511aa5ee218730c92b666d7264ab6ed41f9d215af9cd5224b"
-dependencies = [
- "bytes",
- "encoding_rs",
- "futures-util",
- "http",
- "httparse",
- "memchr",
- "mime",
- "spin 0.9.9",
- "version_check",
-]
-
-[[package]]
 name = "multiversion_no_op"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2929,9 +2923,9 @@ dependencies = [
 
 [[package]]
 name = "ocpi-kit"
-version = "0.11.0"
+version = "0.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7cae576f57dc366bcc2cc9076123b868e2ea721a81b7a2a7c7e55153799c286d"
+checksum = "d27485227cb5144cd943e008fcc74b0f36443caf34392ce61458717c86d7a664"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -3234,7 +3228,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "poid"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -3270,18 +3264,24 @@ dependencies = [
 
 [[package]]
 name = "portald"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "anyhow",
+ "aws-lc-rs",
  "axum",
  "base64 0.23.1",
  "emob-core",
  "emob-service",
+ "jsonwebtoken",
+ "portald",
  "reqwest",
  "serde",
  "serde_json",
+ "sha2",
  "time",
  "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -3790,7 +3790,7 @@ dependencies = [
  "cfg-if",
  "getrandom 0.2.17",
  "libc",
- "untrusted",
+ "untrusted 0.9.0",
  "windows-sys 0.52.0",
 ]
 
@@ -3846,7 +3846,7 @@ dependencies = [
 
 [[package]]
 name = "roamd"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -3860,6 +3860,7 @@ dependencies = [
  "emob-session",
  "emob-sim",
  "emob-tariff",
+ "futures-util",
  "getrandom 0.4.3",
  "hex",
  "http",
@@ -4024,7 +4025,7 @@ dependencies = [
  "aws-lc-rs",
  "ring",
  "rustls-pki-types",
- "untrusted",
+ "untrusted 0.9.0",
 ]
 
 [[package]]
@@ -4393,7 +4394,7 @@ checksum = "33f4fe9184a62d842c9ef383018f3306d8ba224fd9d836f56d7288308847c256"
 
 [[package]]
 name = "sited"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -4444,12 +4445,6 @@ dependencies = [
  "libc",
  "windows-sys 0.61.2",
 ]
-
-[[package]]
-name = "spin"
-version = "0.9.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3763264f6b73151db08c50ff20d7d8a0b8796e021cdea7ceedad07b80155fa0e"
 
 [[package]]
 name = "spin"
@@ -4602,7 +4597,7 @@ dependencies = [
 
 [[package]]
 name = "tariffd"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -5032,6 +5027,12 @@ checksum = "ebc1c04c71510c7f702b52b7c350734c9ff1295c464a03335b00bb84fc54f853"
 
 [[package]]
 name = "untrusted"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a156c684c91ea7d62626509bce3cb4e1d9ed5c4d978f7b4352658f96a4c26b4a"
+
+[[package]]
+name = "untrusted"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
@@ -5430,7 +5431,6 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 name = "xtask"
 version = "0.0.0"
 dependencies = [
- "accountingd",
  "anyhow",
  "axum",
  "base64 0.23.1",

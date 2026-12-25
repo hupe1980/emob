@@ -212,19 +212,24 @@ impl Signer<'_> {
 impl NativeStation {
     fn call(&self, action: &str, payload: &Value) -> Result<Value, String> {
         let raw = RawValue::from_string(payload.to_string()).map_err(|e| e.to_string())?;
-        self.runtime.block_on(async {
-            let answer = tokio::time::timeout(
-                Duration::from_secs(30),
-                self.handle.call_raw(action, raw, CallOptions::default()),
-            )
-            .await
-            .map_err(|_| format!("no answer to {action} within 30 s"))?
-            .map_err(|e| format!("{action}: {e}"))?;
-            Ok(answer
-                .into_payload()
-                .and_then(|p| serde_json::from_str(p.get()).ok())
-                .unwrap_or(Value::Null))
-        })
+        let exchange = || {
+            self.runtime.block_on(async {
+                let answer = tokio::time::timeout(
+                    Duration::from_secs(30),
+                    self.handle.call_raw(action, raw, CallOptions::default()),
+                )
+                .await
+                .map_err(|_| format!("no answer to {action} within 30 s"))?
+                .map_err(|e| format!("{action}: {e}"))?;
+                Ok(answer
+                    .into_payload()
+                    .and_then(|p| serde_json::from_str(p.get()).ok())
+                    .unwrap_or(Value::Null))
+            })
+        };
+        // Without the interpreter lock: the CSMS may ask a partner that runs
+        // in this process (`ocpi.Emsp`) before it answers the station.
+        Python::attach(|py| py.detach(exchange))
     }
 
     /// Sign every register value of one message; a `Started` without one gets

@@ -448,7 +448,7 @@ impl OperatorAccess {
         self.write
     }
 
-    /// Whether this credential may manage receivables.
+    /// Whether this credential may read and correct what is billed.
     #[must_use]
     pub const fn can_finance(self) -> bool {
         self.finance

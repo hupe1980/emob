@@ -1,0 +1,138 @@
+@import "tailwindcss";
+@import "./design/stack.css";
+@import "./design/tokens.css";
+
+/* What utilities cannot say: the map, disclosure markers and print. */
+@layer base {
+  a {
+    color: var(--accent);
+    text-underline-offset: 3px;
+  }
+  a:hover,
+  p a:not([class]) {
+    text-decoration: underline;
+  }
+  button:not(:disabled),
+  summary,
+  select {
+    cursor: pointer;
+  }
+  h1,
+  h2,
+  h3,
+  p,
+  dd,
+  li {
+    overflow-wrap: anywhere;
+  }
+  dialog::backdrop {
+    background: color-mix(in srgb, var(--bg) 65%, transparent);
+  }
+  summary {
+    list-style: none;
+  }
+  summary::-webkit-details-marker {
+    display: none;
+  }
+  details[open] > summary .chevron {
+    rotate: 90deg;
+  }
+  /* A field that was refused, and one that has the keyboard. */
+  [aria-invalid="true"] {
+    border-color: var(--critical);
+  }
+  :target {
+    scroll-margin-top: calc(var(--topbar) + 16px);
+  }
+}
+
+@layer components {
+  /* A link that stands alone is a target of 24 px. */
+  .tap,
+  dd > a:only-child {
+    display: inline-flex;
+    min-height: 24px;
+    align-items: center;
+  }
+  .skeleton {
+    animation: appear var(--dur-fade) var(--ease-out) var(--delay-skeleton) both;
+  }
+  @keyframes appear {
+    from {
+      visibility: hidden;
+      opacity: 0;
+    }
+  }
+
+  .timeline > li {
+    position: relative;
+    padding: 0 0 14px 20px;
+    border-inline-start: 1px solid var(--separator);
+  }
+  .timeline > li:last-child {
+    border-color: transparent;
+    padding-bottom: 0;
+  }
+  .timeline > li::before {
+    content: "";
+    position: absolute;
+    inset: 5px auto auto -4px;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--text-2);
+  }
+
+  .map-land {
+    fill: var(--map-land);
+    stroke: var(--separator);
+    vector-effect: non-scaling-stroke;
+  }
+  .map-mark {
+    stroke: var(--surface);
+    stroke-width: 2;
+    vector-effect: non-scaling-stroke;
+  }
+  .map-online {
+    fill: var(--done);
+  }
+  .map-offline {
+    fill: var(--critical);
+  }
+  .map-unknown {
+    fill: var(--text-2);
+  }
+  a:hover > .map-mark,
+  a:focus-visible > .map-mark {
+    stroke: var(--accent);
+    stroke-width: 4;
+  }
+  .map-count {
+    fill: var(--surface);
+    font-weight: 600;
+    text-anchor: middle;
+    dominant-baseline: central;
+    pointer-events: none;
+  }
+}
+
+@media (forced-colors: active) {
+  :focus-visible {
+    outline-color: Highlight;
+  }
+  [aria-current],
+  [aria-pressed="true"],
+  [aria-selected="true"] {
+    outline: 1px solid Highlight;
+  }
+}
+
+@media print {
+  .no-print {
+    display: none;
+  }
+  .panel {
+    border: 0;
+    padding-inline: 0;
+  }
+}

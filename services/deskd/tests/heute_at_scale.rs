@@ -9,9 +9,9 @@
 //! and not one the read path asks.
 //!
 //! The view is then read the way `deskd` reads it — serialised, parsed into
-//! its own model — and Heute is rendered from it (FR-004). The size of the
+//! its own model — and Heute is answered from it (FR-004). The size of the
 //! view, the receipt lookup and the SC-001 time budgets (50 ms for the view,
-//! 100 ms for the page) are asserted on every run, debug or release. Run with
+//! 100 ms for the answer) are asserted on every run, debug or release. Run with
 //! `--release -- --nocapture` for the numbers.
 
 use std::time::Instant;
@@ -132,38 +132,39 @@ fn sc_001_the_bounded_view_is_small_and_fast_at_a_million_sessions() {
     let lookup = started.elapsed();
     assert_eq!(found, Some(&("CP-1".to_owned(), "1".to_owned())));
 
-    // FR-004: the page, from exactly what deskd would have read.
+    // FR-004: the answer, from exactly what deskd would have read.
     let read: deskd::model::Csmsd = serde_json::from_slice(&body).unwrap();
     let snapshot = deskd::heute::Snapshot {
-        accounting: false,
         access: emob_service::authority::OperatorAccess::default(),
         csmsd: deskd::fetch::Source::Up(read),
         billd: deskd::fetch::Source::Up(deskd::model::Billd::default()),
         roamd: deskd::fetch::Source::Up(deskd::model::Roamd::default()),
         now,
         zone: TimeZone::new("Europe/Berlin").unwrap(),
-        at: deskd::heute::Cursors::default(),
         journals: Vec::new(),
         publication: None,
     };
     let started = Instant::now();
-    let page = deskd::heute::render(&snapshot, emob_service::ui::Lang::De);
+    let today = deskd::heute::today(snapshot);
+    let page = serde_json::to_vec(&today).unwrap();
     let rendered = started.elapsed();
-    assert!(
-        page.contains("50 von 50000 angezeigt"),
+    let answer: serde_json::Value = serde_json::from_slice(&page).unwrap();
+    let fleet = &answer["csmsd"]["view"];
+    assert_eq!(
+        fleet["refused"]["total"], REFUSED,
         "the count is the history's"
     );
-    assert!(page.contains("Ältere anzeigen"));
-    assert!(page.contains(&format!(
-        "{} von {} Ladevorgängen abgerechnet",
-        view.success.today.estate.billed, view.success.today.estate.attempted
-    )));
-    assert!(rendered.as_millis() < 100, "Heute rendered in {rendered:?}");
+    assert_eq!(fleet["refused"]["items"].as_array().unwrap().len(), 50);
+    assert!(fleet["refused"]["older"].is_u64());
+    let rate = &fleet["today"]["estate"];
+    assert_eq!(rate["billed"], view.success.today.estate.billed);
+    assert_eq!(rate["attempted"], view.success.today.estate.attempted);
+    assert!(rendered.as_millis() < 100, "Heute answered in {rendered:?}");
 
     println!(
         "heute at scale: {SETTLED} settled + {REFUSED} refused over {DAYS} days, state built in \
          {built_state:?}; bounded view built in {fastest:?} (fastest of 5), {} bytes; at limit \
-         200, {} bytes; receipt lookup {lookup:?}; Heute rendered in {rendered:?}, {} bytes",
+         200, {} bytes; receipt lookup {lookup:?}; Heute answered in {rendered:?}, {} bytes",
         body.len(),
         serde_json::to_vec(&older).unwrap().len(),
         page.len(),

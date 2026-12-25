@@ -1,6 +1,6 @@
 # emob-roam
 
-EV roaming for CPOs and eMSPs: carries one canonical charge detail record (CDR), tariff and location onto OCPI 2.3.0, OCPI 2.2.1 and OICP 2.3 (Hubject) — with an explicit account of what each translation cost — and routes it to the partner the eMAID names.
+EV roaming for CPOs and eMSPs: carries one canonical charge detail record (CDR), tariff and location onto OCPI 2.3.0 and OICP 2.3 (Hubject) — with an explicit account of what each translation cost — and routes it to the partner whose card it was.
 
 [![crates.io](https://img.shields.io/crates/v/emob-roam.svg)](https://crates.io/crates/emob-roam) [![docs.rs](https://img.shields.io/docsrs/emob-roam)](https://docs.rs/emob-roam) [![MSRV 1.96](https://img.shields.io/badge/MSRV-1.96-blue)](#) [![License](https://img.shields.io/crates/l/emob-roam.svg)](#license)
 
@@ -24,15 +24,15 @@ use emob_roam::{Partner, PartnerRegistry, Reach};
 let registry = PartnerRegistry::new("DE*CPO".parse()?)
     .with(Partner::emsp("NL*TNM".parse()?).on_signed_data());
 
-// Routed by what the contract identifier itself says (eMAID prefix NL-TNM).
-let Some(Reach::Direct(party)) = registry.route(&"NL-TNM-000122045-U".parse()?) else {
+// Routed to the party whose card it was.
+let Some(Reach::Direct(party)) = registry.reach(&"NL*TNM".parse()?) else {
     unreachable!()
 };
 let partner = registry.get(&party).unwrap();
 
 // `context` holds the token, the location, the signed meter records and
 // `last_updated` — see `emob_roam::ocpi::cdr::Context`.
-let crossing = emob_roam::ocpi::cdr::for_partner(&cdr, partner, &context)?;
+let crossing = emob_roam::ocpi::cdr::to_ocpi(&cdr, partner, &context)?;
 for reason in crossing.reasons() {
     eprintln!("{reason}");
     // /total_time: 1200 s is 0.3333 h rounded to 4 places … the cost beside it
@@ -40,16 +40,15 @@ for reason in crossing.reasons() {
 }
 ```
 
-`for_partner` emits the OCPI version the partner is registered as speaking
-(`Outbound::V2_3_0` or `Outbound::V2_2_1`) and folds the downgrade's cost into
-the same `Crossing`. Use `to_ocpi` and `downgrade` directly only when you
-already know the version.
+`to_ocpi` writes OCPI 2.3.0. Carrying the document onto a partner's version is
+the sender's step, at the moment it sends: `roamd` does it with `ocpi-kit`'s
+conversions and folds the cost into the same account with `AbsorbLossy`.
 
 ## What it guarantees
 
 - **Every loss is stated.** Rounding, dropped distinctions and uncovered spans
   appear in `Crossing::reasons`, composed with `ocpi-kit`'s own account, so a
-  2.2.1 partner gets one report rather than two halves.
+  partner on an older version gets one report rather than two halves.
 - **No V2G discharge crosses as a draw.** `ENERGY_EXPORT` is *Session Only*
   `[OCPI 2.3.0 §mod_cdrs_cdrdimensiontype_enum]` and `total_energy` has no sign,
   so a discharge would settle backwards — the provider paying for energy the
@@ -120,22 +119,21 @@ Location (`time_zone`) `[OCPI 2.3.0 §mod_locations_location_object]`, not on th
 Tariff. `to_ocpi` for tariffs names the tariff's own zone so you can check every
 Location it applies at carries the same one.
 
-### Routing by the contract identifier
+### Routing by the card's issuer
 
-`DE-ABC-C00122045-6` names its issuing eMSP in its first five characters. The
-registry parses it with `emob_core::Emaid` (grammar, separators, check digit)
-and routes by that prefix instead of a hand-maintained map; a direct peer
-beats a hub, and a partner that issues under another namespace can declare it,
-which wins over the prefix (OCPI states a party id has no fixed link to the
-issuer).
+A record goes to the party that issued the card, which is the partner that
+allowed the charge: `PartnerRegistry::reach(&issuer)`. A direct peer beats a
+hub, and a partner that issues under another namespace declares it
+(`Partner::issuing`). Where two partners hold one uid, `collision::settle`
+names the one holder that answered `ALLOWED`, or nobody.
 
 ```rust
 let registry = PartnerRegistry::new("DE*CPO".parse()?)
     .with(Partner::hub("DE*HUB".parse()?))
     .with(Partner::emsp("NL*TNM".parse()?).on_signed_data());
 
-registry.route(&"NL-TNM-000122045-U".parse()?);   // Reach::Direct(NL*TNM)
-registry.route(&"FR-XYZ-C00000001-4".parse()?);   // Reach::Hub { issuer: FR*XYZ }
+registry.reach(&"NL*TNM".parse()?);   // Reach::Direct(NL*TNM)
+registry.reach(&"FR*XYZ".parse()?);   // Reach::Hub { issuer: FR*XYZ }
 ```
 
 The token UID is an argument, not a CDR field: `emob_session::Authorization`
@@ -180,9 +178,10 @@ travel.
 
 | Item | Purpose |
 |---|---|
-| `PartnerRegistry`, `Partner`, `Reach`, `Wire` | peers, their protocol and version, routing by contract issuer |
+| `PartnerRegistry`, `Partner`, `Reach`, `Wire` | peers, their protocol, routing by card issuer |
 | `RoamingToken` | the token OCPI requires, with check-digit verification |
-| `ocpi::cdr::for_partner`, `ocpi::cdr::to_ocpi`, `ocpi::cdr::downgrade`, `ocpi::cdr::to_ocpi_credit` | outbound CDRs, 2.3.0 and 2.2.1, and Credit CDRs |
+| `ocpi::cdr::to_ocpi`, `ocpi::cdr::to_ocpi_credit` | outbound CDRs in OCPI 2.3.0, and Credit CDRs |
+| `AbsorbLossy` | folds `ocpi-kit`'s version loss into a `Crossing` |
 | `ocpi::tariff::to_ocpi`, `ocpi::location::cdr_location` | outbound tariffs and locations |
 | `preflight`, `from_ocpi` | inbound: OCPI's own checks first, then conversion |
 | `ocpi::reconciliation::to_ocpi`, `ocpi::reconciliation::check` | invoice reconciliation |
@@ -197,12 +196,12 @@ travel.
 
 ## Standards and sources
 
-- OCPI 2.3.0 and 2.2.1 — CDRs, tariffs, locations, invoice reconciliation, via `ocpi-kit`
+- OCPI 2.3.0 — CDRs, tariffs, locations, invoice reconciliation, via `ocpi-kit`; 2.2.1 and 2.1.1 are the sender's crossing, accounted with `AbsorbLossy`
 - OICP 2.3 (Hubject) — CDRs and pricing products, via `oicp-kit`
 - `[AFIR Art. 5(4)]`, `[AFIR Art. 20(2)(f)]`
 
 Tests: `tests/the_same_session.rs` runs one genuinely signed session over
-self-roaming, OCPI 2.3.0 and OCPI 2.2.1 and asserts the same money, with the
+self-roaming and OCPI 2.3.0 and asserts the same money, with the
 signed records re-verified at the far end against the receiver's own key
 registry. `tests/the_same_session_over_oicp.rs` does the same over OICP against
 `oicp-kit`'s in-process broker, which refuses a CDR for a session it never
@@ -210,7 +209,7 @@ opened and a duplicate submission.
 
 ## Status
 
-OCPI 2.3.0 and 2.2.1 in both directions (CDRs, tariffs, locations) and OICP 2.3
+OCPI 2.3.0 in both directions (CDRs, tariffs, locations) and OICP 2.3
 outbound, as a library. Transport, the OCPI receiver and the push queue are
 [`roamd`](../../services/roamd)'s; `roamd` builds OICP documents but does not
 send them. eMIP (GIREVE) is not supported.

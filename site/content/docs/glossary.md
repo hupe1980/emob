@@ -31,6 +31,11 @@ energy at a public charge point and the CPO is paid for the charging service.
 It separates the station from the supplier and is settled in quarter hours
 through market communication.
 
+### Account system (Nebenbuch)
+Issues the customer's bill, takes the payment and keeps the balance, for
+charging and everything else the provider sells. emob hands it each
+[closed month](@/docs/settlement.md#the-handover-to-the-account-system).
+
 ## Protocols and formats
 
 ### OCPP — Open Charge Point Protocol
@@ -150,6 +155,10 @@ reporting `[CRA Art. 14]`.
 The one file every emob daemon reads its own sections of: stations, meter keys,
 tariffs, partners, contracts, operators and addresses. Secrets are not in it —
 a field ending in `_env` names the environment variable that holds one.
+
+### Handover
+One closed customer month, credit or bill recipient on its way to the account
+system: `waiting`, `accepted` or `refused`.
 
 ### Outbox
 `csmsd`'s journalled list of deliveries: each settled session is sent to

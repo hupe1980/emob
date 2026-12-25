@@ -1,51 +1,43 @@
-//! A finance writer credits one archived UBL line. Decisions and XML replay together.
+//! A finance writer credits one handed-over line. The credit is a negative
+//! line that names its original; nothing handed over is ever edited.
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use axum::{Extension, Json, Router, extract::State, http::StatusCode, routing::post};
-use emob_billing::{Specification, Syntax, invoice::InvoiceLine};
-use emob_core::{Currency, PartyId};
+use emob_billing::handover::{self, HandoverError};
+use emob_core::Currency;
 use emob_service::{Actor, Operators, journal::Journal};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
-use super::{Issue, Ledger, Line, feed::minor_units, http::Shared};
+use super::{Ledger, http::Shared, money};
 
 type Result<T> = std::result::Result<T, StatusCode>;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum Reason {
+pub(super) enum Reason {
     BillingError,
     ServiceDispute,
     Goodwill,
 }
 
+/// The approved withdrawal a credit follows.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-struct Choice {
-    number: String,
-    agreement: String,
-    line_id: String,
-    net_minor: i64,
-    reason: Reason,
+pub(super) struct Withdrawal {
+    pub agreement: String,
+    pub operation: String,
 }
 
-impl Choice {
-    fn original_line<'a>(&self, issue: &'a Issue) -> Result<(&'a InvoiceLine, &'a Line)> {
-        let group = issue
-            .summary
-            .lines
-            .iter()
-            .find(|l| l.agreement == self.agreement && l.document_lines.contains(&self.line_id))
-            .ok_or(StatusCode::NOT_FOUND)?;
-        let line = issue
-            .document
-            .lines
-            .iter()
-            .find(|l| l.id == self.line_id)
-            .ok_or(StatusCode::NOT_FOUND)?;
-        Ok((line, group))
-    }
+/// Which line, and how much of it: the same for every credit.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(super) struct Choice {
+    pub account: String,
+    pub period: String,
+    /// The handed-over line's reference.
+    pub line: String,
+    /// Gross, to the cent.
+    pub amount: String,
 }
 
 #[derive(Deserialize)]
@@ -53,215 +45,292 @@ impl Choice {
 struct Command {
     #[serde(flatten)]
     choice: Choice,
+    reason: Reason,
     review: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-enum Stage {
+pub(super) enum Stage {
     Ready,
-    Issued,
+    Credited,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// What a review or a confirmation answers.
+#[derive(Clone, Debug, Serialize)]
 pub(super) struct Decision {
     #[serde(flatten)]
     choice: Choice,
-    account: String,
-    period: String,
     currency: Currency,
-    tax_minor: i64,
-    pub(super) gross_minor: i64,
-    remaining_minor: i64,
-    vat_rate: String,
-    state: Stage,
-    review: String,
+    /// What stands on the line after this credit.
+    left: String,
+    pub(super) state: Stage,
+    pub(super) review: String,
+    /// The credit line's reference, once confirmed.
     credit: Option<String>,
 }
 
-/// A sealed journal fact containing the confirmed line credit and its immutable XML.
+/// A confirmed credit: a negative line on one handed-over line.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct LineCredit {
+pub struct Credit {
     actor: Actor,
-    pub(super) receipt: Decision,
-    pub(super) xml: String,
+    #[serde(flatten)]
+    choice: Choice,
+    pub(crate) revision: u32,
+    /// The credit line's own reference.
+    pub(crate) reference: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reason: Option<Reason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    withdrawal: Option<Withdrawal>,
+    review: String,
+    /// The `time` of the event handed over for it.
+    #[serde(with = "time::serde::rfc3339")]
+    pub(crate) at: time::OffsetDateTime,
 }
 
-impl LineCredit {
-    /// The invoice it credits.
-    pub(crate) fn original(&self) -> &str {
-        &self.receipt.choice.number
+impl Credit {
+    /// The account whose line it credits.
+    pub(crate) fn account(&self) -> &str {
+        &self.choice.account
     }
-}
 
-#[derive(Debug, Default)]
-struct CreditedLine {
-    net: i64,
-    tax: i64,
-    last_credit: Option<String>,
-}
+    pub(crate) fn period(&self) -> &str {
+        &self.choice.period
+    }
 
-#[derive(Debug, Default)]
-struct CreditedInvoice {
-    gross: i64,
-    lines: BTreeMap<String, CreditedLine>,
-}
+    /// The handed-over line it takes from.
+    pub(crate) fn line(&self) -> &str {
+        &self.choice.line
+    }
 
-#[derive(Debug, Default)]
-pub(super) struct Adjustments {
-    documents: BTreeMap<String, LineCredit>,
-    by_review: BTreeMap<String, String>,
-    invoices: BTreeMap<String, CreditedInvoice>,
-}
+    /// The token it was confirmed under: the credit line's key.
+    pub(crate) fn review(&self) -> &str {
+        &self.review
+    }
 
-impl Adjustments {
-    fn replay(&self, actor: &Actor, req: &Command) -> Result<Option<&Decision>> {
-        let Some(credit) = req
-            .review
-            .as_ref()
-            .and_then(|r| self.by_review.get(r))
-            .and_then(|n| self.get(n))
-        else {
-            return Ok(None);
-        };
-        if &credit.actor != actor || credit.receipt.choice != req.choice {
-            return Err(StatusCode::CONFLICT);
+    pub(crate) const fn is_withdrawal(&self) -> bool {
+        self.withdrawal.is_some()
+    }
+
+    pub(crate) fn amount(&self) -> Decimal {
+        self.choice.amount.parse().unwrap_or_default()
+    }
+
+    fn decision(&self, left: Decimal) -> Decision {
+        Decision {
+            choice: self.choice.clone(),
+            currency: Currency::EUR,
+            left: money(left),
+            state: Stage::Credited,
+            review: self.review.clone(),
+            credit: Some(self.reference.clone()),
         }
-        Ok(Some(&credit.receipt))
+    }
+}
+
+#[derive(Debug, Default)]
+pub(super) struct Credits {
+    /// What was credited on each handed-over line.
+    lines: BTreeMap<String, Decimal>,
+    reviews: BTreeMap<String, Credit>,
+    /// By the handover that sends it.
+    handovers: BTreeMap<String, String>,
+}
+
+impl Credits {
+    pub(super) fn credited(&self, line: &str) -> Decimal {
+        self.lines.get(line).copied().unwrap_or_default()
     }
 
-    pub(super) fn has_credits(&self, number: &str) -> bool {
-        self.invoices.contains_key(number)
+    /// What the credit line `reference` takes back, if it is one.
+    pub(super) fn amount(&self, reference: &str) -> Option<Decimal> {
+        self.reviews
+            .values()
+            .find(|c| c.reference == reference)
+            .map(Credit::amount)
     }
 
-    pub(super) fn gross(&self, original: &str) -> i64 {
-        self.invoices.get(original).map_or(0, |total| total.gross)
-    }
-
-    fn line(&self, original: &str, line_id: &str) -> Option<&CreditedLine> {
-        self.invoices.get(original)?.lines.get(line_id)
-    }
-
-    pub(super) fn get(&self, number: &str) -> Option<&LineCredit> {
-        self.documents.get(number)
+    /// The approved withdrawal's credits on `line`, if any.
+    pub(super) fn of_withdrawal(&self, line: &str, agreement: &str) -> Option<&Credit> {
+        self.reviews.values().find(|credit| {
+            credit.line() == line
+                && credit
+                    .withdrawal
+                    .as_ref()
+                    .is_some_and(|w| w.agreement == agreement)
+        })
     }
 }
 
 impl Ledger {
-    pub(crate) fn apply_line_credit(&mut self, credit: LineCredit) {
-        let decision = &credit.receipt;
-        let choice = &decision.choice;
-        let number = decision
-            .credit
-            .as_ref()
-            .expect("issued credit has a number");
-        // An original past its retention was erased with it; so is the credit.
-        let Some(issue) = self.issues.get(&choice.number) else {
-            return;
-        };
-        self.document_numbers.push(number.clone());
-        self.account_documents
-            .entry((issue.provider.clone(), issue.summary.account.clone()))
-            .or_default()
-            .push(number.clone());
-        let totals = self
-            .adjustments
-            .invoices
-            .entry(choice.number.clone())
-            .or_default();
-        totals.gross += decision.gross_minor;
-        let line = totals.lines.entry(choice.line_id.clone()).or_default();
-        line.net += choice.net_minor;
-        line.tax += decision.tax_minor;
-        line.last_credit = Some(number.clone());
-        self.adjustments
-            .by_review
-            .insert(decision.review.clone(), number.clone());
-        self.adjustments.documents.insert(number.clone(), credit);
+    pub(crate) fn apply_credit(&mut self, credit: Credit, handover: &str) {
+        *self
+            .credits
+            .lines
+            .entry(credit.line().to_owned())
+            .or_default() += credit.amount();
+        self.credits
+            .handovers
+            .insert(handover.to_owned(), credit.review.clone());
+        self.credits.reviews.insert(credit.review.clone(), credit);
     }
 
-    pub(super) fn current_debit(&self, issue: &Issue) -> bool {
-        let number = &issue.document.number;
-        !self.credited_invoices.contains_key(number)
-            && self
-                .latest(
-                    &issue.provider,
-                    &issue.summary.account,
-                    &issue.summary.period,
-                )
-                .is_some_and(|current| current.document.number == *number)
+    /// The credit a handover sends; nothing once it was erased.
+    pub(crate) fn credit(&self, handover: &str) -> Option<&Credit> {
+        self.credits
+            .reviews
+            .get(self.credits.handovers.get(handover)?)
     }
+}
 
-    fn attributable(&self, provider: &PartyId, original: &str, agreement: &str) -> Result<&Issue> {
-        if original.is_empty()
-            || original.len() > 96
-            || !agreement
-                .bytes()
-                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
-            || agreement.len() != 64
-        {
-            return Err(StatusCode::BAD_REQUEST);
+/// The handover reference of a credit line: `credit/<account>/<period>/<16 hex>`.
+fn handover_reference(line: &handover::Line) -> String {
+    let tag = line.reference.rsplit('/').next().unwrap_or_default();
+    format!("credit/{}/{}/{tag}", line.account, line.period)
+}
+
+/// Review or confirm one credit. `purpose` separates the tokens of a finance
+/// credit from those of a withdrawal.
+pub(super) fn decide<J: Journal>(
+    owner: &Shared<J>,
+    actor: &Actor,
+    choice: Choice,
+    review: Option<&str>,
+    purpose: &'static str,
+    reason: Option<Reason>,
+    withdrawal: Option<Withdrawal>,
+) -> Result<Decision> {
+    if !emob_service::estate::valid_account_id(&choice.account)
+        || choice.line.is_empty()
+        || choice.line.len() > 128
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let amount: Decimal = choice.amount.parse().map_err(|_| StatusCode::BAD_REQUEST)?;
+    let mut books = owner.books();
+    if books.is_halted() {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let ledger = &books.state().retail;
+    if let Some(credit) = review.and_then(|r| ledger.credits.reviews.get(r)) {
+        // A lost answer is asked for again, by the same person for the same credit.
+        if &credit.actor != actor || credit.choice != choice {
+            return Err(StatusCode::CONFLICT);
         }
-        self.issues
-            .get(original)
-            .filter(|i| {
-                i.provider == *provider && i.summary.lines.iter().any(|l| l.agreement == agreement)
-            })
-            .ok_or(StatusCode::NOT_FOUND)
+        let left = ledger
+            .line(
+                &owner.provider,
+                &choice.account,
+                &choice.period,
+                &choice.line,
+            )
+            .map_or(Decimal::ZERO, |(_, line)| {
+                line.gross - ledger.credits.credited(&line.reference)
+            });
+        return Ok(credit.decision(left));
     }
+    let (month, line) = ledger
+        .line(
+            &owner.provider,
+            &choice.account,
+            &choice.period,
+            &choice.line,
+        )
+        .ok_or(StatusCode::NOT_FOUND)?;
+    if withdrawal
+        .as_ref()
+        .is_some_and(|w| line.contract != handover::contract(&w.agreement))
+    {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let credited = ledger.credits.credited(&line.reference);
+    let left = line.gross - credited;
+    let snapshot = serde_json::to_vec(&(
+        actor,
+        &month.provider,
+        &month.content,
+        &choice,
+        credited,
+        &reason,
+        &withdrawal,
+    ))
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let token = owner.key.digest(purpose, &snapshot).hex().to_owned();
+    // A credit past what is left never reaches the account system.
+    let negative = handover::credit(&line, amount, left, &token).map_err(|error| match error {
+        HandoverError::NotAnAmount { .. } => StatusCode::BAD_REQUEST,
+        _ => StatusCode::CONFLICT,
+    })?;
+    let mut decision = Decision {
+        choice: choice.clone(),
+        currency: Currency::EUR,
+        left: money(left - amount),
+        state: Stage::Ready,
+        review: token.clone(),
+        credit: None,
+    };
+    let Some(offered) = review else {
+        return Ok(decision);
+    };
+    if offered != token {
+        return Err(StatusCode::CONFLICT);
+    }
+    let at = (owner.clock)();
+    let due = crate::handover::Due {
+        reference: handover_reference(&negative),
+        account: choice.account.clone(),
+        kind: crate::handover::Kind::Credit,
+        period: Some(choice.period.clone()),
+        revision: Some(month.revision),
+        valid_from: None,
+        holder_digest: None,
+        at,
+    };
+    let credit = Credit {
+        actor: actor.clone(),
+        choice,
+        revision: month.revision,
+        reference: negative.reference.clone(),
+        reason,
+        withdrawal,
+        review: token,
+        at,
+    };
+    books
+        .credit(actor, credit, due)
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    decision.state = Stage::Credited;
+    decision.credit = Some(negative.reference);
+    Ok(decision)
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Lookup {
-    number: String,
-    agreement: String,
+    account: String,
+    period: String,
     #[serde(default)]
     page: u32,
 }
 
 #[derive(Serialize)]
 struct Selectable {
-    line_id: String,
+    line: String,
+    agreement: String,
     source: String,
     kind: String,
-    net_minor: i64,
-    remaining_minor: i64,
-    vat_rate: String,
-    last_credit: Option<String>,
-}
-
-fn selectable(
-    issue: &Issue,
-    line: &InvoiceLine,
-    group: &Line,
-    ledger: &Ledger,
-) -> Result<Selectable> {
-    let net = minor_units(issue.document.currency, line.net).ok_or(StatusCode::CONFLICT)?;
-    let prior = ledger.adjustments.line(&issue.document.number, &line.id);
-    Ok(Selectable {
-        line_id: line.id.clone(),
-        source: group.source.clone(),
-        kind: group.kind.clone(),
-        net_minor: net,
-        remaining_minor: net - prior.map_or(0, |t| t.net),
-        vat_rate: line
-            .vat_rate
-            .ok_or(StatusCode::CONFLICT)?
-            .normalize()
-            .to_string(),
-        last_credit: prior.and_then(|t| t.last_credit.clone()),
-    })
+    description: String,
+    gross: String,
+    left: String,
 }
 
 #[derive(Serialize)]
 struct Scope {
-    number: String,
-    agreement: String,
     account: String,
     period: String,
+    revision: u32,
     currency: Currency,
-    state: &'static str,
     lines: Vec<Selectable>,
     next_page: Option<u32>,
 }
@@ -270,147 +339,45 @@ async fn lookup<J: Journal>(
     State(owner): State<Arc<Shared<J>>>,
     Json(req): Json<Lookup>,
 ) -> Result<Json<Scope>> {
+    if !emob_service::estate::valid_account_id(&req.account) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
     let books = owner.books();
     if books.is_halted() {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
     let ledger = &books.state().retail;
-    let issue = ledger.attributable(&owner.provider, &req.number, &req.agreement)?;
-    let groups: BTreeMap<_, _> = issue
+    let month = ledger
+        .month(&owner.provider, &req.account, &req.period, None)
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let mut rows = month
         .summary
         .lines
         .iter()
-        .filter(|l| l.agreement == req.agreement)
-        .flat_map(|l| l.document_lines.iter().map(move |id| (id, l)))
-        .collect();
-    let mut matches = issue
-        .document
-        .lines
-        .iter()
-        .filter_map(|line| Some((line, *groups.get(&line.id)?)))
+        .zip(ledger.standing(month))
         .skip((req.page as usize).saturating_mul(50));
-    let lines = matches
+    let lines = rows
         .by_ref()
         .take(50)
-        .map(|(line, group)| selectable(issue, line, group, ledger))
-        .collect::<Result<_>>()?;
-    let next_page = matches.next().and_then(|_| req.page.checked_add(1));
+        .map(|(shown, (line, left))| Selectable {
+            line: line.reference,
+            agreement: shown.agreement.clone(),
+            source: shown.source.clone(),
+            kind: shown.kind.clone(),
+            description: shown.description.clone(),
+            gross: money(line.gross),
+            left: money(left),
+        })
+        .collect();
+    let next_page = rows.next().and_then(|_| req.page.checked_add(1));
     Ok(Json(Scope {
-        number: req.number,
-        agreement: req.agreement,
-        account: issue.summary.account.clone(),
-        period: issue.summary.period.clone(),
-        currency: issue.document.currency,
-        state: if ledger.current_debit(issue) {
-            "available"
-        } else {
-            "closed"
-        },
+        account: req.account,
+        period: req.period,
+        revision: month.revision,
+        currency: Currency::EUR,
         lines,
         next_page,
     }))
-}
-
-fn evaluate<J: Journal>(
-    owner: &Shared<J>,
-    actor: &Actor,
-    req: Command,
-    confirm: bool,
-) -> Result<Json<Decision>> {
-    if req.choice.net_minor <= 0
-        || req.choice.line_id.is_empty()
-        || req.choice.line_id.len() > 64
-        || confirm != req.review.is_some()
-    {
-        return Err(StatusCode::BAD_REQUEST);
-    }
-    let mut books = owner.books();
-    if books.is_halted() {
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
-    }
-    let ledger = &books.state().retail;
-    let adjustments = &ledger.adjustments;
-    if let Some(receipt) = adjustments.replay(actor, &req)? {
-        return Ok(Json(receipt.clone()));
-    }
-    let choice = req.choice;
-    let issue = ledger.attributable(&owner.provider, &choice.number, &choice.agreement)?;
-    let (line, group) = choice.original_line(issue)?;
-    if !ledger.current_debit(issue) {
-        return Err(StatusCode::CONFLICT);
-    }
-    let available = selectable(issue, line, group, ledger)?;
-    let previous = adjustments.line(&choice.number, &choice.line_id);
-    let gross_before = adjustments.gross(&choice.number);
-    let number = ledger.number(&owner.provider, 1);
-    let doc = issue
-        .document
-        .line_credit(
-            &number,
-            (owner.clock)().to_offset(time::UtcOffset::UTC).date(),
-            &line.id,
-            Decimal::new(choice.net_minor, 2),
-            Decimal::new(previous.map_or(0, |t| t.net), 2),
-            Decimal::new(previous.map_or(0, |t| t.tax), 2),
-        )
-        .map_err(|_| StatusCode::CONFLICT)?;
-    let gross =
-        minor_units(doc.currency, doc.payable_total().amount()).ok_or(StatusCode::CONFLICT)?;
-    let tax = minor_units(doc.currency, doc.tax_total().amount()).ok_or(StatusCode::CONFLICT)?;
-    let original = minor_units(doc.currency, issue.document.payable_total().amount())
-        .ok_or(StatusCode::CONFLICT)?;
-    if gross > original - gross_before {
-        return Err(StatusCode::CONFLICT);
-    }
-    let snapshot = serde_json::to_vec(&(
-        actor,
-        &issue.provider,
-        &issue.content,
-        &choice,
-        &available.last_credit,
-        gross_before,
-        tax,
-        gross,
-    ))
-    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    let review = owner
-        .key
-        .digest("billd/line-credit/v1", &snapshot)
-        .hex()
-        .to_owned();
-    if confirm && req.review.as_ref() != Some(&review) {
-        return Err(StatusCode::CONFLICT);
-    }
-    let decision = Decision {
-        remaining_minor: available.remaining_minor - choice.net_minor,
-        vat_rate: available.vat_rate,
-        choice,
-        account: issue.summary.account.clone(),
-        period: issue.summary.period.clone(),
-        currency: doc.currency,
-        tax_minor: tax,
-        gross_minor: gross,
-        state: if confirm { Stage::Issued } else { Stage::Ready },
-        review,
-        credit: confirm.then(|| number.clone()),
-    };
-    if confirm {
-        let xml = emob_billing::en16931::write(&doc, Specification::Core, Syntax::Ubl)
-            .map_err(|_| StatusCode::CONFLICT)?
-            .value;
-        books
-            .line_credit(
-                actor,
-                LineCredit {
-                    actor: actor.clone(),
-                    receipt: decision.clone(),
-                    xml,
-                },
-                &number,
-            )
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    }
-    Ok(Json(decision))
 }
 
 async fn review<J: Journal>(
@@ -418,7 +385,19 @@ async fn review<J: Journal>(
     Extension(actor): Extension<Actor>,
     Json(req): Json<Command>,
 ) -> Result<Json<Decision>> {
-    evaluate(&owner, &actor, req, false)
+    if req.review.is_some() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    decide(
+        &owner,
+        &actor,
+        req.choice,
+        None,
+        PURPOSE,
+        Some(req.reason),
+        None,
+    )
+    .map(Json)
 }
 
 async fn confirm<J: Journal>(
@@ -426,8 +405,20 @@ async fn confirm<J: Journal>(
     Extension(actor): Extension<Actor>,
     Json(req): Json<Command>,
 ) -> Result<Json<Decision>> {
-    evaluate(&owner, &actor, req, true)
+    let review = req.review.as_deref().ok_or(StatusCode::BAD_REQUEST)?;
+    decide(
+        &owner,
+        &actor,
+        req.choice,
+        Some(review),
+        PURPOSE,
+        Some(req.reason),
+        None,
+    )
+    .map(Json)
 }
+
+const PURPOSE: &str = "billd/line-credit/v2";
 
 pub(super) fn routes<J: Journal>(owner: Arc<Shared<J>>, operators: Operators) -> Router {
     let routes = Router::new()

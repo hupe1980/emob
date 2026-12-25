@@ -13,13 +13,14 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use axum::Json;
 use axum::extract::rejection::QueryRejection;
 use axum::extract::{DefaultBodyLimit, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use axum::{Extension, Json};
 use emob_core::PartyId;
+use emob_service::authority::OperatorAccess;
 use emob_service::head::Latest;
 use emob_service::journal::Journal;
 use emob_service::page::{self, Page, Refused};
@@ -68,7 +69,9 @@ struct Roamed {
     token: Token,
     partner: PartyId,
     #[serde(with = "rust_decimal::serde::str")]
-    stated_gross: rust_decimal::Decimal,
+    stated_net: rust_decimal::Decimal,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    stated_gross: Option<rust_decimal::Decimal>,
     currency: emob_core::Currency,
     #[serde(default)]
     signed_values: Vec<crate::SignedValue>,
@@ -112,6 +115,7 @@ fn roamed<J: Journal>(shared: &Shared<J>, body: &[u8], id: &str) -> Response {
     };
     let roamed = crate::Roamed {
         cpo: data.partner,
+        stated_net: data.stated_net,
         stated_gross: data.stated_gross,
         currency: data.currency,
     };
@@ -285,6 +289,8 @@ pub struct Params {
     pub limit: Option<usize>,
     /// Documents strictly older than this position.
     pub invoices: Option<u64>,
+    /// Handovers strictly older than this position.
+    pub handovers: Option<u64>,
 }
 
 /// The bounded read model (spec 007): counts, and the newest documents still
@@ -299,6 +305,9 @@ pub struct Today {
     pub refused_deliveries: u64,
     /// Documents their recipient has not accepted, newest first.
     pub invoices: Page<DocumentView>,
+    /// Handovers the account system refused, and those waiting for over a
+    /// day: for finance; anybody else the total alone.
+    pub handovers: Page<crate::handover::Item>,
 }
 
 /// One document waiting on its recipient.
@@ -350,17 +359,28 @@ impl Today {
             total,
             limit,
         );
+        let yesterday = time::OffsetDateTime::now_utc() - time::Duration::days(1);
+        let older = params.handovers.unwrap_or(u64::MAX);
+        let handovers = Page::newest(
+            state
+                .handovers_needing(yesterday)
+                .filter(|(at, _)| *at < older),
+            state.handovers_needing(yesterday).count() as u64,
+            limit,
+        );
         Ok(Self {
             limit,
             received: state.received_count() as u64,
             refused_deliveries: refused,
             invoices,
+            handovers,
         })
     }
 }
 
 async fn today<J: Journal>(
     State(shared): State<Shared<J>>,
+    Extension(access): Extension<OperatorAccess>,
     params: Result<Query<Params>, QueryRejection>,
 ) -> Response {
     let params = match params {
@@ -372,7 +392,15 @@ async fn today<J: Journal>(
         shared.refused.load(Ordering::Relaxed),
         &params,
     ) {
-        Ok(view) => Json(view).into_response(),
+        Ok(mut view) => {
+            // Which account, why and what was paid is finance's (SR-431):
+            // anybody else reads how many there are.
+            if !access.can_finance() {
+                view.handovers.items.clear();
+                view.handovers.older = None;
+            }
+            Json(view).into_response()
+        }
         Err(refused) => refused.into_response(),
     }
 }

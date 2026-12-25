@@ -2,7 +2,7 @@
 
 The e-mobility service provider (eMSP) daemon: the keyed token store, real-time authorisation of a driver's contract, the AFIR price quote before a session, and the monthly fee owed whether or not the driver charged.
 
-The provider also authenticates `[[portal_users]]` and owns live agreement and payer grants. Named operators manage them through **Customer access** in Heute. After restart, the provider restores active grants using the signed journal and current customer custody. Customers sign in again.
+The provider also owns the customers' agreement and payer grants. A customer is whoever the access token of the identity provider in `[portal.sign_in]` names: `empd` checks its type (`at+jwt`), signature, issuer, audience and expiry on every request `[RFC 9068 §4]` and knows the person only as the hash of issuer and `sub`. A named writer invites a customer to an agreement or account in the desk's **Portal access**; the signed-in person redeems the one-time code in the portal. After restart, the provider restores the grants from the signed journal and the current customer custody.
 
 Implement a replacement charging authorization service using the request, decisions, retail binding and bearer credentials in the [integration OpenAPI document](../../schemas/openapi.json).
 
@@ -35,7 +35,7 @@ provider.present(&reference)?.uid;  // the UID, only at the edge that must send 
 The reference is an HMAC-SHA256 under a subkey of `EMPD_DATA_KEY`, so another
 provider holding the same card computes a different one; the UID itself is
 sealed under the same key. The key is never written to the journal — a backup
-must not make every digest reversible. Recovery requires the original provider data key and current customer custody. The data key opens withdrawal evidence and names card tokens. Each portal subject has a separate random key for its grant records. The contract identifier's check
+must not make every digest reversible. Recovery requires the original provider data key and current customer custody. The data key opens withdrawal evidence and names card tokens. Each customer has a separate random key for their grant records, and a new one after an erasure. The contract identifier's check
 digit is verified when the token is issued, before any session is billed to it.
 
 ### Real-time authorisation
@@ -158,11 +158,13 @@ Or `just demo`, or `just up` for the whole estate (`empd`'s shell on
 | `POST /v1/empd/cards/lookup` | operator token. Find cards by a printed number, eMAID or exact keyed reference. Results are private and bounded to 20 cards. |
 | `POST /v1/empd/cards/preview` | Named writer. Review a change to one card and obtain its five-minute operation ID. |
 | `POST /v1/empd/cards/confirm` | Same named writer. Confirm the reviewed operation and return its journalled receipt. |
-| `POST /v1/empd/erasures` | A configured `[[senders]]` entry, Standard Webhooks signature under its own key. An `erasure@1` CloudEvent routed by `dataschema`, at most 64 KiB and 64 references. `202` with the first answer (`none-held`, `retained` or `pending` with `expected_by`); `200` with the same answer for a repeat; `401` unknown key; `422` names what is wrong; `429` at 1,000 open requests from one sender. |
-| `POST /v1/empd/customer/erasure/requests` | Named privacy operator. Open requests from other platforms, due first: sender, reference, due date, days left and the matched sign-in IDs to review. |
-| `POST /v1/empd/customer/erasure/{status,review,confirm}` | Named privacy operator. Status and review accept the customer sign-in ID in `subject`. Confirm also requires the returned `operation`. Reopen the subject for the original receipt. |
-| `POST /v1/empd/customer/{login,me,logout}` | the customer portal: sign-in, session and logout |
-| `POST /v1/empd/customer/{grants,access}` | named writer: a customer's agreement and payer grants (Heute's **Customer access**) |
+| `POST /v1/empd/erasures` | A configured `[[senders]]` entry, Standard Webhooks signature under its own key. An `erasure@1` CloudEvent routed by `dataschema`, at most 64 KiB and 64 references. A `party` reference with scheme `oidc` names a customer by the `sub` at the estate's identity provider; any other `party` names nobody. `202` with the first answer (`none-held`, `retained` or `pending` with `expected_by`); `200` with the same answer for a repeat; `401` unknown key; `422` names what is wrong; `429` at 1,000 open requests from one sender. |
+| `POST /v1/empd/customer/erasure/requests` | Named privacy operator. Open requests from other platforms, due first: sender, reference, due date, days left and the matched customer IDs to review. |
+| `POST /v1/empd/customer/erasure/{status,review,confirm}` | Named privacy operator. Status and review accept the customer ID (the hash the portal shows the customer) in `subject`. Confirm also requires the returned `operation`. Reopen the subject for the original receipt. |
+| `POST /v1/empd/customer/me` | The customer's access token as bearer, at most 8 KiB: `{ subject, accounts, agreements }`. `401` for any other token. |
+| `POST /v1/empd/customer/invitations` | Named writer. `{ kind, reference }` for an agreement or account; answers `{ code, expires_at }` once. The journal keeps the code's keyed hash; a code is 128 random bits and good for 14 days. |
+| `POST /v1/empd/customer/invitations/redeem` | The customer's access token. `{ code }` binds the grant to that person: `204`; `404` for an unknown, used or expired code; `429` after five failed tries a minute by the same person. |
+| `POST /v1/empd/customer/{access,grants}` | Named writer: what a customer holds, by customer ID, and the removal of one grant at its `revision` (the desk's **Portal access**). |
 | `GET /v1/empd/head` | operator token: the journal's signed head, `text/plain`, verifier key in `Emob-Verifier-Key` |
 | `GET /v1/empd` | operator token: contracts and tokens **by reference, never by UID** |
 | `GET /livez` (operations port) | `200` while the process runs |
@@ -190,11 +192,11 @@ A writer gets one pending enrolment at a time. A later review replaces it, and r
 
 ### Erase customer portal access
 
-Use a named privacy operator to review a customer’s current agreement and payer grant counts. Confirmation destroys the independent key for all that subject’s historical portal grants, drops their live sessions and disables future sign-in and regrant. The status receipt retains counts, the reviewer and confirmation time. Card authorization, original contracts, charging records, invoices and payment allocations continue under their respective owners. Remove the obsolete sign-in credential from deployment configuration.
+Use a named privacy operator to review a customer’s current agreement and payer grant counts. Confirmation destroys the independent key for all that person’s portal grants and withdraws the open invitations to what they held. The person can still sign in at the identity provider and sees nothing; a later invitation is sealed under a new key and shows only what it grants. The receipt retains counts, the reviewer and confirmation time. Card authorization, original contracts, charging records and invoices continue under their respective owners. The account at the identity provider is the operator's to remove there.
 
-Confirming an erasure owes, in the same journal record, the `de.emob.customer.erased` announcement to every subscriber of it and the final answer to every request whose last matched subject this was. The outbox sends them at once and every 30 seconds until each subscriber answers `2xx`; `/v1/empd` shows how many are still `owed`. Announcements name accounts, agreements and eMAIDs, never the sign-in ID, and the journal keeps a request sealed with its subjects blinded.
+Confirming an erasure owes, in the same journal record, the `de.emob.customer.erased` announcement to every subscriber of it and the final answer to every request whose last matched subject this was. The outbox sends them at once and every 30 seconds until each subscriber answers `2xx`; `/v1/empd` shows how many are still `owed`. Announcements name accounts, agreements and eMAIDs, never the person, and the journal keeps a request sealed with its subjects blinded: neither issuer nor `sub` is journalled.
 
-The privacy API accepts POST requests at `/v1/empd/customer/erasure/review` and `/v1/empd/customer/erasure/status` with `{"subject":"driver-one"}`. To confirm, submit the subject and the review’s `operation` to `/v1/empd/customer/erasure/confirm`. The review expires after five minutes or when the grants change. A retry of the confirmed operation by its original reviewer returns the recorded receipt.
+The privacy API accepts POST requests at `/v1/empd/customer/erasure/review` and `/v1/empd/customer/erasure/status` with `{"subject":"<customer ID>"}`. To confirm, submit the subject and the review’s `operation` to `/v1/empd/customer/erasure/confirm`. The review expires after five minutes or when the grants change. A retry of the confirmed operation by its original reviewer returns the recorded receipt.
 
 ### Review a withdrawal
 

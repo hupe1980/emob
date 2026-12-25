@@ -112,7 +112,7 @@ The tariff suite fetches the current public price, checks the published JSON Sch
 ## Roaming partners: `emobtest ocpi`
 
 Rehearse a partnership from either side. Each failed step names the OCPI clause
-it broke.
+it broke. Both speak OCPI 2.3.0 and 2.2.1; `--version` picks one.
 
 - `ocpi cpo` plays a CPO against emob: registration with Token A, the token
   list, an authorisation that must be `ALLOWED` and one that must be `BLOCKED`,

@@ -28,9 +28,13 @@ ocpi-kit     = { workspace = true, features = ["client", "server"] }
 oicp-kit     = { workspace = true }
 
 anyhow       = { workspace = true }
+# Every holder of a shared uid is asked at once; already in the graph through `reqwest`.
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 # Credentials tokens; already in the graph through the TLS stack.
 getrandom    = "0.4"
 hex          = { workspace = true }
+# The digest of the bytes a record leaves as.
+sha2         = { workspace = true }
 axum         = { workspace = true }
 serde        = { workspace = true }
 serde_json   = { workspace = true }
@@ -54,6 +58,5 @@ hex            = { workspace = true }
 ocmf           = { workspace = true }
 p256           = { workspace = true }
 rust_decimal   = { workspace = true }
-sha2           = { workspace = true }
 time           = { workspace = true, features = ["macros"] }
 tracing-subscriber = { workspace = true }

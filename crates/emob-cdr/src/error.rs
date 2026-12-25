@@ -101,7 +101,7 @@ pub enum CdrError {
 
     /// The signed records do not support billing the energy at all.
     #[error(
-        "the signed records this record rests on do not support billing its energy [MessEG §33]: a value that does not verify does not bill, and evidence that is present and failed is worse than evidence that is absent. Read `Evidence::reasons()` for what went wrong"
+        "the signed records this record rests on do not support billing its energy [MessEG §33]: a value that does not verify does not bill"
     )]
     EnergyNotBillable,
 

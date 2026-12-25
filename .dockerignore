@@ -10,6 +10,10 @@
 !services/**
 !xtask/
 !xtask/**
+!web/
+!web/desk/
+!web/desk/dist/
+!web/desk/dist/**
 !schemas/
 !schemas/events/
 !schemas/events/**
@@ -18,5 +22,7 @@
 !deploy/
 !deploy/estate.example.toml
 !deploy/recovery-drill.py
+!deploy/agents/
+!deploy/agents/support.yaml
 **/__pycache__/
 **/.DS_Store

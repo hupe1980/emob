@@ -42,9 +42,9 @@ pub struct Estate {
     /// The contracts to seed.
     #[serde(default)]
     pub contracts: Vec<ContractSeed>,
-    /// Principals authenticated by the local customer identity service.
+    /// The portal, whose identity provider signs the customers' access tokens.
     #[serde(default)]
-    pub portal_users: Vec<emob_service::estate::PortalUser>,
+    pub portal: Option<emob_service::estate::Portal>,
     /// Private payer profiles used to assign native agreements.
     #[serde(default)]
     pub retail_accounts: Vec<emob_service::estate::RetailAccount>,
@@ -174,14 +174,11 @@ pub async fn run_with_clock(options: Options, clock: emob_service::Clock) -> Res
     let custody_dir = independent_directory(&journal, &custody)?;
     let provider = Empd::new(estate.parties.provider.clone(), key);
     let provider = attach_custody(provider, &file, &custody_dir)?;
-    let mut users = Vec::new();
-    for user in &estate.portal_users {
-        if !provider.is_customer_erased(&user.subject)? {
-            users.push(user.clone());
-        }
+    let sign_in = estate.portal.as_ref().map(|portal| &portal.sign_in);
+    if let Some(sign_in) = sign_in {
+        sign_in.validate()?;
     }
-    let credentials =
-        emob_service::estate::portal_credentials(&users, &env, &operators, Some(&service))?;
+    let identity_provider = sign_in.map(|s| Arc::new(emob_service::oidc::Provider::new(s)));
     let mut book = Book::open(provider, file).context("folding empd's journal")?;
     anyhow::ensure!(
         book.state().grants.readable(),
@@ -205,7 +202,8 @@ pub async fn run_with_clock(options: Options, clock: emob_service::Clock) -> Res
         crate::http::Shared {
             book: Arc::clone(&book),
             service: Token::new(service.expose()),
-            customers: Arc::new(Mutex::new(crate::customer::Identity::new(credentials))),
+            provider: identity_provider,
+            tries: Arc::default(),
             catalog,
             clock,
             senders: Arc::new(senders),

@@ -16,7 +16,7 @@ default:
     @just --list
 
 # ✅ Everything CI runs, in CI order
-ci: fmt-check lint purity test guards deny doc
+ci: fmt-check lint purity test desk-check guards deny doc
     @echo "✅ all checks passed"
 
 # 🎨 Format the workspace
@@ -68,6 +68,35 @@ test:
 # 🧪 One crate's tests
 test-crate crate:
     cargo test -p {{ crate }} --all-features
+
+# The desk's sources are web/desk; deskd compiles in web/desk/dist, which is
+# committed, so a Rust build needs no Node. Rebuild it after every change there.
+#
+# 🖥️  Build the operator desk
+desk-build:
+    cd web/desk && npm ci --ignore-scripts --no-fund --no-audit && npm run -s gen && npm run -s build
+
+# Hot reload on http://127.0.0.1:5173. `/api` goes to the deskd at `api`: that of
+# `just dev` by default, or the address `just demo` prints.
+#
+# 🖥️  Work on the operator desk
+desk-dev api="http://127.0.0.1:9587":
+    cd web/desk && npm ci --ignore-scripts --no-fund --no-audit && EMOB_DESK_API="{{ api }}" npm run -s dev
+
+# 🖥️  Types, lint, tests and advisories of the desk, and that dist/ is its build
+desk-check:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cd web/desk
+    npm ci --ignore-scripts --no-fund --no-audit
+    built="$(mktemp -d)"
+    trap 'rm -rf "$built"' EXIT
+    cp -R dist "$built/"
+    npm run -s check
+    npm test --silent
+    npm run -s build
+    diff -r "$built/dist" dist || { echo "❌ web/desk/dist was not the build of its sources — it is now: commit it" >&2; exit 1; }
+    npm audit --audit-level=low
 
 # EMOB_FUZZ_SEED picks the seed: a fixed one by default, `random` for a fresh
 # one. A failure is written to target/hostile/.
@@ -146,7 +175,7 @@ pnc-fixtures:
     cd crates/emob-pnc && ./scripts/make-test-pki.sh
     cargo fmt -p emob-pnc
 
-# The eleven daemons and the `emob` CLI, from one Dockerfile. `docker-bake.hcl`
+# The ten daemons and the `emob` CLI, from one Dockerfile. `docker-bake.hcl`
 # carries the list, so `just images -- --print` is the answer to *what does
 # this workspace ship*.
 #
@@ -175,7 +204,7 @@ images *ARGS:
 up *ARGS:
     #!/usr/bin/env bash
     set -euo pipefail
-    for key in CSMSD_DATA_KEY ROAMD_DATA_KEY EMPD_DATA_KEY BILLD_DATA_KEY CSMSD_SIGNING_KEY ROAMD_SIGNING_KEY EMPD_SIGNING_KEY BILLD_SIGNING_KEY POID_SIGNING_KEY ACCOUNTINGD_DATA_KEY ACCOUNTINGD_SIGNING_KEY POID_NAP_IDENTIFIER; do
+    for key in CSMSD_DATA_KEY ROAMD_DATA_KEY EMPD_DATA_KEY BILLD_DATA_KEY CSMSD_SIGNING_KEY ROAMD_SIGNING_KEY EMPD_SIGNING_KEY BILLD_SIGNING_KEY POID_SIGNING_KEY POID_NAP_IDENTIFIER; do
         if [ -z "${!key:-}" ]; then
             echo "❌ $key is unset — for a fresh estate: just dev-keys > .env. For an existing journal restore its original key" >&2
             exit 1
@@ -187,7 +216,7 @@ up *ARGS:
     else
         VERSION="${VERSION:-{{ version }}}" docker compose -f deploy/compose.yaml up --pull missing -d
     fi
-    echo "🚀 up — shells on :8080…:8087, probes and metrics on :8180…:8187, Heute on :8088, customer portal on :8089, receivables owner on :8090, OCPP on wss://localhost:9000"
+    echo "🚀 up — shells on :8080…:8087, probes and metrics on :8180…:8187, Heute on :8088, customer portal on :8089, OCPP on wss://localhost:9000"
 
 # A throwaway CA, a loopback server certificate (127.0.0.1, ::1, localhost)
 # and profile-3 client certificates for CP-1 and CP-2, with openssl, into
@@ -210,19 +239,19 @@ dev-keys estate="deploy/estate.example.toml":
     #!/usr/bin/env bash
     set -euo pipefail
     echo "# emob secrets for THIS machine only — never commit, never reuse in production."
-    for key in CSMSD_DATA_KEY ROAMD_DATA_KEY EMPD_DATA_KEY BILLD_DATA_KEY CSMSD_SIGNING_KEY ROAMD_SIGNING_KEY EMPD_SIGNING_KEY BILLD_SIGNING_KEY POID_SIGNING_KEY ACCOUNTINGD_DATA_KEY ACCOUNTINGD_SIGNING_KEY; do
+    for key in CSMSD_DATA_KEY ROAMD_DATA_KEY EMPD_DATA_KEY BILLD_DATA_KEY CSMSD_SIGNING_KEY ROAMD_SIGNING_KEY EMPD_SIGNING_KEY BILLD_SIGNING_KEY POID_SIGNING_KEY; do
         echo "export $key=$(openssl rand -base64 32)"
     done
     grep -E '^[a-z_]*_env *= *"[A-Z0-9_]+"' "{{ estate }}" | sed -E 's/.*"([A-Z0-9_]+)".*/\1/' | sort -u | while read -r var; do
         case "$var" in
-            *WEBHOOK_SECRET|*DELIVERY_SECRET) echo "export $var=whsec_$(openssl rand -base64 32)" ;;
+            *WEBHOOK_SECRET|*DELIVERY_SECRET|*SIGNING_SECRET) echo "export $var=whsec_$(openssl rand -base64 32)" ;;
             *) echo "export $var=$(openssl rand -hex 32)" ;;
         esac
     done
     echo "export POID_NAP_IDENTIFIER=DE-NAP-DEV"
     echo "export EMOB_ESTATE={{ estate }}"
 
-# The eleven daemons from source on loopback, against the example estate (or
+# The ten daemons from source on loopback, against the example estate (or
 # the one named: `just dev my.toml`), with the secrets in `.env` — written by
 # `just dev-keys` on the first run. Checks the estate first, waits until every
 # daemon is ready, prints where Heute is, and stops them all on Ctrl-C.
@@ -237,16 +266,17 @@ dev estate="":
     [ -z "{{ estate }}" ] || export EMOB_ESTATE="{{ estate }}"
     [ -f target/dev-tls/server.pem ] || just dev-ca
     cargo build -q --bins
+    cargo build -q -p xtask --features local-idp
     target/debug/xtask check --secrets "$EMOB_ESTATE"
     export EMOB_JOURNAL_DIR="${EMOB_JOURNAL_DIR:-var}" LOG_FORMAT="${LOG_FORMAT:-text}" SITED_FAILSAFE_KW="${SITED_FAILSAFE_KW:-11}"
     mkdir -p "$EMOB_JOURNAL_DIR"
     pids=()
     trap 'kill "${pids[@]}" 2>/dev/null; wait 2>/dev/null' EXIT INT TERM
-    for daemon in empd csmsd billd roamd tariffd poid sited agentd deskd portald accountingd; do
+    for daemon in empd csmsd billd roamd tariffd poid sited agentd deskd portald; do
         target/debug/$daemon > "$EMOB_JOURNAL_DIR/$daemon.log" 2>&1 & pids+=($!)
     done
     # Each daemon's probes are on its operations port: the public one plus 100.
-    for port in 9101 9680 9681 9682 9683 9684 9685 9686 9687 9689 9691; do
+    for port in 9101 9680 9681 9682 9683 9684 9685 9686 9687 9689; do
         for _ in $(seq 100); do
             curl -fsS "http://127.0.0.1:$port/readyz" >/dev/null 2>&1 && break
             sleep 0.1
@@ -256,7 +286,7 @@ dev estate="":
     echo "🚀 the estate runs — Portal: http://127.0.0.1:9589 · Heute: http://127.0.0.1:9587 (user: demo operator, password: \$EMOB_OPERATOR_TOKEN in .env) · OCPP: wss://127.0.0.1:9000 · logs: $EMOB_JOURNAL_DIR/*.log · Ctrl-C stops"
     wait
 
-# The seven demo services on loopback in one process: the daemons through their own
+# The six demo services on loopback in one process: the daemons through their own
 # `daemon::run`, three simulated stations on OCPP 1.6 / 2.0.1 / 2.1 over wss://
 # (security profile 2), a roaming partner, a seeded morning at 60×. Prints
 # Heute (signed in), a receipt and the partner's inbox, and runs until Ctrl-C.
@@ -274,7 +304,7 @@ demo *ARGS:
     set -euo pipefail
     [ -f target/dev-tls/server.pem ] || just dev-ca
     if command -v cargo >/dev/null; then
-        exec cargo xtask demo {{ ARGS }}
+        exec cargo run -q -p xtask --features local-idp -- demo {{ ARGS }}
     fi
     command -v docker >/dev/null || { echo "❌ neither cargo nor docker — see just doctor" >&2; exit 69; }
     echo "🐳 no cargo — running ghcr.io/hupe1980/emob-tools (Ctrl-C ends it)" >&2
@@ -310,8 +340,8 @@ doctor:
         [ -z "$chrome" ] && [ -x "$c" ] && chrome="$c"
     done
     [ -n "$chrome" ] && ok chrome "$chrome — just screenshots" || may chrome "optional, for just screenshots — https://www.google.com/chrome/ (or set CHROME)"
-    if command -v node >/dev/null && [ "$(node -p 'process.versions.node.split(".")[0]')" -ge 22 ]; then ok node "$(node --version) — just screenshots (no npm packages)"
-    else may node "optional, ≥ 22 for just screenshots — brew install node  /  https://nodejs.org"; fi
+    if command -v node >/dev/null && [ "$(node -p 'process.versions.node.split(".")[0]')" -ge 22 ]; then ok node "$(node --version) — just desk-build, ui-check, screenshots"
+    else may node "optional, ≥ 22.18 for just desk-build, ui-check and screenshots — brew install node  /  https://nodejs.org"; fi
     command -v docker >/dev/null && ok docker "$(docker --version) — just up" || may docker "optional, for just up — https://docs.docker.com/get-docker/"
     may db-up "not applicable — emob keeps its state in journals, not a database"
     command -v zola >/dev/null && ok zola "$(zola --version) — just site" || may zola "optional, for just site — brew install zola"
@@ -331,7 +361,7 @@ screenshots:
     set -euo pipefail
     command -v node >/dev/null || { echo "❌ node is missing — see just doctor" >&2; exit 69; }
     [ -f target/dev-tls/server.pem ] || just dev-ca
-    cargo build -q -p xtask
+    cargo build -q -p xtask --features local-idp
     links="$(mktemp -d)/links"
     target/debug/xtask demo --clock 2026-06-01T08:00Z --speed max --links "$links" > /dev/null &
     demo=$!
@@ -367,7 +397,7 @@ a11y *flags:
         fi
     done
     [ -f target/dev-tls/server.pem ] || just dev-ca
-    cargo build -q -p xtask
+    cargo build -q -p xtask --features local-idp
     links="$(mktemp -d)/links"
     target/debug/xtask demo --clock 2026-06-01T08:00Z --speed max --links "$links" > /dev/null &
     demo=$!
@@ -377,7 +407,12 @@ a11y *flags:
         kill -0 "$demo" 2>/dev/null || { echo "❌ the demo stopped — run just demo to see why" >&2; exit 1; }
         sleep 0.25
     done
-    CHROME="$chrome" node xtask/screenshots.mjs "$links" --a11y {{ flags }}
+    CHROME="$chrome" node xtask/screenshots.mjs "$links" --a11y --part=journeys {{ flags }} & journeys=$!
+    CHROME="$chrome" node xtask/screenshots.mjs "$links" --a11y --part=pages {{ flags }} & pages=$!
+    failed=0
+    wait "$journeys" || failed=1
+    wait "$pages" || failed=1
+    exit "$failed"
 
 # The stack design in a browser: everything `just a11y` checks, plus axe-core
 # (WCAG 2.2 A and AA, zero violations) on every page and on each daemon's
@@ -410,6 +445,20 @@ desk:
     #!/usr/bin/env bash
     set -uo pipefail
     EMOB_ESTATE=deploy/estate.example.toml cargo run -q -p deskd
+
+# The demo's closed months against konto itself: the released image from
+# `deploy/konto/` on an in-memory database, the demo with it as its account
+# system, a clerk's review and confirmation of each bill. Stops konto after.
+#
+# 🧾 Compare konto's bills with what emob closed, to the cent (needs Docker)
+accounts:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    [ -f target/dev-tls/server.pem ] || just dev-ca
+    cargo build -q -p xtask --features local-idp
+    trap 'docker compose -f deploy/konto/compose.yaml down --volumes >/dev/null 2>&1' EXIT
+    docker compose -f deploy/konto/compose.yaml up -d --wait --quiet-pull
+    python3 -B xtask/accounts.py
 
 # Stops what `just up` started and forgets it: the containers, their journal
 # volumes, and the `just dev` journals in var/.
@@ -465,6 +514,7 @@ sbom:
 pins:
     @grep -hoE 'uses: [^ ]+@[0-9a-f]{40} # .*' .github/workflows/*.yml | sed 's/uses: //' | sort -u
     @grep -E '^FROM .+@sha256:' deploy/Dockerfile | sed 's/^FROM //; s/ AS .*//'
+    @sed -n 's/^ *image: \(.*@sha256:.*\)/\1/p' deploy/konto/compose.yaml
 
 # 🐍 emobtest, the Python toolkit: build the extension into tools/emobtest/.venv,
 # run its suite, lint it. Outside the Cargo workspace, so `just ci` needs no
@@ -518,6 +568,7 @@ e2e:
     [ -n "${CI:-}" ] || just emobtest
     [ -f target/dev-tls/server.pem ] || just dev-ca
     cargo build -q --locked --bins
+    cargo build -q --locked -p xtask --features local-idp
     cargo build -q --locked -p xtask --example retail_fixture_clock
     keys=$(mktemp)
     trap 'rm -f "$keys"' EXIT

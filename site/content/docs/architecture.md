@@ -1,21 +1,21 @@
 +++
 title = "Architecture"
 weight = 13
-description = "emob architecture: sans-I/O Rust crates for Eichrecht, OCPP, OCPI and billing; eleven daemons connected by APIs and signed CloudEvents."
+description = "emob architecture: sans-I/O Rust crates for Eichrecht, OCPP, OCPI and billing; ten daemons connected by APIs and signed CloudEvents."
 
 [extra]
 nav = "Architecture"
 +++
 
-emob is eleven services on one estate file, built on sans-I/O Rust crates that hold the rules; the services talk over HTTP APIs and signed CloudEvents. Six keep signed journals that an independent witness can check: `csmsd` (stations), `empd` (authorisation, agreements, cards), `billd` (invoices), `roamd` (roaming records), `poid` (public-feed delivery) and `accountingd` (receivables). emob does not implement the charging protocols itself: it builds on separate protocol libraries (OCPP, OCPI, OICP, ISO 15118, EEBUS, OCMF) and adds the business rules on top.
+emob is ten services on one estate file, built on sans-I/O Rust crates that hold the rules; the services talk over HTTP APIs and signed CloudEvents. Five keep signed journals that an independent witness can check: `csmsd` (stations), `empd` (authorisation, agreements, cards), `billd` (invoices and handed-over months), `roamd` (roaming records) and `poid` (public-feed delivery). emob does not implement the charging protocols itself: it builds on separate protocol libraries (OCPP, OCPI, OICP, ISO 15118, EEBUS, OCMF) and adds the business rules on top.
 
-The stateless customer portal forwards the customer session to each owner. `empd` authenticates local identities and encrypts each customer’s grant records under a separate key. Its current key store lives outside the operational backup. `billd` rechecks those grants for each page and document. [Customer access](@/docs/run-the-estate.md#customer-portal)
+Customers sign in to the portal at the operator's own OpenID Connect provider. `portald` keeps the tokens on the server and presents the customer's access token to `empd`, which checks it and holds what that person may see, each person's grants sealed under a separate key outside the operational backup. `billd` asks `empd` again for every page. [Customer sign-in](@/docs/sign-in.md)
 
 ## Two roles: charge point operator and mobility service provider
 
 A German charging business usually plays two roles. As **CPO** (charge point
 operator) it runs the stations; as **EMP/eMSP** (e-mobility service provider) it
-holds the driver’s contract and decides whether their card can charge. The billing service closes the CPO’s partner month and separately issues the eMSP’s retail invoices to drivers and fleet payers. The law gives each role different
+holds the driver’s contract and decides whether their card can charge. The billing service invoices the CPO’s partner month and hands each driver’s and fleet payer’s month to the account system that bills it. The law gives each role different
 duties, so emob models both.
 
 ```mermaid
@@ -30,10 +30,10 @@ flowchart TB
     POI -->|"Static table"| NAP["Mobilithek"]
     POI -->|"Status and price updates"| NAP
     DRIVER["Driver"] -->|"Point or provider price"| CSMS
-    DESK -->|"Review and allocate payments"| CASH["accountingd"]
-    CASH -->|"Read issued retail facts"| BILL
-    PORTAL["portald"] -->|"Customer session and agreements"| EMP
-    PORTAL -->|"Scoped history and original UBL"| BILL
+    BILL <-->|"Closed customer months, payment outcomes"| ACC["Account system"]
+    PORTAL["portald"] -->|"Customer's access token"| EMP & BILL
+    PORTAL <-->|"Sign-in"| IDP["Customers' identity provider"]
+    AGENT["Software agent"] -->|"Granted actions only"| CSMS
     DESK["deskd"] -->|"Read operator evidence"| CSMS & BILL & POI
     DESK -->|"Enrol and manage cards"| EMP
 ```
@@ -50,7 +50,7 @@ adding partners changes the transport, never the arithmetic.
 |---|---|---|
 | Domain crates | Under `crates/emob-*` | No — sans-I/O, no clock, no floats |
 | Service shell | `crates/emob-service` | Yes — HTTP, config, journals, shutdown |
-| Daemons | `services/*` (eleven binaries) | Yes — sockets, clock, files |
+| Daemons | `services/*` (ten binaries) | Yes — sockets, clock, files |
 | Protocol kits | separate crates on crates.io | the wire formats |
 
 ### Domain crates
@@ -64,7 +64,7 @@ adding partners changes the transport, never the arithmetic.
 | `emob-tariff` | Rating with tiers and VAT breakdown, the price display derived from the same tariff, the AFIR shape check, validity windows |
 | `emob-ocpp` | The OCPP seam: signed meter values out of transaction events, and the tariff onto OCPP 2.1's *Tariff and Cost* messages |
 | `emob-poi` | The location register and the DATEX II feed for the national access point |
-| `emob-roam` | CDRs, tariffs and locations onto OCPI 2.3.0 / 2.2.1 and OICP, each translation returning an account of what it cost; routing by the contract id's issuer |
+| `emob-roam` | CDRs, tariffs and locations onto OCPI 2.3.0 and OICP, each translation returning an account of what it cost; routing by the card's issuer |
 | `emob-pnc` | Plug & Charge from the platform's side: which ecosystem a contract certificate belongs to, revocation, and the eMAID read from the certificate |
 | `emob-eebus` | The § 14a wire: a grid operator's EEBUS setpoint as an exact decimal, and the failsafe states of the *Limitation of Power Consumption* use case |
 | `emob-smart` | Which charge points § 14a reaches, the guaranteed minimum power, and allocation under a grid limit |
@@ -77,13 +77,12 @@ adding partners changes the transport, never the arithmetic.
 
 | Daemon | Responsibility |
 |---|---|
-| `csmsd` | Connects OCPP 1.6J, 2.0.1 and 2.1 stations, verifies signed readings, settles sessions and serves driver receipts. |
-| `empd` | Authorizes charging cards, records driver agreements and payer assignments, and manages customer sessions and access grants. |
-| `billd` | Closes retail and partner billing periods, issues invoices and corrections, and retains the original UBL. |
-| `roamd` | Exchanges OCPI credentials and charge detail records with the configured roaming parties. |
-| `deskd` | Runs Heute for operators to investigate sessions, manage stations and cards, grant customer access and review invoices. Witnesses signed journal heads. |
-| `accountingd` | Replays retail issues and credits, books local statement entries and owns the receivables balance and named allocations. |
-| `portald` | Shows customers their assigned agreements, receipts and payer invoices in German or English. |
+| `csmsd` | Connects OCPP 1.6J, 2.0.1 and 2.1 stations, verifies signed readings, settles sessions, serves driver receipts and holds the agents' gate. |
+| `empd` | Authorizes charging cards, records driver agreements and payer assignments, and keeps what each customer may see. |
+| `billd` | Invoices each partner month, closes each customer month and hands its lines to the account system, and retains the original UBL. |
+| `roamd` | Roams over OCPI 2.3.0, 2.2.1 and 2.1.1 in both roles: each partner on the version it registered in. |
+| `deskd` | Runs Heute for operators to investigate sessions, manage stations and cards, invite customers and close months. Witnesses signed journal heads. |
+| `portald` | Signs customers in at the operator's identity provider and shows their agreements and receipts in German or English. |
 | `tariffd` | Publishes the estate’s versioned charging tariffs and driver price documents. |
 | `poid` | Publishes the public point register and static and dynamic DATEX II offers, and records receiver acknowledgements. |
 | `sited` | Applies § 14a site setpoints and the configured failsafe when the grid operator goes silent. |
@@ -100,16 +99,16 @@ The edges between them:
 | `csmsd` → `billd`, `roamd` | the outbox: each settled session as a `de.emob.cdr.issued` CloudEvent, signed per Standard Webhooks, `POST /v1/deliveries`, retried until a `2xx`, journalled |
 | `csmsd` → `roamd` | `de.emob.session.changed` and `de.emob.point.changed`, which `roamd` pushes to partners as OCPI Sessions and EVSE status |
 | `roamd` → `billd` | `de.emob.cdr.received`: a partner CPO's record for this provider's driver, its signed values checked, rated as a retail line |
-| `roamd` ↔ partner | OCPI 2.3.0 / 2.2.1: credentials (either side starts), CDRs, the eMSP's Tokens with real-time authorisation, the partner's Sessions |
+| `roamd` ↔ partner | OCPI 2.3.0, 2.2.1 or 2.1.1: credentials (either side starts), CDRs, the eMSP's Tokens with real-time authorisation, the partner's Sessions |
 | `roamd` → `empd` | the cards a CPO partner may let charge, and each real-time authorisation, with the service token |
 | `deskd` → `csmsd`, `billd`, `roamd` | the bounded operator read models, `GET /v1/<daemon>/today` |
-| `deskd` → `accountingd` → `billd` | The finance operator’s bearer authorizes an on-demand read of issued documents. Each service checks the explicit finance grant. |
-| `billd` → `empd` | A withdrawal credit checks the approved decision and billing disposition before the issuer commits a numbered credit. |
-| `portald` → `accountingd` → `billd` | A live payer session authorizes one invoice balance. Billing supplies current issued and credited amounts. Accounting supplies applied cash. |
-| `portald` → `empd`, `billd` | customer session and current agreement or payer grants on every read |
+| `billd` ↔ account system | each customer's `account-holder@1` over REST, closed months and credits as signed CloudEvents batches; delivery changes and payment outcomes from its feed |
+| agent → `csmsd` | `POST /v1/csmsd/agent/calls` with the agent's own token: one granted tool on one station ([agents](@/docs/agents.md)) |
+| `billd` → `empd` | A withdrawal credit checks the approved decision and billing disposition first. |
+| `portald` → `empd`, `billd` | the customer's access token (RFC 9068), checked with the current grants on every read |
 | `deskd` → `empd` | private card and agreement lookup with a reader, enrolment and card changes with the signed-in writer |
-| `deskd` → `csmsd`, `billd`, `roamd`, `empd` and configured `accountingd` | Signed journal heads at `GET /v1/<daemon>/head`, every 30 s. An independent witness can also track `poid`. |
-| `deskd` → `billd` | account/month review for staff, issue with a named writer and retail UBL download with a finance grant |
+| `deskd` → `csmsd`, `billd`, `roamd`, `empd` | Signed journal heads at `GET /v1/<daemon>/head`, every 30 s. An independent witness can also track `poid`. |
+| `deskd` → `billd` | account and month review for staff, close with a named writer, handovers and line credits with a finance grant |
 | peer platform → `empd` | an `erasure@1` from a configured `[[senders]]` entry, signed with its own key, `POST /v1/empd/erasures`; answered at once, finally after a privacy operator confirms |
 | peer platform → `empd` | an `order@1` request from a configured `[[senders]]` entry, `POST /v1/empd/orders`: add, suspend, resume, delete |
 | `empd` → subscribers | `de.emob.erasure.answered` and `de.emob.order.changed` to the sender's own subscription; `de.emob.customer.erased`, `de.emob.agreement.changed` and `de.emob.card.changed` to every subscriber of them; journalled outbox, retried until a `2xx` |
@@ -136,7 +135,7 @@ model behind the operator token. `cargo xtask demo` runs the daemons' own
 configured rather than forked — and `deskd` takes its clock as a parameter, so
 the demo can play a morning at 60×. See [Run the estate](@/docs/run-the-estate.md).
 
-**1668 tests** cover the workspace.
+**1829 tests** cover the workspace.
 
 An end-to-end test drives the full chain: OCMF records signed with a real key at
 test time, verified, matched against a session, split into quarter hours, built
@@ -289,15 +288,15 @@ instant and key is an argument, the fold gives the same answer every time.
   the next segment; the old writer is refused at its next decision and stops.
   The other daemons recover by restart.
 
-Six services replay their journals on startup. `csmsd`, `billd`, `roamd` and
-`accountingd` seal record bodies with AES-256-GCM under per-service keys; the
+Five services replay their journals on startup. `csmsd`, `billd` and `roamd`
+seal record bodies with AES-256-GCM under per-service keys; the
 chain covers the sealed bytes and verifies without the key. Each journal has
 one writer: a file lock on a directory, the store's conditional writes on an
 object store.
 
 ## Deployment
 
-One `deploy/Dockerfile` builds all eleven daemons and the `emob` command line, selected by a build argument, on a
+One `deploy/Dockerfile` builds all ten daemons and the `emob` command line, selected by a build argument, on a
 `distroless/cc` runtime (no shell, no package manager). `deploy/docker-bake.hcl` builds
 them all, for `linux/amd64` and `linux/arm64`; `deploy/compose.yaml` starts them on one machine with a named volume per
 journal. Every default bind address is loopback, so nothing is reachable until
@@ -378,7 +377,7 @@ emob does not implement charging protocols; it depends on these libraries:
 |---|---|---|
 | [`ocmf`](https://crates.io/crates/ocmf) | 0.2 | Parsing and verifying OCMF records without disturbing the signed bytes; the S.A.F.E. transparency container |
 | [`ocpp-kit`](https://crates.io/crates/ocpp-kit) | 0.13 | OCPP 1.6J / 2.0.1 / 2.1 messages, transport and the CSMS ledger |
-| [`ocpi-kit`](https://crates.io/crates/ocpi-kit) | 0.11 | OCPI 2.1.1 / 2.2.1 / 2.3.0 models, version translation and the client. **Not** its tariff engine: one pricing engine means one answer |
+| [`ocpi-kit`](https://crates.io/crates/ocpi-kit) | 0.12.2 | OCPI 2.1.1 / 2.2.1 / 2.3.0 models, version translation and the client. **Not** its tariff engine: one pricing engine means one answer |
 | [`oicp-kit`](https://crates.io/crates/oicp-kit) | 0.2 | Hubject OICP, CPO and EMP sides |
 | [`datex2`](https://crates.io/crates/datex2) | 0.3 | DATEX II for the AFIR feed to the Mobilithek |
 | [`iso15118`](https://crates.io/crates/iso15118) | 0.12 | Certificate path validation for Plug & Charge |
@@ -386,7 +385,7 @@ emob does not implement charging protocols; it depends on these libraries:
 | [`en16931`](https://crates.io/crates/en16931), `en16931-formats` | 0.14 | The European e-invoice model, validation, UBL and CII |
 | [`sepa`](https://crates.io/crates/sepa) | 0.10 | SEPA direct debit (pain.008) |
 | [`doubleentry`](https://crates.io/crates/doubleentry) | 0.11 | Bookkeeping in `billd` |
-| [`agentplane`](https://crates.io/crates/agentplane) | 0.66 | The run journal for `agentd` |
+| [`agentplane`](https://crates.io/crates/agentplane) | 0.66 | `agentd`'s run journal and the gate every agent's action on a station passes |
 
 All workspace members require Rust 1.96. Run `just msrv` to check the locked dependency graph at that floor.
 
@@ -414,7 +413,7 @@ All workspace members require Rust 1.96. Run `just msrv` to check the locked dep
 
 | Wire | Partner | Via | State |
 |---|---|---|---|
-| OCPI 2.3.0 (2.2.1 translated at the edge) | peers, most hubs | `ocpi-kit` | library and `roamd` |
+| OCPI 2.3.0 (2.2.1 and 2.1.1 translated at the edge) | peers, most hubs | `ocpi-kit` | library and `roamd` |
 | OICP 2.3 | Hubject | `oicp-kit` | library (outbound documents); `roamd` does not send them |
 | eMIP | GIREVE legacy | — | not supported; GIREVE speaks OCPI |
 | OCHP | e-clearing.net | — | not supported; the specification froze in 2016 |
@@ -424,8 +423,8 @@ The rules that hold across every wire:
 - **Nothing a peer sent is thrown away** — unknown fields and enum values survive
   a round trip.
 - **Identifiers compare canonically and print verbatim.**
-- **Routing comes from the identifier.** A contract id names its issuer in its
-  first five characters; a partner's declared namespaces override that default.
+- **A record goes to the card's issuer**, the party that allowed the charge, never
+  to whoever a contract id's prefix suggests.
 - **Translation cost is reported** through `Crossing`.
 - **An unevaluable restriction never matches.** A tariff element with a
   restriction this build does not understand is not applied, and the rating says
@@ -451,6 +450,8 @@ minimum power the operator is owed. See [§ 14a and the grid](@/docs/smart-charg
 | `check-manifests` | a `cargo publish` that fails after the version is spent |
 | `purity` / `check-graph` | a domain crate reaching a clock, socket or database, directly or through a dependency |
 | `check-constructors` | a type with a validating constructor that derives `Deserialize`, which would let wire data bypass the validation |
+| `check-edge` | an OCPI version named outside `roamd`, a second place to translate it |
+| `check-tree` | a release that links `rsa`, `openidconnect` or the local identity provider |
 | `check-reach` | a public function nothing calls — a rule nobody enforces |
 | `check-api` | documentation naming an API that does not exist |
 | `check-prose` | a user-facing string with a hole from a lost line continuation |

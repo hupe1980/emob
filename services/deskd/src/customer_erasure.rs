@@ -1,202 +1,84 @@
-//! A privacy operator reviews a single portal identity and reopens the provider's durable receipt.
-use std::fmt::Write as _;
+//! A privacy operator reviews the erasure of one person's portal access and
+//! reopens the provider's durable receipt.
+
 use std::sync::Arc;
 
-use axum::extract::{DefaultBodyLimit, Form, Query, Request, State};
-use axum::http::{Method, StatusCode, header};
-use axum::middleware::{self, Next};
-use axum::response::Response;
+use axum::extract::State;
 use axum::routing::{get, post};
-use axum::{Extension, Router};
-use emob_service::authority::OperatorAccess;
-use emob_service::ui::{self, Lang, Status, escape};
+use axum::{Json, Router};
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::Page;
+use crate::api::{Answer, Body, Operator, Privacy, Problem, at, valid_reference};
 use crate::fetch::Why;
-use crate::investigation::{Params, moment, shell, valid_reference, with_status};
-use crate::{Page, language, stations};
 
-const PATH: &str = "/customer-erasure";
-
-pub(super) fn routes() -> Router<Arc<Page>> {
+pub(crate) fn routes() -> Router<Arc<Page>> {
     Router::new()
-        .route(PATH, get(index))
+        .route("/customer-erasure", get(requests))
         .route("/customer-erasure/status", post(status))
         .route("/customer-erasure/review", post(review))
         .route("/customer-erasure/confirm", post(confirm))
-        .layer(DefaultBodyLimit::max(1024))
-        .route_layer(middleware::from_fn(authorize))
 }
 
-#[derive(Clone)]
-struct Privacy {
-    token: String,
-    lang: Lang,
+async fn ask<T: serde::de::DeserializeOwned>(
+    desk: &Page,
+    operator: &Operator,
+    action: &str,
+    input: &Value,
+) -> Result<T, Why> {
+    let url = at(&desk.empd, &format!("/v1/empd/customer/erasure/{action}"));
+    desk.reader
+        .operator_action(&url, &operator.token, input)
+        .await
 }
 
-async fn authorize(mut req: Request, next: Next) -> Response {
-    let params = Query::<Params>::try_from_uri(req.uri()).ok();
-    let lang = language(
-        params.as_ref().and_then(|p| p.lang.as_deref()),
-        req.headers(),
-    );
-    let granted = req
-        .extensions()
-        .get::<OperatorAccess>()
-        .is_some_and(|access| access.can_privacy());
-    if !granted || (req.method() == Method::POST && !stations::same_origin(req.headers())) {
-        return problem(lang, Why::Refused);
-    }
-    let Some(token) = stations::operator_token(req.headers()) else {
-        return problem(lang, Why::Refused);
-    };
-    req.extensions_mut().insert(Privacy { token, lang });
-    let response = next.run(req).await;
-    // Form rejection bodies may otherwise echo private input.
-    if !response.headers().contains_key(header::CACHE_CONTROL)
-        && matches!(response.status().as_u16(), 400 | 413 | 415 | 422)
-    {
-        return problem(lang, Why::Status(response.status().as_u16()));
-    }
-    response
-}
-
-fn title(lang: Lang) -> &'static str {
-    lang.pick("Kundendaten löschen", "Customer erasure")
-}
-
-fn open_link(lang: Lang) -> String {
-    format!(
-        r#"<a class="btn ghost" href="{PATH}?lang={}">{}</a>"#,
-        lang.tag(),
-        lang.pick("Kundenkonto suchen", "Find a customer")
-    )
-}
-
-async fn index(State(desk): State<Arc<Page>>, Extension(privacy): Extension<Privacy>) -> Response {
-    let lang = privacy.lang;
-    let url = format!(
-        "{}/v1/empd/customer/erasure/requests",
-        desk.empd.trim_end_matches('/')
-    );
-    let requested = desk
-        .reader
-        .operator_action::<Vec<Requested>>(&url, &privacy.token, &json!({}))
-        .await;
-    let body = format!(
-        r#"{requested}<form class="card" method="post" action="{PATH}/status?lang={}" autocomplete="off">
-<p><label>{}<br><input type="text" name="subject" maxlength="64" required spellcheck="false" autocapitalize="none"></label></p>
-<button class="btn">{}</button></form>"#,
-        lang.tag(),
-        lang.pick("Portal-Kennung", "Customer sign-in ID"),
-        lang.pick("Kundenkonto öffnen", "Open customer"),
-        requested = requests(lang, requested.as_deref()),
-    );
-    shell(lang, title(lang), &body)
+/// `GET /api/customer-erasure`: what other platforms asked for, due first.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct ErasureRequests {
+    /// The requests.
+    pub items: Vec<ErasureRequest>,
 }
 
 /// An erasure another platform asked for, as `empd` lists it.
-#[derive(Deserialize)]
-struct Requested {
-    sender: String,
-    erasure: String,
-    client_reference: Option<String>,
-    reference: Option<Reference>,
-    #[serde(with = "iso_date")]
-    expected_by: time::Date,
-    days_left: i64,
-    subjects: Vec<String>,
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+pub struct ErasureRequest {
+    /// Who asked.
+    pub sender: String,
+    /// The request's id.
+    pub erasure: String,
+    /// The reference its sender gave it.
+    pub client_reference: Option<String>,
+    /// Whom it is about.
+    pub reference: Option<ErasureReference>,
+    /// `YYYY-MM-DD`: when the answer is due (GDPR Art. 12(3)).
+    pub expected_by: String,
+    /// Days left; less than zero is overdue.
+    pub days_left: i64,
+    /// The portal identities it touches.
+    pub subjects: Vec<String>,
 }
 
-#[derive(Deserialize)]
-struct Reference {
-    kind: String,
-    id: String,
-    scheme: Option<String>,
+/// Whom an erasure is about, in the sender's words.
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+pub struct ErasureReference {
+    /// What kind of record.
+    pub kind: String,
+    /// Its id.
+    pub id: String,
+    /// In whose numbering.
+    pub scheme: Option<String>,
 }
 
-time::serde::format_description!(iso_date, Date, "[year]-[month]-[day]");
-
-/// The requests other platforms sent, due first, each a review away. Every
-/// value came from another system and is escaped as text (SR-112).
-fn requests(lang: Lang, requested: Result<&[Requested], &Why>) -> String {
-    let heading = lang.pick(
-        "Von anderen Systemen angefragt",
-        "Requested by other platforms",
-    );
-    let requested = match requested {
-        Err(_) => {
-            return format!(
-                r#"<section class="card"><h2>{heading}</h2><p class="muted">{}</p></section>"#,
-                lang.pick(
-                    "Die Liste der Anfragen ist gerade nicht erreichbar.",
-                    "The list of requests is unavailable right now."
-                )
-            );
-        }
-        Ok([]) => {
-            return format!(
-                r#"<section class="card"><h2>{heading}</h2><p class="muted">{}</p></section>"#,
-                lang.pick(
-                    "Keine offenen Anfragen. Neue Anfragen erscheinen hier mit ihrer Frist.",
-                    "No open requests. New ones appear here with their due date."
-                )
-            );
-        }
-        Ok(list) => list,
-    };
-    let tag = lang.tag();
-    let mut rows = String::new();
-    for r in requested {
-        let left = match lang {
-            Lang::De => format!("noch {} Tage", r.days_left),
-            Lang::En => format!("{} days left", r.days_left),
-        };
-        let due = match r.days_left {
-            ..0 => ui::status(Status::Critical, lang.pick("überfällig", "overdue")),
-            0..=7 => ui::status(Status::Soon, &left),
-            _ => format!(r#"<span class="muted">{left}</span>"#),
-        };
-        let reference = r.reference.as_ref().map_or_else(String::new, |reference| {
-            format!(
-                "{} {}{}",
-                escape(&reference.kind),
-                escape(&reference.id),
-                reference
-                    .scheme
-                    .as_ref()
-                    .map_or_else(String::new, |s| format!(" ({})", escape(s)))
-            )
-        });
-        let mut reviews = String::new();
-        for subject in &r.subjects {
-            let _ = write!(
-                reviews,
-                r#"<form method="post" action="{PATH}/review?lang={tag}"><input type="hidden" name="subject" value="{subject}"><button class="btn">{review} {subject}</button></form>"#,
-                subject = escape(subject),
-                review = lang.pick("Prüfen:", "Review:"),
-            );
-        }
-        let _ = write!(
-            rows,
-            r#"<tr><td>{expected}<br>{due}</td><td>{sender}</td><td>{reference}<br><span class="muted">{client}</span></td><td>{reviews}</td></tr>"#,
-            expected = r.expected_by,
-            sender = escape(&r.sender),
-            client = escape(r.client_reference.as_deref().unwrap_or(&r.erasure)),
-        );
-    }
-    format!(
-        r#"<section class="card"><h2>{heading}</h2><p class="muted">{explain}</p><div class="scroll"><table><thead><tr><th>{due}</th><th>{from}</th><th>{about}</th><th>{act}</th></tr></thead><tbody>{rows}</tbody></table></div></section>"#,
-        explain = lang.pick(
-            "Das anfragende System hat eine vorläufige Antwort erhalten. Die endgültige Antwort geht automatisch hinaus, sobald alle Portalzugänge gelöscht sind (Art. 12 Abs. 3 DSGVO: ein Monat).",
-            "The requesting platform has a provisional answer. The final answer leaves automatically once every portal access is erased (GDPR Art. 12(3): one month)."
-        ),
-        due = lang.pick("Frist", "Due"),
-        from = lang.pick("Von", "From"),
-        about = lang.pick("Betrifft", "About"),
-        act = lang.pick("Portalzugang", "Portal access"),
-    )
+async fn requests(
+    State(desk): State<Arc<Page>>,
+    Privacy(operator): Privacy,
+) -> Answer<ErasureRequests> {
+    ask(&desk, &operator, "requests", &json!({}))
+        .await
+        .map(|items| Json(ErasureRequests { items }))
+        .map_err(|why| Problem::asked("empd", why))
 }
 
 #[derive(Deserialize, Serialize)]
@@ -207,42 +89,54 @@ struct Subject {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Confirmation {
+struct Confirm {
     subject: String,
     operation: String,
 }
 
-#[derive(Deserialize)]
-struct Outcome {
-    #[serde(rename = "policy")]
-    _policy: Policy,
-    subject: String,
-    accounts: u64,
-    agreements: u64,
-    #[serde(flatten)]
-    state: Disposition,
-}
-
-// Each version represents the precise data classes shown on the review and receipt.
-#[derive(Deserialize)]
+/// Each version names the exact data classes the review and the receipt show;
+/// another policy is no answer.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, JsonSchema)]
 enum Policy {
     #[serde(rename = "portal_access_v1")]
     PortalAccess,
 }
 
-#[derive(Deserialize)]
-#[serde(tag = "state", rename_all = "lowercase")]
-enum Disposition {
+/// `POST /api/customer-erasure/{status,review,confirm}`.
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+pub struct Erasure {
+    policy: Policy,
+    /// The person, as the identity provider names them.
+    pub subject: String,
+    /// Grants on billing accounts.
+    pub accounts: u64,
+    /// Grants on agreements.
+    pub agreements: u64,
+    /// Where it stands.
+    pub state: ErasureState,
+    /// The reference to confirm with, or of the receipt.
+    #[serde(default)]
+    pub operation: Option<String>,
+    /// Who erased.
+    #[serde(default)]
+    #[schemars(with = "Option<String>")]
+    pub actor: Option<emob_service::Actor>,
+    /// When.
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    #[schemars(with = "Option<String>")]
+    pub erased_at: Option<time::OffsetDateTime>,
+}
+
+/// Where an erasure stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum ErasureState {
+    /// The person has access.
     Active,
-    Ready {
-        operation: String,
-    },
-    Erased {
-        operation: String,
-        actor: emob_service::Actor,
-        #[serde(with = "time::serde::rfc3339")]
-        erased_at: time::OffsetDateTime,
-    },
+    /// Reviewed.
+    Ready,
+    /// Erased.
+    Erased,
 }
 
 #[derive(Clone, Copy)]
@@ -253,7 +147,7 @@ enum Action<'a> {
 }
 
 impl Action<'_> {
-    const fn endpoint(self) -> &'static str {
+    const fn name(self) -> &'static str {
         match self {
             Self::Status => "status",
             Self::Review => "review",
@@ -261,243 +155,119 @@ impl Action<'_> {
         }
     }
 
-    fn accepts(self, response: &Disposition) -> bool {
-        match (self, response) {
-            (Self::Status, Disposition::Active) => true,
-            (Self::Review, Disposition::Ready { operation }) => valid_reference(operation),
-            (
-                action,
-                Disposition::Erased {
-                    operation, actor, ..
-                },
-            ) => {
-                valid_reference(operation)
-                    && matches!(actor, emob_service::Actor::Operator(name) if !name.is_empty())
-                    && !matches!(action, Self::Confirm(expected) if expected != operation)
+    fn accepts(self, answer: &Erasure) -> bool {
+        let operation = answer.operation.as_deref();
+        match (self, answer.state) {
+            (Self::Status, ErasureState::Active) => operation.is_none(),
+            (Self::Review, ErasureState::Ready) => operation.is_some_and(valid_reference),
+            (action, ErasureState::Erased) => {
+                operation.is_some_and(valid_reference)
+                    && answer.erased_at.is_some()
+                    && matches!(&answer.actor, Some(emob_service::Actor::Operator(name)) if !name.is_empty())
+                    && !matches!(action, Self::Confirm(expected) if Some(expected) != operation)
             }
             _ => false,
         }
     }
 }
 
+async fn run(
+    desk: &Page,
+    operator: &Operator,
+    action: Action<'_>,
+    subject: &str,
+    input: &Value,
+) -> Result<Json<Erasure>, Why> {
+    let answer: Erasure = ask(desk, operator, action.name(), input).await?;
+    if answer.subject == subject && action.accepts(&answer) {
+        Ok(Json(answer))
+    } else {
+        Err(Why::Unreadable)
+    }
+}
+
 async fn status(
     State(desk): State<Arc<Page>>,
-    Extension(privacy): Extension<Privacy>,
-    Form(input): Form<Subject>,
-) -> Response {
-    ask(
+    Privacy(operator): Privacy,
+    Body(asked): Body<Subject>,
+) -> Answer<Erasure> {
+    run(
         &desk,
-        &privacy,
+        &operator,
         Action::Status,
-        &input.subject,
-        &json!(input),
+        &asked.subject,
+        &json!(asked),
     )
     .await
+    .map_err(|why| Problem::asked("empd", why))
 }
 
 async fn review(
     State(desk): State<Arc<Page>>,
-    Extension(privacy): Extension<Privacy>,
-    Form(input): Form<Subject>,
-) -> Response {
-    ask(
+    Privacy(operator): Privacy,
+    Body(asked): Body<Subject>,
+) -> Answer<Erasure> {
+    run(
         &desk,
-        &privacy,
+        &operator,
         Action::Review,
-        &input.subject,
-        &json!(input),
+        &asked.subject,
+        &json!(asked),
     )
     .await
+    .map_err(|why| Problem::asked("empd", why))
 }
 
 async fn confirm(
     State(desk): State<Arc<Page>>,
-    Extension(privacy): Extension<Privacy>,
-    Form(input): Form<Confirmation>,
-) -> Response {
-    if !valid_reference(&input.operation) {
-        return problem(privacy.lang, Why::Status(400));
+    Privacy(operator): Privacy,
+    Body(asked): Body<Confirm>,
+) -> Answer<Erasure> {
+    if !valid_reference(&asked.operation) {
+        return Err(Problem::invalid());
     }
-    ask(
-        &desk,
-        &privacy,
-        Action::Confirm(&input.operation),
-        &input.subject,
-        &json!(input),
-    )
-    .await
-}
-
-async fn ask(
-    desk: &Page,
-    privacy: &Privacy,
-    action: Action<'_>,
-    subject: &str,
-    body: &Value,
-) -> Response {
-    let url = format!(
-        "{}/v1/empd/customer/erasure/{}",
-        desk.empd.trim_end_matches('/'),
-        action.endpoint()
-    );
-    match desk
-        .reader
-        .operator_action::<Outcome>(&url, &privacy.token, body)
+    let action = Action::Confirm(&asked.operation);
+    run(&desk, &operator, action, &asked.subject, &json!(asked))
         .await
-    {
-        Ok(result) if result.subject == subject && action.accepts(&result.state) => {
-            result.render(privacy.lang, &desk.zone)
-        }
-        Ok(_) => problem(privacy.lang, Why::Unreadable),
-        Err(why) => problem(privacy.lang, why),
-    }
-}
-
-fn problem(lang: Lang, why: Why) -> Response {
-    let (code, message) = match why {
-        Why::Refused | Why::Status(403) => (StatusCode::FORBIDDEN, lang.pick("Diese Aktion erfordert einen Datenschutz-Zugang und ein Formular aus Heute.", "Use an account with privacy access and submit the form from Today.")),
-        Why::Status(400 | 413 | 415 | 422) => (StatusCode::BAD_REQUEST, lang.pick("Prüfen Sie die Portal-Kennung und öffnen Sie die Vorschau erneut.", "Check the sign-in ID and reopen the review.")),
-        Why::Status(404) => (StatusCode::NOT_FOUND, lang.pick("Unter dieser Portal-Kennung wurde kein Kundenkonto gefunden.", "No customer was found for this sign-in ID.")),
-        Why::Status(409) => (StatusCode::CONFLICT, lang.pick("Diese Bestätigung ist nicht mehr gültig. Öffnen Sie das Kundenkonto und prüfen Sie den aktuellen Stand.", "This confirmation is no longer valid. Reopen the customer to review the current status.")),
-        _ => (StatusCode::SERVICE_UNAVAILABLE, lang.pick("Der Anbieter kann den Löschstatus derzeit nicht bestätigen. Öffnen Sie das Kundenkonto erneut, sobald er erreichbar ist.", "The provider cannot confirm the erasure status. Reopen the customer when the service is available.")),
-    };
-    with_status(
-        shell(
-            lang,
-            title(lang),
-            &format!(r#"<p role="alert">{message}</p>{}"#, open_link(lang)),
-        ),
-        code,
-    )
-}
-
-impl Outcome {
-    fn render(&self, lang: Lang, zone: &emob_core::TimeZone) -> Response {
-        let subject = escape(&self.subject);
-        let counts = format!(
-            r#"<dl class="kv"><dt>{}</dt><dd>{subject}</dd><dt>{}</dt><dd>{}</dd><dt>{}</dt><dd>{}</dd></dl>"#,
-            lang.pick("Portal-Kennung", "Customer sign-in ID"),
-            lang.pick("Vertragsfreigaben", "Agreement grants"),
-            self.agreements,
-            lang.pick("Kontofreigaben", "Billing account grants"),
-            self.accounts
-        );
-        let scope = format!(r#"<input type="hidden" name="subject" value="{subject}">"#);
-        let tag = lang.tag();
-        let (heading, content) = match &self.state {
-            Disposition::Active => {
-                let body = format!(
-                    r#"<section class="card"><h2>{active}</h2>{counts}
-<form method="post" action="{PATH}/review?lang={tag}">{scope}<button class="btn">{review}</button></form></section>"#,
-                    active = lang.pick("Aktives Kundenkonto", "Active customer"),
-                    review = lang.pick("Löschung prüfen", "Review erasure"),
-                );
-                (
-                    lang.pick("Löschstatus des Kundenkontos", "Customer erasure status"),
-                    body,
-                )
-            }
-            Disposition::Ready { operation } => {
-                let body = format!(
-                    r#"<section class="card"><h2>{permanent}</h2>{counts}<p>{effect}</p></section>
-{retained}<form class="card-controls" method="post" action="{PATH}/confirm?lang={tag}">{scope}
-<input type="hidden" name="operation" value="{operation}"><button class="btn">{confirm}</button>{back}</form>"#,
-                    permanent = lang.pick("Endgültige Löschung", "Permanent erasure"),
-                    effect = lang.pick(
-                        "Bestätigen Sie die Löschung nach Prüfung des Antrags gemäß Art. 17 DSGVO. Alle Portalsitzungen dieser Person enden. Die Kennung wird gesperrt und bisherige Portalzuordnungen werden auch bei einer Wiederherstellung unlesbar.",
-                        "Confirm after assessing the request under GDPR Article 17. All portal sessions for this customer end. The sign-in ID is disabled and current and historical portal grants become unreadable, including after a restore.",
-                    ),
-                    retained = retention(lang),
-                    operation = escape(operation),
-                    confirm = lang.pick("Portalzugriff endgültig löschen", "Permanently erase portal access"),
-                    back = open_link(lang),
-                );
-                (
-                    lang.pick(
-                        "Löschung des Portalzugriffs prüfen",
-                        "Review customer erasure",
-                    ),
-                    body,
-                )
-            }
-            Disposition::Erased {
-                operation,
-                actor,
-                erased_at,
-            } => {
-                let body = format!(
-                    r#"<section class="card"><h2>{erased}</h2>{counts}<dl class="kv">
-<dt>{who}</dt><dd>{actor}</dd><dt>{when}</dt><dd>{at}</dd><dt>{reference}</dt><dd>{operation}</dd></dl></section>{retained}{back}"#,
-                    erased = lang.pick("Portalzugriff gelöscht", "Portal access erased"),
-                    who = lang.pick("Bestätigt von", "Confirmed by"),
-                    actor = escape(&actor.to_string()),
-                    when = lang.pick("Gelöscht am", "Erased at"),
-                    at = moment(*erased_at, zone, lang),
-                    reference = lang.pick("Belegreferenz", "Receipt reference"),
-                    operation = escape(operation),
-                    retained = retention(lang),
-                    back = open_link(lang),
-                );
-                (lang.pick("Löschbeleg", "Erasure receipt"), body)
-            }
-        };
-        shell(lang, heading, &content)
-    }
-}
-
-fn retention(lang: Lang) -> String {
-    format!(r#"<section class="card"><h2>{}</h2><dl class="kv"><dt>{}</dt><dd>{}</dd><dt>{}</dt><dd>{}</dd></dl></section>"#,
-        lang.pick("Aufbewahrte Nachweise", "Retained evidence"),
-        lang.pick("Rechnungen und Zahlungen", "Invoices and payments"),
-        lang.pick("Ausgestellte Rechnungen unterliegen der steuerlichen Aufbewahrung (§ 14b UStG, Art. 17 Abs. 3 Buchst. b DSGVO). Zugeordnete Zahlungen bleiben für die Buchführung erhalten.", "Issued invoices are retained for tax obligations (German VAT Act § 14b, GDPR Art. 17(3)(b)). Payment allocations remain in the accounting ledger."),
-        lang.pick("Verträge und Ladevorgänge", "Agreements and charging records"),
-        lang.pick("Der Anbieter behält Vertrags- und Ladenachweise für die Vertragsabwicklung und die Prüfung von Forderungen. Eine aktive Ladekarte bleibt nutzbar.", "The provider keeps agreement and charging evidence for contract administration and claims review. An active charging card remains usable."))
+        .map_err(|why| Problem::confirmed("empd", why))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// SR-112: every value another platform sent is text, and an overdue
-    /// request says so.
     // 045-classified-events-erasure/SR-112
     #[test]
-    fn sr_112_a_requested_erasure_renders_as_text_and_names_its_due_date() {
+    fn sr_112_a_requested_erasure_is_text_and_names_its_due_date() {
         let hostile = "<script>alert(1)</script>";
-        let list: Vec<Requested> = serde_json::from_value(json!([{
+        let request: ErasureRequest = serde_json::from_value(json!({
             "sender": hostile, "erasure": "e-1", "client_reference": hostile,
             "reference": {"kind": "account", "id": hostile, "scheme": "konto"},
             "received_at": "2026-10-01T08:00:00Z", "expected_by": "2026-11-01",
             "days_left": -3, "remaining": 1, "subjects": [hostile]
-        }]))
+        }))
         .unwrap();
-        for lang in [Lang::De, Lang::En] {
-            let html = requests(lang, Ok(&list));
-            assert!(!html.contains("<script>"), "{html}");
-            assert!(html.contains("&lt;script&gt;"));
-            assert!(html.contains("data-status=\"critical\""));
-            assert!(html.contains("2026-11-01"));
-            assert!(html.contains(r#"action="/customer-erasure/review?lang="#));
-        }
-        assert!(requests(Lang::En, Ok(&[])).contains("No open requests"));
-        assert!(requests(Lang::En, Err(&Why::Unreadable)).contains("unavailable"));
+        let sent = json!(request);
+        assert_eq!(sent["sender"], hostile, "sent as it is, shown as text");
+        assert_eq!(sent["expected_by"], "2026-11-01");
+        assert!(sent.get("remaining").is_none());
     }
 
     #[test]
-    fn a_changed_erasure_policy_or_unrelated_receipt_cannot_authorize_the_form() {
+    fn a_changed_policy_or_somebody_elses_receipt_is_no_answer() {
         let operation = "e".repeat(64);
         let mut receipt = json!({
             "policy": "portal_access_v1", "subject": "test-subject", "state": "erased",
             "agreements": 1, "accounts": 1, "erased_at": "2026-11-27T08:00:00Z",
             "actor": "operator:Privacy", "operation": operation
         });
-        let parsed: Outcome = serde_json::from_value(receipt.clone()).unwrap();
-        assert!(Action::Confirm(&operation).accepts(&parsed.state));
-        assert!(!Action::Confirm(&"a".repeat(64)).accepts(&parsed.state));
+        let read = |receipt: &Value| serde_json::from_value::<Erasure>(receipt.clone());
+        let erased = read(&receipt).unwrap();
+        assert!(Action::Confirm(&operation).accepts(&erased));
+        assert!(!Action::Confirm(&"a".repeat(64)).accepts(&erased));
         receipt["actor"] = json!("service:billd");
-        let parsed: Outcome = serde_json::from_value(receipt.clone()).unwrap();
-        assert!(!Action::Status.accepts(&parsed.state));
+        assert!(!Action::Status.accepts(&read(&receipt).unwrap()));
         receipt["policy"] = json!("different_scope");
-        assert!(serde_json::from_value::<Outcome>(receipt).is_err());
+        assert!(read(&receipt).is_err());
     }
 }

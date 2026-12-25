@@ -172,7 +172,7 @@ pub async fn stop(
 }
 
 impl<J: Journal> Csmsd<J> {
-    fn connected(
+    pub(crate) fn connected(
         &self,
         identity: &str,
     ) -> Result<(emob_service::estate::Station, Identity, &CsmsHandle), Refusal> {

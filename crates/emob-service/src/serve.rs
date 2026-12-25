@@ -1053,6 +1053,42 @@ pub fn service_only(routes: Router, service: crate::Token) -> Router {
     ))
 }
 
+/// Put a route behind the estate's agent tokens: `csmsd`'s gate and nothing
+/// else. An admitted request carries its agent as an [`crate::Actor`]
+/// extension ([`acting`]).
+///
+/// `401` without a body for any other bearer, and for every bearer when the
+/// estate lists no agent. Every token is compared; the loop does not stop at
+/// a match.
+pub fn agent_only(routes: Router, agents: Vec<(crate::Actor, crate::Token)>) -> Router {
+    let agents = std::sync::Arc::new(agents);
+    routes.layer(axum::middleware::from_fn(
+        move |mut request: axum::extract::Request, next: axum::middleware::Next| {
+            let agents = std::sync::Arc::clone(&agents);
+            async move {
+                let offered = request
+                    .headers()
+                    .get(axum::http::header::AUTHORIZATION)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.strip_prefix("Bearer "));
+                let mut admitted = None;
+                for (actor, token) in agents.iter() {
+                    if offered.is_some_and(|offered| token.verify(offered)) {
+                        admitted = Some(actor.clone());
+                    }
+                }
+                match admitted {
+                    Some(actor) => {
+                        acting(&mut request, actor);
+                        next.run(request).await
+                    }
+                    None => axum::response::IntoResponse::into_response(StatusCode::UNAUTHORIZED),
+                }
+            }
+        },
+    ))
+}
+
 /// Put a daemon's read model behind the estate's operator tokens.
 ///
 /// `401` without a body for anybody else — including everybody, when the estate
@@ -1073,13 +1109,20 @@ pub fn operator_write(routes: Router, operators: crate::authority::Operators) ->
     )
 }
 
-/// Require a named operator explicitly granted access to receivables.
+/// Require a named operator explicitly granted finance access.
 pub fn finance_only(routes: Router, operators: crate::authority::Operators) -> Router {
     operator_gate(
         routes,
         operators,
         crate::authority::OperatorAccess::can_finance,
     )
+}
+
+/// Require a named operator granted finance and writes: one who may act on money.
+pub fn finance_write(routes: Router, operators: crate::authority::Operators) -> Router {
+    operator_gate(routes, operators, |access| {
+        access.can_finance() && access.can_write()
+    })
 }
 
 /// Require a named operator explicitly entrusted with customer erasure.
@@ -1377,7 +1420,7 @@ mod tests {
                 "frame-ancestors 'none'",
                 "form-action 'self'",
                 "require-trusted-types-for 'script'",
-                "trusted-types emob-heute",
+                "trusted-types 'none'",
             ] {
                 assert!(policy.contains(directive), "{directive}: {policy}");
             }
@@ -1776,5 +1819,55 @@ mod tests {
             let answer = guarded.call(request(offered)).await.unwrap();
             assert_eq!(answer.status(), want, "{offered:?}");
         }
+    }
+
+    // 064-the-estate-among-others/SR-457
+    #[tokio::test]
+    async fn sr_457_the_gate_answers_an_agent_as_itself_and_nobody_else() {
+        use crate::authority::Token;
+        let gate = || {
+            Router::new().route(
+                "/v1/testd/agent/calls",
+                get(
+                    |axum::Extension(actor): axum::Extension<crate::Actor>| async move {
+                        actor.to_string()
+                    },
+                ),
+            )
+        };
+        let request = |token: Option<&str>| {
+            let mut builder = Request::builder().uri("/v1/testd/agent/calls");
+            if let Some(token) = token {
+                builder = builder.header("authorization", format!("Bearer {token}"));
+            }
+            builder.body(Body::empty()).unwrap()
+        };
+        let agents = vec![
+            (
+                crate::Actor::agent("support").unwrap(),
+                Token::new("a-token"),
+            ),
+            (crate::Actor::agent("field").unwrap(), Token::new("b-token")),
+        ];
+        let mut guarded = agent_only(gate(), agents);
+        for (offered, want) in [
+            (None, None),
+            (Some("ops"), None),
+            (Some("a-toke"), None),
+            (Some("a-token"), Some("agent:support")),
+            (Some("b-token"), Some("agent:field")),
+        ] {
+            let answer = guarded.call(request(offered)).await.unwrap();
+            match want {
+                None => assert_eq!(answer.status(), StatusCode::UNAUTHORIZED, "{offered:?}"),
+                Some(actor) => {
+                    let body = axum::body::to_bytes(answer.into_body(), 64).await.unwrap();
+                    assert_eq!(body, actor.as_bytes(), "{offered:?}");
+                }
+            }
+        }
+        let mut unconfigured = agent_only(gate(), Vec::new());
+        let answer = unconfigured.call(request(Some("a-token"))).await.unwrap();
+        assert_eq!(answer.status(), StatusCode::UNAUTHORIZED);
     }
 }

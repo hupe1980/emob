@@ -14,11 +14,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use emob_service::estate::{self, Env};
 use emob_service::{Identity, Shutdown};
+use ocpi_kit::ModuleId;
 use ocpi_kit::client::{ClientConfig, OcpiClient, OcpiRequest};
 use ocpi_kit::server::InMemoryTokenStore;
 use ocpi_kit::transport::{CredentialsToken, OcpiError};
 use ocpi_kit::types::Url as KitUrl;
-use ocpi_kit::{ModuleId, VersionNumber};
 use serde_json::{Value, json};
 
 const DEMO: &str = include_str!("../../../deploy/estate.example.toml");
@@ -185,7 +185,6 @@ async fn peer_platform() -> SocketAddr {
         ),
     );
     let inner = ocpi_kit::server::OcpiRouter::new(
-        VersionNumber::V2_3_0,
         KitUrl::new_lenient(format!("http://{addr}/ocpi")),
         tokens,
     )
@@ -298,8 +297,8 @@ async fn start(name: &str, partners: &str) -> Node {
         .replace("http://127.0.0.1:9583", &format!("http://{http}"))
         .replace("http://127.0.0.1:9585", &empd)
         .replace(
-            "cdr_owners = []\nparty = \"DE*MSP\"",
-            "cdr_owners = [\"NL*TNM\"]\nparty = \"DE*MSP\"",
+            "roles = [\"emsp\"]",
+            "roles = [\"emsp\"]\ncdr_owners = [\"NL*TNM\"]",
         )
         .replace("\n[billing]\n", &format!("{partners}\n[billing]\n"));
     let estate: roamd::daemon::Estate = estate::from_str(&text).expect("the demo estate");

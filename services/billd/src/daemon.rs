@@ -65,6 +65,12 @@ pub struct Estate {
     /// Systems outside the estate that receive events.
     #[serde(default)]
     pub subscribers: Vec<emob_service::estate::Subscriber>,
+    /// The account system closed retail months are handed to.
+    #[serde(default)]
+    pub account_system: Option<emob_service::estate::AccountSystem>,
+    /// The payers whose bills it issues.
+    #[serde(default)]
+    pub retail_accounts: Vec<emob_service::estate::RetailAccount>,
 }
 
 impl Estate {
@@ -357,6 +363,92 @@ fn announcing(
     })
 }
 
+/// The account system, where the estate names one: its secrets resolved and
+/// its own, its URL refused unless https or loopback.
+fn account_system(
+    estate: &Estate,
+    env: &Env,
+    list: &[emob_service::estate::Subscription],
+    internal: &emob_service::webhook::Secret,
+    key: &Arc<DataKey>,
+) -> Result<Option<Arc<crate::handover::System>>> {
+    emob_service::estate::led_accounts(estate.account_system.as_ref(), &estate.retail_accounts)?;
+    let Some(system) = &estate.account_system else {
+        return Ok(None);
+    };
+    Ok(Some(Arc::new(crate::handover::System::new(
+        &system.url,
+        system.credentials(env, list, Some(internal))?,
+        emob_service::cloudevent::Emitter::new(&estate.deployment, "billd"),
+        estate.retail_accounts.clone(),
+        Arc::clone(key),
+        estate.parties.provider.clone(),
+    )?)))
+}
+
+/// The invoice pages' key, kept beside the journal.
+fn invoice_pages(
+    journal: &std::path::Path,
+    estate: &Estate,
+) -> Result<Arc<crate::invoice_page::Invoices>> {
+    let beside = journal.parent().unwrap_or(std::path::Path::new("."));
+    Ok(Arc::new(
+        crate::invoice_page::Invoices::open(beside, estate.billing.public_url.as_deref())
+            .context("opening billd's invoice.key")?,
+    ))
+}
+
+/// Close what is due every [`TICK`] until shutdown.
+fn calendar(
+    books: Arc<Mutex<Books<Journal>>>,
+    estate: Estate,
+    stopping: Shutdown,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(TICK);
+        loop {
+            tokio::select! {
+                _ = ticker.tick() => close_what_is_due(&books, &estate, time::OffsetDateTime::now_utc().date()),
+                () = stopping.wait() => return,
+            }
+        }
+    })
+}
+
+/// The longest wait between two passes while the account system does not answer.
+const BACKOFF: std::time::Duration = std::time::Duration::from_mins(5);
+
+/// Hand over what is due and read the feed, every `every`; while the account
+/// system does not answer, or something waits to be tried again, twice as
+/// long each time, up to [`BACKOFF`].
+fn handing_over(
+    system: Arc<crate::handover::System>,
+    books: Arc<Mutex<Books<Journal>>>,
+    clock: emob_service::Clock,
+    stopping: Shutdown,
+    every: std::time::Duration,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut wait = every;
+        loop {
+            let now = clock();
+            let passed = crate::handover::pass(&books, &system, now).await;
+            if passed != crate::handover::Passed::Stopped {
+                crate::handover::feed::read(&books, &system, now).await;
+            }
+            wait = if passed == crate::handover::Passed::Through {
+                every
+            } else {
+                (wait * 2).min(BACKOFF)
+            };
+            tokio::select! {
+                () = tokio::time::sleep(wait) => {}
+                () = stopping.wait() => return,
+            }
+        }
+    })
+}
+
 /// billd's journal, sealed and signed, folded into its books.
 async fn open_books(
     journal: &std::path::Path,
@@ -424,21 +516,19 @@ pub async fn run_with_clock(options: Options, clock: emob_service::Clock) -> Res
     let list = emob_service::estate::subscriptions(&estate.subscribers, &env)?;
     emob_service::estate::separate_subscriber_keys(&list, &secret)?;
     let dispatcher = dispatcher(&estate, &env, &list, &secret)?;
+
+    let key = Arc::new(DataKey::from_env(DATA_KEY, &env)?);
+    let account_system = account_system(&estate, &env, &list, &secret, &key)?;
     let subscribers = crate::deliver::Subscribers::new(
         list,
         emob_service::cloudevent::Emitter::new(&estate.deployment, "billd"),
         std::time::Duration::from_secs(10),
     )?;
     let readiness = Readiness::new().expecting(NUMBERING);
-    let key = Arc::new(DataKey::from_env(DATA_KEY, &env)?);
     let books = open_books(&journal, &estate, &env, Arc::clone(&key))
         .await?
         .delivering_to(subscribers.names(), delivery_syntax(&estate));
-    let beside = journal.parent().unwrap_or(std::path::Path::new("."));
-    let invoices = Arc::new(
-        crate::invoice_page::Invoices::open(beside, estate.billing.public_url.as_deref())
-            .context("opening billd's invoice.key")?,
-    );
+    let invoices = invoice_pages(&journal, &estate)?;
 
     readiness.up(NUMBERING);
     let latest = books.journal().latest();
@@ -460,38 +550,40 @@ pub async fn run_with_clock(options: Options, clock: emob_service::Clock) -> Res
     .merge(crate::retail::router(
         Arc::clone(&books),
         &estate,
-        clock,
-        operators,
+        Arc::clone(&clock),
+        operators.clone(),
         key,
     )?)
     .merge(crate::invoice_page::router(
         Arc::clone(&books),
         Arc::clone(&invoices),
+    ))
+    .merge(crate::handover::http::router(
+        &books,
+        account_system.as_ref(),
+        operators,
     ));
     let bound = emob_service::serve::Listeners::bind(http, ops).await?;
     let (addr, ops) = (bound.public_addr, bound.ops_addr);
 
-    let mut tasks = Vec::new();
-    let calendar = Arc::clone(&books);
-    let due = estate.clone();
-    let stopping = shutdown.clone();
-    tasks.push(tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(TICK);
-        loop {
-            tokio::select! {
-                _ = ticker.tick() => close_what_is_due(&calendar, &due, time::OffsetDateTime::now_utc().date()),
-                () = stopping.wait() => return,
-            }
-        }
-    }));
+    let mut tasks = vec![calendar(
+        Arc::clone(&books),
+        estate.clone(),
+        shutdown.clone(),
+    )];
+    let every = std::time::Duration::from_secs(estate.services.retry_secs.max(1));
     tasks.extend(deliveries(
         dispatcher,
         subscribers,
         &books,
         &invoices,
         &shutdown,
-        std::time::Duration::from_secs(estate.services.retry_secs.max(1)),
+        every,
     ));
+    tasks
+        .extend(account_system.map(|system| {
+            handing_over(system, Arc::clone(&books), clock, shutdown.clone(), every)
+        }));
     let server = Server::new(identity, readiness, shutdown.clone())
         .public(estate.billing.public_url.clone())
         .disclosing(estate.security.as_ref())

@@ -1,0 +1,258 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:open-utility-stack:payment-outcome:1",
+  "title": "payment-outcome@1",
+  "description": "What happened to money an engine billed or credited: a payment booked, released for the whole account, paid out, set off, or taken back. A profile of TMF676 Payment Management (Payment and Refund), with the charges it settled. The account system (konto) emits it to the engine whose contracts or charges it touches; each engine receives only its own contracts and charges, so one payment across two engines is two documents. It goes on the bus: references and amounts, never a name or a bank account (G7). The engine reads it for what only it may report or decide: a credit really paid (EnFG § 13 Abs. 1), a prepaid top-up, a suspension that a payment ends.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "profile",
+    "client_reference",
+    "account",
+    "payment",
+    "state",
+    "on",
+    "amount"
+  ],
+  "properties": {
+    "profile": {
+      "const": "payment-outcome@1"
+    },
+    "client_reference": {
+      "$ref": "urn:open-utility-stack:common:reference:1#/$defs/ClientReference",
+      "description": "The outcome's identity within the account system and tenant; a replay of the same outcome carries the same reference."
+    },
+    "account": {
+      "description": "The contract account.",
+      "type": "string",
+      "pattern": "\\S",
+      "maxLength": 128
+    },
+    "payment": {
+      "description": "The account system's id of the money movement: the payment, the payout or the set-off; for a transfer also its SEPA end-to-end reference. Every state of one movement names the same id.",
+      "type": "string",
+      "pattern": "\\S",
+      "maxLength": 128
+    },
+    "state": {
+      "description": "`booked`: money from the customer is on the account. `released`: a payment made for one contract may now settle the whole account. `paid_out`: money went to the customer. `set_off`: a credit and a debit were netted and no money moved. `returned`: a booked payment or a payout was taken back, by the bank or by a clerk; what it settled is owed again.",
+      "enum": [
+        "booked",
+        "released",
+        "paid_out",
+        "set_off",
+        "returned"
+      ]
+    },
+    "direction": {
+      "description": "Which way the money moved: `in` from the customer, `out` to the customer. Absent for `set_off`.",
+      "enum": [
+        "in",
+        "out"
+      ]
+    },
+    "on": {
+      "description": "The value date of a booked payment, the bank's booking day of a payout, or the day of the release, set-off or return.",
+      "$ref": "urn:open-utility-stack:common:time:1#/$defs/Date"
+    },
+    "amount": {
+      "description": "The whole movement, never negative; `direction` says which way. For `set_off` the amount netted.",
+      "allOf": [
+        {
+          "$ref": "urn:open-utility-stack:common:money:1#/$defs/Money"
+        },
+        {
+          "properties": {
+            "value": {
+              "not": {
+                "pattern": "^-"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "contract": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]*:[a-z][a-z0-9-]*/\\S+$",
+      "maxLength": 160,
+      "description": "The contract a payment was made for, as `<producer>:<kind>/<id>`, when it was made for one (an RF reference registered for it); always the receiving engine's own."
+    },
+    "rf_reference": {
+      "description": "The ISO 11649 creditor reference the transfer carried, which tied it to `contract`.",
+      "type": "string",
+      "pattern": "^RF[0-9]{2}[0-9A-Z]{1,21}$"
+    },
+    "reason": {
+      "description": "Why it was taken back: the ISO 20022 return reason code, such as `FRAD` or `AC04`; `NARR` when a clerk took it back.",
+      "type": "string",
+      "pattern": "^[A-Z0-9]{4}$"
+    },
+    "settled": {
+      "description": "The receiving engine's charges this movement settled, or owes again when `returned`, each with the part it covered: a movement may settle several charges, and a charge may be settled in parts across movements.",
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 1000,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "charge",
+          "amount"
+        ],
+        "properties": {
+          "charge": {
+            "$ref": "urn:open-utility-stack:common:reference:1#/$defs/ClientReference",
+            "description": "The `client_reference` of the engine's `rated-charge@1`."
+          },
+          "contract": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9-]*:[a-z][a-z0-9-]*/\\S+$",
+            "maxLength": 160,
+            "description": "The charge's contract, where it has one."
+          },
+          "amount": {
+            "description": "The part of the charge settled, never negative, at the bill's precision (to the cent).",
+            "allOf": [
+              {
+                "$ref": "urn:open-utility-stack:common:money:1#/$defs/Money"
+              },
+              {
+                "properties": {
+                  "value": {
+                    "not": {
+                      "pattern": "^-"
+                    }
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    "extensions": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object"
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "state": {
+            "const": "set_off"
+          }
+        }
+      },
+      "then": {
+        "not": {
+          "required": [
+            "direction"
+          ]
+        }
+      },
+      "else": {
+        "required": [
+          "direction"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "state": {
+            "enum": [
+              "booked",
+              "released"
+            ]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "direction": {
+            "const": "in"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "state": {
+            "const": "paid_out"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "direction": {
+            "const": "out"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "state": {
+            "const": "returned"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "reason"
+        ]
+      },
+      "else": {
+        "not": {
+          "required": [
+            "reason"
+          ]
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "state": {
+            "const": "released"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "contract"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "state": {
+            "enum": [
+              "paid_out",
+              "set_off"
+            ]
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "settled"
+        ]
+      }
+    },
+    {
+      "dependentRequired": {
+        "rf_reference": [
+          "contract"
+        ]
+      }
+    }
+  ]
+}

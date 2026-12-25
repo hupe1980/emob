@@ -5,9 +5,7 @@ use axum::http::StatusCode;
 use axum::response::Response;
 use emob_service::ui::{self, Lang, Shell, escape};
 
-use crate::client::{
-    Agreement, Customer, DocumentKind, History, Invoice, Owners, Receipt, WithdrawalStatus,
-};
+use crate::client::{Agreement, Customer, History, Owners, Receipt, WithdrawalStatus};
 
 fn shell(owners: &Owners, lang: Lang, title: &str, body: &str) -> Response {
     ui::html(ui::page_with(
@@ -19,7 +17,6 @@ fn shell(owners: &Owners, lang: Lang, title: &str, body: &str) -> Response {
             script: None,
         },
         body,
-        "",
         &footer(owners, lang),
     ))
 }
@@ -74,13 +71,13 @@ pub(crate) fn accessibility(owners: &Owners, lang: Lang) -> Response {
 <p class="back"><a href="/customer/?lang={tag}">{back}</a></p>"#,
         service = lang.pick("Der Dienst", "The service"),
         service_text = lang.pick(
-            "Im Kundenportal sehen Sie Ihre Ladevorgänge mit ihren signierten Messwerten, Ihre Belege und Rechnungen, Ihre Verträge und Ihren Saldo, und laden Ihre Rechnungen herunter.",
-            "In the customer portal you see your charging sessions with their signed meter values, your receipts and invoices, your agreements and your balance, and download your invoices."
+            "Im Kundenportal sehen Sie Ihre Ladevorgänge mit ihren signierten Messwerten, Ihre Belege und Ihre Verträge. Rechnungen und Kontostand finden Sie im Kundenkonto, zu dem ein Link führt.",
+            "In the customer portal you see your charging sessions with their signed meter values, your receipts and your agreements. Bills and balance are in the customer account, which a link leads to."
         ),
         use_ = lang.pick("So nutzen Sie ihn", "How to use it"),
         use_text = lang.pick(
-            "Sie melden sich mit Ihrer Benutzerkennung und Ihrem Zugangsschlüssel an. Jede Seite hat dieselbe Gliederung: eine Kopfzeile, einen Link „Zum Inhalt“ und den Inhalt. Mit „Abmelden“ beenden Sie die Sitzung.",
-            "You sign in with your user ID and access key. Every page has the same structure: a header, a “Skip to content” link and the content. “Sign out” ends the session."
+            "Sie melden sich beim Anmeldedienst Ihres Anbieters an. Jede Seite hat dieselbe Gliederung: eine Kopfzeile, einen Link „Zum Inhalt“ und den Inhalt. Mit „Abmelden“ beenden Sie die Sitzung.",
+            "You sign in at your provider's sign-in service. Every page has the same structure: a header, a “Skip to content” link and the content. “Sign out” ends the session."
         ),
         meets = lang.pick("Wie er die Anforderungen erfüllt", "How it meets the requirements"),
         meets_text = lang.pick(
@@ -122,23 +119,95 @@ fn logout(lang: Lang) -> String {
     )
 }
 
-pub(crate) fn sign_in(owners: &Owners, lang: Lang, message: Option<&str>) -> Response {
+/// Nobody is signed in: one link, to the operator's identity provider.
+pub(crate) fn signed_out(
+    owners: &Owners,
+    lang: Lang,
+    status: StatusCode,
+    message: Option<&str>,
+) -> Response {
     let title = lang.pick("Anmelden", "Sign in");
     let alert = message
         .map(|s| format!(r#"<p role="alert">{}</p>"#, escape(s)))
         .unwrap_or_default();
-    let mut body = format!(
-        r#"<div class="head"><h1>{title}</h1>{}</div>{alert}"#,
-        language(lang, 0)
+    let body = format!(
+        r#"<div class="head"><h1>{title}</h1>{}</div>{alert}<section class="card"><p>{}</p><a class="btn" href="/customer/signin?lang={tag}&amp;return=%2Fcustomer%2F%3Flang%3D{tag}">{}</a></section>"#,
+        language(lang, 0),
+        lang.pick(
+            "Sie melden sich mit Ihrem Kundenkonto beim Anmeldedienst Ihres Anbieters an.",
+            "You sign in with your customer account at your provider's sign-in service."
+        ),
+        lang.pick("Weiter zur Anmeldung", "Continue to sign-in"),
+        tag = lang.tag(),
     );
-    let _ = write!(
-        body,
-        r#"<form class="card" method="post" action="/customer/login?lang={}"><p><label for="subject">{}</label><br><input id="subject" name="subject" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="64" required></p><p><label for="secret">{}</label><br><input id="secret" name="secret" type="password" autocomplete="current-password" maxlength="64" required></p><button class="btn" type="submit">{title}</button></form>"#,
+    let mut response = shell(owners, lang, title, &body);
+    *response.status_mut() = status;
+    response
+}
+
+/// The identity provider does not answer. There is no other way in.
+pub(crate) fn unreachable(owners: &Owners, lang: Lang) -> Response {
+    let title = lang.pick(
+        "Anmeldedienst nicht erreichbar",
+        "Sign-in service unreachable",
+    );
+    let body = format!(
+        r#"<div class="head"><h1>{title}</h1>{}</div><section class="card"><p>{}</p><p>{}</p><a class="btn ghost" href="/customer/?lang={}">{}</a></section>"#,
+        language(lang, 0),
+        ui::status(
+            ui::Status::Critical,
+            lang.pick("Nicht erreichbar", "Unreachable")
+        ),
+        lang.pick(
+            "Der Anmeldedienst Ihres Anbieters antwortet gerade nicht. Ohne ihn ist keine Anmeldung möglich.",
+            "Your provider's sign-in service is not answering. Nobody can sign in without it."
+        ),
         lang.tag(),
-        lang.pick("Benutzerkennung", "User ID"),
-        lang.pick("Zugangsschlüssel", "Access key")
+        lang.pick("Erneut versuchen", "Try again"),
     );
-    shell(owners, lang, title, &body)
+    let mut response = shell(owners, lang, title, &body);
+    *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+    response
+}
+
+/// The form a code from the provider is entered in.
+fn invitation(lang: Lang) -> String {
+    format!(
+        r#"<form class="card" method="post" action="/customer/invitation?lang={}"><h2>{}</h2><p>{}</p><p><label for="code">{}</label><br><input id="code" name="code" type="text" autocomplete="one-time-code" autocapitalize="none" spellcheck="false" maxlength="64" required></p><button class="btn" type="submit">{}</button></form>"#,
+        lang.tag(),
+        lang.pick("Einladung einlösen", "Redeem an invitation"),
+        lang.pick(
+            "Ihr Mobilitätsanbieter gibt Ihnen einen Einladungscode. Er verbindet Ihre Anmeldung einmalig mit Ihrem Vertrag.",
+            "Your mobility provider gives you an invitation code. It links your sign-in to your agreement, once."
+        ),
+        lang.pick("Einladungscode", "Invitation code"),
+        lang.pick("Einlösen", "Redeem"),
+    )
+}
+
+/// The code was not taken: unknown, used, expired, or too many tries.
+pub(crate) fn invitation_refused(owners: &Owners, lang: Lang, status: StatusCode) -> Response {
+    let title = lang.pick("Einladung nicht eingelöst", "Invitation not redeemed");
+    let hint = if status == StatusCode::TOO_MANY_REQUESTS {
+        lang.pick(
+            "Zu viele Versuche. Versuchen Sie es in einer Minute erneut.",
+            "Too many attempts. Please try again in a minute.",
+        )
+    } else {
+        lang.pick(
+            "Dieser Code ist unbekannt, bereits eingelöst oder abgelaufen. Bitten Sie Ihren Mobilitätsanbieter um einen neuen.",
+            "This code is unknown, already redeemed or expired. Ask your mobility provider for a new one.",
+        )
+    };
+    let body = format!(
+        r#"<div class="head"><h1>{title}</h1><div class="card-controls noprint">{}</div></div><p role="alert">{}</p>{}"#,
+        logout(lang),
+        ui::status_markup(ui::Status::Critical, hint),
+        invitation(lang),
+    );
+    let mut response = shell(owners, lang, title, &body);
+    *response.status_mut() = status;
+    response
 }
 
 pub(crate) fn problem(
@@ -163,14 +232,17 @@ pub(crate) fn problem(
             ),
         ),
         StatusCode::CONFLICT => (
-            lang.pick("Kein aktueller Rechnungssaldo", "No current balance for this invoice"),
-            lang.pick("Prüfen Sie neuere Belege in Ihrer Übersicht. Bei einer neuen Rechnung kann die Buchung noch ausstehen.", "Check your overview for later documents. A newly issued invoice may still be awaiting booking."),
+            lang.pick("Nicht mehr aktuell", "No longer current"),
+            lang.pick(
+                "Der Stand hat sich geändert. Öffnen Sie Ihre Übersicht erneut.",
+                "This has changed in the meantime. Open your overview again.",
+            ),
         ),
         StatusCode::NOT_FOUND => (
-            lang.pick("Dokument nicht verfügbar", "Document unavailable"),
+            lang.pick("Nicht gefunden", "Not found"),
             lang.pick(
-                "Öffnen Sie die Übersicht, um Ihre verfügbaren Dokumente zu sehen.",
-                "Open your overview to see the documents available to you.",
+                "Öffnen Sie die Übersicht, um zu sehen, was für Sie verfügbar ist.",
+                "Open your overview to see what is available to you.",
             ),
         ),
         _ => (
@@ -237,140 +309,6 @@ fn agreement(body: &mut String, a: &Agreement, lang: Lang, owners: &Owners) {
         );
     }
     body.push_str("</article>");
-}
-
-fn invoice(body: &mut String, item: &Invoice, lang: Lang, balances: bool, page: u32) {
-    let kind = match item.kind {
-        DocumentKind::Invoice => lang.pick("Rechnung", "Invoice"),
-        DocumentKind::Credit => lang.pick("Stornobeleg", "Credit note"),
-        DocumentKind::LineCredit => lang.pick("Positionsgutschrift", "Line credit"),
-        DocumentKind::Replacement => lang.pick("Ersatzrechnung", "Replacement invoice"),
-    };
-    let _ = write!(
-        body,
-        r#"<article class="card bill"><h3>{kind} · {}</h3><p class="value num">{} {}</p><dl class="kv">"#,
-        escape(&item.period),
-        escape(&if lang == Lang::De {
-            item.payable.replace('.', ",")
-        } else {
-            item.payable.clone()
-        }),
-        escape(&item.currency)
-    );
-    field(
-        body,
-        lang.pick("Dokumentnummer", "Document number"),
-        &item.number,
-    );
-    field(
-        body,
-        lang.pick("Rechnungskonto", "Billing account"),
-        &item.account,
-    );
-    if let Some(replaced) = &item.supersedes {
-        field(
-            body,
-            lang.pick("Vorherige Rechnung", "Previous invoice"),
-            replaced,
-        );
-    }
-    let _ = write!(
-        body,
-        r#"</dl><form method="post" action="/customer/document?lang={}"><input type="hidden" name="number" value="{}"><p><button class="btn" type="submit" aria-label="{} {}">{}</button></p></form>"#,
-        lang.tag(),
-        escape(&item.number),
-        lang.pick("UBL herunterladen", "Download UBL"),
-        escape(&item.number),
-        lang.pick("UBL herunterladen", "Download UBL")
-    );
-    if balances && !matches!(item.kind, DocumentKind::Credit) {
-        let number = match item.kind {
-            DocumentKind::LineCredit => item.supersedes.as_deref(),
-            _ => Some(item.number.as_str()),
-        };
-        if let Some(number) = number {
-            let label = lang.pick("Rechnungssaldo ansehen", "View invoice balance");
-            let _ = write!(
-                body,
-                r#"<form method="post" action="/customer/balance?lang={}&amp;page={page}"><input type="hidden" name="number" value="{number}"><button class="btn ghost" type="submit" aria-label="{label} · {number}">{label}</button></form>"#,
-                lang.tag(),
-                number = escape(number),
-            );
-        }
-    }
-    body.push_str("</article>");
-}
-
-pub(crate) fn balance(
-    owners: &Owners,
-    b: &crate::client::Balance,
-    lang: Lang,
-    page: u32,
-) -> Response {
-    let title = lang.pick("Rechnungssaldo", "Invoice balance");
-    let mut body = format!(
-        r#"<div class="head"><h1>{title}</h1></div><section class="card"><h2>{}</h2><dl class="kv">"#,
-        escape(&b.number)
-    );
-    let digits = b.currency.minor_unit_digits();
-    let scale = 10_u64.pow(digits);
-    let mut amount = |label: &str, magnitude: u64| {
-        let whole = magnitude / scale;
-        let value = if digits == 0 {
-            whole.to_string()
-        } else {
-            format!(
-                "{whole}{}{:0width$}",
-                lang.pick(",", "."),
-                magnitude % scale,
-                width = digits as usize
-            )
-        };
-        field(&mut body, label, &format!("{value} {}", b.currency));
-    };
-    amount(
-        lang.pick("Rechnungsbetrag", "Original amount"),
-        b.amount_minor,
-    );
-    amount(
-        lang.pick("Positionsgutschriften", "Line credits"),
-        b.credited_minor,
-    );
-    amount(
-        lang.pick("Zugeordnete Zahlungen", "Payments applied"),
-        b.paid_minor,
-    );
-    if b.incoming_minor > 0 {
-        amount(
-            lang.pick(
-                "Guthaben aus anderen Rechnungen",
-                "Credit from other invoices",
-            ),
-            b.incoming_minor,
-        );
-    }
-    if b.outgoing_minor > 0 {
-        amount(
-            lang.pick(
-                "Guthaben für andere Rechnungen verwendet",
-                "Credit used on other invoices",
-            ),
-            b.outgoing_minor,
-        );
-    }
-    let remaining = if b.due_minor < 0 {
-        lang.pick("Guthaben", "Credit balance")
-    } else {
-        lang.pick("Offener Betrag", "Amount due")
-    };
-    amount(remaining, b.due_minor.unsigned_abs());
-    let _ = write!(
-        body,
-        r#"</dl></section><p><a class="btn ghost" href="/customer/?lang={}&amp;page={page}">{}</a></p>"#,
-        lang.tag(),
-        lang.pick("Zur Übersicht", "Back to overview")
-    );
-    shell(owners, lang, title, &body)
 }
 
 fn render_receipt(body: &mut String, receipt: &Receipt, lang: Lang, owners: &Owners) {
@@ -492,12 +430,23 @@ pub(crate) fn overview(
 ) -> Response {
     let title = lang.pick("Meine Übersicht", "My overview");
     let mut body = format!(
-        r#"<div class="head"><h1>{title}</h1><div class="card-controls noprint">{}{}</div></div><p>{} <b>{}</b></p>"#,
+        r#"<div class="head"><h1>{title}</h1><div class="card-controls noprint">{}{}</div></div>"#,
         language(lang, p),
-        logout(lang),
-        lang.pick("Angemeldet als", "Signed in as"),
-        escape(&customer.subject)
+        logout(lang)
     );
+    // Signed in, but nothing is linked yet: say how it gets linked, show no contract.
+    if customer.accounts.is_empty() && customer.agreements.is_empty() {
+        let _ = write!(
+            body,
+            "<p>{}</p>{}",
+            lang.pick(
+                "Mit Ihrer Anmeldung ist noch kein Vertrag verbunden.",
+                "No agreement is linked to your sign-in yet."
+            ),
+            invitation(lang)
+        );
+        return shell(owners, lang, title, &body);
+    }
     let _ = write!(
         body,
         "<section><h2>{}</h2>",
@@ -522,8 +471,8 @@ pub(crate) fn overview(
                 "Billing temporarily unavailable"
             ),
             lang.pick(
-                "Rechnungen und Ladebelege können derzeit nicht geladen werden.",
-                "Invoices and charging receipts could not be loaded."
+                "Ladebelege können derzeit nicht geladen werden.",
+                "Charging receipts could not be loaded."
             ),
             lang.tag(),
             lang.pick("Erneut laden", "Try again")
@@ -532,22 +481,23 @@ pub(crate) fn overview(
         *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
         return response;
     };
-    if !customer.accounts.is_empty() || !history.invoices.is_empty() {
+    // Bills and the balance are the account system's: one link, no copy here.
+    if let Some(bills) = owners
+        .bills
+        .as_deref()
+        .filter(|_| !customer.accounts.is_empty())
+    {
         let _ = write!(
             body,
-            "<section><h2>{}</h2>",
-            lang.pick("Rechnungen", "Invoices")
+            r#"<section class="card"><h2>{}</h2><p>{}</p><a class="btn" href="{}" rel="noopener noreferrer">{}</a></section>"#,
+            lang.pick("Rechnungen und Kontostand", "Bills and balance"),
+            lang.pick(
+                "Ihre Rechnungen, Zahlungen und Ihren Kontostand finden Sie im Kundenkonto.",
+                "Your bills, payments and balance are in your customer account."
+            ),
+            escape(bills),
+            lang.pick("Zum Kundenkonto", "Open customer account")
         );
-        if history.invoices.is_empty() {
-            body.push_str(lang.pick(
-                "<p>Keine Rechnungen auf dieser Seite.</p>",
-                "<p>No invoices on this page.</p>",
-            ));
-        }
-        for item in &history.invoices {
-            invoice(&mut body, item, lang, owners.accounting.is_some(), p);
-        }
-        body.push_str("</section>");
     }
     if !customer.agreements.is_empty() || !history.receipts.is_empty() {
         let _ = write!(
@@ -566,12 +516,17 @@ pub(crate) fn overview(
         }
         body.push_str("</section>");
     }
-    if customer.accounts.is_empty() && customer.agreements.is_empty() {
-        body.push_str(lang.pick(
-            "<p>Ihre Freigaben verwaltet Ihr Mobilitätsanbieter.</p>",
-            "<p>Your mobility provider manages your access.</p>",
-        ));
-    }
     pagination(&mut body, p, history.next_page, lang);
+    // A further agreement is linked the same way, and support finds the person by this ID.
+    let _ = write!(
+        body,
+        r#"{}<dl class="kv"><dt>{}</dt><dd><code>{}</code></dd></dl>"#,
+        invitation(lang),
+        lang.pick(
+            "Ihre Kundenkennung für Rückfragen",
+            "Your customer ID for support"
+        ),
+        escape(&customer.subject)
+    );
     shell(owners, lang, title, &body)
 }

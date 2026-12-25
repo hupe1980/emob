@@ -7,8 +7,9 @@
 //!
 //! # The two loops are the product
 //!
-//! **Outbound**, every tick: prepare each pending consignment in the version its
-//! partner speaks, send, and record only what came back accepted. Then ask the
+//! **Outbound**, every tick: write each pending consignment in the version its
+//! partner is registered in, record the body's digest, send, and record what
+//! came back. Then ask the
 //! sharper question — which records their partner agreed to have by now and does
 //! not — and log each one against *that partner's own* window. That second list
 //! is what an operator is paged for: it is not work outstanding, it is a
@@ -16,7 +17,7 @@
 //!
 //! **Inbound** is not a loop. A partner pushes, and the answer is a verdict:
 //! accepted, disputed, a duplicate, a restatement, or a refusal — see
-//! [`roamd::Verdict`]. The inbound router is mounted at `/ocpi`, behind the
+//! [`roamd::Verdict`]. The inbound router is mounted at `/ocpi/<version>`, behind the
 //! reach-back guard of [`roamd::reach`].
 //!
 //! This file is configuration only; everything that runs is

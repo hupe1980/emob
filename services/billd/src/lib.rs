@@ -58,6 +58,7 @@
 pub mod books;
 pub mod daemon;
 pub mod deliver;
+pub mod handover;
 pub mod invoice_page;
 pub mod receive;
 pub mod retail;
@@ -551,14 +552,17 @@ pub struct SignedValue {
 
 /// A partner CPO's record of a charge by this provider's driver, as `roamd`
 /// handed it over (spec 043): the retail line is rated from emob's own offer,
-/// and the partner's stated gross is kept beside it.
+/// and the partner's stated amount is kept beside it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Roamed {
     /// The CPO whose record it is.
     pub cpo: emob_core::PartyId,
-    /// What its record says the charge came to, gross.
+    /// What its record says the charge came to, before tax.
     #[serde(with = "rust_decimal::serde::str")]
-    pub stated_gross: rust_decimal::Decimal,
+    pub stated_net: rust_decimal::Decimal,
+    /// The same with its tax, where the record states one.
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub stated_gross: Option<rust_decimal::Decimal>,
     /// In this currency.
     pub currency: emob_core::Currency,
 }

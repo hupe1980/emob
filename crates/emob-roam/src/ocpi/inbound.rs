@@ -36,7 +36,7 @@
 //!
 //! An eMSP re-rates anyway: what it owes its driver is its own retail tariff,
 //! and what it owes the CPO is a comparison. So the canonical record comes back
-//! **unpriced**, and [`Inbound::stated_total`] carries what the partner says it
+//! **unpriced**, and [`Inbound::stated_net`] carries what the partner says it
 //! costs, for exactly that comparison.
 
 use emob_cdr::{Cdr, ChargingPeriod, EvidenceRef};
@@ -55,13 +55,16 @@ use crate::error::RoamError;
 pub struct Inbound {
     /// The record, **unpriced** — see the module documentation.
     pub cdr: Cdr,
-    /// What the partner's own document says the session came to, gross.
+    /// What the partner's own document says the session came to, before tax.
     ///
     /// Kept beside the record rather than inside it, because it is the
     /// partner's claim rather than this side's computation. Re-rating produces
     /// the other number, and the pair is what a settlement conversation is
     /// about.
-    pub stated_total: Money,
+    pub stated_net: Money,
+    /// The same with the tax it states; `None` where it states none, which
+    /// is every record from OCPI 2.1.1: a net total is never read as gross.
+    pub stated_gross: Option<Money>,
 }
 
 /// Read a partner's OCPI CDR into the canonical model.
@@ -222,7 +225,9 @@ pub fn from_ocpi(
             // a service's pairing rather than a field this side can read.
             supersedes: None,
         },
-        stated_total: Money::new(cdr.total_cost.after_taxes().get(), currency),
+        stated_net: Money::new(cdr.total_cost.before_taxes.get(), currency),
+        stated_gross: (!cdr.total_cost.taxes.is_empty())
+            .then(|| Money::new(cdr.total_cost.after_taxes().get(), currency)),
     };
 
     Ok(crossing.map(|()| inbound))

@@ -13,6 +13,9 @@ OPERATIONS = {
     ("get", "/v1/driver-tariffs/{id}"): ("currentDriverTariff", "tariff"),
     ("get", "/v1/driver-tariffs/{id}/{version}"): ("versionedDriverTariff", "tariff"),
 }
+# The agents' gate: no role contract probes it; its tools carry their level.
+AGENT_GATE = "/v1/csmsd/agent/calls"
+AGENT_TOOLS = {"reset", "unlock_connector", "trigger_message"}
 PROBED_SERVICES = {
     "authorize": {"empd"},
     "receiver": {"billd", "roamd"},
@@ -24,6 +27,8 @@ SCHEMA_BASE = "https://hupe1980.github.io/emob/schemas/"
 ERASURE = "urn:open-utility-stack:erasure:1"
 ORDER = "urn:open-utility-stack:order:1"
 PRODUCT_LIFECYCLE = "urn:open-utility-stack:product-lifecycle:1"
+RATED_CHARGE = "urn:open-utility-stack:rated-charge:1"
+BILL_SECTION = "urn:open-utility-stack:bill-section:1"
 # Webhook name: (operationId, event type, dataschema, published schema files).
 WEBHOOKS = {
     "chargeDetailRecordIssued": (
@@ -74,6 +79,8 @@ CONTRACTS = {
     ERASURE: "schemas/contracts/erasure@1.schema.json",
     ORDER: "schemas/contracts/order@1.schema.json",
     PRODUCT_LIFECYCLE: "schemas/contracts/product-lifecycle@1.schema.json",
+    RATED_CHARGE: "schemas/contracts/rated-charge@1.schema.json",
+    BILL_SECTION: "schemas/contracts/bill-section@1.schema.json",
 }
 METHODS = {"get", "put", "post", "delete", "options", "head", "patch", "trace"}
 EVENT_MEDIA = "application/cloudevents+json"
@@ -147,6 +154,17 @@ def check():
         "reference service probes",
         {role: set(owners) for role, owners in manifest["ports"].items()},
         PROBED_SERVICES,
+    )
+    gate = paths.pop(AGENT_GATE)["post"]
+    expect(
+        "agent gate x-mcp",
+        {(tool["tool"], tool["level"]) for tool in gate["x-mcp"]},
+        {(tool, "act") for tool in AGENT_TOOLS},
+    )
+    expect(
+        "agent gate tools",
+        set(gate["requestBody"]["content"]["application/json"]["schema"]["properties"]["tool"]["enum"]),
+        AGENT_TOOLS,
     )
     expect("release probe paths", set(paths), {path for _, path in OPERATIONS})
     expect("release probe operations", operation_keys(paths), set(OPERATIONS))

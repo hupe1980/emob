@@ -24,8 +24,8 @@
 //! `StartTransaction`, so a 1.6 sequence refers to it by a placeholder that
 //! [`resolve`] fills in with what the CSMS answered.
 //!
-//! [`mutate`] is emob's own field mutation of any JSON document, kept for
-//! the OCPI partners' pushes, which no kit generator breaks.
+//! [`break_text`] writes what no JSON value holds into a document, for the
+//! OCPI partners' pushes; `ocpi-kit`'s generator breaks everything a value can.
 
 use std::collections::BTreeMap;
 
@@ -33,7 +33,7 @@ use ocpp_kit::Version;
 use ocpp_kit::message::{MessageKind, Origin};
 use ocpp_kit::testkit::{Gen, Verdict};
 use serde_json::value::RawValue;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
 /// The actions a session is made of: `emob-sim` writes these itself, with
 /// cards the provider knows and readings a meter signed.
@@ -1102,32 +1102,6 @@ fn get_mut<'a>(value: &'a mut Value, path: &[Step]) -> Option<&'a mut Value> {
     })
 }
 
-fn parent_mut<'a>(value: &'a mut Value, path: &[Step]) -> Option<(&'a mut Value, Step)> {
-    let (last, parent) = path.split_last()?;
-    Some((get_mut(value, parent)?, last.clone()))
-}
-
-/// The `CiString` limit a field of this name has in OCPP 1.6 or 2.x, where
-/// one is known; the mutation goes one past it.
-fn limit_of(key: &str) -> Option<usize> {
-    Some(match key {
-        "idTag" | "chargePointVendor" | "chargePointModel" | "model" | "iccid" | "imsi"
-        | "type" => 20,
-        "chargePointSerialNumber"
-        | "chargeBoxSerialNumber"
-        | "serialNumber"
-        | "meterType"
-        | "meterSerialNumber" => 25,
-        "idToken" | "transactionId" | "pspRef" => 36,
-        "firmwareVersion" | "vendorName" | "info" | "vendorErrorCode" | "messageId"
-        | "errorCode" | "name" => 50,
-        "vendorId" | "techInfo" | "responderURL" | "url" | "uid" | "id" => 255,
-        "value" | "actualValue" => 2500,
-        "signedMeterData" | "exiRequest" | "csr" => 5600,
-        _ => return None,
-    })
-}
-
 const NUMBERS: &[&str] = &[
     "0",
     "-1",
@@ -1195,95 +1169,37 @@ const DATES: &[&str] = &[
     "not a date",
 ];
 
-/// Apply one field-aware mutation to `value` and name it.
+/// Put one hostile text into `value` and name it.
 ///
-/// Raw text a `Value` cannot hold — `1e400`, a lone surrogate, nesting deeper
-/// than a serializer recurses — goes into `raws` behind a sentinel, and
-/// [`render_payload`] puts it in.
-#[allow(clippy::too_many_lines)]
-pub fn mutate(rng: &mut Rng, value: &mut Value, raws: &mut Vec<String>) -> &'static str {
+/// Raw text a `Value` cannot hold — `1e400`, a lone surrogate, a key twice,
+/// nesting deeper than a serializer recurses — goes into `raws` behind a
+/// sentinel, and [`render_payload`] puts it in.
+pub fn break_text(rng: &mut Rng, value: &mut Value, raws: &mut Vec<String>) -> &'static str {
     let mut paths = Vec::new();
     nodes(value, &mut Vec::new(), &mut paths);
     let pick = |rng: &mut Rng, len: usize| usize::try_from(rng.below(len as u64)).unwrap_or(0);
     if paths.is_empty() {
-        // Nothing inside: add something, or replace the whole document.
-        if let Value::Object(map) = value {
-            map.insert("hostile".into(), json!("x"));
-            return "add_field";
-        }
         *value = json!({ "hostile": [] });
         return "replace_document";
     }
     let path = paths[pick(rng, paths.len())].clone();
-    let key = match path.last() {
-        Some(Step::Key(key)) => key.clone(),
-        _ => String::new(),
-    };
     let Some(node) = get_mut(value, &path) else {
         return "none";
     };
-    match rng.below(11) {
+    match rng.below(6) {
         0 => {
-            if let Some((parent, step)) = parent_mut(value, &path) {
-                match (parent, step) {
-                    (Value::Object(map), Step::Key(key)) => {
-                        map.shift_remove(&key);
-                    }
-                    (Value::Array(items), Step::Index(index)) => {
-                        items.remove(index);
-                    }
-                    _ => {}
-                }
-            }
-            "drop_field"
-        }
-        1 => {
-            let target = if node.is_object() { node } else { value };
-            if let Value::Object(map) = target {
-                map.insert(
-                    format!("hostile{}", rng.below(100)),
-                    json!({ "nested": [1, "two", null] }),
-                );
-            }
-            "add_field"
-        }
-        2 => {
-            *node = match node {
-                Value::String(_) => {
-                    [json!(0), json!(true), json!(null), json!([]), json!({})][pick(rng, 5)].clone()
-                }
-                Value::Number(_) => {
-                    [json!("1"), json!(null), json!(false), json!([1])][pick(rng, 4)].clone()
-                }
-                Value::Bool(_) => [json!("true"), json!(1), json!(null)][pick(rng, 3)].clone(),
-                Value::Null => json!("null"),
-                Value::Array(_) => [json!({}), json!("[]"), json!([null])][pick(rng, 3)].clone(),
-                Value::Object(_) => [json!([]), json!("{}"), json!(null)][pick(rng, 3)].clone(),
-            };
-            "retype"
-        }
-        3 => {
             *node = sentinel(raws, NUMBERS[pick(rng, NUMBERS.len())].to_owned());
             "boundary_number"
         }
-        4 => {
-            let length = match limit_of(&key) {
-                Some(limit) if !rng.one_in(4) => limit + 1,
-                _ => [21, 37, 51, 256, 501, 1001, 2501, 5601, 70_000][pick(rng, 9)],
-            };
-            let unit = ["x", "é", "😀", "\u{0}"][pick(rng, 4)];
-            *node = Value::String(unit.repeat(length));
-            "oversized_string"
-        }
-        5 => {
+        1 => {
             *node = Value::String(STRINGS[pick(rng, STRINGS.len())].to_owned());
             "hostile_string"
         }
-        6 => {
+        2 => {
             *node = Value::String(DATES[pick(rng, DATES.len())].to_owned());
             "hostile_date"
         }
-        7 => {
+        3 => {
             let depth = [64, 512, 4096][pick(rng, 3)];
             let text = if rng.one_in(2) {
                 format!("{}{}", "[".repeat(depth), "]".repeat(depth))
@@ -1293,7 +1209,7 @@ pub fn mutate(rng: &mut Rng, value: &mut Value, raws: &mut Vec<String>) -> &'sta
             *node = sentinel(raws, text);
             "deep_nesting"
         }
-        8 => {
+        4 => {
             let raw = [
                 "\"\\ud800\"",
                 "\"\\udfff\\ud800\"",
@@ -1303,21 +1219,6 @@ pub fn mutate(rng: &mut Rng, value: &mut Value, raws: &mut Vec<String>) -> &'sta
             .to_owned();
             *node = sentinel(raws, raw);
             "escaped_string"
-        }
-        9 => {
-            if let Value::String(text) = node {
-                let variant = match rng.below(4) {
-                    0 => text.to_lowercase(),
-                    1 => text.to_uppercase(),
-                    2 => format!("{text} "),
-                    _ => format!("Hostile{}", rng.below(100)),
-                };
-                *node = Value::String(variant);
-                "enum_variant"
-            } else {
-                *node = json!([node.clone(), node.clone()]);
-                "wrapped_in_array"
-            }
         }
         _ => {
             // A key twice: the second wins in most readers, the first in some.
@@ -1333,12 +1234,6 @@ pub fn mutate(rng: &mut Rng, value: &mut Value, raws: &mut Vec<String>) -> &'sta
             "duplicate_key"
         }
     }
-}
-
-/// A map from JSON, for an OCPI caller that wants a fresh object.
-#[must_use]
-pub fn object(value: &Value) -> Map<String, Value> {
-    value.as_object().cloned().unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -1426,12 +1321,12 @@ mod tests {
     }
 
     #[test]
-    fn every_mutation_terminates_on_any_shape() {
+    fn every_break_terminates_on_any_shape() {
         let mut rng = Rng::new(5);
         for _ in 0..2_000 {
             let mut value = json!({ "a": [1, { "b": "c" }], "d": null, "idTag": "x" });
             let mut raws = Vec::new();
-            let _ = mutate(&mut rng, &mut value, &mut raws);
+            let _ = break_text(&mut rng, &mut value, &mut raws);
             let _ = render_payload(&value, &raws);
         }
     }

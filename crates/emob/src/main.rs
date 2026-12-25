@@ -12,24 +12,33 @@
 //! estate's `[security]` section, with a `Canonical` for every public URL its
 //! daemons answer on, for the operator to read and sign [RFC 9116].
 //!
+//! `emob accounts import --id <id> --on <date> --total <amount> items.csv`
+//! writes the account system's import body for another ledger's open items,
+//! see [`accounts`].
+//!
 //! Exit status: `0` every value verified · `1` at least one did not ·
-//! `2` none failed but one could not be checked · `64` usage · `66` the file is
-//! unreadable or not a transparency file.
+//! `2` none failed but one could not be checked · `64` usage · `65` an import
+//! that was refused · `66` the file is unreadable or not a transparency file.
 
 use std::io::Write as _;
 use std::process::ExitCode;
 
 use emob_verify::Verdict;
 
+mod accounts;
 mod mcp;
 
-const USAGE: &str = "usage: emob verify <transparency-file>\n       emob mcp\n       emob security-txt [estate]\n\n\
+const USAGE: &str = "usage: emob verify <transparency-file>\n       emob mcp\n       emob security-txt [estate]\n       \
+    emob accounts import --id <id> --on <date> --total <amount> <items.csv>\n\n\
     verify  Checks every signed meter value in a S.A.F.E. transparency file against\n\
             the key it carries, offline. Exit 0 = all verified, 1 = one did not\n\
             verify, 2 = one could not be checked here.\n\
     mcp     Serves the same check to an MCP host over stdio.\n\
     security-txt  Drafts security.txt from the estate's [security] section (default:\n\
-            $EMOB_ESTATE or ./estate.toml), to sign with gpg --clearsign.\n";
+            $EMOB_ESTATE or ./estate.toml), to sign with gpg --clearsign.\n\
+    accounts import  Writes the account system's import body for open items\n\
+            (account,key,contract,due,amount,text) to stdout. Items that do not\n\
+            sum to --total write nothing.\n";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -52,6 +61,9 @@ fn main() -> ExitCode {
         }
         [command, path] if command == "security-txt" => {
             security_txt(std::path::Path::new(path), &mut out, &mut err)
+        }
+        [command, action, rest @ ..] if command == "accounts" && action == "import" => {
+            accounts_import(rest, &mut out, &mut err)
         }
         [flag] if flag == "-h" || flag == "--help" => {
             let _ = out.write_all(USAGE.as_bytes());
@@ -157,6 +169,55 @@ fn verify(path: &str, out: &mut impl std::io::Write, err: &mut impl std::io::Wri
         2
     } else {
         0
+    }
+}
+
+/// `--id`, `--on`, `--total` in any order, then the file.
+fn accounts_import(
+    args: &[String],
+    out: &mut impl std::io::Write,
+    err: &mut impl std::io::Write,
+) -> u8 {
+    let (mut id, mut on, mut total, mut path) = (None, None, None, None);
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        let slot = match arg.as_str() {
+            "--id" => &mut id,
+            "--on" => &mut on,
+            "--total" => &mut total,
+            _ if path.is_none() && !arg.starts_with("--") => {
+                path = Some(arg);
+                continue;
+            }
+            _ => {
+                let _ = err.write_all(USAGE.as_bytes());
+                return 64;
+            }
+        };
+        *slot = rest.next();
+    }
+    let (Some(id), Some(on), Some(total), Some(path)) = (id, on, total, path) else {
+        let _ = err.write_all(USAGE.as_bytes());
+        return 64;
+    };
+    let csv = match std::fs::read_to_string(path) {
+        Ok(csv) => csv,
+        Err(error) => {
+            let _ = writeln!(err, "emob accounts import: {path}: {error}");
+            return 66;
+        }
+    };
+    match accounts::body(&accounts::Import { id, on, total }, &csv) {
+        Ok(body) => {
+            if writeln!(out, "{body:#}").is_err() {
+                return 74;
+            }
+            0
+        }
+        Err(why) => {
+            let _ = writeln!(err, "emob accounts import: {path}: {why}");
+            65
+        }
     }
 }
 
