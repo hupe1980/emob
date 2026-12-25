@@ -1,0 +1,40 @@
+{
+  "seed": 8756333220225951746,
+  "failure": "found by CI, seed 0x7984beabb6852802: a card refused after its transaction had opened left the transaction in flight for good, and the station busy. The second sequence is the ordinary case: plugged in first, then a refused card. Fixed in services/csmsd/src/journal.rs (Event::Authorized).",
+  "sequences": [
+    {
+      "seed": 8756333220225951746,
+      "dialect": "ocpp2.0.1",
+      "mutations": [
+        "update_after_end",
+        "stop_before_start",
+        "message_id_reused"
+      ],
+      "frames": [
+        "[2,\"hx-1495-5263\",\"TransactionEvent\",{\"eventType\":\"Updated\",\"triggerReason\":\"EVDeparted\",\"timestamp\":\"2027-06-08T22:23:00Z\",\"seqNo\":11,\"transactionInfo\":{\"transactionId\":\"HX-A0B2525FCA68B093\",\"stoppedReason\":\"EVDisconnected\"},\"evse\":{\"id\":1,\"connectorId\":1},\"meterValue\":[{\"timestamp\":\"2027-06-08T22:23:00Z\",\"sampledValue\":[{\"value\":0,\"context\":\"Transaction.End\",\"measurand\":\"Energy.Active.Import.Register\",\"signedMeterValue\":{\"signedMeterData\":\"OCMF|{\\\"FV\\\":\\\"1.4\\\",\\\"GI\\\":\\\"emob-sim\\\",\\\"GV\\\":\\\"1\\\",\\\"PG\\\":\\\"T2\\\",\\\"MV\\\":\\\"emob\\\",\\\"MM\\\":\\\"virtual\\\",\\\"MS\\\":\\\"SIM-METER-00001\\\",\\\"IS\\\":true,\\\"IL\\\":\\\"TRUSTED\\\",\\\"IF\\\":[\\\"OCPP_AUTH_TLS\\\"],\\\"IT\\\":\\\"CENTRAL\\\",\\\"RD\\\":[{\\\"TM\\\":\\\"2027-06-08T22:23:00,000+0000 S\\\",\\\"TX\\\":\\\"E\\\",\\\"RV\\\":39793.079,\\\"RI\\\":\\\"01-00:B2.08.00*FF\\\",\\\"RU\\\":\\\"kWh\\\",\\\"RT\\\":\\\"AC\\\",\\\"EF\\\":\\\"\\\",\\\"ST\\\":\\\"G\\\"}]}|{\\\"SD\\\":\\\"30450220246655dd3f4788485d95af039f6639dbc8d356784f6f173693c2bc5e6024d565022100c3165ffc3a996ae8adf309b0c1fce6f07bfd81126d49cc6d1ceff478ba80efd8\\\"}\",\"signingMethod\":\"\",\"encodingMethod\":\"OCMF\",\"publicKey\":\"\"}}]}]}]",
+        "[2,\"hx-94a-5264\",\"TransactionEvent\",{\"eventType\":\"Started\",\"triggerReason\":\"Authorized\",\"timestamp\":\"2027-06-08T21:31:00Z\",\"seqNo\":0,\"transactionInfo\":{\"transactionId\":\"HX-A0B2525FCA68B093\",\"chargingState\":\"Charging\"},\"evse\":{\"id\":1,\"connectorId\":1},\"meterValue\":[{\"timestamp\":\"2027-06-08T21:31:00Z\",\"sampledValue\":[{\"value\":0,\"context\":\"Transaction.Begin\",\"measurand\":\"Energy.Active.Import.Register\",\"signedMeterValue\":{\"signedMeterData\":\"OCMF|{\\\"FV\\\":\\\"1.4\\\",\\\"GI\\\":\\\"emob-sim\\\",\\\"GV\\\":\\\"1\\\",\\\"PG\\\":\\\"T1\\\",\\\"MV\\\":\\\"emob\\\",\\\"MM\\\":\\\"virtual\\\",\\\"MS\\\":\\\"SIM-METER-00001\\\",\\\"IS\\\":true,\\\"IL\\\":\\\"TRUSTED\\\",\\\"IF\\\":[\\\"OCPP_AUTH_TLS\\\"],\\\"IT\\\":\\\"CENTRAL\\\",\\\"RD\\\":[{\\\"TM\\\":\\\"2027-06-08T21:31:00,000+0000 S\\\",\\\"TX\\\":\\\"B\\\",\\\"RV\\\":39772.470,\\\"RI\\\":\\\"01-00:B2.08.00*FF\\\",\\\"RU\\\":\\\"kWh\\\",\\\"RT\\\":\\\"AC\\\",\\\"EF\\\":\\\"\\\",\\\"ST\\\":\\\"G\\\"}]}|{\\\"SD\\\":\\\"3046022100856ff12a1154bdf7204908d5035a6f23cba1375e07cc0f2cc093d7a96e8e973e022100f4ed1464ba8e6b5c9442b879714a51d9c0e5125470cd7377a603e7ea240c1f4c\\\"}\",\"signingMethod\":\"\",\"encodingMethod\":\"OCMF\",\"publicKey\":\"\"}}]}],\"idToken\":{\"idToken\":\"04DEADBEEF0001\",\"type\":\"ISO14443\"}}]"
+      ],
+      "refused": {}
+    },
+    {
+      "seed": 8756333220225951746,
+      "dialect": "ocpp2.0.1",
+      "mutations": [],
+      "frames": [
+        "[2,\"pf-1\",\"TransactionEvent\",{\"eventType\":\"Started\",\"triggerReason\":\"CablePluggedIn\",\"timestamp\":\"2026-12-18T06:00:00Z\",\"seqNo\":0,\"transactionInfo\":{\"transactionId\":\"HX-PLUGGED-FIRST\",\"chargingState\":\"EVConnected\"},\"evse\":{\"id\":1,\"connectorId\":1}}]",
+        "[2,\"pf-2\",\"TransactionEvent\",{\"eventType\":\"Updated\",\"triggerReason\":\"Authorized\",\"timestamp\":\"2026-12-18T06:01:00Z\",\"seqNo\":1,\"transactionInfo\":{\"transactionId\":\"HX-PLUGGED-FIRST\",\"chargingState\":\"EVConnected\"},\"evse\":{\"id\":1,\"connectorId\":1},\"idToken\":{\"idToken\":\"04DEADBEEF0001\",\"type\":\"ISO14443\"}}]",
+        "[2,\"pf-3\",\"TransactionEvent\",{\"eventType\":\"Ended\",\"triggerReason\":\"EVDeparted\",\"timestamp\":\"2026-12-18T06:02:00Z\",\"seqNo\":2,\"transactionInfo\":{\"transactionId\":\"HX-PLUGGED-FIRST\",\"stoppedReason\":\"EVDisconnected\"},\"evse\":{\"id\":1,\"connectorId\":1}}]"
+      ]
+    },
+    {
+      "seed": 8756333220225951746,
+      "dialect": "ocpp2.1",
+      "mutations": [],
+      "frames": [
+        "[2,\"pf-1\",\"TransactionEvent\",{\"eventType\":\"Started\",\"triggerReason\":\"CablePluggedIn\",\"timestamp\":\"2026-12-18T06:00:00Z\",\"seqNo\":0,\"transactionInfo\":{\"transactionId\":\"HX-PLUGGED-FIRST\",\"chargingState\":\"EVConnected\"},\"evse\":{\"id\":1,\"connectorId\":1}}]",
+        "[2,\"pf-2\",\"TransactionEvent\",{\"eventType\":\"Updated\",\"triggerReason\":\"Authorized\",\"timestamp\":\"2026-12-18T06:01:00Z\",\"seqNo\":1,\"transactionInfo\":{\"transactionId\":\"HX-PLUGGED-FIRST\",\"chargingState\":\"EVConnected\"},\"evse\":{\"id\":1,\"connectorId\":1},\"idToken\":{\"idToken\":\"04DEADBEEF0001\",\"type\":\"ISO14443\"}}]",
+        "[2,\"pf-3\",\"TransactionEvent\",{\"eventType\":\"Ended\",\"triggerReason\":\"EVDeparted\",\"timestamp\":\"2026-12-18T06:02:00Z\",\"seqNo\":2,\"transactionInfo\":{\"transactionId\":\"HX-PLUGGED-FIRST\",\"stoppedReason\":\"EVDisconnected\"},\"evse\":{\"id\":1,\"connectorId\":1}}]"
+      ]
+    }
+  ]
+}

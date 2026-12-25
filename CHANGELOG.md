@@ -14,6 +14,10 @@ breaking one. Every publishable crate carries the one workspace version.
 - **A number in a partner's OCPI message is at most 10^14**; anything larger is refused with `2001`, naming the field. `roamd`'s own check for numbers no decimal holds is gone.
 - Dependencies: ocpi-kit 0.13.0.
 
+### Fixed
+
+- **A card refused after the car was plugged in left the OCPP 2.x transaction open for good**, and the station busy for remote starts and agents. The refusal now closes the transaction, also for one already stuck: the journal is replayed at start.
+
 ## [0.19.0] - 2026-12-25
 
 ### Added

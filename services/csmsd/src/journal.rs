@@ -1440,6 +1440,12 @@ pub fn apply(state: &mut State, event: Event) {
                     // 1.6 pre-start `Authorize` carries no transaction and is not
                     // counted: the start that follows asks again (SR-058).
                     state.attempt(at, &key.0, Ending::Failed(Cause::Authorisation));
+                    // A 2.x transaction may open before its token is presented:
+                    // the refusal closes it, since nothing sent under its id
+                    // afterwards is taken, its end included.
+                    if state.inflight.remove(&key).is_some() {
+                        state.admitted.remove(&key.0);
+                    }
                     state.refused.insert(key, state.answers.len());
                 }
             }
@@ -1453,6 +1459,10 @@ pub fn apply(state: &mut State, event: Event) {
             missing,
         } => {
             let key = (station, transaction);
+            // Recorded while the refusal was being decided.
+            if state.refused.contains_key(&key) {
+                return;
+            }
             // Journalled only after the id parsed; a record that does not is
             // not one this build wrote, and the chain check has already
             // refused an edited file.
