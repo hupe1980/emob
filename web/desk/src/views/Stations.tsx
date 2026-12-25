@@ -137,7 +137,7 @@ export function Stations({ url }: { url: URL }) {
       <div className="flex flex-wrap items-end gap-3">
         <Form
           role="search"
-          className="min-w-0 flex-1 grid-cols-[minmax(0,24rem)_auto] items-end justify-start"
+          className="min-w-0 flex-1 basis-72 grid-cols-[minmax(0,24rem)_auto] items-end justify-start"
           send={(fields) => {
             window.clearTimeout(timer.current);
             search(fields.q ?? "");
