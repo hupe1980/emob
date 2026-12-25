@@ -79,12 +79,8 @@ async fn serve(app: axum::Router) -> String {
 async fn partner(issuer: &'static str, says: Says) -> (String, Seen) {
     let seen: Seen = Arc::default();
     if matches!(says, Says::Gone) {
-        // Bind, read the address, drop the socket.
-        let addr = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap();
-        return (format!("http://{addr}"), seen);
+        // A reserved port, which nothing listens on.
+        return ("http://127.0.0.1:1".to_owned(), seen);
     }
     let recorded = Arc::clone(&seen);
     let app = axum::Router::new().fallback(

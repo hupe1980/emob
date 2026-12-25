@@ -159,11 +159,19 @@ fn env() -> Env {
     Arc::new(move |name| values.get(name).cloned())
 }
 
+/// A port for a daemon to bind: below the range the system hands out itself, so
+/// no other listener or connection is given it before the daemon has it.
 fn free_port() -> SocketAddr {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
+    use std::sync::atomic::{AtomicU16, Ordering};
+    static TAKEN: AtomicU16 = AtomicU16::new(0);
+    // Each test process starts a hundred ports from the next.
+    let first = u16::try_from(std::process::id() % 100 * 100).unwrap();
+    loop {
+        let port = 20_000 + (first + TAKEN.fetch_add(1, Ordering::Relaxed)) % 12_000;
+        if let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", port)) {
+            return listener.local_addr().unwrap();
+        }
+    }
 }
 
 /// A stand-in for `empd`: one good card, every other one blocked.
@@ -392,6 +400,23 @@ struct Push {
     body: Option<String>,
     /// The owner it writes under, when it writes.
     owner: Option<String>,
+}
+
+impl Push {
+    /// This push again with `cdr`, a record under the partner's own party. An
+    /// earlier mutation may have put another party in the body it replaces.
+    fn with_own_record(&self, cdr: &Value) -> Self {
+        let owner = if self.module == "cdrs" {
+            Some("NL*TNM".to_owned())
+        } else {
+            self.owner.clone()
+        };
+        Self {
+            body: Some(cdr.to_string()),
+            owner,
+            ..self.clone()
+        }
+    }
 }
 
 /// A sequence, and what was done to it.
@@ -727,10 +752,7 @@ impl Hostile {
                 let mut cdr = self.cdr_body(cdr_id, &session);
                 cdr["total_energy"] = json!(99);
                 cdr["total_cost"] = json!({ "excl_vat": 999 });
-                let again = Push {
-                    body: Some(cdr.to_string()),
-                    ..pushes[3].clone()
-                };
+                let again = pushes[3].with_own_record(&cdr);
                 pushes.insert(4, again);
                 "cdr_repush_changed".into()
             }
@@ -740,10 +762,7 @@ impl Hostile {
                     .first()
                     .cloned()
                     .unwrap_or_else(|| cdr_id.to_owned());
-                let again = Push {
-                    body: Some(self.cdr_body(&old, id).to_string()),
-                    ..pushes[3].clone()
-                };
+                let again = pushes[3].with_own_record(&self.cdr_body(&old, id));
                 pushes.push(again);
                 "cdr_repush_old".into()
             }
