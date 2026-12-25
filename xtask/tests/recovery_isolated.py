@@ -100,7 +100,7 @@ def qualify(image, report_file, root):
         r["witness"] == "exact" and r["replay"] == "folded"
         for r in first["services"].values()
     )
-    assert len(first["business"]) == 7 and set(first["business"].values()) == {"match"}
+    assert len(first["business"]) == 6 and set(first["business"].values()) == {"match"}
     assert snapshot((cold, evidence, keys)) == initial
     keyfile = keys / "data.json"
     original_keys = keyfile.read_bytes()

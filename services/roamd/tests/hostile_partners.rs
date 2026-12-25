@@ -73,15 +73,16 @@ billing = { name = "EMX GmbH", street = "Weg 2", post_code = "10115", city = "Be
 
 // ── panics ──────────────────────────────────────────────────────────────────
 
-fn panics() -> &'static Mutex<Vec<String>> {
-    static PANICS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+/// Every panic, with the name of the thread it was on.
+fn panics() -> &'static Mutex<Vec<(String, String)>> {
+    static PANICS: OnceLock<Mutex<Vec<(String, String)>>> = OnceLock::new();
     PANICS.get_or_init(|| {
         let previous = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             if let Some(list) = PANICS.get() {
                 list.lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .push(info.to_string());
+                    .push((thread(), info.to_string()));
             }
             previous(info);
         }));
@@ -89,12 +90,43 @@ fn panics() -> &'static Mutex<Vec<String>> {
     })
 }
 
+fn thread() -> String {
+    std::thread::current().name().unwrap_or_default().to_owned()
+}
+
+/// The first panic on this node's own threads; see [`on_threads_named`].
 fn panicked() -> Option<String> {
+    let here = thread();
     panics()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .first()
-        .cloned()
+        .iter()
+        .find(|(on, _)| *on == here)
+        .map(|(_, what)| what.clone())
+}
+
+/// Run on a runtime whose threads all carry `name`, so that a panic is blamed
+/// on the node it broke and not on one running beside it.
+fn on_threads_named<F: Future<Output = ()>>(name: &str, run: impl FnOnce() -> F + Send) {
+    let _ = panics();
+    std::thread::scope(|scope| {
+        let ran = std::thread::Builder::new()
+            .name(name.to_owned())
+            .spawn_scoped(scope, || {
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .thread_name(name)
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(run());
+            })
+            .unwrap()
+            .join();
+        if let Err(why) = ran {
+            std::panic::resume_unwind(why);
+        }
+    });
 }
 
 // ── the node ────────────────────────────────────────────────────────────────
@@ -1069,11 +1101,15 @@ async fn feed(
 /// Hostile partners for `EMOB_FUZZ_SECONDS`, from `EMOB_FUZZ_SEED`, in every
 /// version at once.
 // 064-the-estate-among-others/SR-452
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn sr_452_hostile_partners_break_no_session_or_record_in_any_version() {
-    let _ = panics();
-    let [a, b, c] = roamd::peering::versions();
-    tokio::join!(attack(a), attack(b), attack(c));
+#[test]
+fn sr_452_hostile_partners_break_no_session_or_record_in_any_version() {
+    std::thread::scope(|scope| {
+        for version in roamd::peering::versions() {
+            scope.spawn(move || {
+                on_threads_named(&format!("roamd-{version}"), || attack(version.clone()));
+            });
+        }
+    });
 }
 
 async fn attack(version: VersionNumber) {
@@ -1143,9 +1179,12 @@ async fn attack(version: VersionNumber) {
 
 /// Every failure once found, kept in `tests/hostile/`, replayed on a fresh
 /// node.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn every_committed_regression_still_holds() {
-    let _ = panics();
+#[test]
+fn every_committed_regression_still_holds() {
+    on_threads_named("roamd-replay", replay);
+}
+
+async fn replay() {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/hostile");
     let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
         .map(|entries| entries.flatten().map(|e| e.path()).collect())

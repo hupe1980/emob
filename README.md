@@ -94,7 +94,7 @@ flowchart LR
 
 ## Running the estate
 
-Ten daemons share one estate file. The workspace has **1829 tests**. Start
+Ten daemons share one estate file. The workspace has **1830 tests**. Start
 from the [example estate](deploy/estate.example.toml), validate it with
 `cargo xtask check`, and keep keys and journals out of version control.
 [Run the estate](https://hupe1980.github.io/emob/docs/run-the-estate/) covers

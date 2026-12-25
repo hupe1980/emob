@@ -1,0 +1,48 @@
+{
+  "failure": "found by CI, seed random: a whole number past the decimal in a patch, or in any push of an older version, panicked in ocpi-kit 0.12.2. Refused in services/roamd/src/inbound.rs (refuse_a_number_no_decimal_holds).",
+  "sequences": [
+    {
+      "mutations": [
+        "integer_past_the_decimal"
+      ],
+      "pushes": [
+        {
+          "partner": 0,
+          "method": "PUT",
+          "module": "sessions",
+          "role": "RECEIVER",
+          "path": "/NL/TNM/HX-S-BIG",
+          "body": "{\"country_code\": \"NL\", \"party_id\": \"TNM\", \"id\": \"HX-S-BIG\", \"start_date_time\": \"2024-01-15T10:00:00Z\", \"kwh\": 1000000000000000000000000000000, \"cdr_token\": {\"country_code\": \"DE\", \"party_id\": \"TNM\", \"uid\": \"012345678\", \"type\": \"APP_USER\", \"contract_id\": \"DE8ACC12E46L89\"}, \"auth_method\": \"WHITELIST\", \"location_id\": \"LOC1\", \"evse_uid\": \"3256\", \"connector_id\": \"1\", \"currency\": \"EUR\", \"status\": \"ACTIVE\", \"last_updated\": \"2024-01-15T10:00:00Z\"}",
+          "owner": "NL*TNM"
+        },
+        {
+          "partner": 0,
+          "method": "PUT",
+          "module": "sessions",
+          "role": "RECEIVER",
+          "path": "/NL/TNM/HX-S-BIG",
+          "body": "{\"country_code\": \"NL\", \"party_id\": \"TNM\", \"id\": \"HX-S-BIG\", \"start_date_time\": \"2024-01-15T10:00:00Z\", \"kwh\": 12, \"cdr_token\": {\"country_code\": \"DE\", \"party_id\": \"TNM\", \"uid\": \"012345678\", \"type\": \"APP_USER\", \"contract_id\": \"DE8ACC12E46L89\"}, \"auth_method\": \"WHITELIST\", \"location_id\": \"LOC1\", \"evse_uid\": \"3256\", \"connector_id\": \"1\", \"currency\": \"EUR\", \"status\": \"ACTIVE\", \"last_updated\": \"2024-01-15T10:00:00Z\"}",
+          "owner": "NL*TNM"
+        },
+        {
+          "partner": 0,
+          "method": "PATCH",
+          "module": "sessions",
+          "role": "RECEIVER",
+          "path": "/NL/TNM/HX-S-BIG",
+          "body": "{\"kwh\": -1000000000000000000000000000000, \"last_updated\": \"2026-12-18T10:30:00Z\"}",
+          "owner": "NL*TNM"
+        },
+        {
+          "partner": 0,
+          "method": "PATCH",
+          "module": "sessions",
+          "role": "RECEIVER",
+          "path": "/NL/TNM/HX-S-BIG",
+          "body": "{\"kwh\": 1000000000000000000000000000000, \"last_updated\": \"2026-12-18T10:30:00Z\"}",
+          "owner": "NL*TNM"
+        }
+      ]
+    }
+  ]
+}

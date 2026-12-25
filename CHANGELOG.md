@@ -46,6 +46,7 @@ breaking one. Every publishable crate carries the one workspace version.
 - A CDR refused because the partner had just rotated its token, or registered anew, was closed as refused. It stays owed.
 - A partner that takes its token only without Base64 kept working through registration and failed on every call after it.
 - A partner that gave up its eMSP role kept the cards it had handed over.
+- A whole number larger than a decimal holds, in a partner's patch or a push in an older OCPI version, broke the request without an answer. `roamd` refuses it with status 2001.
 
 ## [0.18.0] - 2026-12-19
 
