@@ -7,6 +7,13 @@ breaking one. Every publishable crate carries the one workspace version.
 
 ## [Unreleased]
 
+## [0.19.1] - 2026-12-25
+
+### Changed
+
+- **A number in a partner's OCPI message is at most 10^14**; anything larger is refused with `2001`, naming the field. `roamd`'s own check for numbers no decimal holds is gone.
+- Dependencies: ocpi-kit 0.13.0.
+
 ## [0.19.0] - 2026-12-25
 
 ### Added
@@ -793,7 +800,8 @@ could not.
 First release: fifteen crates from the signed meter value to the ledger posting,
 and eight daemons.
 
-[Unreleased]: https://github.com/hupe1980/emob/compare/v0.19.0...HEAD
+[Unreleased]: https://github.com/hupe1980/emob/compare/v0.19.1...HEAD
+[0.19.1]: https://github.com/hupe1980/emob/compare/v0.19.0...v0.19.1
 [0.19.0]: https://github.com/hupe1980/emob/compare/v0.18.0...v0.19.0
 [0.18.0]: https://github.com/hupe1980/emob/compare/v0.17.0...v0.18.0
 [0.17.0]: https://github.com/hupe1980/emob/compare/v0.16.0...v0.17.0

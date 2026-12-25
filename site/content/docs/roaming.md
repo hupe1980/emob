@@ -13,7 +13,7 @@ point operator (CPO) issues a CDR — a charge detail record — and the driver'
 e-mobility service provider (eMSP) pays it. The two companies must agree on a
 number neither can re-measure. `emob-roam` keeps one canonical `Cdr` and
 translates it to each wire — [OCPI](https://evroaming.org/) 2.3.0, 2.2.1 and
-2.1.1 in both directions (via `ocpi-kit` 0.12), OICP 2.3 to Hubject (via `oicp-kit` 0.2) —
+2.1.1 in both directions (via `ocpi-kit` 0.13), OICP 2.3 to Hubject (via `oicp-kit` 0.2) —
 and every translation states what it lost.
 
 ## One canonical CDR, every roaming protocol native

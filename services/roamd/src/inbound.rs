@@ -23,10 +23,9 @@ use std::sync::{Arc, Mutex};
 use ocpi_kit::VersionNumber;
 use ocpi_kit::client::{ClientConfig, Discovered, OcpiClient, Selected};
 use ocpi_kit::server::{
-    CdrsReceiver, CredentialsHandler, Handled, OcpiErrorResponse, OcpiRouter, RequestContext,
-    ServerConfig,
+    CdrsReceiver, CredentialsHandler, Handled, OcpiRouter, RequestContext, ServerConfig,
 };
-use ocpi_kit::transport::{CredentialsToken, OcpiError, RequestIds};
+use ocpi_kit::transport::{CredentialsToken, OcpiError};
 use ocpi_kit::types::Url;
 use ocpi_kit::v2_3_0::credentials::{Credentials, PartyRole};
 use ocpi_kit::v2_3_0::types::Role;
@@ -398,6 +397,10 @@ pub(crate) fn clause(error: &OcpiError) -> String {
         // it was sent (SR-151).
         OcpiError::MalformedJson(_) => "the partner answered HTTP 400".to_owned(),
         OcpiError::Status { code, .. } => format!("the partner answered HTTP {code}"),
+        // An empty path is the answer as a whole.
+        OcpiError::Decode { path, .. } if path.is_empty() => {
+            "the partner's answer does not decode".to_owned()
+        }
         OcpiError::Decode { path, .. } => format!("the partner's answer does not decode at {path}"),
         OcpiError::Invalid(_) => "the partner's answer does not conform to OCPI".to_owned(),
         other => {
@@ -952,73 +955,8 @@ pub fn router<J: emob_service::journal::Journal>(
         .commands_receiver(cpo)
         .build()
         .nest(&format!("/{LEGACY_EMSP}"), emsp)
-        .layer(axum::middleware::from_fn(keep_read_token))
-        .layer(axum::middleware::from_fn(refuse_a_number_no_decimal_holds));
+        .layer(axum::middleware::from_fn(keep_read_token));
     axum::Router::new().nest_service(path, app)
-}
-
-/// The longest body the kit translates between versions.
-const MAX_BODY: usize = 8 * 1024 * 1024;
-
-/// Refuse a body with a whole number beyond what a decimal holds, before the
-/// kit reads it: `ocpi-kit` 0.12.2 panics on one it reads from a parsed value,
-/// as a patch and every older version are.
-async fn refuse_a_number_no_decimal_holds(
-    request: axum::extract::Request,
-    next: axum::middleware::Next,
-) -> axum::response::Response {
-    use axum::response::IntoResponse as _;
-    let ids = RequestIds::from_headers_or_generate(request.headers());
-    let refuse = |error| OcpiErrorResponse::new(error).with_ids(ids).into_response();
-    let (parts, body) = request.into_parts();
-    let bytes = match axum::body::to_bytes(body, MAX_BODY).await {
-        Ok(bytes) => bytes,
-        Err(error) => return refuse(OcpiError::MalformedJson(error.to_string())),
-    };
-    if holds_an_unholdable_integer(&bytes) {
-        return refuse(OcpiError::Decode {
-            path: "/".to_owned(),
-            message: "a whole number has more digits than a decimal holds".to_owned(),
-        });
-    }
-    next.run(axum::extract::Request::from_parts(parts, bytes.into()))
-        .await
-}
-
-/// Whether the JSON text `body` has, outside its strings, an integer that
-/// [`rust_decimal::Decimal`] cannot hold. Broken JSON is the kit's to refuse.
-fn holds_an_unholdable_integer(body: &[u8]) -> bool {
-    let mut rest = body;
-    while let Some((&byte, after)) = rest.split_first() {
-        rest = after;
-        if byte == b'"' {
-            while let Some((&inner, after)) = rest.split_first() {
-                rest = after;
-                match inner {
-                    b'\\' => rest = rest.get(1..).unwrap_or_default(),
-                    b'"' => break,
-                    _ => {}
-                }
-            }
-        } else if byte.is_ascii_digit() {
-            let more = rest
-                .iter()
-                .take_while(|b| b.is_ascii_digit() || matches!(b, b'.' | b'e' | b'E' | b'+' | b'-'))
-                .count();
-            let start = body.len() - rest.len() - 1;
-            let number = &body[start..=start + more];
-            rest = &rest[more..];
-            // 28 digits always fit.
-            if number.len() > 28
-                && number.iter().all(u8::is_ascii_digit)
-                && !std::str::from_utf8(number)
-                    .is_ok_and(|n| n.parse::<rust_decimal::Decimal>().is_ok())
-            {
-                return true;
-            }
-        }
-    }
-    false
 }
 
 /// Hold the presented token for a credentials read; see
@@ -1047,31 +985,17 @@ async fn keep_read_token(
 
 #[cfg(test)]
 mod tests {
-    use super::holds_an_unholdable_integer as unholdable;
+    use super::{OcpiError, clause};
 
     #[test]
-    fn only_a_whole_number_past_the_decimal_is_refused() {
-        let largest = rust_decimal::Decimal::MAX.to_string();
-        let past = "79228162514264337593543950336";
-        for held in [
-            largest.clone(),
-            format!("-{largest}"),
-            "1e30".to_owned(),
-            format!("0.{past}"),
-            format!("\"{past}\""),
-            format!(r#""a \" {past} \\""#),
-            String::new(),
-            "\"".to_owned(),
-        ] {
-            assert!(!unholdable(held.as_bytes()), "{held}");
-        }
-        for refused in [
-            past.to_owned(),
-            format!("{{\"kwh\":-{past}}}"),
-            format!("[1,\"x\\\\\",{past}]"),
-            "9".repeat(60),
-        ] {
-            assert!(unholdable(refused.as_bytes()), "{refused}");
-        }
+    fn an_answer_that_does_not_decode_names_the_field_when_there_is_one() {
+        let at = |path: &str| {
+            clause(&OcpiError::Decode {
+                path: path.to_owned(),
+                message: "the partner's own words".to_owned(),
+            })
+        };
+        assert_eq!(at(""), "the partner's answer does not decode");
+        assert_eq!(at("/kwh"), "the partner's answer does not decode at /kwh");
     }
 }

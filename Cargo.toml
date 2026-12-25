@@ -35,7 +35,7 @@ members = [
 exclude = ["tools/emobtest"]
 
 [workspace.package]
-version      = "0.19.0"
+version      = "0.19.1"
 authors      = ["hupe1980"]
 edition      = "2024"
 license      = "MIT OR Apache-2.0"
@@ -76,7 +76,7 @@ rust_decimal = { version = "1", features = ["macros", "serde-with-str"] }
 ocpp-kit = { version = "0.13", default-features = false }
 
 # Enable explicit version conversion and exact JSON prices. The daemon adds transport.
-ocpi-kit = { version = "0.12.2", default-features = false, features = ["v2_3_0", "v2_2_1", "v2_1_1", "convert", "exact-json"] }
+ocpi-kit = { version = "0.13.0", default-features = false, features = ["v2_3_0", "v2_2_1", "v2_1_1", "convert", "exact-json"] }
 
 # Hubject CPO and EMP wire models with Eichrecht CDR checks.
 oicp-kit = { version = "0.2", default-features = false, features = ["cpo", "emp", "eichrecht"] }

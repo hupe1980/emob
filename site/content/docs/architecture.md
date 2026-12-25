@@ -377,7 +377,7 @@ emob does not implement charging protocols; it depends on these libraries:
 |---|---|---|
 | [`ocmf`](https://crates.io/crates/ocmf) | 0.2 | Parsing and verifying OCMF records without disturbing the signed bytes; the S.A.F.E. transparency container |
 | [`ocpp-kit`](https://crates.io/crates/ocpp-kit) | 0.13 | OCPP 1.6J / 2.0.1 / 2.1 messages, transport and the CSMS ledger |
-| [`ocpi-kit`](https://crates.io/crates/ocpi-kit) | 0.12.2 | OCPI 2.1.1 / 2.2.1 / 2.3.0 models, version translation and the client. **Not** its tariff engine: one pricing engine means one answer |
+| [`ocpi-kit`](https://crates.io/crates/ocpi-kit) | 0.13.0 | OCPI 2.1.1 / 2.2.1 / 2.3.0 models, version translation and the client. **Not** its tariff engine: one pricing engine means one answer |
 | [`oicp-kit`](https://crates.io/crates/oicp-kit) | 0.2 | Hubject OICP, CPO and EMP sides |
 | [`datex2`](https://crates.io/crates/datex2) | 0.3 | DATEX II for the AFIR feed to the Mobilithek |
 | [`iso15118`](https://crates.io/crates/iso15118) | 0.12 | Certificate path validation for Plug & Charge |

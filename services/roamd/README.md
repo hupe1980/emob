@@ -224,7 +224,7 @@ Or `just up` for the whole estate (`roamd`'s shell on `localhost:8081`).
 ## Built on
 
 `emob-roam` (documents and routing), `emob-cdr`, `emob-events`, `emob-service` (shell,
-journal, Cedar policies), [`ocpi-kit`](https://crates.io/crates/ocpi-kit) 0.12
+journal, Cedar policies), [`ocpi-kit`](https://crates.io/crates/ocpi-kit) 0.13
 (client and server). See [Roaming](https://hupe1980.github.io/emob/docs/roaming/)
 and the [workspace README](../../README.md).
 

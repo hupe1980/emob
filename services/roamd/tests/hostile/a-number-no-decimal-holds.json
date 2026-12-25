@@ -1,5 +1,5 @@
 {
-  "failure": "found by CI, seed random: a whole number past the decimal in a patch, or in any push of an older version, panicked in ocpi-kit 0.12.2. Refused in services/roamd/src/inbound.rs (refuse_a_number_no_decimal_holds).",
+  "failure": "found by CI, seed random: a whole number past the decimal in a patch, or in any push of an older version, panicked in ocpi-kit 0.12.2. Fixed in 0.13.0.",
   "sequences": [
     {
       "mutations": [
