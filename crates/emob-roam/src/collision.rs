@@ -1,10 +1,9 @@
 //! A uid two partners hold: whose card the tap was.
 //!
 //! OCPI identifies a token by `(country_code, party_id, uid)`
-//! `[OCPI 2.3.0 §mod_tokens_token_object]`, and a station reads the uid alone.
-//! Where two partners hold the same uid, every holder is asked, and the tap is
-//! the card of the one that allowed it: exactly one, or nobody charges. A guess
-//! would bill a driver for a stranger's session.
+//! `[OCPI 2.3.0 §mod_tokens_token_object]`, and a station reads the uid alone. Where two
+//! partners hold the same uid, every holder is asked. The tap is the card of the one that
+//! allowed it; with none or several, nobody charges.
 
 use emob_core::PartyId;
 

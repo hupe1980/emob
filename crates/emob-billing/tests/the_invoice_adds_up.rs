@@ -1,34 +1,20 @@
-//! Properties of an invoice built from rated records, over pseudo-random
-//! tariffs and sessions.
+//! Properties of an invoice built from rated records, over pseudo-random tariffs and
+//! sessions:
 //!
-//! The examples in `a_month_closes.rs` are each written after the failure that
-//! motivated it, so each one is a shape somebody already thought of. These are
-//! the statements those examples are instances of:
+//! 1. The document adds up at every level the standard states one
+//!    (`Invoice::reconciles`), with mixed VAT rates, a minimum and a maximum.
+//! 2. The EN 16931 verdict is valid, by the standard's own business rules.
+//! 3. The residual is the whole of what the document approximates: at most a minor unit
+//!    per line, and it is [`Invoice::rounding_residual`].
+//! 4. Every record billed is a record supplied, once.
+//! 5. The document bills what the records say is owed.
+//! 6. Every measured value that contains compensated loss says so `[REA 6-A §3.2]`.
+//! 7. No VAT category states a negative taxable amount.
+//! 8. A gross-priced month asks for what its receipts said: BT-115 is the sum of the
+//!    records' `Cost::gross`, and any difference from BT-112 is BT-114 (`BR-CO-16`).
 //!
-//! 1. **The document adds up at every level the standard states one.**
-//!    `Invoice::reconciles` is `PEPPOL-EN16931-R120` on each line, `BR-CO-13`
-//!    with `BR-S-08` across the VAT breakdown, and `BR-CO-15` on the payable
-//!    total — checked over invoices whose tariffs mix VAT rates and carry the
-//!    minimum and maximum that become a document level allowance or charge.
-//! 2. **The EN 16931 verdict is `valid`.** Not "we believe it is": the semantic
-//!    model carries the standard's own 317 business rules, and the document is
-//!    run through them.
-//! 3. **The residual is the whole of what the document approximates.** Rounding
-//!    happens once, at the line, so the difference between the taxable total and
-//!    what the records came to exactly is bounded by a minor unit per line — and
-//!    it is [`Invoice::rounding_residual`] rather than a figure a reconciliation
-//!    has to discover.
-//! 4. **Every record billed is a record supplied**, once.
-//! 5. **A gross-priced month asks for what its receipts said**: BT-115 is the
-//!    sum of the records' `Cost::gross`, and any difference from BT-112 is the
-//!    stated rounding amount BT-114 (`BR-CO-16`).
-//!
-//! The evidence on each record is **stated** rather than assembled from a real
-//! chain: what these assert is the arithmetic of the document rather than the
-//! provenance of the kilowatt-hours, which `a_month_closes.rs` exercises from a
-//! real signature. It has to be there all the same, because a German invoice
-//! resting on measured values has to be one its recipient can check
-//! `[MessEG §33]` and `InvoiceBuilder` enforces that (D232).
+//! The evidence on each record is stated rather than signed: a German invoice needs it
+//! `[MessEG §33]`, and `a_month_closes.rs` exercises a real signature.
 
 use emob_billing::{Counterparty, InvoiceBuilder, TaxStatus, en16931};
 use emob_cdr::{Cdr, CdrBuilder, EvidenceRef};
@@ -74,18 +60,12 @@ fn party() -> PartyId {
     PartyId::new("DE", "PRP").expect("a valid party id")
 }
 
-/// A tariff that prices energy, occupancy and a session fee — the last two at a
-/// **different** VAT rate a fifth of the time, because a document whose lines
-/// sit in one category is a document whose breakdown cannot disagree with its
-/// lines.
+/// A tariff that prices energy, occupancy and a session fee, the last two at a
+/// **different** VAT rate for part of the months.
 fn tariff(rng: &mut Rng, basis: TaxIncluded) -> Tariff {
     let electricity = dec(19, 0);
-    // A second VAT category on the service half, and often rather than rarely.
-    // Every hard question about the tax on one of these documents lives in the
-    // two-rate space — the bound stripped at one factor (D248), the breakdown
-    // grouped on the rate as well as the category (D269), and the cap deeper
-    // than the category it lands in (D283) — and at one case in five the
-    // generated months barely visited it.
+    // A second VAT category on the service half, often: the bound, the breakdown and the
+    // cap deeper than its category only get hard with two rates.
     let service = if rng.chance(40) {
         dec(7, 0)
     } else {
@@ -106,11 +86,8 @@ fn tariff(rng: &mut Rng, basis: TaxIncluded) -> Tariff {
             },
         });
     }
-    // A reservation element, before the unrestricted one — a record's *second*
-    // rating, priced over a window that ran before any energy moved. Without it
-    // the generator could not build the shape `emob-billing` silently dropped:
-    // an invoice that omits a term is internally consistent, so every property
-    // below held over a document short by the whole reservation (D250).
+    // A reservation element, before the unrestricted one: a record's *second* rating,
+    // priced over a window that ran before any energy moved.
     if rng.chance(35) {
         elements.push(TariffElement {
             components: vec![
@@ -124,12 +101,9 @@ fn tariff(rng: &mut Rng, basis: TaxIncluded) -> Tariff {
             },
         });
     }
-    // A promotional first tier — *the first n kWh are free* — which is a price
-    // rather than a fault `[OCPI 2.3.0 §Tariff]`, and a block size on the
-    // occupancy fee. Both are shapes an operator writes on purpose, and neither
-    // was reachable: every generated tariff priced energy unconditionally in one
-    // step, so the two lawful ways a billed quantity differs from a measured one
-    // never reached a document. One of them blocked the invoice outright (D258).
+    // A promotional first tier (*the first n kWh are free*) `[OCPI 2.3.0 §Tariff]` and a
+    // block size on the occupancy fee: the two lawful ways a billed quantity differs from
+    // a measured one.
     let gives_away = rng.chance(25);
     if gives_away {
         elements.push(TariffElement {
@@ -174,14 +148,8 @@ fn tariff(rng: &mut Rng, basis: TaxIncluded) -> Tariff {
             let amount = dec(rng.between(0, 1500), 2);
             take.then(|| PriceLimit::net(amount))
         },
-        // The ceiling reaches **below** what a session's non-energy lines come
-        // to. It used to start at €15.00, and the occupancy fee and session fee
-        // together cannot exceed about €13.50 — so a cap deeper than the
-        // category it is attributed to was **structurally unreachable**, and the
-        // property that catches a negative taxable amount was asserted over a
-        // space that could not break it. Zero of 250 months reached the shape,
-        // which is how a document all 317 rules accept and no tax office does
-        // survived two audit passes (D284).
+        // The ceiling reaches **below** what a session's non-energy lines come to (about
+        // €13.50), so a cap can be deeper than the category it is attributed to.
         max_price: {
             let take = rng.chance(25);
             let amount = dec(rng.between(50, 6000), 2);
@@ -189,6 +157,7 @@ fn tariff(rng: &mut Rng, basis: TaxIncluded) -> Tariff {
         },
         valid_from: None,
         valid_until: None,
+        feed_back: None,
     }
 }
 
@@ -276,14 +245,6 @@ fn record(rng: &mut Rng, ordinal: u64, tariff: &Tariff) -> Cdr {
 }
 
 /// A record behind a record, so the document is one `[MessEG §33]` permits.
-///
-/// Stated rather than assembled from a real chain: these are generated sessions
-/// and the subject is the **arithmetic** of the document, which
-/// `a_month_closes.rs` exercises from a real signature. The reference has to be
-/// here all the same, because a German invoice resting on measured values has to
-/// be one the recipient can check, and `InvoiceBuilder` enforces that (D232) —
-/// which is itself worth asserting over generated months rather than over the
-/// one example that motivated it.
 fn signed(rng: &mut Rng) -> EvidenceRef {
     EvidenceRef {
         encoding_method: "OCMF".into(),
@@ -292,11 +253,8 @@ fn signed(rng: &mut Rng) -> EvidenceRef {
         energy_billable: true,
         duration_billable: true,
         direction: Some(Direction::Import),
-        // A DC station metering on the AC side of its rectifier, a fifth of the
-        // time. The figure is inside the register the session billed and
-        // `[REA 6-A §3.2]` obliges the operator to say so on *"einem Messwert
-        // oder einer Rechnung"* — so an invoice that omits it is one the
-        // regulation names and the document does not carry (D253).
+        // A DC station metering on the AC side of its rectifier, a fifth of the time
+        // `[REA 6-A §3.2]`.
         compensated_loss: rng
             .chance(20)
             .then(|| Energy::from_kwh(dec(rng.between(1, 400), 3)).expect("non-negative")),
@@ -350,20 +308,15 @@ fn tariff_whose_cap_outruns_its_category() -> Tariff {
         }),
         valid_from: None,
         valid_until: None,
+        feed_back: None,
     }
 }
 
 #[test]
 fn a_bound_deeper_than_its_own_category_is_drawn_from_the_next() {
-    // The document this is about passed **every** check the workspace and the
-    // standard have: it reconciled, its totals chain held, and all 317 of
-    // EN 16931's own rules accepted it — while stating BT-116 = −2.00 in the
-    // 7 % category, which no tax office accepts (D283).
-    //
-    // The fix is the standard's own: BG-20 is repeatable, so a bound deeper
-    // than one category is several allowances — and the *price* is solved
-    // against the same walk the split uses, so the gross ceiling the tariff
-    // publishes is still met (D284).
+    // A cap deeper than its category is several allowances: one would state a negative
+    // BT-116, which no rule of EN 16931 refuses. The price is solved against the same
+    // split, so the tariff's gross ceiling is met.
     let mut rng = Rng(0xB111_1AB1_0000_0002);
     let t = tariff_whose_cap_outruns_its_category();
     let cdr = record(&mut rng, 1, &t);
@@ -413,6 +366,7 @@ fn a_bound_deeper_than_its_own_category_is_drawn_from_the_next() {
         "R-9001",
         date!(2026 - 07 - 01),
         (date!(2026 - 06 - 01), date!(2026 - 06 - 30)),
+        emob_core::TimeZone::new("Europe/Berlin").unwrap(),
         cpo(),
         driver(),
     )
@@ -423,8 +377,7 @@ fn a_bound_deeper_than_its_own_category_is_drawn_from_the_next() {
     .expect("a bound drawn from two categories is two allowances")
     .value;
 
-    // One allowance per category, and **no category states a negative taxable
-    // amount** — which is the whole of it.
+    // One allowance per category, and no category states a negative taxable amount.
     assert_eq!(invoice.adjustments.len(), 2, "{:#?}", invoice.adjustments);
     assert!(
         invoice.tax.iter().all(|t| !t.taxable.is_sign_negative()),
@@ -433,7 +386,6 @@ fn a_bound_deeper_than_its_own_category_is_drawn_from_the_next() {
     );
     assert!(invoice.reconciles(), "{:#?}", invoice.tax);
 
-    // …and the standard still accepts it, now for the right reason.
     let crossed = en16931::to_en16931(&invoice, en16931::Specification::Core)
         .expect("every figure fits an EN 16931 amount");
     assert!(
@@ -488,6 +440,7 @@ fn a_generated_month_is_a_document_that_adds_up_and_the_standard_accepts() {
             format!("R-{case:04}"),
             date!(2026 - 07 - 01),
             (date!(2026 - 06 - 01), date!(2026 - 06 - 30)),
+            emob_core::TimeZone::new("Europe/Berlin").unwrap(),
             cpo(),
             driver(),
         )
@@ -547,13 +500,9 @@ fn a_generated_month_is_a_document_that_adds_up_and_the_standard_accepts() {
             "case {case}: a record was billed twice or not at all"
         );
 
-        // 5. **The document bills what the records say is owed.** Every property
-        //    above asks whether the invoice adds up to *itself*, and all of them
-        //    held over a document that silently omitted each record's
-        //    reservation — the whole of D250. This is the one that compares the
-        //    document with its inputs, and the only slack it allows is the
-        //    rounding already bounded in 3: each record's own total rounds once
-        //    per VAT category, and this document rounds once per line.
+        // 5. The document bills what the records say is owed. The only slack is the
+        //    rounding: each record's total rounds once per VAT category, and this
+        //    document rounds once per line.
         let owed: Decimal = records
             .iter()
             .map(|cdr| cdr.total_cost().expect("a rated record").amount())
@@ -564,11 +513,8 @@ fn a_generated_month_is_a_document_that_adds_up_and_the_standard_accepts() {
             "case {case}: the records say {owed} is owed and the invoice bills {billed}"
         );
 
-        // 8. **A gross-priced month pays what its receipts said.** Each
-        //    session's receipt states `Cost::gross`, rounded once; the document
-        //    states BT-112 by the standard's own chain and the difference as
-        //    BT-114, so BT-115 is the receipts' sum to the cent — and a
-        //    net-priced document states no rounding amount at all.
+        // 8. A gross-priced month pays what its receipts said; a net-priced document
+        //    states no rounding amount at all.
         let receipts: Decimal = records
             .iter()
             .map(|cdr| cdr.cost.as_ref().expect("a rated record").gross().amount())
@@ -636,10 +582,7 @@ fn a_generated_month_is_a_document_that_adds_up_and_the_standard_accepts() {
             }
         }
 
-        // 7. **No VAT category states a negative taxable amount.** The document
-        //    that failed this reconciled, chained and passed all 317 of the
-        //    standard's own rules, because none of them forbids it — so the
-        //    only place it can be caught is here (D283, D284).
+        // 7. No VAT category states a negative taxable amount.
         for subtotal in &invoice.tax {
             assert!(
                 !subtotal.taxable.is_sign_negative(),
@@ -650,9 +593,8 @@ fn a_generated_month_is_a_document_that_adds_up_and_the_standard_accepts() {
             );
         }
 
-        // 6. **Every measured value that contains compensated loss says so, on
-        //    the document.** `[REA 6-A §3.2]` names the invoice, and the figure
-        //    used to reach a roaming partner and stop there (D253).
+        // 6. Every measured value that contains compensated loss says so on the document
+        //    `[REA 6-A §3.2]`.
         for (cdr, line) in records.iter().flat_map(|cdr| {
             invoice
                 .lines

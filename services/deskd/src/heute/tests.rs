@@ -91,6 +91,9 @@ fn busy() -> Snapshot {
         access: emob_service::authority::OperatorAccess::default(),
         csmsd: Source::Up(Csmsd {
             agent_holds: Page::default(),
+            certificates: crate::model::Certificates::default(),
+            quota: None,
+            feed_back: Vec::new(),
             station_count: 2,
             success: Windows {
                 days: Vec::new(),
@@ -114,6 +117,13 @@ fn busy() -> Snapshot {
                 period: Some("2026-10".into()),
                 state: "refused".into(),
                 reason: Some("<script>alert(5)</script> unknown account".into()),
+            }]),
+            cancellations: page(vec![crate::model::Proposed {
+                proposal: "a".repeat(64),
+                number: "R-2026-10-0001".into(),
+                partner: "DE*MSP".into(),
+                corrections: 1,
+                prepared_by: None,
             }]),
         }),
         roamd: Source::Up(Roamd {
@@ -139,6 +149,8 @@ fn busy() -> Snapshot {
         zone: zone(),
         journals: Vec::new(),
         publication: None,
+        sites: Vec::new(),
+        agents: None,
     }
 }
 
@@ -149,6 +161,9 @@ fn quiet() -> Snapshot {
         access: emob_service::authority::OperatorAccess::default(),
         csmsd: Source::Up(Csmsd {
             agent_holds: Page::default(),
+            certificates: crate::model::Certificates::default(),
+            quota: None,
+            feed_back: Vec::new(),
             station_count: 2,
             success: Windows {
                 days: Vec::new(),
@@ -165,6 +180,8 @@ fn quiet() -> Snapshot {
         zone: zone(),
         journals: Vec::new(),
         publication: None,
+        sites: Vec::new(),
+        agents: None,
     }
 }
 
@@ -254,6 +271,8 @@ fn the_account_and_the_reason_of_a_handover_are_finances_to_read() {
     let view = today(busy());
     let handovers = &view.billd.up().unwrap().handovers;
     assert_eq!((handovers.total, handovers.items.len()), (1, 0));
+    let cancellations = &view.billd.up().unwrap().cancellations;
+    assert_eq!((cancellations.total, cancellations.items.len()), (1, 0));
 
     let mut snapshot = busy();
     snapshot.access = OperatorAccess::new(false, true, false);

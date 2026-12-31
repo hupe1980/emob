@@ -1,7 +1,7 @@
 [package]
 name        = "emob-billing"
-description = "EV charging billing: rated CDRs to invoice lines, roaming VAT, EN 16931 e-invoices (UBL/CII), SEPA direct debits and double-entry postings"
-keywords    = ["ev-charging", "invoice", "en16931", "sepa", "vat"]
+description = "EV charging billing: rated CDRs to invoice lines, roaming VAT, EN 16931 e-invoices (UBL/CII), cancellations and double-entry postings"
+keywords    = ["ev-charging", "invoice", "en16931", "xrechnung", "vat"]
 categories  = ["finance", "data-structures"]
 readme      = "README.md"
 version.workspace      = true
@@ -26,7 +26,6 @@ time         = { workspace = true }
 # Default features off: a billing run must replay, so nothing here may parse XML or open a file.
 en16931         = { workspace = true }
 en16931-formats = { workspace = true }
-sepa            = { workspace = true }
 
 [features]
 default = ["serde"]
@@ -47,4 +46,3 @@ ocmf           = { workspace = true }
 emob-eichrecht = { workspace = true }
 emob-session   = { workspace = true }
 p256           = { workspace = true }
-serde_json     = { workspace = true }

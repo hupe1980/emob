@@ -1,46 +1,22 @@
-//! The pools a contract is issued through, and the trust anchors each publishes.
+//! The Plug & Charge pools this platform is connected to, and the trust anchors each
+//! publishes.
 //!
-//! # Why this is plural, and was plural on the first day
-//!
-//! R10 asks *when* to add a second Plug & Charge pool, and answers it by
-//! refusing the question: a [`Contract`](crate::Contract) references **a**
-//! pool, never *the* pool. The failure that avoids is not a missing feature —
-//! it is the shape of a platform written for one pool, where "the trust store"
-//! is a global and every certificate is validated against everything in it.
-//!
-//! That platform violates `[V2G2-925]` by construction:
+//! A platform can be in several ecosystems, and `[V2G2-925]` ties a certificate to the
+//! right one:
 //!
 //! > \[a leaf\] shall be treated as invalid, if the trust anchor at the end of
 //! > the chain does not match the specific root certificate required for a
 //! > certain use.
 //!
-//! With one pool the rule is unobservable, because there is only one anchor set
-//! and every chain that validates validates against the right one. With two it
-//! is the whole of the security property: a contract minted in one ecosystem
-//! and presented in another **validates beautifully** — the mathematics is
-//! sound, every signature checks, every profile holds — and it is a contract
-//! this platform has no relationship with. Nothing fails. A session is
-//! authorised, a CDR is written, and an invoice goes to a provider that never
-//! heard of the driver.
+//! So there is no global anchor set. [`PoolRegistry::validate_in`] takes the pool by name
+//! and reads only that pool's anchors.
 //!
-//! So there is no global anchor set here. [`PoolRegistry::validate_in`] takes
-//! the pool by name and can only reach that pool's anchors.
+//! # The anchors carry windows
 //!
-//! # The anchors carry windows, and the windows are enforced
-//!
-//! The same arrangement `emob_eichrecht::KeyRegistry` makes for a station's
-//! key, and for the same reason: an anchor is configuration, it is replaced,
-//! and *"when did this side start trusting that root"* is a question a dispute
-//! two years later asks. A window that covers no instant is refused at
-//! construction rather than read as *"never valid"*, because a registry entry
-//! nobody can use reads exactly like a registry entry nobody made.
-//!
-//! Note what this window is **not**. The certificate's own `notBefore` and
-//! `notAfter` are checked by the path validation, over every certificate on the
-//! path — `[OPCP §Provisioning Certificate Pool]` calls that the *validity
-//! shell model* and names it as its second control step. The window here is
-//! this side's own decision about an anchor it configured, which is a different
-//! fact and can be narrower.
+//! An anchor's window says when this side trusted that root, which a later dispute asks.
+//! A window that covers no instant is refused. It is separate from the certificate's own
+//! `notBefore` and `notAfter`, which the path validation checks for every certificate on
+//! the path.
 
 use std::collections::BTreeMap;
 
@@ -49,13 +25,8 @@ use iso15118::pnc::pki::{Certificate, Curve, Policy, Profile, Validated};
 use crate::verify::Curves;
 use crate::{PncError, RevocationList, Standing};
 
-/// The name of a Plug & Charge ecosystem this platform is connected to.
-///
-/// A string rather than an enumeration, because the set is an operator's
-/// contract list and not a fact about the protocol: `hubject-ccp`,
-/// `hubject-rcp`, a national scheme, an OEM's own. R10's *"a contract
-/// references a pool, not the pool"* is the whole design and the type is the
-/// thinnest thing that carries it.
+/// The name of a Plug & Charge ecosystem this platform is connected to, such as
+/// `hubject-ccp`. A string, because the set is the operator's.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(transparent))]
@@ -89,12 +60,10 @@ impl From<&str> for PoolId {
 
 /// Which ISO 15118 generation's rules a chain is judged under.
 ///
-/// Named by the **caller**, per call, and never read off the certificate: it is
-/// the protocol the session negotiated — OCPP 2.x carries it beside the chain
-/// as `iso15118SchemaVersion` — and a validation that inferred it from the
-/// leaf would let whoever minted the leaf choose the weaker rules. Both
-/// generations are judged in one process, because `[DA-656 Anh. 2.1.2]` makes a
-/// Plug & Charge point support both from 01.01.2027.
+/// The caller names it from the protocol the session negotiated (OCPP 2.x sends
+/// `iso15118SchemaVersion` beside the chain). Do not infer it from the leaf: whoever
+/// minted the leaf could then choose the weaker rules. A Plug & Charge point supports
+/// both from 01.01.2027 `[DA-656 Anh. 2.1.2]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
@@ -128,38 +97,28 @@ impl core::fmt::Display for Generation {
 
 /// One root this side has decided to trust, and when it decided.
 ///
-/// The window is **private**, and that is the whole of why this type exists
-/// rather than a tuple. [`Self::between`] refuses one that covers no instant,
-/// and a public pair of fields would make that refusal a door every caller —
-/// and every `derive(Deserialize)` — walks around. The rule this workspace
-/// keeps re-learning (D264): ask of every invariant which constructors can be
-/// bypassed to reach the value it guards.
+/// The window is private, so that [`Self::between`] can refuse one that covers no
+/// instant.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct TrustAnchor {
     /// The certificate, DER.
     pub der: Vec<u8>,
-    /// How this side came by it — the sentence a dispute reads.
-    ///
-    /// `[OPCP §Root Certificate Pool]` makes the delivery of a root an
-    /// **organisational** process — *"signed email, SFTP, OFTP2 or similar"* —
-    /// and an anchor with no account of which of those it arrived by is an
-    /// anchor nobody can defend.
+    /// How this side came by it. `[OPCP §Root Certificate Pool]` delivers a root by
+    /// *"signed email, SFTP, OFTP2 or similar"*; say which.
     pub provenance: String,
     /// The first instant this side accepts it. `None` for *"as long as this
     /// registry has existed"*.
     #[cfg_attr(feature = "serde", serde(with = "time::serde::rfc3339::option"))]
     from: Option<time::OffsetDateTime>,
-    /// The first instant it is no longer accepted, exclusive. `None` for open.
+    /// The instant from which it is no longer accepted. `None` for open.
     #[cfg_attr(feature = "serde", serde(with = "time::serde::rfc3339::option"))]
     until: Option<time::OffsetDateTime>,
 }
 
 #[cfg(feature = "serde")]
 impl<'de> serde::Deserialize<'de> for TrustAnchor {
-    /// Through [`TrustAnchor::between`], because a derive would restore a
-    /// window nobody can be inside — which reads exactly like an anchor nobody
-    /// configured, and has a completely different fix.
+    /// Through [`TrustAnchor::between`], which refuses an empty window.
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         #[derive(serde::Deserialize)]
         struct Wire {
@@ -218,7 +177,7 @@ impl TrustAnchor {
         self.from
     }
 
-    /// The first instant it is no longer accepted, where there is one.
+    /// The instant from which it is no longer accepted, where there is one.
     #[must_use]
     pub const fn until(&self) -> Option<time::OffsetDateTime> {
         self.until
@@ -296,40 +255,26 @@ impl PoolRegistry {
         self.pools.keys().map(|name| PoolId(name.clone()))
     }
 
-    /// Validate a certificate chain **inside one pool**, and nowhere else.
+    /// Validate a certificate chain inside one pool.
     ///
-    /// The one door a chain reaches an anchor through, and the reason this type
-    /// exists: see the module documentation for what a global trust store does
-    /// to `[V2G2-925]` the moment there are two ecosystems.
+    /// `chain` is DER, leaf first, then its intermediates: the order of a
+    /// `CertificateChainType`. `generation` is the protocol the session negotiated (see
+    /// [`Generation`]). `at` is the instant to judge against.
     ///
-    /// `chain` is the leaf followed by its intermediates, leaf first, as DER —
-    /// the order a `CertificateChainType` carries on the wire. `generation` is
-    /// the protocol the session negotiated (see [`Generation`]). `at` is the
-    /// instant to judge against; this crate reads no clock, and a replay two
-    /// years later has to be able to ask the question as it was asked then.
-    ///
-    /// # What this establishes, and what it does not
-    ///
-    /// It establishes an unbroken path of signatures to a root **this pool
-    /// publishes and this side trusted at `at`**, with every certificate inside
-    /// its own validity and every one meeting its Annex F profile.
-    ///
-    /// It does not establish that anything on the path is unrevoked. That is
-    /// [`Standing`], it is a separate argument, and `revocations` is where the
-    /// caller supplies it — see [`crate::revocation`] for why it cannot be
-    /// folded in here.
+    /// It establishes an unbroken path of signatures to a root this pool publishes and
+    /// this side trusted at `at`, with every certificate inside its validity and meeting
+    /// its Annex F profile, and none of them revoked according to `revocations`; see
+    /// [`crate::revocation`].
     ///
     /// # Errors
     ///
-    /// [`PncError::UnknownPool`] for a pool nobody connected — never a fallback
-    /// to another one's anchors. [`PncError::NoTrustedAnchor`] where the pool
-    /// publishes roots and this side trusted none of them at `at`, which is a
-    /// configuration fault and not a bad certificate.
-    /// [`PncError::UnsupportedAlgorithm`] for a leaf on a curve this build or
-    /// this generation does not take — Ed448 always, anything but secp256r1
-    /// under -2. [`PncError::Chain`] for
-    /// everything the path validation refuses, and [`PncError::Revoked`] where
-    /// the supplied status says so.
+    /// [`PncError::UnknownPool`] for a pool that is not connected.
+    /// [`PncError::NoTrustedAnchor`] where the pool publishes roots and this side trusted
+    /// none of them at `at`: a configuration fault. [`PncError::UnsupportedAlgorithm`]
+    /// for a leaf on a curve this build or this generation does not take: Ed448 always,
+    /// anything but secp256r1 under -2. [`PncError::Chain`] for everything the path
+    /// validation refuses, and [`PncError::Revoked`] where the supplied status does not
+    /// say good.
     pub fn validate_in<'a>(
         &'a self,
         pool: &PoolId,
@@ -344,11 +289,9 @@ impl PoolRegistry {
             connected: self.pools().map(|p| p.0).collect(),
         })?;
 
-        // Public anchors: an OPCP pool roots the public V2G PKI. For the two
-        // profiles validated here — contract and OEM provisioning — the kit
-        // requires no status to be shown good ("fetching is the station's
-        // call", [V2G2-693]), so it is handed no evidence and the revocation
-        // answer below stays this crate's, over the whole path.
+        // Public anchors: an OPCP pool roots the public V2G PKI. For contract and OEM
+        // provisioning chains the kit requires no revocation status ([V2G2-693]), so it
+        // gets no evidence, and the check below decides.
         let anchors: Vec<iso15118::pnc::pki::TrustAnchor<'a>> = connected
             .anchors_at(at)
             .map(|anchor| iso15118::pnc::pki::TrustAnchor::public(&anchor.der, &anchor.provenance))
@@ -376,14 +319,10 @@ impl PoolRegistry {
             refusal,
         })?;
 
-        // …and only now the question the path validation leaves to its caller.
-        //
-        // Over the **whole** path, leaf and intermediates alike, because that is
-        // what `[OPCP §Provisioning Certificate Pool]`'s third control step
-        // asks: *"verifies the certificate status of each delivered certificate
-        // (leaf and chain) from it's OCSP responder or CRL"*. A check that
-        // looked only at the leaf would pass a contract under a sub-CA the
-        // ecosystem withdrew this morning.
+        // The whole path, leaf and intermediates: *"verifies the certificate status of
+        // each delivered certificate (leaf and chain) from it's OCSP responder or CRL"*
+        // `[OPCP §Provisioning Certificate Pool]`. A withdrawn sub-CA withdraws every
+        // contract under it.
         let path = core::iter::once(&validated.leaf).chain(validated.intermediates.iter());
         for certificate in path {
             match revocations.standing_of(certificate, at) {
@@ -402,17 +341,14 @@ impl PoolRegistry {
 
 /// The curves this build verifies, judged on the leaf before the kit runs.
 ///
-/// The kit refuses a -2 or mixed-curve chain under -20 rules itself
-/// (`AlgorithmNotAllowed`, `MixedCurves`). Two refusals are this side's:
+/// The kit refuses a -2 or mixed-curve chain under -20 rules itself. Two refusals are
+/// this side's:
 ///
-/// - **Ed448**, under either generation. The kit admits it under -20
-///   (`iso15118`'s `Rules::Iso20`), and the only Rust verifier sits on the next `RustCrypto`
-///   generation, which D304 keeps out of this workspace. Unrefused, it would
-///   reach [`crate::Curves`] and come back as a bad signature — the right
-///   answer for the wrong reason, and a remedy nobody could act on.
-/// - **Anything but secp256r1 under -2** `[V2G2-007]`. -2 has no other curve,
-///   so a secp521r1 chain judged as -2 is a -20 chain escaping -20's rules —
-///   the size bound, the nesting, Annex B's extensions.
+/// - **Ed448**, under either generation. The kit admits it under -20, but this
+///   workspace's `RustCrypto` generation has no verifier, and the chain would come back
+///   as a bad signature.
+/// - **Anything but secp256r1 under -2** `[V2G2-007]`. A secp521r1 chain judged as -2 is
+///   a -20 chain escaping -20's rules.
 ///
 /// A leaf that does not parse is left to the kit, which names it.
 fn refuse_algorithm(
@@ -429,7 +365,7 @@ fn refuse_algorithm(
     };
     let refusal = match (curve, generation) {
         (Curve::Ed448, _) => {
-            Some("this build verifies no Ed448 signature (D304): refused rather than skipped")
+            Some("this build verifies no Ed448 signature: refused rather than skipped")
         }
         (Curve::P256, _) | (_, Generation::Iso20) => None,
         (_, Generation::Iso2) => Some("ISO 15118-2 has secp256r1 only [V2G2-007]"),
@@ -461,9 +397,7 @@ mod tests {
 
     #[test]
     fn an_anchor_window_that_covers_no_instant_is_refused_at_construction() {
-        // The `KeyRegistry` rule, one PKI out: a window nobody can be inside
-        // reads exactly like an anchor nobody configured, and the two have
-        // different fixes.
+        // A window that covers no instant is refused.
         let error = TrustAnchor::between(
             vec![0x30],
             "signed email, 2026-01",
@@ -480,11 +414,7 @@ mod tests {
     #[cfg(feature = "serde")]
     #[test]
     fn nothing_reaches_an_anchor_window_past_its_own_constructor() {
-        // The rule this workspace keeps re-learning (D264). `between` refuses a
-        // window nobody can be inside; a derived deserialiser would restore one
-        // from a store, an outbox or an operator's configuration file, and the
-        // registry would then hold a root that can never be reached — which
-        // reads exactly like a root nobody loaded.
+        // `Deserialize` refuses an empty window as `between` does.
         let good = r#"{"der":[48],"provenance":"OFTP2","from":"2026-01-01T00:00:00Z","until":"2027-01-01T00:00:00Z"}"#;
         let anchor: TrustAnchor = serde_json::from_str(good).expect("a window with an inside");
         assert_eq!(anchor.from(), Some(datetime!(2026-01-01 00:00 UTC)));

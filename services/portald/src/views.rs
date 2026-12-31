@@ -312,18 +312,30 @@ fn agreement(body: &mut String, a: &Agreement, lang: Lang, owners: &Owners) {
 }
 
 fn render_receipt(body: &mut String, receipt: &Receipt, lang: Lang, owners: &Owners) {
-    let end = receipt.ended_at.to_offset(time::UtcOffset::UTC);
-    let energy = if lang == Lang::De {
-        receipt.kwh.replace('.', ",")
-    } else {
-        receipt.kwh.clone()
+    // billd states it in the billing zone, by which the bill counts the month.
+    let end = receipt.ended_at;
+    let written = |number: &str| match lang {
+        Lang::De => number.replace('.', ","),
+        Lang::En => number.to_owned(),
     };
     let _ = write!(
         body,
-        r#"<article class="card"><h3>{} · {} kWh</h3><dl class="kv">"#,
+        r#"<article class="card"><h3>{} · {} kWh{}</h3><dl class="kv">"#,
         lang.date(end.date()),
-        escape(&energy)
+        escape(&written(&receipt.kwh)),
+        if receipt.earned.is_some() {
+            lang.pick(" zurückgespeist", " fed back")
+        } else {
+            ""
+        }
     );
+    if let Some(earned) = &receipt.earned {
+        field(
+            body,
+            lang.pick("Vergütung", "Payment to you"),
+            &format!("{} EUR", written(earned)),
+        );
+    }
     field(
         body,
         lang.pick("Ladepunkt", "Charging point"),
@@ -332,7 +344,7 @@ fn render_receipt(body: &mut String, receipt: &Receipt, lang: Lang, owners: &Own
     field(
         body,
         lang.pick("Ende", "Ended at"),
-        &format!("{:02}:{:02} UTC", end.hour(), end.minute()),
+        &format!("{:02}:{:02}", end.hour(), end.minute()),
     );
     field(
         body,

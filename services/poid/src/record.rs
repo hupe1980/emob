@@ -1,16 +1,8 @@
-//! The fourth ledger, and the smallest.
+//! The publication ledger: **which** snapshot the national access point took.
 //!
-//! `poid` holds one fact about the past: **which** snapshot the national access
-//! point took. `[DATEX-II-Profil]` makes every dynamic update address a
-//! facility at the `versionG` the table published it at, and a consumer has no
-//! way to ask about a version it never received — so a status message built
-//! against one is dropped in silence (D308).
-//!
-//! Lost, that fact reads as *"no snapshot has ever been accepted"*, and
-//! [`crate::Poid::status`] then **refuses** rather than guessing. That is the
-//! safe direction and is why this ledger was the last of the four to be
-//! journalled. It is not the right one: a publisher that re-sends its whole
-//! estate after every restart is one an access point rate-limits.
+//! Every dynamic update addresses a facility at the `versionG` the table published it at
+//! `[DATEX-II-Profil]`. Without this fact [`crate::Poid::status`] refuses, and the whole
+//! estate would be sent again after every restart.
 
 use emob_poi::datex::{Published, TablePublication};
 use emob_service::Actor;
@@ -64,12 +56,9 @@ impl Kinded for Event {
 
 /// The publication ledger, folded from a journal.
 ///
-/// Not a [`emob_service::journal::Folded`]: [`Poid`] borrows the closure that
-/// prices a point, so it cannot be owned by a long-lived wrapper without
-/// infecting every caller with that lifetime. What is here instead is the two
-/// halves of a fold done by hand — [`Self::last_accepted`] on the way up, and a
-/// record written after the decision on the way through — which is the same
-/// contract in four lines rather than a generic parameter nobody needs.
+/// Not a [`emob_service::journal::Folded`]: [`Poid`] borrows the closure that prices a
+/// point, so a long-lived wrapper cannot own it. The two halves of the fold are here
+/// instead: [`Self::last_accepted`] at start, and a record written after each decision.
 #[derive(Debug)]
 pub struct Ledger<J: Journal> {
     journal: J,
@@ -220,15 +209,12 @@ impl<J: Journal> Ledger<J> {
 
     /// Record that the access point took a publication, and tell the service.
     ///
-    /// The order is the one every ledger here keeps: the service is told, and
-    /// then the fact is written — a process killed between the two loses both,
-    /// which is the safe direction. A journal that **refuses** leaves the
-    /// service ahead of its record, and this stops recording rather than
-    /// letting the next restart forget a snapshot the access point holds.
+    /// The service is told first and then the fact is written, so a process killed
+    /// between the two loses both. When the journal **refuses**, the service is ahead of
+    /// its record, and this stops recording.
     ///
-    /// `by` is who caused it: the publish loop's push came back accepted, so
-    /// it is [`Actor::Timer`] — the access point answered a call this daemon
-    /// made on its own cadence, not a request anybody sent in (SR-100).
+    /// `by` is who caused it: [`Actor::Timer`] for the publish loop, because the access
+    /// point answered a call this daemon made on its own cadence.
     ///
     /// # Errors
     ///

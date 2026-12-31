@@ -1,27 +1,12 @@
 //! Where the session happened, from the register that publishes it.
 //!
-//! # One inventory, two audiences
+//! A CPO states its charge points to partners over OCPI and to the public in the national
+//! access point feed `[AFIR Art. 20(2)(f)]`. Both are built from [`emob_poi::site`], so they
+//! cannot disagree about an address or a plug.
 //!
-//! A CPO states where a charge point is twice: to a roaming partner, in an
-//! OCPI `CdrLocation` and the Locations module, and to the public, in the
-//! national access point feed `[AFIR Art. 20(2)(f)]`. Almost every stack
-//! generates the two from different systems, and the drift is invisible
-//! because nobody ever compares them — a connector retyped from CCS to
-//! `CHAdeMO` in one and not the other produces a partner whose app sends drivers
-//! to a plug that is not there, while the Mobilithek shows the right one.
-//!
-//! That is the same argument [`emob_poi`] makes about the price, one field
-//! over, so it gets the same answer: this module has no location model. It
-//! reads [`emob_poi::site`], which is what the DATEX II publication is built
-//! from.
-//!
-//! # The lengths are the specification's, and they are not advisory
-//!
-//! OCPI bounds `address` at 45 characters and `city` at 45
-//! `[OCPI 2.3.0 §mod_cdrs_cdrlocation_class]`. A German street and house
-//! number reach that more often than anyone expects, and the usual handling —
-//! truncate and move on — produces a record naming an address that does not
-//! exist. It is refused instead.
+//! OCPI bounds `address` and `city` at 45 characters
+//! `[OCPI 2.3.0 §mod_cdrs_cdrlocation_class]`. A longer value is refused and never shortened: a
+//! truncated address names another place.
 
 use emob_core::{CurrentType, PartyId};
 use emob_poi::site::{ChargingPoint, Connector, ConnectorType, Site};
@@ -39,12 +24,8 @@ use crate::error::RoamError;
 
 /// The OCPI spelling of a connector.
 ///
-/// The two vocabularies were written from the same IEC standard, so every
-/// variant the register carries today has one. `None` is for the variant that
-/// arrives later: [`ConnectorType`] is `#[non_exhaustive]`, and a crossing
-/// that fell back to the nearest plug would publish a socket that is not
-/// there. A refusal is a job for an operator; a wrong plug is a driver at the
-/// wrong charger.
+/// `None` for a variant this build has no name for ([`ConnectorType`] is `#[non_exhaustive]`).
+/// The nearest plug would send a driver to the wrong charger.
 #[must_use]
 pub fn connector_type(kind: ConnectorType) -> Option<OcpiConnector> {
     Some(match kind {
@@ -61,10 +42,8 @@ pub fn connector_type(kind: ConnectorType) -> Option<OcpiConnector> {
 
 /// Whether the point delivers AC or DC, in OCPI's spelling.
 ///
-/// OCPI splits AC by phase count and `emob_poi` does not carry one, so an AC
-/// point crosses as three-phase — which is what a European public AC point
-/// above 3.7 kW is, and the figure that matters for a driver's decision, the
-/// power, is carried exactly beside it.
+/// OCPI splits AC by phase count, which `emob_poi` does not carry. An AC point crosses as
+/// three-phase, the usual case for a public AC point in Europe above 3.7 kW.
 #[must_use]
 pub fn power_type(point: &ChargingPoint) -> PowerType {
     match point.current_type {
@@ -73,12 +52,10 @@ pub fn power_type(point: &ChargingPoint) -> PowerType {
     }
 }
 
-/// Whether the plug is a socket the driver brings a cable to, or a cable
-/// fixed to the point.
+/// Whether the plug is a socket, or a cable fixed to the point.
 ///
-/// The IEC 62196-3 combo and `CHAdeMO` interfaces are DC couplers with the
-/// cable attached to the charger; every other interface the register carries
-/// is a socket.
+/// The IEC 62196-3 combo and `CHAdeMO` couplers have the cable attached to the charger; every
+/// other interface of the register is a socket.
 #[must_use]
 pub const fn connector_format(kind: ConnectorType) -> ConnectorFormat {
     match kind {
@@ -89,11 +66,8 @@ pub const fn connector_format(kind: ConnectorType) -> ConnectorFormat {
     }
 }
 
-/// A point's status in OCPI's words `[OCPI 2.3.0 §mod_locations_status_enum]`.
-///
-/// `occupied` crosses as `CHARGING` — OCPI's "in use", which the driver reads
-/// the same way — and the three "no energy" literals of the profile as
-/// `INOPERATIVE`, "temporarily unavailable, but not broken".
+/// A point's status in OCPI's words `[OCPI 2.3.0 §mod_locations_status_enum]`. `occupied`
+/// crosses as `CHARGING`, and the profile's three "no energy" literals as `INOPERATIVE`.
 #[must_use]
 pub const fn evse_status(status: PointStatus) -> Status {
     match status {
@@ -125,24 +99,20 @@ pub struct PointState {
     pub last_updated: time::OffsetDateTime,
 }
 
-/// The OCPI `Location` for one site of the register, with an EVSE per point
-/// and its connectors `[OCPI 2.3.0 §mod_locations_location_object]`.
+/// The OCPI `Location` for one site of the register, with an EVSE per point and its connectors
+/// `[OCPI 2.3.0 §mod_locations_location_object]`.
 ///
-/// The same [`Site`] the national access point publication is built from, so
-/// the two cannot name different addresses or plugs. A point's EVSE `uid` is
-/// its facility id, as in [`cdr_location`], so a session, its record and the
-/// Location name one EVSE the same way.
+/// A point's EVSE `uid` is its facility id, as in [`cdr_location`], so a session, its record
+/// and the Location name one EVSE the same way.
 ///
-/// `max_electric_power` carries the rated power exactly. OCPI also requires a
-/// voltage and an amperage, which the register does not hold: they are the
-/// nominal values — 230 V line to neutral for AC, 1000 V for DC
-/// (IEC 61851-23) — with the amperage rounded up so their product is never
-/// below the rated power.
+/// `max_electric_power` is the rated power exactly. OCPI also requires a voltage and an
+/// amperage, which the register does not hold. They are nominal values, 230 V line to neutral
+/// for AC and 1000 V for DC (IEC 61851-23), with the amperage rounded up so that the product is
+/// never below the rated power.
 ///
 /// # Errors
 ///
-/// As [`cdr_location`]: a field over its bound or with a character OCPI does
-/// not allow, or a plug OCPI has no name for. Nothing is truncated.
+/// As [`cdr_location`]. Nothing is truncated.
 pub fn location(
     operator: &PartyId,
     site: &Site,
@@ -230,10 +200,8 @@ pub fn location(
 /// A site's coordinates as OCPI writes them: five to seven decimals
 /// `[OCPI 2.3.0 §mod_locations_geolocation_class]`.
 ///
-/// A register value with fewer decimals is padded — `52.52` and `52.52000`
-/// are one number. One with more is refused rather than rounded: seven
-/// decimals are a centimetre, and a register that holds more holds something
-/// other than a position.
+/// Fewer decimals are padded. More are refused and not rounded: seven decimals are a
+/// centimetre.
 fn coordinates(site: &Site, field: &'static str) -> Result<GeoLocation, RoamError> {
     let written = |value: Decimal| -> Result<String, RoamError> {
         let value = value.normalize();
@@ -279,11 +247,9 @@ fn nominal(current: CurrentType, kw: Decimal) -> (i32, i32) {
 ///
 /// # Errors
 ///
-/// [`RoamError::TooLong`] when a field the register holds does not fit the
-/// bound OCPI puts on it, [`RoamError::InvalidString`] when it carries a
-/// character OCPI does not allow, and [`RoamError::UnmappedConnector`] for a
-/// plug OCPI has no name for. None of the three is repaired: a truncated
-/// address names a different building, and the nearest plug is the wrong one.
+/// [`RoamError::TooLong`] when a field does not fit OCPI's bound, [`RoamError::InvalidString`]
+/// when it carries a character OCPI does not allow, and [`RoamError::UnmappedConnector`] for a
+/// plug OCPI has no name for. Nothing is repaired.
 pub fn cdr_location(
     site: &Site,
     point: &ChargingPoint,
@@ -306,10 +272,8 @@ pub fn cdr_location(
             &alpha3(&site.address.country_code),
         )?)
         .coordinates(coordinates(site, "cdr_location.coordinates")?)
-        // OCPI's `evse_uid` is the CPO's own handle for the EVSE and its
-        // `evse_id` is the public one. `emob_poi` carries the point's facility
-        // id for exactly the first purpose — it is what the DATEX publication
-        // addresses the point by — so the two documents name the same thing.
+        // OCPI's `evse_uid` is the CPO's own handle, `evse_id` the public one. The facility id is
+        // also what the DATEX II publication addresses the point by.
         .evse_uid(bounded::<36>("cdr_location.evse_uid", &point.facility.id)?)
         .evse_id(bounded::<48>(
             "cdr_location.evse_id",
@@ -331,11 +295,10 @@ pub fn cdr_location(
         .build())
 }
 
-/// ISO 3166-1 alpha-3, which OCPI asks for where the register holds alpha-2.
+/// ISO 3166-1 alpha-3, which OCPI asks for, from the register's alpha-2.
 ///
-/// Only the countries a European charging network is actually operated in are
-/// mapped; anything else crosses as it arrived and fails the length bound if
-/// it is not three characters, which is a refusal rather than a wrong country.
+/// Only European countries are mapped. Anything else crosses unchanged and is refused by the
+/// length bound.
 fn alpha3(alpha2: &str) -> String {
     match alpha2.to_ascii_uppercase().as_str() {
         "DE" => "DEU",

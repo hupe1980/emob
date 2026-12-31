@@ -1,16 +1,66 @@
 +++
-title = "Customer sign-in"
+title = "Sign-in"
 weight = 13
-description = "Let EV drivers sign in to emob's customer portal at your own OpenID Connect provider: client settings, token claims, invitations, logout and common errors."
+description = "Staff, customers and software agents sign in at your own OpenID Connect provider: client settings, roles, audiences, invitations, logout and common errors."
 
 [extra]
-state = "built"
-nav = "Customer sign-in"
+nav = "Sign-in"
 +++
 
-Drivers sign in to emob's customer portal at your own OpenID Connect provider (Keycloak, Entra ID, Auth0 or any other). emob stores no customer password. The provider says who a person is; `empd` says what that person may see, and it starts empty: a sign-in alone shows nothing.
+Everybody signs in at your own OpenID Connect provider (Keycloak, Entra ID, Auth0 or any other). emob stores no password and hands out no token.
 
-## How do I connect my identity provider?
+| Who | Signs in to | Gets | May do |
+|---|---|---|---|
+| staff | the desk (`deskd`), or an assistant at its `/mcp` | an access token for the staff audience | what the roles in the token allow |
+| customers | the portal (`portald`) | an access token for the customer audience | nothing until they redeem an invitation |
+| software agents | `csmsd`'s [gate](@/docs/agents.md) | a short-lived token by client credentials, for the agent audience | what their manifest grants |
+
+The three audiences must differ where the issuer is the same; `cargo xtask check` refuses an estate where they do not. Every daemon checks signature, issuer, audience and expiry itself, on every request and against real time.
+
+## How do staff sign in?
+
+Register one confidential client for the desk:
+
+| Setting | Value |
+|---|---|
+| Flow | authorization code with PKCE `S256` |
+| Redirect address | `<desk public_url>/callback` |
+| Back-channel logout address | `<desk public_url>/backchannel-logout`, session required |
+| Post-logout redirect address | `<desk public_url>/signed-out` |
+| Access token | a JWT with `typ` `at+jwt` `[RFC 9068 §4]` for the staff audience, listing the person's roles |
+| ID token | carries `sid` |
+
+```toml
+[desk]
+public_url = "https://desk.example.com"
+
+[staff]
+roles_claim    = "realm_access.roles"               # "roles" by default
+agent_audience = "https://emob.example.com/agents"  # only with [[agents]]
+
+[staff.sign_in]
+issuer            = "https://id.example.com/realms/staff"
+client_id         = "emob-desk"
+client_secret_env = "EMOB_DESK_CLIENT_SECRET"
+audience          = "https://emob.example.com/staff"
+scopes            = ["openid", "profile"]           # `profile` shows people's names
+
+[staff.roles]              # your provider's name of each role
+read    = "emob-read"
+write   = "emob-write"     # stations, cards, contracts, partners
+finance = "emob-finance"   # month amounts, handovers; with write, credits
+privacy = "emob-privacy"   # customer erasure
+```
+
+Any role lets a person read. Somebody without one is refused: there is no default role. A role you take away counts from the person's next token.
+
+Journals name a person by a digest of the issuer and `sub`, never by name. To find what somebody did, print theirs with `emob subject <issuer> <sub>` and search for `operator:<that>`.
+
+## How does an agent get its token?
+
+Register a client per agent with the client-credentials grant and the agent audience, and name its `client_id` in [`[[agents]]`](@/docs/agents.md#how-do-i-set-them-up). The agent asks your provider for a token and presents it as a bearer. An expired one is refused. For the agents `agentd` runs, name the variable with the client's secret as `client_secret_env`. An agent that acts also [signs each call](@/docs/agents.md#how-does-an-agent-sign-a-call).
+
+## How do I connect the customers' provider?
 
 Register one confidential client:
 
@@ -38,7 +88,7 @@ audience          = "https://emob.example.com/customer"   # an absolute URI, nev
 
 `idle_minutes` (30) and `absolute_hours` (8) bound a session; `scopes` adds what your provider wants for a refresh token. Check the file with `cargo xtask check --secrets estate.toml`.
 
-`just demo` brings its own identity provider on loopback, so you can walk the whole flow without one.
+`just demo` brings its own identity provider on loopback, for staff and customers, so you can walk the whole flow without one.
 
 ## How does a customer get access?
 
@@ -50,14 +100,14 @@ Fleet drivers each redeem an invitation to their own agreement, while the fleet'
 
 ## Where are the tokens kept?
 
-In `portald`'s memory, and nowhere else. The browser holds one cookie, `__Host-emob_customer`: `Secure`, `HttpOnly`, `SameSite=Lax`. A restart signs everyone out. A person holds at most five sessions.
+In the memory of `portald` (customers) and `deskd` (staff), and nowhere else. The browser holds one `__Host-` cookie: `Secure`, `HttpOnly`, `SameSite=Lax`. A restart signs everyone out. A person holds at most five sessions.
 
-`empd` and `billd` check the access token's signature, issuer, audience and expiry themselves on every request, so the portal cannot claim to act for somebody it does not.
+The daemons behind them check the access token themselves, so neither page can claim to act for somebody it does not.
 
 ## When does a session end?
 
 - after the idle or the absolute time;
-- when the customer signs out, which also ends the session at the provider;
+- when the person signs out, which also ends the session at the provider;
 - when the provider sends a logout token `[OIDC BCL 1.0 §2.8]`: the session is gone before the provider gets its answer;
 - when the provider refuses to refresh it, for instance because the account was disabled.
 
@@ -65,9 +115,10 @@ In `portald`'s memory, and nowhere else. The browser holds one cookie, `__Host-e
 
 | You see | Check |
 |---|---|
-| "The sign-in service does not answer" | `issuer` is reachable from `portald`, its discovery document names exactly that issuer, every endpoint is `https`, and `code_challenge_methods_supported` contains `S256` |
+| "The sign-in service does not answer" | `issuer` is reachable from the daemon, its discovery document names exactly that issuer, every endpoint is `https`, and `code_challenge_methods_supported` contains `S256` |
 | The sign-in fails after the provider's page | the redirect address, the client secret, and that the ID token carries `sid` |
 | Signed in, and every page asks to sign in again | the access token is a JWT with `typ` `at+jwt` and the configured `audience` |
-| Signed in and nothing to see | the customer has not redeemed an invitation yet |
+| "No role" on the desk | `roles_claim` names the claim that lists roles in the **access** token, and `[staff.roles]` your provider's names |
+| A customer signed in and sees nothing | the customer has not redeemed an invitation yet |
 
-**Related:** [Customer portal](@/docs/run-the-estate.md#customer-portal) · [Erase customer portal access](@/docs/run-the-estate.md#erase-customer-portal-access) · [Settlement and billing](@/docs/settlement.md)
+**Related:** [Customer portal](@/docs/run-the-estate.md#customer-portal) · [Erase customer portal access](@/docs/desk.md#erase-customer-portal-access) · [Settlement and billing](@/docs/settlement.md)

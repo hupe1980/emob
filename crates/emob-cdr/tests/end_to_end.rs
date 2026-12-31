@@ -1,13 +1,7 @@
-//! The whole chain, end to end: signed meter values → evidence → session →
-//! CDR → ledger → money.
+//! The whole chain: signed meter values, evidence, session, CDR, ledger, money.
 //!
-//! Each crate tests its own half. This is the test that they compose — that the
-//! kilowatt-hour the station signed is the kilowatt-hour on the record a partner
-//! settles against, with nothing invented and nothing lost in between.
-//!
-//! Every fixture here is *signed for real*: the OCMF records are produced with
-//! a private key at test time and verified through the same code path a station
-//! would go through, so the test proves the path rather than a constant.
+//! The kilowatt-hour the station signed is the kilowatt-hour on the record. The OCMF records
+//! are signed with a private key at test time and verified through the ordinary code path.
 
 use emob_cdr::{Acceptance, CdrBuilder, CdrLedger, EvidenceRef, validate};
 use emob_core::{Currency, Direction, Energy, IdentificationStrength, PartyId};
@@ -39,8 +33,7 @@ fn at(minute: i64) -> time::OffsetDateTime {
 }
 
 fn signing_key() -> SigningKey {
-    // Deterministic: a test that fails once a month for reasons nobody can
-    // reproduce is worse than no test.
+    // Deterministic, so that a failure can be reproduced.
     SigningKey::from_bytes(&[0x42u8; 32].into()).unwrap()
 }
 
@@ -149,10 +142,8 @@ fn session() -> Session {
     session
 }
 
-/// The same session with the car left in the bay for another half hour after
-/// the charge finished — so an occupancy fee `[AFIR Art. 5(4)]` has something
-/// to bill. A session that charges no occupancy is not one an occupancy gate
-/// has anything to say about.
+/// The same session with the car left in the bay for another half hour after the charge
+/// finished, so that there is an occupancy fee to bill `[AFIR Art. 5(4)]`.
 fn occupied_session() -> Session {
     let mut session = Session::open(
         "s-1".parse().unwrap(),
@@ -487,14 +478,13 @@ fn a_session_overstating_its_authorisation_cannot_produce_a_cdr() {
     );
 }
 
-// ── The last leg: from a settled record to money ────────────────────────────
+// The last leg: from a settled record to money
 
 fn dec(s: &str) -> Decimal {
     Decimal::from_str(s).unwrap()
 }
 
-/// A lawful fast-charger ad-hoc tariff: per kWh, with an occupancy fee on top —
-/// exactly the shape `[AFIR Art. 5(4)]` permits at 50 kW and above.
+/// A lawful fast-charger ad-hoc tariff: per kWh, with an occupancy fee `[AFIR Art. 5(4)]`.
 fn fast_charger_tariff() -> Tariff {
     Tariff::simple(
         "ad-hoc-dc".parse().unwrap(),
@@ -510,9 +500,8 @@ fn fast_charger_tariff() -> Tariff {
 
 #[test]
 fn the_price_shown_is_the_price_charged_and_it_rides_on_the_record() {
-    // The whole claim in one test: a signed kilowatt-hour becomes a quarter
-    // hour becomes a line becomes a taxable amount, and every step is checkable
-    // against the one before it.
+    // A signed kilowatt-hour becomes a quarter hour, a line and a taxable amount, and every step
+    // is checked against the one before.
     let evidence = evidence_of(&raw_records());
     let session = session();
     let tariff = fast_charger_tariff();
@@ -565,8 +554,7 @@ fn the_price_shown_is_the_price_charged_and_it_rides_on_the_record() {
 
 #[test]
 fn a_tiered_tariff_prices_the_quarter_hours_the_split_produced() {
-    // The two halves of the workspace meeting: the split that conserves energy
-    // exactly is the same list of periods the tariff walks to apply its tiers.
+    // The settlement slots of the split are the periods the tariff walks for its tiers.
     let evidence = evidence_of(&raw_records());
     let tiered = Tariff {
         id: "tiered".parse().unwrap(),
@@ -591,6 +579,7 @@ fn a_tiered_tariff_prices_the_quarter_hours_the_split_produced() {
         max_price: None,
         valid_from: None,
         valid_until: None,
+        feed_back: None,
     };
 
     let cdr = CdrBuilder::from_session(&session(), Direction::Import)
@@ -618,9 +607,8 @@ fn a_fast_charger_may_not_offer_a_per_minute_only_tariff() {
     let lawful = fast_charger_tariff();
     assert!(check_afir(&lawful, dec("150")).is_lawful());
 
-    // The same operator, the same charger, priced by the minute alone. The
-    // hourly rate divides exactly into minutes — 0.30 an hour is 0.005 a
-    // minute — so the only thing wrong with it is the article's own rule.
+    // The same charger, priced by the minute alone. 0.30 an hour is exactly 0.005 a minute, so
+    // only the article's own rule is broken.
     let unlawful = Tariff::simple(
         "ad-hoc-dc".parse().unwrap(),
         Currency::EUR,
@@ -636,7 +624,7 @@ fn a_fast_charger_may_not_offer_a_per_minute_only_tariff() {
         verdict.reasons().collect::<Vec<_>>()
     );
 
-    // …and the identical tariff is fine on a 22 kW post.
+    // The identical tariff is fine on a 22 kW post.
     assert!(check_afir(&unlawful, dec("22")).is_lawful());
 }
 
@@ -656,11 +644,8 @@ fn an_unbillable_session_never_reaches_a_price() {
 
 #[test]
 fn a_v2g_discharge_cannot_be_billed_as_a_draw() {
-    // The invariant this workspace claims from its first commit — import and
-    // export never net — finally checkable against the evidence rather than
-    // only against the session model. `[OCMF Tab. 25]` reserves `C2` for
-    // transaction export, so the signed register states which way the energy
-    // went, and the CDR is refused if it claims the other.
+    // `[OCMF Tab. 25]` reserves `C2` for transaction export, so the signed register states which
+    // way the energy went, and a CDR that claims the other way is refused.
     let discharge: Vec<String> = raw_records()
         .iter()
         .map(|r| {
@@ -686,8 +671,7 @@ fn a_v2g_discharge_cannot_be_billed_as_a_draw() {
         "the energy is real; only the direction is not what the session claims"
     );
 
-    // The session was assembled as an import — which is the bug, and nothing
-    // downstream of the register could have seen it.
+    // The session was assembled as an import; only the signed register shows the contradiction.
     let err = CdrBuilder::from_session(&session(), Direction::Import)
         .unwrap()
         .key(PartyId::new("DE", "ABC").unwrap(), "cdr-1".parse().unwrap())
@@ -705,9 +689,7 @@ fn the_driver_can_repeat_the_whole_check_in_software_nobody_here_wrote() {
     let evidence = evidence_of(&raw_records());
     let xml = transparency::to_xml(&evidence).expect("a container");
 
-    // One dataset per signed record, each verbatim, each beside the key it was
-    // checked against — which is the key the registry supplied out of band,
-    // not one chosen to make the file verify.
+    // One dataset per signed record, each verbatim, each beside the key the registry supplied.
     assert_eq!(
         transparency::from_xml(&xml)
             .expect("readable")
@@ -759,11 +741,7 @@ fn an_unsynchronised_clock_bills_the_energy_and_refuses_the_occupancy_fee() {
     );
     assert!(!evidence.is_billable_for_time());
 
-    // …and the record says which quantity the fault took away, not merely that
-    // something is wrong. The four questions this chain answers are the whole
-    // claim of `emob-eichrecht`, and until `reasons_for` existed a caller
-    // holding an `Evidence` could ask *whether* the minutes were billable and
-    // never *why not* (D265).
+    // The record names which quantity the fault made unusable, not only that something is wrong.
     let why = evidence.reasons_for(emob_eichrecht::Disqualifies::Duration);
     assert!(
         why.iter().any(|reason| reason.contains("clock")),
@@ -810,9 +788,7 @@ fn an_unsynchronised_clock_bills_the_energy_and_refuses_the_occupancy_fee() {
 
 #[test]
 fn a_priced_record_survives_the_wire_with_its_reasons_intact() {
-    // A note is a term of the price. One that stays behind in the process that
-    // produced it is a note nobody can invoke in a dispute, so it has to
-    // survive serialisation.
+    // A note is a term of the price, so it has to survive serialisation.
     let evidence = evidence_of(&raw_records());
     let mut tariff = fast_charger_tariff();
     tariff.min_price = Some(PriceLimit::gross(dec("15.00")));
@@ -840,11 +816,8 @@ fn a_priced_record_survives_the_wire_with_its_reasons_intact() {
         "the reason the driver paid 15.00 rather than 8.82 travels with the record"
     );
 
-    // …and the record is one the *other party* can read, which a round trip
-    // cannot tell you. `time`'s own serialisation writes an instant as a
-    // nine-element array of its internal fields and a currency newtype writes
-    // three bytes — both round-trip through this crate perfectly and neither is
-    // a record two companies settle against.
+    // The other party must be able to read the record, which a round trip does not show: `time`'s
+    // own serialisation writes an instant as an array of nine numbers.
     assert!(
         json.contains(r#""started_at":"2026-01-02T10:00:00+01:00""#),
         "instants are RFC 3339, as every wire this stack meets writes them: {json}"
@@ -867,25 +840,15 @@ fn a_priced_record_survives_the_wire_with_its_reasons_intact() {
     );
 }
 
-// ── A meter that exists ─────────────────────────────────────────────────────
+// A real meter: the tests above sign their own fixtures. The two below verify a record from an
+// eBZ LD3 against its published key, from the reference data of the S.A.F.E.
+// Transparenzsoftware (`ocmf-compleo-daten.xml`, © S.A.F.E. e.V., Apache-2.0). The record
+// differs from a self-signed one:
 //
-// Everything above signs its own fixtures, which proves this workspace agrees
-// with itself. The two tests below run a record produced by an **eBZ LD3** — an
-// ordinary German charging meter — against the key it is published with, taken
-// from the reference data set the S.A.F.E. Transparenzsoftware ships
-// (`ocmf-compleo-daten.xml`, © S.A.F.E. e.V., Apache-2.0).
-//
-// It is a different question from "does the code agree with itself", and it is
-// the one that decides whether a driver's own verifier and this platform reach
-// the same answer about the same bill. Three things about it are not what a
-// self-signed fixture would produce, and each of them broke this workspace
-// until it was fixed:
-//
-//   * it is signed on **secp192r1**, not one of the 256-bit curves;
-//   * its DER signature pads both integers to a fixed 24 bytes, so `r` reads as
-//     a negative number to any strict parser;
-//   * its clock is `I` — informative — so the energy is billable and the
-//     duration is not, which is precisely the distinction the chain keeps.
+//   * it is signed on secp192r1, not on a 256-bit curve;
+//   * its DER signature pads both integers to 24 bytes, so a strict parser reads `r` as
+//     negative;
+//   * its clock is `I`, informative: the energy is billable and the duration is not.
 
 /// The record, verbatim, pipes and all.
 const EBZ_LD3_RECORD: &str = concat!(
@@ -895,8 +858,7 @@ const EBZ_LD3_RECORD: &str = concat!(
     r#"|{"SA":"ECDSA-secp192r1-SHA256","SD":"30340218e10a077929f593717affdff69a5df0d2862989a6638f873d0218007d21b1c0255c5b24a3c5a01d600839ebae2bb67bcb1159"}"#,
 );
 
-/// The public key it is published with — a DER `SubjectPublicKeyInfo` on
-/// `prime192v1`, which is how a type-approval document hands one over.
+/// The public key it is published with, a DER `SubjectPublicKeyInfo` on `prime192v1`.
 const EBZ_LD3_KEY: &str = concat!(
     "3049301306072a8648ce3d020106082a8648ce3d03010103320004",
     "1e155ef46fbcc56005769c08d792127c006c242ccccd96bf",
@@ -924,11 +886,8 @@ fn ebz_evidence() -> Evidence {
 fn a_record_from_a_real_german_meter_verifies_and_bills() {
     let evidence = ebz_evidence();
 
-    // The clock is informative, so there is something to say — and it is about
-    // the duration, not the register. Judged on the **weakest** clock in the
-    // sequence rather than the best one, because one synchronised reading says
-    // nothing about the twenty around it and the error of taking the best one
-    // always runs towards billing.
+    // The clock is informative, which concerns the duration and not the register. The weakest
+    // clock in the sequence decides: one synchronised reading says nothing about the others.
     assert!(
         evidence
             .reasons()
@@ -946,9 +905,7 @@ fn a_record_from_a_real_german_meter_verifies_and_bills() {
         Some(IdentificationStrength::Trusted)
     );
 
-    // …and the duration is not billable, because `TM` says the clock was only
-    // informative. A per-minute occupancy fee on this session would be a
-    // number nobody can defend.
+    // `TM` says the clock was only informative, so the duration is not billable.
     assert!(!evidence.is_billable_for_time());
 }
 
@@ -960,14 +917,10 @@ fn the_driver_of_a_real_meter_gets_a_file_their_own_verifier_reads() {
     // chosen to make the file verify.
     assert!(xml.contains(EBZ_LD3_RECORD));
     assert!(xml.contains(&EBZ_LD3_KEY.to_uppercase()));
-    // …and **no** `transactionId` and no context label, because this meter puts
-    // the whole transaction in one signed data set: `TX=B` and `TX=E` are two
-    // readings of *one* record, so it is neither a begin nor an end and it has
-    // no partner to be grouped with. Giving it an id makes the verifier look
-    // for the other half and refuse the file when it does not find one — which
-    // is D74's lesson, met a second time on the record that needs no grouping
-    // at all (D185). 223 of S.A.F.E.'s own 257 reference values have this
-    // shape, and none of them carries an id.
+    // No `transactionId` and no context label: this meter puts the whole transaction in one signed
+    // data set, with `TX=B` and `TX=E` as two readings of *one* record. With an id, the verifier
+    // would look for a second record and refuse the file. 223 of the 257 S.A.F.E. reference values
+    // have this shape.
     assert!(
         !xml.contains("transactionId="),
         "a record that is a whole transaction has no partner to be grouped with"
@@ -980,10 +933,8 @@ fn the_driver_of_a_real_meter_gets_a_file_their_own_verifier_reads() {
 
 #[test]
 fn the_record_names_the_tariff_by_content_and_it_survives_the_wire() {
-    // A tariff id is a name and names get reused. The receiving party's real
-    // question before it re-rates is not "does the id match" but "is the
-    // tariff I hold the one that produced these euros" — and the answer has to
-    // survive serialisation, because that is where the question is asked.
+    // A tariff id can be reused. The fingerprint tells the receiving party whether it holds the
+    // tariff that produced the total, also after serialisation.
     let evidence = evidence_of(&raw_records());
     let tariff = fast_charger_tariff();
 
@@ -1046,11 +997,8 @@ fn a_price_change_does_not_reach_back_into_a_session_already_running() {
 
 #[test]
 fn the_two_ways_a_duration_stops_being_billable_are_both_enforced() {
-    // `[OCMF Tab. 19]` and `[REA 6-A §3.1]` are the same rule from opposite
-    // ends: there the clock cannot be *placed*, here the span cannot be
-    // *resolved*. Both leave a session whose register an invoice may use and
-    // whose duration it may not — which is why the two quantities were
-    // separated in the first place.
+    // Two reasons a duration cannot be billed while the register can: the clock cannot be placed
+    // `[OCMF Tab. 19]`, or it cannot resolve the span `[REA 6-A §3.1]`.
     let evidence = evidence_of(&raw_records());
     let occupancy = fast_charger_tariff();
 
@@ -1066,7 +1014,7 @@ fn the_two_ways_a_duration_stops_being_billable_are_both_enforced() {
         .unwrap();
     assert!(ok.total_cost().is_some());
 
-    // Close the first gate: the signed records no longer vouch for the clock.
+    // First: the signed records do not vouch for the clock.
     let mut unplaceable = evidence_ref(&evidence);
     unplaceable.duration_billable = false;
     let err = CdrBuilder::from_session(&occupied_session(), Direction::Import)
@@ -1078,12 +1026,8 @@ fn the_two_ways_a_duration_stops_being_billable_are_both_enforced() {
         .unwrap_err();
     assert!(err.to_string().contains("price this session per kWh"));
 
-    // Close the second: the clock cannot resolve a span this short, so the
-    // half minute it measured is not a value an invoice may use. The span
-    // judged is the one that is **billed** — half a minute of occupancy after
-    // a half-hour charge — rather than the session's whole length, because it
-    // is the occupancy fee that rests on the clock and the kilowatt-hours do
-    // not. And it is the *line* that goes, not the record: the energy bills.
+    // Second: the clock cannot resolve half a minute of occupancy after a half-hour charge. Only
+    // that line is dropped; the energy is billed.
     let coarse = emob_core::ClockResolution::conforming();
     let mut brief = Session::open(
         "s-brief".parse().unwrap(),
@@ -1141,13 +1085,10 @@ fn the_two_ways_a_duration_stops_being_billable_are_both_enforced() {
     );
 }
 
-/// A reservation reaches the record, and the record's own total is the two
-/// ratings together.
+/// A reservation reaches the record, and the record's total is the two ratings together.
 ///
-/// `[OCPI 2.3.0]` keeps a reservation apart from the session at every level: a
-/// restriction rather than a dimension, a rating over a window that ran before
-/// any energy moved, and a `total_reservation_cost` of its own. The record has
-/// to hold both or the partner's arithmetic does not close.
+/// `[OCPI 2.3.0]` keeps a reservation apart from the session: a restriction, a window before
+/// any energy moved, and a `total_reservation_cost` of its own.
 #[test]
 fn a_reserved_session_carries_the_reservation_it_was_started_under() {
     use emob_tariff::{Reservation, ReservationRestriction, Restrictions, TariffElement};

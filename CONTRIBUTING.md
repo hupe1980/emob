@@ -1,13 +1,13 @@
 # Contributing to emob
 
-emob decides money from signed meter values, so the bar is "a test can fail",
-not "it looks right".
+emob decides money from signed meter values, so every change comes with a test
+that fails without it.
 
 ## Get going
 
 ```console
 just doctor                     # what is missing on this machine
-just demo                       # the whole estate in one process, seeded
+just demo                       # the seeded estate in one process
 just dev-keys > .env && just dev   # the ten daemons from source
 cargo xtask check estate.toml      # check an estate file before a daemon reads it
 ```
@@ -18,10 +18,9 @@ cargo xtask check estate.toml      # check an estate file before a daemon reads 
 just ci      # fmt, clippy, purity, tests, the desk, guards, deny, docs
 ```
 
-The guards (`cargo xtask check-all`) hold the documentation to the code: a
-documented route that no daemon serves, a release that was never tagged, a
-citation nothing indexes, a binary float, a clock in a domain crate — each
-fails the build with the file and the line.
+The guards (`cargo xtask check-all`) fail the build with the file and the line, for
+example on a documented route no daemon serves, a citation nothing indexes or a
+binary float.
 
 By opening a pull request, you license your contribution under the
 [Platform Contributor License Agreement](CLA.md).

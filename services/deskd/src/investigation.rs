@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use axum::extract::{Path, State};
+use axum::extract::Path;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use emob_eichrecht::Finding;
@@ -18,6 +18,7 @@ use crate::api::{Answer, Body, Problem, receipt_url, valid_reference};
 use crate::card::{Card, Cards};
 use crate::fetch::Why;
 use crate::model;
+use crate::signin::Desk;
 use crate::why::{self, Explanation};
 
 pub(crate) fn routes() -> Router<Arc<Page>> {
@@ -49,6 +50,8 @@ struct Evidence {
     missing_frames: usize,
     card_reference: Option<String>,
     receipt: Option<String>,
+    drawn_kwh: Option<String>,
+    fed_back: Option<crate::feed_back::Discharge>,
 }
 
 /// `GET /api/sessions/{position}`: one outcome and what it stands on.
@@ -88,6 +91,10 @@ pub struct SessionView {
     pub card_reference: Option<String>,
     /// The receipt's address.
     pub receipt: Option<String>,
+    /// What the station's readings say was drawn, in kWh.
+    pub drawn_kwh: Option<String>,
+    /// What the car fed back.
+    pub fed_back: Option<crate::feed_back::FedBack>,
 }
 
 fn view(facts: Evidence, receipts: &str) -> SessionView {
@@ -114,12 +121,14 @@ fn view(facts: Evidence, receipts: &str) -> SessionView {
         started_at: facts.started_at,
         ended_at: facts.ended_at,
         decided_at: facts.decided_at,
+        drawn_kwh: facts.drawn_kwh,
+        fed_back: facts.fed_back.map(crate::feed_back::FedBack::from),
         observed_frames: facts.observed_frames,
         missing_frames: facts.missing_frames,
     }
 }
 
-async fn session(State(desk): State<Arc<Page>>, Path(position): Path<u64>) -> Answer<SessionView> {
+async fn session(desk: Desk, Path(position): Path<u64>) -> Answer<SessionView> {
     let url = format!(
         "{}/v1/csmsd/sessions/{position}",
         desk.csmsd.trim_end_matches('/')
@@ -127,7 +136,7 @@ async fn session(State(desk): State<Arc<Page>>, Path(position): Path<u64>) -> An
     match desk.reader.fetch::<Evidence>(&url).await {
         Ok(facts) if facts.position == position => Ok(Json(view(facts, &desk.receipts))),
         Ok(_) => Err(Problem::unavailable("csmsd")),
-        Err(why) => Err(Problem::read("csmsd", why)),
+        Err(why) => Err(Problem::asked("csmsd", why)),
     }
 }
 
@@ -193,7 +202,7 @@ pub enum Matches {
     },
 }
 
-async fn lookup(State(desk): State<Arc<Page>>, Body(asked): Body<Lookup>) -> Answer<Matches> {
+async fn lookup(desk: Desk, Body(asked): Body<Lookup>) -> Answer<Matches> {
     let value = asked.value.trim();
     if value.is_empty() || value.len() > 256 || value.chars().any(char::is_control) {
         return Err(Problem::invalid());
@@ -209,7 +218,7 @@ async fn lookup(State(desk): State<Arc<Page>>, Body(asked): Body<Lookup>) -> Ans
     Ok(Json(matches))
 }
 
-async fn sessions(desk: &Page, value: &str, cursor: Option<&str>) -> Result<Matches, Problem> {
+async fn sessions(desk: &Desk, value: &str, cursor: Option<&str>) -> Result<Matches, Problem> {
     let before = cursor
         .map(str::parse::<u64>)
         .transpose()
@@ -223,7 +232,7 @@ async fn sessions(desk: &Page, value: &str, cursor: Option<&str>) -> Result<Matc
         .reader
         .lookup(&url, &body)
         .await
-        .map_err(|why| Problem::read("csmsd", why))?;
+        .map_err(|why| Problem::asked("csmsd", why))?;
     Ok(Matches::Sessions {
         items: found.items,
         next: found.older.map(|position| position.to_string()),
@@ -231,7 +240,7 @@ async fn sessions(desk: &Page, value: &str, cursor: Option<&str>) -> Result<Matc
 }
 
 async fn cards(
-    desk: &Page,
+    desk: &Desk,
     kind: Known,
     value: &str,
     cursor: Option<&str>,
@@ -244,7 +253,7 @@ async fn cards(
         &json!({ "kind": kind, "value": value, "after": cursor }),
     )
     .await
-    .map_err(|why: Why| Problem::read("empd", why))?;
+    .map_err(|why: Why| Problem::asked("empd", why))?;
     let Cards { items, next } = found;
     Ok(Matches::Cards { items, next })
 }

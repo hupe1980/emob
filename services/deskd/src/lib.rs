@@ -1,42 +1,39 @@
-//! `deskd` — the operator's desk.
+//! `deskd`: the operator's desk.
 //!
 //! # It decides nothing
 //!
-//! Heute is what an operator opens in the morning: the charging success rate,
-//! then everything that needs a person today, in the order it needs them. The
-//! desk is one React page (`web/desk`, compiled in by [`assets`]); this daemon is
-//! its backend. It reads the daemons that made each decision, checks that an
-//! answer is the one asked for, and sends it on under `/api` as a typed view or
-//! a typed refusal ([`api`]). It holds no journal and computes nothing that
-//! decides: a figure on the desk is the figure the function that billed,
-//! refused or published produced (design rule 2), worded.
+//! The desk is one React page (`web/desk`, compiled in by [`assets`]), and this daemon is its
+//! backend. It reads the daemons that made each decision, checks that an answer is the one
+//! asked for, and sends it on under `/api` as a typed view or a typed refusal ([`api`]). It
+//! holds no journal.
 //!
 //! # Who gets in
 //!
-//! An operator's browser, by HTTP Basic whose password is one of the estate's
-//! operator tokens ([`emob_service::ui::operator_page`]; SR-050). `deskd` reads
-//! the daemons with the token `[desk] token_env` names, and forwards a change
-//! with the operator's own. It binds loopback unless told otherwise, because
-//! Basic sends the token with every request.
+//! Whoever the operator's identity provider signs in with a role the estate lists in
+//! `[staff.roles]` (`signin`). The browser holds a session cookie and never a token. Every read
+//! and every change is sent on with the person's own access token, and the daemon that owns the
+//! fact checks it again.
 //!
 //! # Layout
 //!
 //! | Module | Purpose |
 //! |---|---|
 //! | [`api`] | views, refusals, grants, and what every write must be |
+//! | `signin` | the sign-in, the session, and the gate in front of `/api` |
 //! | [`fetch`] | the reads and writes, their timeout and cap, since-when memory |
 //! | [`model`] | the read models of the daemons |
+//! | [`agents`] | what emob's agents did and found, and the switch that pauses one |
 //! | [`heute`] | Heute, a pure function of a [`heute::Snapshot`] |
+//! | [`sites`] | the sites a grid operator may limit, read at each one's `sited` |
 //! | [`why`] | "Warum?": each finding in German and English |
-//! | [`Watch`] | the witness: reads each daemon's signed head and remembers it (spec 008) |
+//! | [`Watch`] | the witness: reads each daemon's signed head and remembers it |
 //!
 //! # The one thing `deskd` keeps
 //!
-//! The witness file. Every 30 seconds `deskd` reads `GET /v1/<name>/head` from
-//! csmsd, billd, roamd and empd. It records each head
-//! ([`emob_service::witness`]); a head that went backwards, forked or came
-//! under another key is an alarm on Heute until somebody moves the file aside.
-//! A daemon's volume does not hold this copy, which is the point.
+//! The witness file. Every 30 seconds `deskd` reads `GET /v1/<name>/head` from csmsd, billd,
+//! roamd, empd and, where it runs, agentd, and records each head ([`emob_service::witness`]). A
+//! head that went backwards, forked or came under another key is an alarm on Heute until
+//! somebody moves the file aside. Keep the file off the daemons' own volumes.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs, clippy::pedantic)]
@@ -46,15 +43,15 @@ use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
 use axum::Extension;
-use axum::extract::State;
 use axum::routing::get;
 use emob_core::TimeZone;
 use emob_service::authority::OperatorAccess;
-use emob_service::estate::{self, Desk, Env, Operator, Services};
-use emob_service::ui;
+use emob_service::estate::{self, Env, EstateError, Services, SignIn, Staff};
+use emob_service::session::{Sessions, Site};
 use emob_service::{Identity, Readiness, Server, Shutdown};
 use serde::Deserialize;
 
+pub mod agents;
 pub mod api;
 pub mod assets;
 mod card;
@@ -62,6 +59,7 @@ mod contracts;
 mod customer_access;
 mod customer_erasure;
 pub mod europe;
+pub mod feed_back;
 pub mod fetch;
 mod finance;
 pub mod heute;
@@ -69,29 +67,41 @@ mod investigation;
 pub mod map;
 pub mod mcp;
 pub mod model;
+pub mod quota;
 mod reliability;
 mod retail;
 mod roaming;
+mod signin;
+pub mod sites;
 pub mod station;
 pub mod stations;
 pub mod why;
 
+use signin::{Desk, Gate};
+
 /// What `deskd` reads of the estate.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Estate {
-    /// The token to read with.
-    pub desk: Desk,
+    /// The desk itself.
+    pub desk: estate::Desk,
     /// Where `csmsd`, `billd` and `roamd` are.
     pub services: Services,
-    /// Who may open the page.
+    /// The zone billing counts its months in.
+    pub billing: estate::BillingSection,
+    /// Where the staff sign in, and what each role lets them do.
+    pub staff: Staff,
+    /// Where customers sign in: a customer's token must never open the desk.
     #[serde(default)]
-    pub operators: Vec<Operator>,
+    pub portal: Option<estate::Portal>,
     /// Which verifier keys the witness trusts.
     #[serde(default)]
     pub witness: estate::Witness,
     /// Where receipt links point, for the station page's sessions.
     #[serde(default)]
     pub receipts: Option<estate::ReceiptSection>,
+    /// The sites a grid operator may limit, each with a `sited`.
+    #[serde(default)]
+    pub sites: Vec<estate::SiteSpec>,
 }
 
 /// Where the page reads "now" from: its date, its clock and the 90-day duty
@@ -125,10 +135,19 @@ const PAGE: &str = "page";
 /// How often the witness reads the heads.
 pub const WITNESS_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// One daemon the witness watches.
+struct Watched {
+    /// The name its head is kept under: `sited/<site>` for a site's.
+    name: String,
+    /// The daemon its address names.
+    daemon: &'static str,
+    base: String,
+    reader: fetch::Reader,
+}
+
 /// The witness `deskd` runs: which daemons, where, and what it remembers.
 pub struct Watch {
-    reader: Arc<fetch::Reader>,
-    daemons: Vec<(&'static str, String)>,
+    daemons: Vec<Watched>,
     witness: emob_service::witness::Witness,
     clock: Clock,
 }
@@ -143,12 +162,16 @@ impl Watch {
     /// Read every daemon's head once and record it. A daemon that does not
     /// answer, or whose note does not verify, is named with the class of its
     /// failure and nothing is recorded for it.
-    pub async fn round(
-        &self,
-    ) -> Vec<(&'static str, Result<emob_service::witness::Verdict, String>)> {
+    pub async fn round(&self) -> Vec<(String, Result<emob_service::witness::Verdict, String>)> {
         let mut seen = Vec::with_capacity(self.daemons.len());
-        for (name, base) in &self.daemons {
-            let verdict = match self.reader.head(base, name).await {
+        for Watched {
+            name,
+            daemon,
+            base,
+            reader,
+        } in &self.daemons
+        {
+            let verdict = match reader.head(base, daemon).await {
                 Ok((note, key)) => self
                     .witness
                     .observe(
@@ -168,7 +191,7 @@ impl Watch {
                 Ok(_) => {}
                 Err(why) => tracing::warn!(daemon = name, why = %why, "a head was not witnessed"),
             }
-            seen.push((*name, verdict));
+            seen.push((name.clone(), verdict));
         }
         seen
     }
@@ -209,24 +232,34 @@ impl Running {
     }
 }
 
-struct Page {
-    reader: Arc<fetch::Reader>,
+/// What the desk is made of; [`Desk`] is this for one person.
+pub(crate) struct Page {
+    /// The daemons, asked with the estate's service token. Only the witness
+    /// reads with it; [`Desk`] puts a person's in its place.
+    sources: fetch::Reader,
+    gate: Gate,
+    /// Where browsers reach the desk: scheme, host and port.
+    origin: String,
     watch: Arc<Watch>,
     csmsd: String,
     billd: String,
     roamd: String,
     poid: Option<String>,
     empd: String,
+    sites: Vec<sites::At>,
+    /// `agentd`, when the estate runs emob's agents.
+    agentd: Option<String>,
     zone: TimeZone,
+    billing_zone: TimeZone,
     clock: Clock,
     receipts: String,
     ocpp_url: Option<String>,
-    /// The host operators reach the desk at, besides loopback (spec 046).
+    /// The host operators reach the desk at, besides loopback.
     host: Option<String>,
 }
 
 /// The desk's data, every call under the operator's own grant.
-fn api() -> axum::Router<Arc<Page>> {
+fn api(page: &Arc<Page>) -> axum::Router<Arc<Page>> {
     axum::Router::new()
         .route("/session", get(session))
         .route("/today", get(today))
@@ -240,15 +273,26 @@ fn api() -> axum::Router<Arc<Page>> {
         .merge(customer_erasure::routes())
         .merge(roaming::routes())
         .merge(reliability::routes())
+        .merge(quota::routes())
+        .merge(feed_back::routes())
+        .merge(sites::routes())
+        .merge(agents::routes())
         .fallback(api::unknown)
         .method_not_allowed_fallback(api::unknown)
         .layer(axum::extract::DefaultBodyLimit::max(8 * 1024))
-        .layer(axum::middleware::from_fn(api::guard))
+        .layer(axum::middleware::from_fn_with_state(
+            Arc::clone(page),
+            api::guard,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            Arc::clone(page),
+            signin::admit,
+        ))
 }
 
 /// The addresses of the desk. Each opens the same document, which reads what it
 /// shows from `/api`.
-const VIEWS: [&str; 17] = [
+const VIEWS: [&str; 25] = [
     "/",
     "/stations",
     "/stations/new",
@@ -260,34 +304,56 @@ const VIEWS: [&str; 17] = [
     "/contracts/withdrawal",
     "/retail-invoices",
     "/line-credits",
+    "/invoices",
+    "/invoices/{number}",
     "/handovers",
     "/customer-access",
     "/customer-erasure",
     "/roaming",
     "/reliability",
+    "/quota",
+    "/feed-back",
+    "/feed-back/{site}",
+    "/feed-back/{site}/{month}",
+    "/sites",
+    "/sites/{site}",
     "/gallery",
 ];
 
-/// The desk and its data share the access boundary; its files hold nothing.
-fn router(desk: Arc<Page>, operators: emob_service::Operators) -> axum::Router {
-    let agent = mcp::routes(Arc::clone(&desk));
-    let views = VIEWS.iter().fold(axum::Router::new(), |views, path| {
-        views.route(path, get(assets::document))
-    });
-    // An address nobody has is said by the desk, in its own frame.
-    let desk = views
-        .nest("/api", api())
+/// The document is served to whoever is signed in and the data to whoever has a
+/// role; the build's files hold nothing.
+fn router(page: Arc<Page>, issuer: Option<String>) -> axum::Router {
+    let assistants = signin::assistants(mcp::routes(Arc::clone(&page)), &page, issuer);
+    let views = VIEWS
+        .iter()
+        .fold(axum::Router::new(), |views, path| {
+            views.route(path, get(assets::document))
+        })
+        .layer(axum::middleware::from_fn_with_state(
+            Arc::clone(&page),
+            signin::or_sign_in,
+        ));
+    let api = api(&page);
+    views
+        .route(signin::SIGNED_OUT, get(assets::document))
+        .merge(signin::routes())
+        .nest("/api", api)
+        // An address nobody has is said by the desk, in its own frame.
         .fallback(assets::missing)
-        .with_state(desk);
-    ui::operator_page(desk, operators.clone())
-        .merge(emob_service::serve::operator_only(agent, operators))
+        .with_state(page)
+        .merge(assistants)
         .merge(assets::files())
 }
 
-/// `GET /api/session`: what this operator may do, and where the desk is.
+/// `GET /api/session`: who is signed in, what they may do, and where the desk is.
 #[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema)]
 #[allow(clippy::struct_excessive_bools)] // Three independent grants.
 pub struct Session {
+    /// What the provider calls them, when it says so.
+    pub name: Option<String>,
+    /// What the people who signed in since `deskd` started are called, by the
+    /// digest a record names them with.
+    pub people: std::collections::BTreeMap<String, String>,
     /// May change something.
     pub write: bool,
     /// May see and move money.
@@ -296,24 +362,35 @@ pub struct Session {
     pub privacy: bool,
     /// The zone the desk tells the time in.
     pub zone: String,
+    /// The zone billing counts its months in.
+    pub billing_zone: String,
 }
 
 async fn session(
     Extension(access): Extension<OperatorAccess>,
-    State(desk): State<Arc<Page>>,
+    Extension(actor): Extension<emob_service::Actor>,
+    desk: Desk,
 ) -> axum::Json<Session> {
+    let people = desk.gate.people();
+    let name = match &actor {
+        emob_service::Actor::Operator(subject) => people.get(subject).cloned(),
+        _ => None,
+    };
     axum::Json(Session {
+        name,
+        people,
         write: access.can_write(),
         finance: access.can_finance(),
         privacy: access.can_privacy(),
         zone: desk.zone.to_string(),
+        billing_zone: desk.billing_zone.to_string(),
     })
 }
 
 /// `GET /api/today`: Heute.
 async fn today(
     Extension(access): Extension<OperatorAccess>,
-    State(desk): State<Arc<Page>>,
+    desk: Desk,
     api::Params(at): api::Params<heute::Cursors>,
 ) -> axum::Json<heute::Today> {
     let now = (desk.clock)();
@@ -323,16 +400,29 @@ async fn today(
         ("silent", at.silent),
         ("agent", at.agent),
     ];
-    let billd_at = [("invoices", at.invoices), ("handovers", at.handovers)];
+    let billd_at = [
+        ("invoices", at.invoices),
+        ("handovers", at.handovers),
+        ("cancellations", at.cancellations),
+    ];
     let roamd_at = [
         ("consignments", at.consignments),
         ("collisions", at.collisions),
     ];
-    let (csmsd, billd, roamd, publication) = tokio::join!(
+    let ours = async {
+        let base = desk.agentd.as_deref()?;
+        let path = "/v1/agentd/today";
+        Some(desk.reader.view("agentd", base, path, now).await)
+    };
+    let (csmsd, billd, roamd, publication, gate, agentd, sites) = tokio::join!(
         desk.reader.read("csmsd", &desk.csmsd, rows, &csmsd_at, now),
         desk.reader.read("billd", &desk.billd, rows, &billd_at, now),
         desk.reader.read("roamd", &desk.roamd, rows, &roamd_at, now),
         desk.reader.publication(desk.poid.as_deref(), now),
+        desk.reader
+            .view("the gate", &desk.csmsd, "/v1/csmsd/agents", now),
+        ours,
+        sites::read(&desk.sites, now),
     );
     axum::Json(heute::today(heute::Snapshot {
         access,
@@ -340,10 +430,111 @@ async fn today(
         billd,
         roamd,
         publication,
+        agents: agents::view(&gate, agentd),
+        sites,
         now,
         zone: desk.zone.clone(),
         journals: desk.watch.view(),
     }))
+}
+
+/// The desk's origin: `[desk] public_url`, else the loopback address it binds.
+/// The provider sends the browser back to it, and a change must come from it.
+fn origin(public: Option<&str>, bound: SocketAddr) -> Result<String, EstateError> {
+    match public {
+        Some(public) => public_origin(public),
+        None if bound.ip().is_loopback() => Ok(format!("http://{bound}")),
+        None => Err(not_an_origin(
+            "is needed when the desk listens beyond loopback: the provider sends people back to it",
+        )),
+    }
+}
+
+fn not_an_origin(reason: &str) -> EstateError {
+    EstateError::Invalid {
+        key: "desk.public_url".to_owned(),
+        reason: reason.to_owned(),
+    }
+}
+
+/// `[desk] public_url` as an origin.
+///
+/// # Errors
+///
+/// No URL, plain http outside loopback, or more than scheme, host and port.
+pub fn public_origin(public: &str) -> Result<String, EstateError> {
+    let url = url::Url::parse(public).map_err(|error| not_an_origin(&error.to_string()))?;
+    let loopback = match url.host() {
+        Some(url::Host::Domain(name)) => name == "localhost",
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    };
+    if url.scheme() != "https" && !(url.scheme() == "http" && loopback) {
+        return Err(not_an_origin("needs https outside loopback"));
+    }
+    if url.path() != "/" || url.query().is_some() || url.fragment().is_some() {
+        return Err(not_an_origin(
+            "is an origin: scheme, host and port, no path",
+        ));
+    }
+    Ok(url.origin().ascii_serialization())
+}
+
+/// The desk's sessions at the staff's provider.
+fn sessions(sign_in: &SignIn, env: &Env, origin: &str) -> Result<Arc<Sessions>, EstateError> {
+    Ok(Sessions::new(
+        sign_in,
+        sign_in.client_secret("staff.sign_in", env)?,
+        Site {
+            cookie: "__Host-emob_desk",
+            origin: origin.to_owned(),
+            callback: signin::CALLBACK,
+            home: "/",
+            signed_out: signin::SIGNED_OUT,
+        },
+        // A session ends by the real time, whatever day the page shows.
+        emob_service::system_clock(),
+    ))
+}
+
+/// Witness the journalled daemons until `deskd` stops.
+async fn rounds(watch: Arc<Watch>, stopping: Shutdown) {
+    let mut ticker = tokio::time::interval(WITNESS_EVERY);
+    loop {
+        tokio::select! {
+            _ = ticker.tick() => { watch.round().await; }
+            () = stopping.wait() => return,
+        }
+    }
+}
+
+/// Every daemon whose journal the desk witnesses.
+fn watched(estate: &Estate, sources: &fetch::Reader, sites: &[sites::At]) -> Vec<Watched> {
+    let mut daemons: Vec<Watched> = [
+        ("csmsd", Some(&estate.services.csmsd)),
+        ("billd", Some(&estate.services.billd)),
+        ("roamd", Some(&estate.services.roamd)),
+        ("empd", Some(&estate.services.empd)),
+        ("agentd", estate.services.agentd.as_ref()),
+    ]
+    .into_iter()
+    .filter_map(|(daemon, base)| {
+        Some(Watched {
+            name: daemon.to_owned(),
+            daemon,
+            base: base?.clone(),
+            reader: sources.clone(),
+        })
+    })
+    .collect();
+    daemons.extend(sites.iter().map(|site| Watched {
+        name: format!("sited/{}", site.id),
+        daemon: "sited",
+        base: site.base.clone(),
+        reader: site.reader.clone(),
+    }));
+    daemons
 }
 
 /// Start `deskd`.
@@ -363,36 +554,43 @@ pub async fn run(options: Options) -> Result<Running> {
         clock,
         witness,
     } = options;
-    let operators = estate::operator_tokens(&estate.operators, &env)?;
-    let token = estate::desk_read_credential(&estate.desk, &env, &operators)?;
-    let zone =
-        TimeZone::new(&estate.desk.time_zone).map_err(|error| estate::EstateError::Invalid {
-            key: "desk.time_zone".to_owned(),
-            reason: error.to_string(),
-        })?;
-    let reader = Arc::new(fetch::Reader::new(token)?);
-    let daemons = vec![
-        ("csmsd", estate.services.csmsd.clone()),
-        ("billd", estate.services.billd.clone()),
-        ("roamd", estate.services.roamd.clone()),
-        ("empd", estate.services.empd.clone()),
-    ];
+    let zone = TimeZone::new(&estate.desk.time_zone).map_err(|error| EstateError::Invalid {
+        key: "desk.time_zone".to_owned(),
+        reason: error.to_string(),
+    })?;
+    let service = estate::service_credential(&estate.services, &env)?;
+    let operators = emob_service::Operators::of(Some(&estate.staff), emob_service::system_clock())?;
+    if let Some(portal) = &estate.portal {
+        estate.staff.apart_from(&portal.sign_in)?;
+    }
+    let listener = tokio::net::TcpListener::bind(http)
+        .await
+        .with_context(|| format!("binding {http}"))?;
+    let addr = listener.local_addr()?;
+    let origin = origin(estate.desk.public_url.as_deref(), addr)?;
+    let sessions = sessions(&estate.staff.sign_in, &env, &origin)?;
+    let sources = fetch::Reader::new(service)?;
+    let sites = sites::reached(&estate.sites, &env)?;
     let watch = Arc::new(Watch {
-        reader: Arc::clone(&reader),
-        daemons,
+        daemons: watched(&estate, &sources, &sites),
         witness: emob_service::witness::Witness::open(&witness, &estate.witness.keys)
             .with_context(|| format!("opening the witness at {}", witness.display()))?,
         clock: Arc::clone(&clock),
     });
     let desk = Arc::new(Page {
-        reader,
+        sources,
+        gate: Gate::new(sessions, operators),
+        origin,
         watch: Arc::clone(&watch),
         csmsd: estate.services.csmsd.clone(),
         billd: estate.services.billd.clone(),
         roamd: estate.services.roamd.clone(),
         poid: estate.desk.poid.clone(),
         empd: estate.services.empd.clone(),
+        sites,
+        agentd: estate.services.agentd.clone(),
         zone,
+        billing_zone: estate.billing.time_zone.clone(),
         clock,
         receipts: estate
             .receipts
@@ -408,19 +606,14 @@ pub async fn run(options: Options) -> Result<Running> {
             .map(|(_, rest)| rest.split('/').next().unwrap_or_default().to_owned()),
     });
 
-    // deskd keeps no state and reads what it shows when asked: once it can
-    // answer, it is ready. Without a probe it would never be — an empty
-    // readiness is "not ready" by design (found by `just run`, spec 012).
+    // deskd keeps no state, so it is ready once it can answer. Without a probe it would never be
+    // ready: an empty readiness is "not ready".
     mcp::served().map_err(anyhow::Error::msg)?;
     let readiness = Readiness::new().expecting(PAGE);
     readiness.up(PAGE);
     let server = Server::new(identity, readiness, shutdown.clone())
         .public(estate.desk.public_url.clone())
-        .with(router(desk, operators));
-    let listener = tokio::net::TcpListener::bind(http)
-        .await
-        .with_context(|| format!("binding {http}"))?;
-    let addr = listener.local_addr()?;
+        .with(router(desk, Some(estate.staff.sign_in.issuer.clone())));
     let ops_listener = tokio::net::TcpListener::bind(ops)
         .await
         .with_context(|| format!("binding {ops}"))?;
@@ -430,17 +623,7 @@ pub async fn run(options: Options) -> Result<Running> {
             tracing::error!(%error, "the page stopped");
         }
     });
-    let rounds = Arc::clone(&watch);
-    let stopping = shutdown.clone();
-    let witnessing = tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(WITNESS_EVERY);
-        loop {
-            tokio::select! {
-                _ = ticker.tick() => { rounds.round().await; }
-                () = stopping.wait() => return,
-            }
-        }
-    });
+    let witnessing = tokio::spawn(rounds(Arc::clone(&watch), shutdown.clone()));
     tracing::info!(%addr, "deskd listening — Heute is at /");
     Ok(Running {
         http: addr,

@@ -10,13 +10,25 @@ use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 use time::macros::datetime;
 
-const ESTATE: &str = include_str!("../../../../deploy/estate.example.toml");
+static ESTATE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    emob_service::idp::shared().in_estate(include_str!("../../../../deploy/estate.example.toml"))
+});
 const FLEET: &str = "PAYER-FLEET";
-const FINANCE: &str = "receivables-finance-test";
-const SECOND_FINANCE_WRITER: &str = "second-test-finance-writer";
-const DUAL: &str = "withdrawal-finance-writer";
-const WRITER: &str = "retail-clerk";
-const READER: &str = "retail-reader";
+fn finance() -> &'static str {
+    emob_service::idp::bearer("kasse", &["read", "finance"])
+}
+fn second_finance_writer() -> &'static str {
+    emob_service::idp::bearer("kasse-zwei", &["write", "finance"])
+}
+fn dual() -> &'static str {
+    emob_service::idp::bearer("kasse-pruefung", &["write", "finance"])
+}
+fn writer() -> &'static str {
+    emob_service::idp::bearer("leitstelle", &["read", "write"])
+}
+fn reader() -> &'static str {
+    emob_service::idp::bearer("leser", &["read"])
+}
 const SECRET: &str = "whsec_c2VjcmV0LXNlY3JldC1zZWNyZXQ=";
 const KONTO_SECRET: &str = "whsec_a29udG8tc2lnbmluZy1zZWNyZXQtMDAwMQ==";
 const KONTO_TOKEN: &str = "konto-producer-token-0001";
@@ -24,7 +36,7 @@ const KONTO_TOKEN: &str = "konto-producer-token-0001";
 const NOWHERE: &str = "http://127.0.0.1:9/v1";
 
 fn fixture() -> (Value, RetailOffer) {
-    let estate: Estate = emob_service::estate::from_str(ESTATE).unwrap();
+    let estate: Estate = emob_service::estate::from_str(&ESTATE).unwrap();
     let acct = estate
         .retail_accounts
         .iter()
@@ -63,13 +75,9 @@ fn env() -> Env {
     let data = emob_service::vault::DataKey::generate();
     let signing = emob_service::head::SigningKey::generate();
     Arc::new(move |key| match key {
-        "EMOB_TEST_SECOND_FINANCE_WRITER_TOKEN" => Some(SECOND_FINANCE_WRITER.into()),
-        "EMOB_TEST_DUAL_TOKEN" => Some(DUAL.into()),
-        "EMOB_TEST_FINANCE_TOKEN" => Some(FINANCE.into()),
         "BILLD_DATA_KEY" => Some(data.clone()),
         "BILLD_SIGNING_KEY" => Some(signing.clone()),
-        "EMOB_OPERATOR_TOKEN" => Some(WRITER.into()),
-        "EMOB_DESK_READ_TOKEN" => Some(READER.into()),
+        "EMOB_SERVICE_TOKEN" => Some("service-token".into()),
         "EMOB_WEBHOOK_SECRET" => Some(SECRET.into()),
         "EMOB_KONTO_SIGNING_SECRET" => Some(KONTO_SECRET.into()),
         "EMOB_KONTO_PRODUCER_TOKEN" => Some(KONTO_TOKEN.into()),
@@ -81,16 +89,18 @@ fn env() -> Env {
 /// the map says what each `sub` may read.
 #[derive(Clone)]
 struct CustomerAccess {
-    idp: Arc<portald::idp::Idp>,
+    idp: Arc<emob_service::idp::Idp>,
     verifier: Arc<emob_service::oidc::Provider>,
     grants: Arc<Mutex<std::collections::BTreeMap<String, Value>>>,
 }
 
 impl CustomerAccess {
     async fn start() -> Self {
-        let idp = portald::idp::start(portald::idp::Options::local(emob_service::system_clock()))
-            .await
-            .unwrap();
+        let idp = emob_service::idp::start(emob_service::idp::Options::local(
+            emob_service::system_clock(),
+        ))
+        .await
+        .unwrap();
         let portal: emob_service::estate::Portal = emob_service::estate::from_str(&format!(
             "public_url = \"http://localhost:9589\"\n{}",
             idp.section().replace("[portal.sign_in]", "[sign_in]")
@@ -137,7 +147,16 @@ async fn provider_with_case(
                 let profile = Arc::clone(&profile);
                 async move {
                     let token = headers[axum::http::header::AUTHORIZATION].to_str().unwrap();
-                    assert!(token == "Bearer retail-clerk" || token == "Bearer retail-reader");
+                    // billd asks for a person with that person's own token.
+                    let people = [
+                        finance(),
+                        second_finance_writer(),
+                        dual(),
+                        writer(),
+                        reader(),
+                    ];
+                    let asked = token.strip_prefix("Bearer ").unwrap();
+                    assert!(people.contains(&asked), "{asked}");
                     if req["account"] != FLEET {
                         return Err(StatusCode::NOT_FOUND);
                     }
@@ -179,7 +198,7 @@ async fn provider_with_case(
             move |headers: axum::http::HeaderMap, Json(req): Json<Value>| {
                 let case = Arc::clone(&case);
                 async move {
-                    assert_eq!(headers["authorization"], format!("Bearer {DUAL}"));
+                    assert_eq!(headers["authorization"], format!("Bearer {}", dual()));
                     let row = case.lock().unwrap();
                     if row["agreement"] != req["agreement"] {
                         return Err(StatusCode::NOT_FOUND);
@@ -217,17 +236,9 @@ async fn run_with(
     run_estate(scratch, estate_for(provider, konto), env, now).await
 }
 
-/// The example estate with the test's operators, `empd` and account system.
+/// The example estate with the test's `empd` and account system.
 fn estate_for(provider: &str, konto: &str) -> billd::daemon::Estate {
-    let mut estate: billd::daemon::Estate = emob_service::estate::from_str(ESTATE).unwrap();
-    estate.operators.push(
-        serde_json::from_value(json!({
-            "name": "receivables-test", "token_env": "EMOB_TEST_FINANCE_TOKEN", "finance": true
-        }))
-        .unwrap(),
-    );
-    estate.operators.push(serde_json::from_value(json!({"name":"withdrawal-finance","token_env":"EMOB_TEST_DUAL_TOKEN","write":true,"finance":true})).unwrap());
-    estate.operators.push(serde_json::from_value(json!({"name":"second finance writer","token_env":"EMOB_TEST_SECOND_FINANCE_WRITER_TOKEN","write":true,"finance":true})).unwrap());
+    let mut estate: billd::daemon::Estate = emob_service::estate::from_str(&ESTATE).unwrap();
     estate.services.empd = provider.to_owned();
     estate.services.retry_secs = 1;
     estate.account_system.as_mut().unwrap().url = konto.to_owned();
@@ -397,6 +408,59 @@ fn journalled(running: &billd::daemon::Running) -> String {
         .collect()
 }
 
+/// A received record names its driver: the contract, the receipt link and the
+/// reference of the card. All of it goes when the voucher's retention ends
+/// `[AO §147(3)]`, and the record stays, of nobody.
+// 068-audit-fixes/FR-036
+#[tokio::test]
+async fn a_records_driver_is_erased_when_its_retention_ends() {
+    let (profile, offer) = fixture();
+    let url = provider(Arc::new(Mutex::new(profile))).await;
+    let dir = Scratch::new("retail-record-erased");
+    let env = env();
+    let running = run(&dir, &url, Arc::clone(&env)).await;
+    let mut record = cdr(&offer, 1);
+    record.authorization_reference = Some("CARD-REFERENCE".to_owned());
+    let data = json!({
+        "cdr": record, "receipt": "https://csms.example/r/RECEIPT-TOKEN",
+        "token": {"issuer": offer.terms.provider, "contract_id": "driver-a"},
+        "retail": {"agreement": "a".repeat(64), "reference": offer.reference},
+    });
+    let key = record.key.to_string();
+    assert_eq!(
+        signed_delivery(&running, &key, data.clone()).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        signed_delivery(&running, &key, data).await,
+        StatusCode::OK,
+        "the same record again"
+    );
+    let personal = ["driver-a", "CARD-REFERENCE", "RECEIPT-TOKEN"];
+    let held = journalled(&running);
+    assert!(personal.iter().all(|name| held.contains(name)), "{held}");
+
+    let year = time::OffsetDateTime::now_utc().year();
+    let last = time::Date::from_calendar_date(year + 8, time::Month::December, 31).unwrap();
+    let sweep = |on| {
+        let books = running.books.lock().unwrap();
+        books.sweep(on).unwrap()
+    };
+    assert_eq!(sweep(last), 0, "kept to the last day of its retention");
+    assert_eq!(sweep(last.next_day().unwrap()), 1);
+    let left = journalled(&running);
+    assert!(!personal.iter().any(|name| left.contains(name)), "{left}");
+
+    running.kill().await;
+    let running = run(&dir, &url, env).await;
+    let books = running.books.lock().unwrap();
+    let kept: Vec<_> = books.state().received().collect();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].cdr.total_energy, record.total_energy);
+    assert!(kept[0].retail.is_none() && kept[0].receipt.is_none());
+    assert!(kept[0].cdr.authorization_reference.is_none());
+}
+
 /// A delivery carrying a malformed `traceparent` (as a header and as the
 /// event's own extension) and a 10 KiB `tracestate` is processed, and nothing
 /// of either is journalled.
@@ -508,8 +572,8 @@ async fn sr_134_a_conflicting_copy_is_409_and_books_nothing() {
     running.kill().await;
 }
 
-/// SR-108: a signed CDR without a known classification, or from another
-/// deployment's `csmsd`, is refused by name and books nothing.
+/// A signed CDR without a known classification, or from another deployment's
+/// `csmsd`, is refused by name and books nothing.
 // 045-classified-events-erasure/SR-108
 #[tokio::test]
 async fn sr_108_an_unclassified_or_foreign_record_is_refused_by_name() {
@@ -579,7 +643,7 @@ async fn call(
         .unwrap()
 }
 async fn json_call(running: &billd::daemon::Running, action: &str, request: &Value) -> Value {
-    let res = call(running, action, WRITER, request).await;
+    let res = call(running, action, writer(), request).await;
     assert_eq!(res.status(), StatusCode::OK);
     assert_eq!(res.headers()["cache-control"], "private, no-store");
     res.json().await.unwrap()
@@ -612,7 +676,7 @@ async fn a_month_closes_once_and_a_late_signed_charge_closes_it_again() {
     let mut close = june();
     close["review"] = ready["review"].clone();
     assert_eq!(
-        call(&first, "close", READER, &close).await.status(),
+        call(&first, "close", reader(), &close).await.status(),
         StatusCode::FORBIDDEN
     );
     assert_eq!(
@@ -632,11 +696,11 @@ async fn a_month_closes_once_and_a_late_signed_charge_closes_it_again() {
     let mut numbered = june();
     numbered["number"] = json!("MSP-1");
     assert_eq!(
-        call(&first, "lookup", WRITER, &numbered).await.status(),
+        call(&first, "lookup", writer(), &numbered).await.status(),
         StatusCode::UNPROCESSABLE_ENTITY
     );
     assert_eq!(
-        call(&first, "document", FINANCE, &june()).await.status(),
+        call(&first, "document", finance(), &june()).await.status(),
         StatusCode::NOT_FOUND
     );
     assert_eq!(json_call(&first, "close", &close).await, closed);
@@ -673,14 +737,14 @@ async fn a_month_closes_once_and_a_late_signed_charge_closes_it_again() {
     assert_eq!(json_call(&second, "lookup", &original).await, closed);
     assert_eq!(json_call(&second, "lookup", &june()).await, corrected);
     assert_eq!(
-        call(&second, "close", WRITER, &close).await.status(),
+        call(&second, "close", writer(), &close).await.status(),
         StatusCode::CONFLICT,
         "the first close's token closes nothing again"
     );
     let mut other = original.clone();
     other["account"] = Value::from("PAYER-PRIVATE");
     assert_eq!(
-        call(&second, "lookup", WRITER, &other).await.status(),
+        call(&second, "lookup", writer(), &other).await.status(),
         StatusCode::NOT_FOUND
     );
     assert_eq!(deliver(&second, &offer, 2, false).await, StatusCode::OK);
@@ -691,7 +755,7 @@ async fn a_month_closes_once_and_a_late_signed_charge_closes_it_again() {
     let mut open = june();
     open["period"] = Value::from("2026-07");
     assert_eq!(
-        call(&second, "review", READER, &open).await.status(),
+        call(&second, "review", reader(), &open).await.status(),
         StatusCode::CONFLICT
     );
     second.kill().await;
@@ -713,13 +777,13 @@ async fn changed_profile_or_partial_fee_refuses_confirmation() {
     assert_eq!(held["state"], "held");
     assert_eq!(held["withheld"][0]["reason"], "partial_month");
     assert_eq!(
-        call(&running, "close", WRITER, &confirmation)
+        call(&running, "close", writer(), &confirmation)
             .await
             .status(),
         StatusCode::CONFLICT
     );
     assert_eq!(
-        call(&running, "lookup", WRITER, &june()).await.status(),
+        call(&running, "lookup", writer(), &june()).await.status(),
         StatusCode::NOT_FOUND
     );
     {
@@ -771,7 +835,7 @@ async fn unrelated_card_is_excluded_and_unsigned_meter_data_holds_the_native_per
     let mut close = june();
     close["review"] = initial["review"].clone();
     assert_eq!(
-        call(&running, "close", WRITER, &close).await.status(),
+        call(&running, "close", writer(), &close).await.status(),
         StatusCode::CONFLICT
     );
     running.kill().await;
@@ -790,7 +854,7 @@ async fn a_closed_month_survives_provider_unavailability() {
     let closed = json_call(&running, "close", &close).await;
     *roster.lock().unwrap() = Value::Null;
     assert_eq!(
-        call(&running, "review", WRITER, &june()).await.status(),
+        call(&running, "review", writer(), &june()).await.status(),
         StatusCode::SERVICE_UNAVAILABLE
     );
     assert_eq!(json_call(&running, "close", &close).await, closed);
@@ -800,6 +864,9 @@ async fn a_closed_month_survives_provider_unavailability() {
 
 #[path = "customer.rs"]
 mod customer;
+
+#[path = "feed_back.rs"]
+mod feed_back;
 
 #[path = "account_system.rs"]
 mod account_system;
@@ -819,8 +886,11 @@ mod withdrawal;
 #[path = "adjustment.rs"]
 mod adjustment;
 
-/// Spec 043: an agreement at a partner CPO's point. The base is the partner's
-/// published ad-hoc price, 0.357 €/kWh gross; the plan adds 0.119 €/kWh.
+#[path = "../partner/cancellation.rs"]
+mod cancellation;
+
+/// An agreement at a partner CPO's point. The base is the partner's published
+/// ad-hoc price, 0.357 €/kWh gross; the plan adds 0.119 €/kWh.
 fn roaming_fixture() -> (Value, RetailOffer, String) {
     let (_, local) = fixture();
     let mut fees = local.terms.fees.clone();

@@ -1,17 +1,10 @@
-//! The seam, end to end, on a message this workspace did not write.
+//! The seam, end to end, on the Open Charge Alliance's example `StopTransaction.req`
+//! `[OCA SMV §5.2]`: an OCMF data set from a DZG GSH01.1K2L, in Base64 in a
+//! `SignedMeterValueType`, serialised into a `SampledValue.value` string, with the meter's
+//! public key beside it.
 //!
-//! The Open Charge Alliance publishes an example `StopTransaction.req` in its
-//! *Signed Meter Values in OCPP* application note `[OCA SMV §5.2]`: a DZG
-//! GSH01.1K2L, an OCMF data set base64'd into a `SignedMeterValueType`, that
-//! object serialised into a `SampledValue.value` string, and the meter's public
-//! key beside it.
-//!
-//! It is the whole seam in one artefact, and it carries the argument for the
-//! seam rule inside itself: the message's own `meterStop` is **108814** — the
-//! meter's *lifetime* register, in watt-hours — while the transaction's signed
-//! difference is **0.636 kWh**. A CSMS that billed the protocol's number would
-//! bill a figure nothing signed, from a register that is not the session's, and
-//! be out by a factor of a hundred and seventy.
+//! The message's `meterStop` is 108814, the meter's *lifetime* register in watt-hours, while
+//! the signed difference is 0.636 kWh.
 
 use emob_cdr::{CdrBuilder, EvidenceRef, validate};
 use emob_core::{Currency, Direction, PartyId};
@@ -38,8 +31,7 @@ fn ended() -> time::OffsetDateTime {
     datetime!(2023-05-19 15:53:58 +2)
 }
 
-/// The registry a provisioning run would have written — the key out of band,
-/// never the one the station sent beside the record.
+/// The registry a provisioning run writes: the key out of band, never the one the station sent.
 fn registry() -> KeyRegistry {
     let mut registry = KeyRegistry::new();
     registry
@@ -56,8 +48,8 @@ fn registry() -> KeyRegistry {
     registry
 }
 
-/// The transaction exactly as the whitepaper's message describes it: the signed
-/// data arrives on the closing event, in one data set holding both readings.
+/// The transaction as the application note describes it: the signed data arrives on the closing
+/// event, in one data set holding both readings.
 fn oca_transaction() -> Transaction {
     Transaction::new(
         "t-96".parse().unwrap(),
@@ -101,9 +93,7 @@ fn a_real_ocpp_message_reaches_a_settleable_priced_record() {
         "the billable quantity is the signed transaction difference"
     );
 
-    // 2. …and it is not the number the protocol carried. `meterStop` is the
-    //    lifetime register in watt-hours; billing it would be out by a factor
-    //    of a hundred and seventy, off a register that is not the session's.
+    // 2. `meterStop` is the lifetime register in watt-hours and is not what is billed.
     let signed_wh = evidence.billable_energy().unwrap().wh();
     assert_ne!(signed_wh, Decimal::from(OCPP_METER_STOP_WH));
     assert!(signed_wh < Decimal::from(OCPP_METER_STOP_WH));
@@ -136,8 +126,8 @@ fn a_real_ocpp_message_reaches_a_settleable_priced_record() {
     assert_eq!(cdr.total_cost().unwrap().to_string(), "0.31 EUR");
     assert!(validate(&cdr).is_settleable());
 
-    // 5. And the driver gets a file their own verifier reads, holding the
-    //    record the station signed — byte for byte, through the whole seam.
+    // 5. The driver gets a file their own verifier reads, holding the record the station signed
+    //    byte for byte.
     let xml = transparency::to_xml(&evidence).unwrap();
     let back = transparency::from_xml(&xml).unwrap();
     assert_eq!(back.entries.len(), 1);
@@ -150,14 +140,9 @@ fn a_real_ocpp_message_reaches_a_settleable_priced_record() {
 
 #[test]
 fn a_per_minute_tariff_on_this_session_is_refused_by_name() {
-    // The clock status is `I`. The energy is perfectly good and the duration is
-    // not, so the charging time this tariff prices per minute has nothing it
-    // may be charged against — and the refusal names the fix rather than
-    // blocking the session.
-    //
-    // `Time` rather than `ParkingTime`, because this session charged from end
-    // to end: the gate asks what the record **bills**, and an occupancy fee
-    // nobody was charged is not a duration this record rests on.
+    // The clock status is `I`: the energy is billable and the duration is not, so a tariff that
+    // prices charging time is refused. `Time` and not `ParkingTime`, because this session charged
+    // from end to end and bills no occupancy.
     let assembled = oca_transaction().assemble(Direction::Import).unwrap();
     let borrowed: Vec<ocmf::Record<'_>> = assembled
         .records
@@ -215,8 +200,7 @@ fn a_tampered_record_from_the_same_transport_reaches_no_price() {
         EndReason::Local,
     ));
 
-    // Either the record no longer parses, or it parses and does not verify.
-    // Both are refusals; neither is a price.
+    // Either the record no longer parses, or it does not verify. Both are refused.
     match transaction.assemble(Direction::Import) {
         Err(_) => {}
         Ok(assembled) => {

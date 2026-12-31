@@ -1,29 +1,49 @@
 // Heute: what needs a person today, in the order it needs them, beside the charging success rate.
 import type { ReactNode } from "react";
-import { useRead } from "../api/client.ts";
+import { useAct, useRead } from "../api/client.ts";
 import type {
+  AgentFinding,
   AgentHold,
+  Agents,
+  AgentsReading,
   Collision,
   Consignment,
   Delivery,
   DeliveryReading,
   Document,
   Duty,
+  ExpiringCertificate,
   Fleet,
   Handover,
   Journal,
+  Proposed,
   RateView,
   Refusal,
   Station,
+  Step,
   Today as View,
   Window,
+  Work,
 } from "../api/schema.ts";
 import { Icon } from "../design/Icon";
-import { clock, count, date, elapsed, exact, month, percent, today, total, weekday } from "../format.ts";
+import {
+  clock,
+  count,
+  date,
+  elapsed,
+  exact,
+  month,
+  percent,
+  quantity,
+  today,
+  total,
+  weekday,
+} from "../format.ts";
 import { Link, withParams } from "../navigation";
 import { Page } from "../Shell";
-import { useSession } from "../session";
+import { useSession, useWho } from "../session";
 import {
+  Button,
   ButtonLink,
   Disclosure,
   Empty,
@@ -31,6 +51,7 @@ import {
   Notice,
   Onward,
   Panel,
+  Refusal as Problems,
   Shown,
   Status,
   Time,
@@ -38,10 +59,24 @@ import {
   walk,
 } from "../ui";
 import { say, t } from "../words.ts";
+import { feedBackUrl } from "./FeedBack";
 import { Findings } from "./Findings";
+import { invoiceUrl } from "./Invoices";
+import { OnList } from "./Sites";
 
 const EVERY = 15_000;
-const LISTS = ["refused", "silent", "invoices", "consignments", "handovers", "collisions", "agent"] as const;
+const LISTS = [
+  "refused",
+  "silent",
+  "invoices",
+  "consignments",
+  "handovers",
+  "cancellations",
+  "collisions",
+  "agent",
+  "found",
+  "certificates",
+] as const;
 
 export const stationUrl = (identity: string) => `/station/${encodeURIComponent(identity)}`;
 const slug = (text: string) => text.replace(/[^\w-]/g, "-");
@@ -173,6 +208,196 @@ const Silent = ({ item }: { item: Station }) => (
   </Item>
 );
 
+/** What an agent sent and what came back. */
+const Tried = ({ steps }: { steps: Step[] }) => (
+  <>
+    {steps
+      .map((step) => `${toolName(step.tool)} (${t.today.answers[step.answer ?? "unknown"] ?? step.answer})`)
+      .join(", ")}
+  </>
+);
+
+/** Where a finding is looked at: a session, an invoice, or the station that serves a point. */
+function Evidence({ of }: { of: AgentFinding }) {
+  const { finance } = useSession();
+  if (of.kind === "station" || !of.evidence.length || (of.kind === "invoice" && !finance)) return null;
+  const href = (item: string) =>
+    of.kind === "evidence"
+      ? `/sessions/${item}`
+      : of.kind === "invoice"
+        ? invoiceUrl(item)
+        : `/stations?${new URLSearchParams({ q: item })}`;
+  const more = of.covers - of.evidence.length;
+  return (
+    <p>
+      <span className="text-text-2">{t.today.concerned}:</span>{" "}
+      {of.evidence.map((item, i) => (
+        <span key={item}>
+          {i > 0 && ", "}
+          <Link href={href(item)} className="num inline-flex min-h-6 items-center">
+            {of.kind === "evidence" ? `${t.today.session} ${item}` : item}
+          </Link>
+        </span>
+      ))}
+      {more > 0 && ` ${t.today.andMore(count(more))}`}
+    </p>
+  );
+}
+
+/** What an agent found and could not settle: what it tried, and what a person does next. */
+const Found = ({ item, by }: { item: AgentFinding; by: string }) => (
+  <Item
+    id={`f-${slug(`${item.agent}-${item.key}`)}`}
+    tone={item.kind === "duty" ? "soon" : item.kind === "unstated" ? "info" : "critical"}
+    word={t.today.foundKinds[item.kind] ?? item.kind}
+    title={
+      <strong className="font-semibold">
+        {item.kind === "station" ? (
+          <Link href={stationUrl(item.subject)} data-row>
+            {say(item.headline)}
+          </Link>
+        ) : (
+          say(item.headline)
+        )}
+      </strong>
+    }
+  >
+    {item.cause && (
+      <p>
+        {say(item.cause)} {item.cite && <span className="text-callout text-text-2">{item.cite}</span>}
+      </p>
+    )}
+    {item.next && (
+      <p>
+        <span className="text-text-2">{t.today.whatNow}:</span>{" "}
+        <span lang={item.next.de === item.next.en ? "en" : undefined}>{say(item.next)}</span>{" "}
+        {!item.cause && item.cite && <span className="text-callout text-text-2">{item.cite}</span>}
+      </p>
+    )}
+    {item.tried.length > 0 && (
+      <p>
+        <span className="text-text-2">{t.today.tried}:</span> <Tried steps={item.tried} />
+      </p>
+    )}
+    <Evidence of={item} />
+    <p className="text-callout text-text-2">
+      {t.today.foundBy(by)}, <Time at={item.since} relative />
+      {item.energy && ` · ${quantity(item.energy, "kWh")}`}
+    </p>
+  </Item>
+);
+
+const TONES: Record<string, Tone> = {
+  recovered: "done",
+  prepared: "info",
+  handed_over: "critical",
+  failed: "critical",
+};
+
+const Did = ({ item, by }: { item: Work; by: string }) => (
+  <li className="grid gap-0.5">
+    <p className="flex flex-wrap items-center gap-x-2">
+      <Status tone={TONES[item.outcome ?? ""] ?? "info"}>
+        {item.outcome ? (t.today.outcomes[item.outcome] ?? item.outcome) : t.today.outcomeSent}
+      </Status>
+      <strong className="font-semibold wrap-anywhere">{item.subject}</strong>
+      <Time at={item.at} relative />
+    </p>
+    <p className="text-callout text-text-2">
+      {by}
+      {item.steps.length > 0 && (
+        <>
+          {": "}
+          <Tried steps={item.steps} />
+        </>
+      )}
+    </p>
+  </li>
+);
+
+const calledIn = (view: Agents) => (name: string) => {
+  const title = view.agents.find((agent) => agent.name === name)?.title;
+  return title ? say(title) : name;
+};
+
+/** Who works here besides people: what each is for, what it did, and the switch that stops it. */
+function Helpers({ view, again }: { view: Agents; again: () => void }) {
+  const { write } = useSession();
+  const who = useWho();
+  const turn = useAct<{ agent: string; to: "pause" | "resume" }>(
+    ({ agent, to }) => `/agents/${encodeURIComponent(agent)}/${to}`,
+  );
+  const called = calledIn(view);
+  return (
+    <Panel id="agents" title={t.today.helpers} note={t.today.helpersNote}>
+      {view.waiting > 0 && <Notice tone="critical">{t.today.helpersWait(count(view.waiting))}</Notice>}
+      <ul className="grid gap-3">
+        {view.agents.map((agent) => {
+          const [tone, word] = agent.paused
+            ? (["critical", t.today.helperPaused] as const)
+            : agent.trouble
+              ? (["critical", t.today.helperStuck] as const)
+              : agent.working > 0
+                ? (["info", t.today.helperWorking] as const)
+                : (["done", t.today.helperReady] as const);
+          return (
+            <li key={agent.name} className="grid gap-0.5">
+              <div className="flex flex-wrap items-center gap-2">
+                <strong className="min-w-0 flex-1 font-semibold wrap-anywhere">{called(agent.name)}</strong>
+                <Status tone={tone}>{word}</Status>
+                {write && (
+                  <Button
+                    disabled={turn.busy}
+                    aria-label={(agent.paused ? t.today.resumeLabel : t.today.pauseLabel)(called(agent.name))}
+                    onClick={() =>
+                      void turn.run({ agent: agent.name, to: agent.paused ? "resume" : "pause" }, again)
+                    }
+                  >
+                    {agent.paused ? t.today.resume : t.today.pause}
+                  </Button>
+                )}
+              </div>
+              {agent.purpose && <p className="text-callout text-text-2">{say(agent.purpose)}</p>}
+              {agent.paused && (
+                <p className="text-callout">
+                  {t.today.pausedBy} {who(agent.paused.by)}, <Time at={agent.paused.at} relative />
+                </p>
+              )}
+              {agent.trouble && (
+                <p className="text-callout" lang="en">
+                  {agent.trouble}
+                </p>
+              )}
+            </li>
+          );
+        })}
+      </ul>
+      <Problems act={turn} />
+      <Disclosure summary={t.today.helpersDid} open={view.done.length > 0}>
+        {view.done.length === 0 ? (
+          <p className="text-text-2">{t.today.helpersIdle}</p>
+        ) : (
+          <ol className="grid gap-3">
+            {view.done.map((item) => (
+              <Did key={item.agent + item.subject + item.at} item={item} by={called(item.agent)} />
+            ))}
+          </ol>
+        )}
+      </Disclosure>
+    </Panel>
+  );
+}
+
+function AgentsPanel({ reading, again }: { reading: AgentsReading | null; again: () => void }) {
+  if (!reading) return null;
+  if (reading.state === "up") return <Helpers view={reading.view} again={again} />;
+  return (
+    <Panel id="agents" title={t.today.helpers}>
+      <Down owner="agentd" since={reading.since} why={reading.why} />
+    </Panel>
+  );
+}
+
 /** Silent stations by network: one network with all of them is an outage, not a fault. */
 function Networks({ fleet }: { fleet: Fleet }) {
   const shares = fleet.networks.filter((share) => share.silent > 0);
@@ -215,6 +440,26 @@ const Held = ({ item }: { item: AgentHold }) => (
   </Item>
 );
 
+const Expiring = ({ item }: { item: ExpiringCertificate }) => {
+  const days = Math.floor((Date.parse(item.expires) - Date.now()) / 86_400_000);
+  return (
+    <Item
+      id={`z-${slug(item.identity)}`}
+      tone={days < 0 ? "critical" : "soon"}
+      word={days < 0 ? t.today.certificateExpired : t.today.certificateExpires(count(days))}
+      title={
+        <Link href={`${stationUrl(item.identity)}#certificate`} data-row className="font-semibold">
+          {item.identity}
+        </Link>
+      }
+    >
+      <p className="text-text-2">
+        {item.key} · {t.station.validUntil} <Time at={item.expires} />
+      </p>
+    </Item>
+  );
+};
+
 const Sent = ({ item }: { item: Consignment }) => {
   const refused = item.delivery === "refused";
   return (
@@ -256,7 +501,36 @@ const Shared = ({ item }: { item: Collision }) => (
   </Item>
 );
 
+const Correct = ({ item }: { item: Proposed }) => {
+  const who = useWho();
+  return (
+    <Item
+      id={`k-${slug(item.number)}`}
+      tone="critical"
+      word={t.invoices.toCancel}
+      title={
+        <>
+          <Link href={`${invoiceUrl(item.number)}?preview=1`} data-row className="font-semibold">
+            {t.invoices.previewOf(item.number)}
+          </Link>{" "}
+          · {item.partner}
+        </>
+      }
+    >
+      <p>
+        {[
+          item.corrections > 0 && t.invoices.corrections(count(item.corrections)),
+          item.prepared_by !== null && `${t.invoices.preparedBy} ${who(item.prepared_by)}`,
+        ]
+          .filter(Boolean)
+          .join(" · ")}
+      </p>
+    </Item>
+  );
+};
+
 const Invoice = ({ item }: { item: Document }) => {
+  const { finance } = useSession();
   const rejected = typeof item.submission === "object" && "rejected" in item.submission;
   return (
     <Item
@@ -265,8 +539,14 @@ const Invoice = ({ item }: { item: Document }) => {
       word={rejected ? t.today.rejected : t.today.waiting}
       title={
         <>
-          <strong className="font-semibold">{item.number}</strong> ·{" "}
-          <span className="num">{total(item.total)}</span>
+          {finance ? (
+            <Link href={invoiceUrl(item.number)} data-row className="font-semibold">
+              {item.number}
+            </Link>
+          ) : (
+            <strong className="font-semibold">{item.number}</strong>
+          )}{" "}
+          · <span className="num">{total(item.total)}</span>
         </>
       }
     >
@@ -323,6 +603,58 @@ function Due({ item }: { item: Duty }) {
   );
 }
 
+/** The quota's next deadline, while something that counts is not filed. */
+function Quota({ of }: { of: NonNullable<Fleet["quota"]> }) {
+  const year = String(of.year);
+  return (
+    <section id="quota" aria-labelledby="quota-title" className="grid gap-1">
+      <h3 id="quota-title" className="text-title3 font-semibold">
+        {t.areas.quota}
+      </h3>
+      <ol>
+        <Item
+          id={`q-${of.route}-${year}`}
+          tone={of.days_left <= 14 ? "critical" : of.days_left <= 60 ? "soon" : "info"}
+          word={t.quota.deadline(date(of.deadline))}
+          title={
+            <Link href={`/quota?${new URLSearchParams({ year })}`} data-row className="font-semibold">
+              {t.quota.reminder[of.route]?.(year) ?? year}
+            </Link>
+          }
+        >
+          {of.unfiled > 0 && <p>{t.quota.unfiled(count(of.unfiled))}</p>}
+          {of.made && <p>{t.quota.notMarked}</p>}
+          {of.forgone.points > 0 && (
+            <p>{t.quota.forgone(count(of.forgone.points), quantity(of.forgone.mwh, "MWh"))}</p>
+          )}
+          {of.examples.map(([point, gaps]) => (
+            <p key={point} className="text-text-2">
+              {point}: {gaps.map((gap) => t.quota.gaps[gap] ?? gap).join(" ")}
+            </p>
+          ))}
+        </Item>
+      </ol>
+    </section>
+  );
+}
+
+/** The oldest month of a site that waits for the grid operator's values or its settlement. */
+const FedBackMonth = ({ of }: { of: Fleet["feed_back"][number] }) => (
+  <Item
+    id={`f-${of.site}`}
+    tone={of.standing === "ready" ? "info" : "soon"}
+    word={t.feedBack.standings[of.standing]}
+    title={
+      <Link href={feedBackUrl(of.site, of.month)} data-row className="font-semibold">
+        {of.name}, {month(of.month)}
+      </Link>
+    }
+  >
+    <p>{t.feedBack.reminder[of.standing] ?? t.feedBack.outdated}</p>
+    {of.waiting > 1 && <p className="text-text-2">{t.feedBack.waiting(count(of.waiting))}</p>}
+  </Item>
+);
+
 function Down({ owner, since, why }: { owner: string; since: string; why: { de: string; en: string } }) {
   return (
     <Notice
@@ -337,13 +669,20 @@ function Down({ owner, since, why }: { owner: string; since: string; why: { de: 
 function Queue({ view }: { view: View }) {
   const session = useSession();
   const { csmsd, billd, roamd, duties } = view;
+  const agents = view.agents?.state === "up" ? view.agents.view : undefined;
   const fleet = csmsd.state === "up" ? csmsd.view : undefined;
   const bills = billd.state === "up" ? billd.view : undefined;
   const partners = roamd.state === "up" ? roamd.view : undefined;
   const waiting =
-    (fleet ? fleet.refused.total + fleet.silent.total + fleet.agent_holds.total : 0) +
-    (bills ? bills.invoices.total + bills.handovers.total : 0) +
+    (fleet
+      ? fleet.refused.total + fleet.silent.total + fleet.agent_holds.total + fleet.certificates.total
+      : 0) +
+    (bills ? bills.invoices.total + bills.handovers.total + bills.cancellations.total : 0) +
+    (agents?.findings_total ?? 0) +
     (partners ? partners.consignments.total + partners.collisions.total : 0) +
+    (fleet?.quota ? 1 : 0) +
+    (fleet?.feed_back.length ?? 0) +
+    view.sites.length +
     duties.length;
   const down = [
     ["csmsd", csmsd],
@@ -370,6 +709,28 @@ function Queue({ view }: { view: View }) {
             ),
         )}
         {waiting === 0 && allUp && <Notice tone="done">{t.today.calm}</Notice>}
+        {agents && (
+          <Group
+            name="found"
+            title={t.today.found}
+            page={{ total: agents.findings_total, items: agents.findings, older: null }}
+            row={(item) => (
+              <Found key={item.agent + item.key} item={item} by={calledIn(agents)(item.agent)} />
+            )}
+          />
+        )}
+        {view.sites.length > 0 && (
+          <section id="sites" aria-labelledby="sites-title" className="grid gap-1">
+            <h3 id="sites-title" className="text-title3 font-semibold">
+              {t.areas.sites}
+            </h3>
+            <ul>
+              {view.sites.map((site) => (
+                <OnList key={site.id} site={site} />
+              ))}
+            </ul>
+          </section>
+        )}
         {fleet && (
           <>
             <Group
@@ -393,6 +754,19 @@ function Queue({ view }: { view: View }) {
               lead={<Networks fleet={fleet} />}
               row={(item) => <Silent key={item.identity} item={item} />}
             />
+            <Group
+              name="certificates"
+              title={t.today.certificates}
+              page={fleet.certificates}
+              row={(item) => <Expiring key={item.identity} item={item} />}
+            />
+            {fleet.p256 > 0 && (
+              <p className="text-callout text-text-2">
+                <Link href="/stations?q=P-256" className="tap">
+                  {t.today.p256(count(fleet.p256))}
+                </Link>
+              </p>
+            )}
           </>
         )}
         {partners && (
@@ -415,6 +789,16 @@ function Queue({ view }: { view: View }) {
         {bills && (
           <>
             <Group
+              name="cancellations"
+              title={t.today.cancellations}
+              page={bills.cancellations}
+              lead={
+                bills.cancellations.total > 0 &&
+                !session.finance && <p className="text-callout text-text-2">{t.invoices.needsFinance}</p>
+              }
+              row={(item) => <Correct key={item.number} item={item} />}
+            />
+            <Group
               name="handovers"
               title={t.today.handovers}
               page={bills.handovers}
@@ -435,6 +819,19 @@ function Queue({ view }: { view: View }) {
               row={(item) => <Invoice key={item.number} item={item} />}
             />
           </>
+        )}
+        {fleet?.quota && <Quota of={fleet.quota} />}
+        {fleet && fleet.feed_back.length > 0 && (
+          <section id="feed-back" aria-labelledby="feed-back-title" className="grid gap-1">
+            <h3 id="feed-back-title" className="text-title3 font-semibold">
+              {t.areas.feedBack}
+            </h3>
+            <ol>
+              {fleet.feed_back.map((item) => (
+                <FedBackMonth key={item.site} of={item} />
+              ))}
+            </ol>
+          </section>
         )}
         {duties.length > 0 && (
           <section id="duties" aria-labelledby="duties-title" className="grid gap-1">
@@ -715,6 +1112,7 @@ export function Today({ url }: { url: URL }) {
               <Queue view={view} />
               <div className="grid min-w-0 gap-4">
                 {view.csmsd.state === "up" && <Rates fleet={view.csmsd.view} />}
+                <AgentsPanel reading={view.agents} again={read.again} />
                 <Deliveries reading={view.publication} now={view.now} />
                 <Journals journals={view.journals} />
               </div>

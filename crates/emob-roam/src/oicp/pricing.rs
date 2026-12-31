@@ -1,20 +1,9 @@
-//! The canonical tariff onto an OICP pricing product — the only place a price
-//! crosses this wire.
+//! The canonical tariff onto an OICP pricing product, the only place a price crosses this wire.
 //!
-//! # A product is not a tariff
-//!
-//! `[OICP 2.3 §PricingProductData]` gives a product **one** base price, charged
-//! per one [`ReferenceUnit`] — an hour, a minute or a kilowatt-hour — plus a
-//! short list of named extras: a start fee, a fixed fee, a parking fee, a floor
-//! and a ceiling. There are no tiers, no per-dimension elements, and no tax.
-//!
-//! An `emob_tariff::Tariff` is a list of elements, each with restrictions and
-//! several price components, and the rating engine chooses a price **per
-//! dimension** at every instant. Most of that has no home here, so this crossing
-//! refuses more than the OCPI one does — and refuses rather than approximates,
-//! because a product that prices a session differently from the tariff that
-//! rates it is the drift the whole workspace is arranged to prevent, arriving
-//! through a translation instead of through a second engine.
+//! A product has one base price per [`ReferenceUnit`] (hour, minute or kilowatt-hour), a start
+//! fee, a fixed fee, a parking fee, a floor and a ceiling `[OICP 2.3 §PricingProductData]`. It
+//! has no tiers, no elements per dimension and no tax. A tariff that does not fit is refused,
+//! not approximated: the provider would compute another price than the rating here.
 
 use emob_tariff::{Dimension, Restrictions, Tariff, TariffElement, TaxIncluded};
 use oicp_kit::cpo::{
@@ -28,22 +17,11 @@ use rust_decimal::Decimal;
 use crate::crossing::Crossing;
 use crate::error::RoamError;
 
-/// The elements that price a **charging session** — everything a pricing product
-/// is about.
+/// The elements that price a charging session, which is all a pricing product is about.
 ///
-/// `[OICP 2.3 §PricingProductDataRecord]` has no reservation. Its base price is
-/// charged per hour, minute or kilowatt-hour of *recharging*, and
-/// `AdditionalReferenceType` names a start fee, a fixed fee, a parking fee, a
-/// floor and a ceiling — nothing for holding a post for a driver who has not
-/// arrived.
-///
-/// Reading a reservation element as a candidate is wrong in both directions: a
-/// tariff pricing energy beside a hold rate reads as one pricing energy **and**
-/// charging time, which a product cannot state and which refuses a lawful
-/// tariff; and a tariff pricing only a hold publishes that rate as the price per
-/// hour of *charging* (D250). The same filter `check_afir` and
-/// `emob_poi::rate::publish` apply, for the same reason: a reservation is not
-/// recharging.
+/// `[OICP 2.3 §PricingProductDataRecord]` has no reservation. Read as a session element, a
+/// reservation's rate would become a price per hour of *charging*. `check_afir` and
+/// `emob_poi::rate::publish` apply the same filter.
 fn session_elements(tariff: &Tariff) -> impl Iterator<Item = (usize, &TariffElement)> {
     tariff
         .elements
@@ -52,12 +30,7 @@ fn session_elements(tariff: &Tariff) -> impl Iterator<Item = (usize, &TariffElem
         .filter(|(_, element)| element.restrictions.reservation.is_none())
 }
 
-/// The reservation elements a product cannot carry, as a note apiece.
-///
-/// Named rather than dropped: the rule for every crossing in this crate is that
-/// a price which does not reach a document is a fact the sender has to be able
-/// to see, and a provider settling against this product is settling against a
-/// tariff with one more term in it.
+/// The reservation elements a product cannot carry, with a note for each.
 fn note_reservations(tariff: &Tariff, crossing: &mut Crossing<()>) {
     for (index, element) in tariff.elements.iter().enumerate() {
         if let Some(outcome) = element.restrictions.reservation {
@@ -76,23 +49,19 @@ fn note_reservations(tariff: &Tariff, crossing: &mut Crossing<()>) {
     }
 }
 
-/// Carry a tariff onto the pricing product a provider re-derives a price from.
+/// Carry a tariff onto the pricing product a provider computes a price from.
 ///
-/// `max_power_kw` is the ceiling the product covers — `MaximumProductChargingPower`
-/// — and it is an argument because it is a fact about the **estate** the product
-/// is offered on rather than about the tariff. A tariff does not know which
-/// posts it hangs on.
+/// `max_power_kw` is `MaximumProductChargingPower`, the ceiling the product covers. It is an
+/// argument because a tariff does not know the points it is used on.
 ///
 /// # Errors
 ///
-/// [`RoamError::RestrictionNotExpressible`] where an element restricts on
-/// something OICP cannot state — an energy or duration tier above all, because a
-/// product has one base price and no way to say "the first four kilowatt-hours";
-/// [`RoamError::NoRateForPriceLimit`] where two dimensions would both have to be
-/// the base price; [`RoamError::UnevaluableRestriction`] where an element
-/// carries a restriction this build does not understand; and
-/// [`RoamError::NotConformant`] where the finished product fails the kit's own
-/// schema.
+/// - [`RoamError::RestrictionNotExpressible`] where an element restricts on something OICP
+///   cannot state, such as an energy or duration tier.
+/// - [`RoamError::NoRateForPriceLimit`] where two dimensions would both have to be the base
+///   price.
+/// - [`RoamError::UnevaluableRestriction`] where this build does not understand a restriction.
+/// - [`RoamError::NotConformant`] where the finished product fails the kit's own schema.
 pub fn to_oicp_product(
     tariff: &Tariff,
     product_id: &str,
@@ -100,7 +69,7 @@ pub fn to_oicp_product(
 ) -> Result<Crossing<PricingProductDataRecord>, RoamError> {
     let mut crossing = Crossing::lossless(());
 
-    // ── What the elements are allowed to say ────────────────────────────────
+    // What the elements are allowed to say
     for (index, element) in session_elements(tariff) {
         if !element.restrictions.is_evaluable() {
             return Err(RoamError::UnevaluableRestriction {
@@ -112,15 +81,13 @@ pub fn to_oicp_product(
     }
     note_reservations(tariff, &mut crossing);
 
-    // ── The base price: one dimension, one unit ─────────────────────────────
+    // The base price: one dimension, one unit
     let energy = price_of(tariff, Dimension::Energy);
     let time = price_of(tariff, Dimension::Time);
     let (reference_unit, base) = match (energy, time) {
         (Some(_), Some(_)) => {
-            // `AdditionalReferenceType` has a start fee, a fixed fee, a parking
-            // fee, a floor and a ceiling — and nothing for "energy" or "charging
-            // time". So the second of the two has nowhere to go, and a product
-            // carrying only the first prices a session the tariff does not.
+            // `AdditionalReferenceType` has nothing for "energy" or "charging time", so a second
+            // such dimension has no place.
             return Err(RoamError::NoRateForPriceLimit {
                 field: "PricePerReferenceUnit".to_owned(),
             });
@@ -140,7 +107,7 @@ pub fn to_oicp_product(
         &mut crossing,
     );
 
-    // ── The tax, which does not cross at all ────────────────────────────────
+    // The tax, which does not cross at all
     crossing.note(
         "/PricePerReferenceUnit",
         format!(
@@ -156,7 +123,7 @@ pub fn to_oicp_product(
         ),
     );
 
-    // ── When it applies ─────────────────────────────────────────────────────
+    // When it applies
     let (times, always) = availability(tariff, &mut crossing)?;
 
     let record = PricingProductDataRecord::builder()
@@ -183,10 +150,8 @@ pub fn to_oicp_product(
     Ok(crossing.map(|()| record))
 }
 
-/// The fees OICP has names for, and the two notes they cost.
-///
-/// `fixed` says the product's whole price is the fee, which is the
-/// specification's own condition for pricing the reference unit at zero.
+/// The fees OICP has names for, and their notes. `fixed` says the product's whole price is the
+/// fee, the specification's condition for pricing the reference unit at zero.
 fn extras(
     tariff: &Tariff,
     reference_unit: &ReferenceUnit,
@@ -219,10 +184,8 @@ fn extras(
             price,
         ));
     }
-    // OICP has one figure per bound where `[OCPI 2.3.0
-    // §mod_tariffs_pricelimit_class]` has two, so what crosses is the bound in
-    // the tariff's own basis — the figure a partner compares a total against.
-    // The other limb has nowhere to go on this wire and stays behind.
+    // OICP has one figure per bound, OCPI has two `[OCPI 2.3.0 §mod_tariffs_pricelimit_class]`.
+    // The one in the tariff's own basis crosses.
     for (bound, kind) in [
         (
             tariff
@@ -254,12 +217,8 @@ fn extras(
     extras
 }
 
-/// Refuse a restriction OICP has no way to state.
-///
-/// The energy and duration limbs are the important ones: they are what makes a
-/// tariff *tiered*, and a product has one base price. Silently flattening a
-/// tiered tariff onto its first band is a price the estate does not charge, in a
-/// document a provider settles against.
+/// Refuse a restriction OICP has no way to state. Energy and duration restrictions make a
+/// tariff *tiered*, and a product has one base price.
 fn refuse_untranslatable(index: usize, r: &Restrictions) -> Result<(), RoamError> {
     let lost: Option<(&'static str, &'static str)> = if r.min_kwh.is_some() || r.max_kwh.is_some() {
         Some((
@@ -293,18 +252,14 @@ fn refuse_untranslatable(index: usize, r: &Restrictions) -> Result<(), RoamError
 
 /// When the product applies, and whether that is simply "always".
 ///
-/// OICP states availability as windows on a **single** [`DaySelection`], which
-/// names every day, the working week, the weekend or one weekday. A tariff whose
-/// element restricts to an arbitrary set — Monday and Thursday — has no
-/// spelling here, and gets a refusal rather than a wider product.
+/// OICP's [`DaySelection`] names every day, the working week, the weekend or one weekday. Any
+/// other set, such as Monday and Thursday, is refused.
 fn availability(
     tariff: &Tariff,
     crossing: &mut Crossing<()>,
 ) -> Result<(Vec<ProductAvailabilityTime>, bool), RoamError> {
     let mut times = Vec::new();
-    // A product says when *recharging* is priced this way. A reservation
-    // element's window says when a hold is priced, which is a different
-    // question and would narrow the product to hours it does not apply in.
+    // A reservation element's window says when a hold is priced, not when *recharging* is.
     for (index, element) in session_elements(tariff) {
         let r = &element.restrictions;
         if r.start_time.is_none() && r.end_time.is_none() && r.days_of_week.is_empty() {
@@ -380,13 +335,8 @@ fn days(set: &[time::Weekday]) -> Option<DaySelection> {
     }
 }
 
-/// The first price any element states for a dimension.
-///
-/// A tariff with two bands for one dimension has already been refused, so
-/// "first" is "only".
-/// The first price a **session** element states for a dimension.
-///
-/// Reservation elements are stepped over — see [`session_elements`].
+/// The first price a session element states for a dimension; see [`session_elements`]. A tariff
+/// with two prices for one dimension has been refused before.
 fn price_of(tariff: &Tariff, dimension: Dimension) -> Option<Decimal> {
     session_elements(tariff)
         .find_map(|(_, element)| element.component(dimension))
@@ -424,10 +374,7 @@ mod tests {
 
     #[test]
     fn a_weekday_set_crosses_only_where_oicp_has_a_name_for_it() {
-        // `DaySelection` is one value, not a set: every day, the working week,
-        // the weekend, or one named day. A tariff restricted to Monday **and**
-        // Thursday has no spelling, and widening it to `Everyday` would publish
-        // a price the estate charges on two days as one it charges on seven.
+        // `DaySelection` is one value and not a set, so Monday and Thursday cannot be stated.
         assert_eq!(days(&[]), Some(DaySelection::Everyday));
         assert_eq!(
             days(&[
@@ -442,7 +389,7 @@ mod tests {
         assert_eq!(days(&[Saturday, Sunday]), Some(DaySelection::Weekend));
         assert_eq!(days(&[Wednesday]), Some(DaySelection::Wednesday));
 
-        // …and the order it was written in does not decide the answer.
+        // The order it was written in does not decide the answer.
         assert_eq!(days(&[Sunday, Saturday]), Some(DaySelection::Weekend));
 
         assert_eq!(days(&[Monday, Thursday]), None);
@@ -479,16 +426,14 @@ mod tests {
             max_price: None,
             valid_from: None,
             valid_until: None,
+            feed_back: None,
         }
     }
 
     #[test]
     fn a_reservation_rate_is_not_this_products_price() {
-        // OICP has no reservation: `AdditionalReferenceType` names a start fee,
-        // a fixed fee, a parking fee, a floor and a ceiling and nothing else.
-        // Read as a session element, the hold rate makes this tariff look like
-        // one that prices energy *and* charging time — which OICP refuses — so a
-        // perfectly translatable tariff was blocked from the wire.
+        // OICP has no reservation. The hold rate must not be read as a price of charging time, so
+        // this tariff crosses with a note.
         let crossing = to_oicp_product(&tariff_with_reservation(), "P1", dec("150"))
             .expect("a tariff that prices energy crosses; the hold rate is not a session price");
         let record = crossing.notes().to_vec();
@@ -506,9 +451,8 @@ mod tests {
 
     #[test]
     fn a_tariff_that_only_prices_a_reservation_publishes_no_charging_price() {
-        // The failure the other way round: with no session element at all, the
-        // hold rate became the product's base price per hour, and a partner
-        // re-derived the *charging* price from it.
+        // Without any session element, the hold rate must not become the product's base price per
+        // hour.
         use emob_tariff::{PriceComponent, ReservationRestriction, TariffElement};
         let mut tariff = tariff_with_reservation();
         tariff.elements = vec![TariffElement {

@@ -79,7 +79,7 @@ impl<J: Journal> Csmsd<J> {
         self
     }
 
-    /// Partner CPOs' points a plan may be offered at (spec 043).
+    /// Partner CPOs' points a plan may be offered at.
     pub(crate) fn with_external_points(
         mut self,
         points: &[emob_service::estate::ExternalPoint],
@@ -139,8 +139,8 @@ impl<J: Journal> Csmsd<J> {
             return Ok(());
         }
         let mut folded = crate::lock(&self.folded);
-        // Validate all configured fee identities against earlier publication before
-        // writing anything. A removed point must not permit an old fee version to change.
+        // All configured fee identities are checked against earlier publication before anything is
+        // written: a removed point must not permit a changed fee under an old version.
         for plans in self.public_plans.values() {
             for plan in plans.values() {
                 for fees in &plan.schedules {
@@ -200,7 +200,7 @@ impl<J: Journal> Csmsd<J> {
             .and_then(|p| p.get(&(party.to_string(), code.to_owned())))
             .ok_or(StatusCode::NOT_FOUND)?;
         self.with_state(|state| {
-            // An own public station, or a partner's point (spec 043), whose
+            // An own public station, or a partner's point, whose
             // base is the partner's published ad-hoc tariff.
             let (operator, tariff) = match state
                 .evse_registry
@@ -435,6 +435,19 @@ fn render(s: &RetailTerms, historical: bool, lang: Lang, at: OffsetDateTime) -> 
             line.unit()
         );
     }
+    if let Some(price) = s.base.feed_back {
+        let _ = write!(
+            body,
+            "<li>{} · {}: {} EUR/kWh {}</li>",
+            s.operator,
+            lang.pick("Rückspeisung", "Feeding back"),
+            number(price),
+            lang.pick(
+                "für Sie, sobald für den Standort ein Messkonzept genehmigt ist",
+                "to you, once a metering concept is approved for the site"
+            )
+        );
+    }
     let _ = write!(
         body,
         "<li>{} · {}: {} EUR/kWh</li><li>{} · {}: {} EUR/{}</li><li>{} · E-Roaming: {} EUR/{}</li></ul><p>{}: {} EUR</p>",
@@ -571,6 +584,7 @@ mod tests {
                     authorization_reference: None,
                     contract: None,
                     paid_at_station: false,
+                    unanswered: false,
                 }
             })
         }
@@ -626,7 +640,7 @@ mod tests {
 
     #[tokio::test]
     async fn public_offer_replays_without_recording_visitors_and_rejects_conflicting_versions() {
-        // SR-200 SR-202 SR-203 SR-205. Restore after retirement and check the actual routes.
+        // Restore after retirement and check the actual routes.
         let mut estate = fixture();
         let path =
             std::env::temp_dir().join(format!("emob-public-offers-replay-{}", std::process::id()));
@@ -792,8 +806,8 @@ mod tests {
 
     #[tokio::test]
     async fn public_offer_refuses_a_gap_and_keeps_two_providers_with_the_same_plan_separate() {
-        // SR-200 SR-206. A gap is an unavailable public offer; unknown and private
-        // points must not leak. An explicitly free fee schedule is still a valid offer.
+        // A gap is an unavailable public offer, and unknown and private points must not leak. An
+        // explicitly free fee schedule is a valid offer.
         let mut estate = fixture();
         let mut other = estate.public_plans[0].clone();
         other.provider = "DE*ALT".parse().unwrap();
@@ -853,7 +867,7 @@ mod tests {
 
     #[tokio::test]
     async fn public_offer_omits_private_targets_in_responses_and_structured_logs() {
-        // SR-200. Exercise the real pricing and common HTTP logging layers together.
+        // The real pricing and the common HTTP logging layer together.
         let captured = emob_service::telemetry::Captured::default();
         let writer = captured.clone();
         let subscriber = tracing_subscriber::fmt()
@@ -899,7 +913,7 @@ mod tests {
 
     #[tokio::test]
     async fn public_offer_budget_rejects_oversized_targets_and_spares_other_routes() {
-        // SR-204. A full quote budget has no effect on an independent route.
+        // A full quote budget has no effect on an independent route.
         let estate = fixture();
         let path =
             std::env::temp_dir().join(format!("emob-public-offers-budget-{}", std::process::id()));

@@ -1,17 +1,8 @@
-//! The HTTP surface every daemon mounts, and the shape of the one it adds.
+//! The HTTP server every daemon runs.
 //!
-//! # What is here and what is not
-//!
-//! Two listeners. The public one carries the daemon's own routes and `/about`.
-//! The operations one carries what an orchestrator and a scraper need —
-//! `/livez`, `/readyz` and `/metrics` (OPS-1) — and nothing else, so a probe
+//! It has two listeners. The public one carries the daemon's own routes and `/about`. The
+//! operations one carries `/livez`, `/readyz` and `/metrics` and nothing else, so a probe
 //! or a metric is never reachable where a station or a browser is.
-//!
-//! There is no route here that answers a question about charging, because a
-//! route that answered one would be a rule living in the shell — and a rule in
-//! the shell is a rule CI does not run. The daemons are thin for the same
-//! reason `csmsd` is: everything that could be *wrong* is in a domain crate,
-//! under test there.
 
 use std::net::SocketAddr;
 
@@ -24,26 +15,18 @@ use axum::routing::get;
 use crate::health::{Identity, Readiness};
 use crate::shutdown::Shutdown;
 
-/// Where a daemon listens, from the environment.
+/// Where a daemon listens, from the environment. The first that is set wins:
 ///
-/// Three answers in order, and the order is the point.
-///
-/// 1. `<DAEMON>_HTTP_BIND` — the specific one, for an operator running two of
-///    something on one host.
-/// 2. `EMOB_HTTP_BIND` — the estate-wide one. A container image sets this, and
-///    it is the reason it exists: **the default is loopback, and loopback
-///    inside a container is unreachable.** A daemon that came up healthy,
-///    logged that it was listening, and answered nothing is the failure this
-///    closes — found by running the image rather than by reading it.
-/// 3. `fallback` — the daemon's own default, which is a **local** address on
-///    purpose. A platform that decides money should not become reachable
+/// 1. `<DAEMON>_HTTP_BIND`, for one daemon;
+/// 2. `EMOB_HTTP_BIND`, for every daemon. A container image sets it, because loopback
+///    inside a container is unreachable;
+/// 3. `fallback`, the daemon's own default: a loopback address, so nothing is exposed
 ///    because somebody forgot to configure it.
 ///
 /// # Errors
 ///
-/// [`ServerError::Bind`] when whichever value was found is not a socket
-/// address, naming the variable it came from — because "invalid socket address"
-/// with three possible sources is a message that costs an hour.
+/// [`ServerError::BadAddress`] when the value is not a socket address, naming where it
+/// came from.
 pub fn bind_address(daemon: &str, fallback: &str) -> Result<SocketAddr, ServerError> {
     let specific = format!("{}_HTTP_BIND", daemon.to_ascii_uppercase());
     let (from, text) = std::env::var(&specific)
@@ -56,13 +39,11 @@ pub fn bind_address(daemon: &str, fallback: &str) -> Result<SocketAddr, ServerEr
         .map_err(|_| ServerError::BadAddress { from, text })
 }
 
-/// Where a daemon's **second** socket listens — a CSMS's OCPP endpoint, a site
-/// controller's SHIP session.
+/// Where a daemon's second socket listens: a CSMS's OCPP endpoint, a site controller's
+/// SHIP session.
 ///
-/// Its own variable and **not** `EMOB_HTTP_BIND`: the estate-wide one names the
-/// address the shell answers on, and a daemon that applied it to two sockets
-/// would bind the second to the first's port and fail at start-up with a
-/// message about an address already in use.
+/// It does not read `EMOB_HTTP_BIND`: that names one address, and two sockets cannot bind
+/// it.
 ///
 /// # Errors
 ///
@@ -78,9 +59,8 @@ pub fn bind_socket(variable: &str, fallback: &str) -> Result<SocketAddr, ServerE
 
 /// Where a daemon's operations listener binds.
 ///
-/// `<DAEMON>_OPS_BIND`, then `EMOB_OPS_BIND`, else the public address with its
-/// port plus 100 — so every daemon has a predictable one, and never the public
-/// port. A public port of `0` (a test) gives an operations port of `0`.
+/// `<DAEMON>_OPS_BIND`, then `EMOB_OPS_BIND`, else the public address with its port plus
+/// 100. A public port of `0` (a test) gives an operations port of `0`.
 ///
 /// # Errors
 ///
@@ -154,13 +134,11 @@ struct Infra {
     identity: Identity,
     readiness: Readiness,
     notes: Vec<String>,
-    #[cfg(feature = "serde")]
     security: Option<Disclosure>,
 }
 
 /// A daemon's security.txt: where the operator's file comes from, the daemon's
 /// own public origin, and the clock that judges the file's `Expires`.
-#[cfg(feature = "serde")]
 #[derive(Clone)]
 struct Disclosure {
     source: Source,
@@ -170,14 +148,12 @@ struct Disclosure {
 
 /// The operator's file: read from its path on every request, so a renewed and
 /// re-signed file is served without a restart, or held in memory for a test.
-#[cfg(feature = "serde")]
 #[derive(Clone)]
 enum Source {
     File(std::path::PathBuf),
     Held(std::sync::Arc<crate::security_txt::SecurityTxt>),
 }
 
-#[cfg(feature = "serde")]
 impl std::fmt::Debug for Disclosure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Disclosure")
@@ -186,7 +162,6 @@ impl std::fmt::Debug for Disclosure {
     }
 }
 
-#[cfg(feature = "serde")]
 impl Disclosure {
     /// The file as it is now, or why it cannot be read.
     fn file(&self) -> Result<std::sync::Arc<crate::security_txt::SecurityTxt>, String> {
@@ -247,7 +222,6 @@ pub struct Server {
     drain: std::time::Duration,
     public: Option<String>,
     notes: Vec<String>,
-    #[cfg(feature = "serde")]
     security: Option<Disclosure>,
 }
 
@@ -263,7 +237,6 @@ impl Server {
             drain: std::time::Duration::from_secs(5),
             public: None,
             notes: Vec::new(),
-            #[cfg(feature = "serde")]
             security: None,
         }
     }
@@ -298,7 +271,6 @@ impl Server {
     /// answers 404 and `/readyz` says why; 30 days before `Expires`, and after
     /// it, `/readyz` says so and the file is still served. None of it makes the
     /// daemon unready. Without a file the route answers 404.
-    #[cfg(feature = "serde")]
     #[must_use]
     pub fn security(
         mut self,
@@ -318,7 +290,6 @@ impl Server {
     /// [`public`](Self::public) URL and read on every request: a renewed file
     /// is served without a restart, and a missing one is a 404 that `/readyz`
     /// names, not a daemon that will not start.
-    #[cfg(feature = "serde")]
     #[must_use]
     pub fn disclosing(mut self, security: Option<&crate::estate::Security>) -> Self {
         let beside = crate::estate::path();
@@ -335,7 +306,6 @@ impl Server {
     }
 
     /// Judge the security.txt at the instants `clock` gives, for a test.
-    #[cfg(feature = "serde")]
     #[must_use]
     pub fn judged_by(mut self, clock: crate::Clock) -> Self {
         if let Some(security) = &mut self.security {
@@ -346,9 +316,8 @@ impl Server {
 
     /// How long to keep serving after the stop signal.
     ///
-    /// The right window is a property of what the daemon does — a CSMS holding
-    /// a two-hour session cannot drain it and a publisher can drain in a second
-    /// — so it is stated rather than assumed.
+    /// It depends on the daemon: a publisher drains in a second, a CSMS cannot drain a
+    /// two-hour session.
     #[must_use]
     pub const fn draining_for(mut self, window: std::time::Duration) -> Self {
         self.drain = window;
@@ -372,7 +341,6 @@ impl Server {
                 get(move |headers: HeaderMap| std::future::ready(catalog.answer(&headers))),
             )
             .with_state(infra);
-        #[cfg(feature = "serde")]
         let shell = match self.security.clone() {
             Some(security) => shell
                 .route(
@@ -416,7 +384,6 @@ impl Server {
             identity: self.identity,
             readiness: self.readiness.clone(),
             notes: self.notes.clone(),
-            #[cfg(feature = "serde")]
             security: self.security.clone(),
         }
     }
@@ -434,14 +401,13 @@ impl Server {
         self.serve_on(listener).await
     }
 
-    /// Serve on a listener the caller bound — what a daemon started in-process
-    /// on port `0` uses, so it can say which port it got. The operations
-    /// listener binds at [`ops_address`].
+    /// Serve on a listener the caller bound, such as one on port `0` in a test. The
+    /// operations listener binds at [`ops_address`].
     ///
     /// # Errors
     ///
-    /// [`ServerError`] when the operations address cannot be bound or a server
-    /// stops with one.
+    /// [`ServerError`] when the operations address cannot be bound or a server stops with
+    /// one.
     pub async fn serve_on(self, listener: tokio::net::TcpListener) -> Result<(), ServerError> {
         let public = listener
             .local_addr()
@@ -465,7 +431,6 @@ impl Server {
     ) -> Result<(), ServerError> {
         // Checked at start as in the health check, so a file that will not be
         // served is in the first lines an operator reads.
-        #[cfg(feature = "serde")]
         if let Some(note) = self.security.as_ref().and_then(Disclosure::note) {
             tracing::warn!(daemon = self.identity.name, "{note}");
         }
@@ -516,11 +481,9 @@ impl Server {
 
 /// Serve `router` on `listener` until `signal`, then let open requests finish.
 ///
-/// Every connection is a task of this future's own: when the future is dropped
-/// — the daemon's task aborted, as a crash — its connections go with it, and so
-/// does every handle they held on the daemon's state and journal. A server
-/// whose connections outlived it would keep a journal locked that a restarted
-/// instance needs.
+/// Every connection is a task of this future's own, so dropping the future drops them and
+/// every handle they hold on the daemon's state and journal. A connection that outlived
+/// it would keep the journal locked for the next instance.
 async fn connections(
     listener: tokio::net::TcpListener,
     router: Router,
@@ -783,9 +746,8 @@ fn json_string(text: &str) -> String {
     out
 }
 
-/// 64 of `[A-Za-z0-9._-]`. Anything else — a newline, a quote, a kilobyte — is
-/// replaced by a fresh id rather than written into somebody's incident
-/// timeline (SR-102).
+/// 64 of `[A-Za-z0-9._-]`. Anything else is replaced by a fresh id, so no caller writes a
+/// newline or a kilobyte into a log line.
 fn request_id(headers: &axum::http::HeaderMap) -> String {
     headers
         .get(REQUEST_ID)
@@ -807,9 +769,9 @@ fn request_id(headers: &axum::http::HeaderMap) -> String {
         )
 }
 
-/// One span per request: its id, its method, the **route** it matched and —
-/// once a gate admitted somebody — the actor. Never the raw path: for
-/// `/r/{token}` that is a capability, and a query string can hold anything.
+/// One span per request: its id, its method, the route it matched and, once a gate
+/// admitted somebody, the actor. Never the raw path: for `/r/{token}` that is a
+/// capability, and a query string can hold anything.
 async fn traced(
     daemon: &'static str,
     request: axum::extract::Request,
@@ -847,14 +809,11 @@ async fn traced(
     response
 }
 
-/// The longest `tracestate` a request may carry into a span (SR-133).
+/// The longest `tracestate` a request may carry into a span.
 const MAX_TRACESTATE: usize = 512;
 
-/// Continue the caller's trace: a well-formed W3C `traceparent` becomes the
-/// request span's parent (CE-8 allows that for an inbound request outside any
-/// other span). The W3C propagator parses it; a malformed one yields no valid
-/// context and is dropped, as is a `tracestate` over 512 bytes, never stored
-/// (SR-133).
+/// Continue the caller's trace: a well-formed W3C `traceparent` becomes the request
+/// span's parent. A malformed one is dropped, as is a `tracestate` over 512 bytes.
 fn continue_trace(span: &tracing::Span, headers: &axum::http::HeaderMap) {
     use opentelemetry::trace::TraceContextExt as _;
     use tracing_opentelemetry::OpenTelemetrySpanExt as _;
@@ -931,26 +890,19 @@ pub enum ServerError {
 
 /// Liveness: the runtime is still scheduling.
 ///
-/// Deliberately says nothing about dependencies. A liveness probe that failed
-/// because a database was down would make a restart the cure for something that
-/// was never in this process — and restarting a CSMS drops every station's
-/// socket.
+/// Says nothing about dependencies: a restart cures none of them, and restarting a CSMS
+/// drops every station's socket.
 async fn live() -> StatusCode {
     StatusCode::OK
 }
 
 /// Readiness: every declared dependency is up.
 ///
-/// The body lists what is not, because an operator reading a `503` needs the
-/// reason in the same request rather than in a log they have to go and find.
-///
-/// A degraded note (a security.txt about to lapse, or not served) is listed
-/// with a `200`: it is the operator's to fix, and no reason to take traffic away.
+/// A `503` lists what is not. A degraded note (a security.txt about to lapse, or not
+/// served) is listed with a `200`: it is the operator's to fix, and no reason to take
+/// traffic away.
 async fn ready(State(infra): State<Infra>) -> (StatusCode, String) {
-    #[cfg(feature = "serde")]
     let mut notes: Vec<String> = infra.security.iter().filter_map(Disclosure::note).collect();
-    #[cfg(not(feature = "serde"))]
-    let mut notes: Vec<String> = Vec::new();
     notes.extend(infra.notes.iter().cloned());
     if infra.readiness.is_ready() {
         return (StatusCode::OK, notes.join("\n"));
@@ -972,7 +924,6 @@ async fn metrics() -> ([(axum::http::header::HeaderName, &'static str); 1], Stri
 }
 
 /// The operator's file as written, or 404 when it fails the check.
-#[cfg(feature = "serde")]
 fn security_txt(security: &Disclosure) -> axum::response::Response {
     use axum::response::IntoResponse as _;
     match security.judged() {
@@ -1025,24 +976,17 @@ pub async fn read_bounded(
     Ok((parts.headers, bytes))
 }
 
-/// Put routes behind the estate's service token: one daemon calling another,
-/// never an operator and never anybody else (spec 051, SR-397).
+/// Put routes behind the estate's service token: one daemon calling another.
 ///
-/// `401` without a body for any other bearer, an operator's included —
-/// [`crate::estate::service_credential`] already refuses a service token
-/// equal to an operator's.
+/// `401` without a body for any other bearer, a person's included.
 pub fn service_only(routes: Router, service: crate::Token) -> Router {
     let service = std::sync::Arc::new(service);
     routes.layer(axum::middleware::from_fn(
         move |request: axum::extract::Request, next: axum::middleware::Next| {
             let service = std::sync::Arc::clone(&service);
             async move {
-                let admitted = request
-                    .headers()
-                    .get(axum::http::header::AUTHORIZATION)
-                    .and_then(|value| value.to_str().ok())
-                    .and_then(|value| value.strip_prefix("Bearer "))
-                    .is_some_and(|offered| service.verify(offered));
+                let admitted =
+                    bearer(request.headers()).is_some_and(|offered| service.verify(offered));
                 if admitted {
                     next.run(request).await
                 } else {
@@ -1053,54 +997,96 @@ pub fn service_only(routes: Router, service: crate::Token) -> Router {
     ))
 }
 
-/// Put a route behind the estate's agent tokens: `csmsd`'s gate and nothing
+/// Put a route behind the agents the estate lists: `csmsd`'s gate and nothing
 /// else. An admitted request carries its agent as an [`crate::Actor`]
 /// extension ([`acting`]).
 ///
-/// `401` without a body for any other bearer, and for every bearer when the
-/// estate lists no agent. Every token is compared; the loop does not stop at
-/// a match.
-pub fn agent_only(routes: Router, agents: Vec<(crate::Actor, crate::Token)>) -> Router {
-    let agents = std::sync::Arc::new(agents);
+/// The bearer is a short-lived access token the agent asked the staff provider
+/// for with its own client credentials, for the agent audience. A person's
+/// token names another audience and is answered `401`; a client the estate does
+/// not list `403`; `503` while the provider is away.
+pub fn agent_only(routes: Router, agents: crate::authority::Agents) -> Router {
     routes.layer(axum::middleware::from_fn(
         move |mut request: axum::extract::Request, next: axum::middleware::Next| {
-            let agents = std::sync::Arc::clone(&agents);
+            let agents = agents.clone();
             async move {
-                let offered = request
-                    .headers()
-                    .get(axum::http::header::AUTHORIZATION)
-                    .and_then(|value| value.to_str().ok())
-                    .and_then(|value| value.strip_prefix("Bearer "));
-                let mut admitted = None;
-                for (actor, token) in agents.iter() {
-                    if offered.is_some_and(|offered| token.verify(offered)) {
-                        admitted = Some(actor.clone());
-                    }
-                }
-                match admitted {
-                    Some(actor) => {
+                match agents.admit(bearer(request.headers())).await {
+                    Ok(actor) => {
                         acting(&mut request, actor);
                         next.run(request).await
                     }
-                    None => axum::response::IntoResponse::into_response(StatusCode::UNAUTHORIZED),
+                    Err(denied) => axum::response::IntoResponse::into_response(denied),
                 }
             }
         },
     ))
 }
 
-/// Put a daemon's read model behind the estate's operator tokens.
+/// The bearer token of a request.
+#[must_use]
+pub fn bearer(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(axum::http::header::AUTHORIZATION)?
+        .to_str()
+        .ok()?
+        .strip_prefix("Bearer ")
+}
+
+impl axum::response::IntoResponse for crate::authority::Denied {
+    /// `401` with the challenge of [RFC 6750 §3], `403`, or `503`.
+    fn into_response(self) -> axum::response::Response {
+        use axum::http::header::{RETRY_AFTER, WWW_AUTHENTICATE};
+        match self {
+            Self::Nobody => {
+                (StatusCode::UNAUTHORIZED, [(WWW_AUTHENTICATE, "Bearer")]).into_response()
+            }
+            Self::Token => (
+                StatusCode::UNAUTHORIZED,
+                [(WWW_AUTHENTICATE, "Bearer error=\"invalid_token\"")],
+            )
+                .into_response(),
+            Self::NoRole => StatusCode::FORBIDDEN.into_response(),
+            Self::Unavailable => {
+                (StatusCode::SERVICE_UNAVAILABLE, [(RETRY_AFTER, "15")]).into_response()
+            }
+        }
+    }
+}
+
+/// Put a signed journal head where another daemon's witness and staff may read it.
+pub fn head_only(
+    routes: Router,
+    service: crate::Token,
+    operators: crate::authority::Operators,
+) -> Router {
+    let service = std::sync::Arc::new(service);
+    routes.layer(axum::middleware::from_fn(
+        move |request: axum::extract::Request, next: axum::middleware::Next| {
+            let (service, operators) = (std::sync::Arc::clone(&service), operators.clone());
+            async move {
+                let offered = bearer(request.headers());
+                if !offered.is_some_and(|offered| service.verify(offered))
+                    && let Err(denied) = operators.admit(offered).await
+                {
+                    return axum::response::IntoResponse::into_response(denied);
+                }
+                next.run(request).await
+            }
+        },
+    ))
+}
+
+/// Put a daemon's read model behind the sign-in of the operator's staff.
 ///
-/// `401` without a body for anybody else — including everybody, when the estate
-/// names no operator: a read model nobody configured access to is one nobody
-/// may read, not one everybody may. An admitted request carries its operator
-/// as an [`crate::Actor`] extension ([`acting`]).
+/// `401` for a token the provider did not issue for staff, and for every token when the
+/// estate names no provider. `403` for a person without a listed role, `503` while the
+/// provider is away. An admitted request carries the person as an [`crate::Actor`]
+/// extension ([`acting`]).
 pub fn operator_only(routes: Router, operators: crate::authority::Operators) -> Router {
     operator_gate(routes, operators, |_| true)
 }
 
-/// Require a named operator whose estate grant allows writes. Unknown
-/// credentials receive 401 and a valid read-only credential receives 403.
+/// Require a person whose role allows writes; `403` for one who may only read.
 pub fn operator_write(routes: Router, operators: crate::authority::Operators) -> Router {
     operator_gate(
         routes,
@@ -1109,7 +1095,7 @@ pub fn operator_write(routes: Router, operators: crate::authority::Operators) ->
     )
 }
 
-/// Require a named operator explicitly granted finance access.
+/// Require a person whose role allows finance.
 pub fn finance_only(routes: Router, operators: crate::authority::Operators) -> Router {
     operator_gate(
         routes,
@@ -1118,14 +1104,21 @@ pub fn finance_only(routes: Router, operators: crate::authority::Operators) -> R
     )
 }
 
-/// Require a named operator granted finance and writes: one who may act on money.
+/// Require a person who may do one of the two, finance or writes.
+pub fn finance_or_write(routes: Router, operators: crate::authority::Operators) -> Router {
+    operator_gate(routes, operators, |access| {
+        access.can_finance() || access.can_write()
+    })
+}
+
+/// Require a person who may do both, finance and writes: one who may act on money.
 pub fn finance_write(routes: Router, operators: crate::authority::Operators) -> Router {
     operator_gate(routes, operators, |access| {
         access.can_finance() && access.can_write()
     })
 }
 
-/// Require a named operator explicitly entrusted with customer erasure.
+/// Require a person entrusted with customer erasure.
 pub fn privacy_only(routes: Router, operators: crate::authority::Operators) -> Router {
     operator_gate(
         routes,
@@ -1144,19 +1137,11 @@ fn operator_gate(
             let operators = operators.clone();
             async move {
                 use axum::response::IntoResponse as _;
-                let authorization = request
-                    .headers()
-                    .get(axum::http::header::AUTHORIZATION)
-                    .and_then(|value| value.to_str().ok());
-                match operators.admit(authorization) {
-                    None => (
-                        StatusCode::UNAUTHORIZED,
-                        [(axum::http::header::WWW_AUTHENTICATE, "Bearer")],
-                    )
-                        .into_response(),
-                    Some((_, access)) if !allows(access) => StatusCode::FORBIDDEN.into_response(),
-                    Some((actor, access)) => {
-                        acting(&mut request, actor.clone());
+                match operators.admit(bearer(request.headers())).await {
+                    Err(denied) => denied.into_response(),
+                    Ok((_, access)) if !allows(access) => StatusCode::FORBIDDEN.into_response(),
+                    Ok((actor, access)) => {
+                        acting(&mut request, actor);
                         request.extensions_mut().insert(access);
                         next.run(request).await
                     }
@@ -1191,17 +1176,14 @@ mod tests {
 
     /// The signed fixture: a throwaway `OpenPGP` key's cleartext signature over
     /// a file that expires on 2027-06-30 and names `https://receipts.example.org`.
-    #[cfg(feature = "serde")]
     const SIGNED: &[u8] = include_bytes!("../tests/fixtures/security.txt.asc");
 
-    #[cfg(feature = "serde")]
     fn on(day: &str) -> crate::Clock {
         let at = time::OffsetDateTime::parse(day, &time::format_description::well_known::Rfc3339)
             .unwrap();
         std::sync::Arc::new(move || at)
     }
 
-    #[cfg(feature = "serde")]
     fn serving(fixture: &[u8], own: &str, day: &str) -> Server {
         server(Readiness::new().expecting("up"))
             .security(
@@ -1212,7 +1194,6 @@ mod tests {
     }
 
     // all-platforms requirement 61.
-    #[cfg(feature = "serde")]
     #[tokio::test]
     async fn the_operators_signed_security_txt_is_served_as_written_and_kept_past_its_expiry() {
         let own = "https://receipts.example.org";
@@ -1319,7 +1300,6 @@ mod tests {
 
     // A missing file is a 404 the health check names, not a daemon that will
     // not start; the renewed file is served without a restart.
-    #[cfg(feature = "serde")]
     #[tokio::test]
     async fn the_operators_file_is_read_as_it_is_now() {
         let dir = tempfile::tempdir().unwrap();
@@ -1757,46 +1737,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn sr_034_a_read_model_answers_its_operators_and_nobody_else() {
-        use crate::authority::{Operators, Token};
-        let model = Router::new().route("/v1/testd", get(|| async { "{}" }));
-        let mut guarded = operator_only(
-            model.clone(),
-            Operators::new(vec![(
-                crate::Actor::operator("ops").unwrap(),
-                Token::new("ops"),
-            )]),
-        );
-        let request = |token: Option<&str>| {
-            let mut builder = Request::builder().uri("/v1/testd");
-            if let Some(token) = token {
-                builder = builder.header("authorization", format!("Bearer {token}"));
-            }
-            builder.body(Body::empty()).unwrap()
-        };
-        let status = |response: axum::response::Response| response.status();
-        assert_eq!(
-            status(guarded.call(request(Some("ops"))).await.unwrap()),
-            StatusCode::OK
-        );
-        assert_eq!(
-            status(guarded.call(request(Some("guess"))).await.unwrap()),
-            StatusCode::UNAUTHORIZED
-        );
-        let challenge = guarded.call(request(None)).await.unwrap();
-        assert_eq!(challenge.status(), StatusCode::UNAUTHORIZED);
-        assert_eq!(
-            challenge.headers()[axum::http::header::WWW_AUTHENTICATE],
-            "Bearer"
-        );
-        let mut unconfigured = operator_only(model, Operators::default());
-        assert_eq!(
-            status(unconfigured.call(request(Some(""))).await.unwrap()),
-            StatusCode::UNAUTHORIZED
-        );
-    }
-
     // 051-ocpi-cpo-side/SR-397
     #[tokio::test]
     async fn sr_397_a_service_route_answers_the_service_token_and_nobody_else() {
@@ -1819,55 +1759,5 @@ mod tests {
             let answer = guarded.call(request(offered)).await.unwrap();
             assert_eq!(answer.status(), want, "{offered:?}");
         }
-    }
-
-    // 064-the-estate-among-others/SR-457
-    #[tokio::test]
-    async fn sr_457_the_gate_answers_an_agent_as_itself_and_nobody_else() {
-        use crate::authority::Token;
-        let gate = || {
-            Router::new().route(
-                "/v1/testd/agent/calls",
-                get(
-                    |axum::Extension(actor): axum::Extension<crate::Actor>| async move {
-                        actor.to_string()
-                    },
-                ),
-            )
-        };
-        let request = |token: Option<&str>| {
-            let mut builder = Request::builder().uri("/v1/testd/agent/calls");
-            if let Some(token) = token {
-                builder = builder.header("authorization", format!("Bearer {token}"));
-            }
-            builder.body(Body::empty()).unwrap()
-        };
-        let agents = vec![
-            (
-                crate::Actor::agent("support").unwrap(),
-                Token::new("a-token"),
-            ),
-            (crate::Actor::agent("field").unwrap(), Token::new("b-token")),
-        ];
-        let mut guarded = agent_only(gate(), agents);
-        for (offered, want) in [
-            (None, None),
-            (Some("ops"), None),
-            (Some("a-toke"), None),
-            (Some("a-token"), Some("agent:support")),
-            (Some("b-token"), Some("agent:field")),
-        ] {
-            let answer = guarded.call(request(offered)).await.unwrap();
-            match want {
-                None => assert_eq!(answer.status(), StatusCode::UNAUTHORIZED, "{offered:?}"),
-                Some(actor) => {
-                    let body = axum::body::to_bytes(answer.into_body(), 64).await.unwrap();
-                    assert_eq!(body, actor.as_bytes(), "{offered:?}");
-                }
-            }
-        }
-        let mut unconfigured = agent_only(gate(), Vec::new());
-        let answer = unconfigured.call(request(Some("a-token"))).await.unwrap();
-        assert_eq!(answer.status(), StatusCode::UNAUTHORIZED);
     }
 }

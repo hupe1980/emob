@@ -1,16 +1,8 @@
 //! What `csmsd` decided, as facts, and the state that is their fold.
 //!
-//! Before this module the CDR ledger, the outcome list and the 1.6 counter were
-//! `Mutex`es a restart emptied: a session settled at 23:59 and a crash at
-//! 00:00 was a kilowatt-hour nobody would ever bill, and the next 1.6 station to
-//! start a transaction got id `1` again. Now each is a fact appended before the
-//! station is answered, and the state is what the journal says it is.
-//!
-//! The one view that is **not** journalled is `ocpp-kit`'s operational ledger:
-//! arrival, sequence and retries, with meter values as `f64`. It answers a
-//! question about the link, not about money, and restarting it empty only
-//! loses duplicate detection for messages in flight — which `CdrLedger`'s
-//! idempotence on the record key backs up.
+//! Each fact is appended before the station is answered, so a restart loses no session, record
+//! or 1.6 transaction id. A transaction also keeps the `seqNo`s it has seen, so a message sent
+//! again is recognised after a restart as before one.
 
 mod connector;
 
@@ -27,6 +19,7 @@ use emob_session::success::{Cause, Daily, Ending, cause_of_refusal};
 
 use crate::Outcome;
 use crate::authorize::Answer;
+use crate::certificates::StationCertificate;
 use crate::station::{MeterIdentity, Report, StationIdentity};
 
 /// A transaction, by the station that runs it and the id it carries.
@@ -63,14 +56,20 @@ pub enum Event {
         received_at: Option<time::OffsetDateTime>,
         /// Source status and time.
         observation: Option<emob_service::publication::ConnectorObservation>,
+        /// The error code it named with it, when it named one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fault: Option<String>,
     },
     /// A 1.6 transaction id was handed out.
     Allocated {
         /// The id.
         id: i32,
+        /// The station it was handed to.
+        station: String,
+        /// The start it answers, so the same start sent again gets the same id.
+        start: Start,
     },
-    /// `empd` answered whether a token may charge — or did not, which is
-    /// recorded as the `Invalid` it was taken to mean.
+    /// What `empd` answered on whether a token may charge. No answer is recorded as `Invalid`.
     Authorized {
         /// Which station asked.
         station: String,
@@ -80,12 +79,11 @@ pub enum Event {
         /// the spool under the contract it bills, erased with it.
         answer: Personal<Box<Answer>>,
         /// The generation of an accepted Plug & Charge contract, outside the
-        /// personal answer: the point's AFIR evidence outlives the eMAID
-        /// (spec 058).
+        /// personal answer: the point's AFIR evidence outlives the eMAID.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         plug_and_charge: Option<emob_pnc::Generation>,
         /// When `csmsd` decided it — the instant that dates the attempt it
-        /// ends (spec 007).
+        /// ends.
         #[serde(with = "time::serde::rfc3339")]
         at: time::OffsetDateTime,
     },
@@ -99,11 +97,9 @@ pub enum Event {
         evse: EvseId,
         /// The event.
         event: TransactionEvent,
-        /// The `seqNo`s the operational ledger said had not arrived when it
-        /// came, as inclusive ranges. A later event's answer replaces it: a
-        /// gap a retry filled is no longer one.
-        #[serde(default)]
-        missing: Vec<[i32; 2]>,
+        /// Its `seqNo`, which OCPP 1.6 has none of.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seq: Option<i32>,
     },
     /// A message the station had already delivered arrived again.
     Retried {
@@ -113,13 +109,13 @@ pub enum Event {
         transaction: String,
     },
     /// Live updates owed to `roamd` and subscribers: a partner's session, a
-    /// point's status (spec 051).
+    /// point's status.
     Announced {
         /// What is owed.
         deliveries: Vec<Delivery>,
     },
-    /// A transaction reached a record — and, when somebody pays for it, the
-    /// deliveries it owes, in the same fact so no restart can separate them.
+    /// A transaction reached a record. When somebody pays for it, the deliveries it owes are in the
+    /// same fact, so no restart can separate them.
     Settled {
         /// Which station.
         station: String,
@@ -132,13 +128,12 @@ pub enum Event {
         /// The deliveries the record owes.
         deliveries: Vec<Delivery>,
         /// When `csmsd` decided it — the instant that dates the attempt it
-        /// ends (spec 007).
+        /// ends.
         #[serde(with = "time::serde::rfc3339")]
         at: time::OffsetDateTime,
     },
-    /// The station's payment terminal reported a card payment `[AFIR Art. 5(1)]`
-    /// (spec 053, OCPP 2.1 `NotifySettlement`). Recorded once per PSP
-    /// reference.
+    /// The station's payment terminal reported a card payment `[AFIR Art. 5(1)]` (OCPP 2.1
+    /// `NotifySettlement`). Recorded once per PSP reference.
     Paid {
         /// Which station.
         station: String,
@@ -148,7 +143,7 @@ pub enum Event {
         #[serde(with = "time::serde::rfc3339")]
         at: time::OffsetDateTime,
     },
-    /// An operator published a month's success rate (spec 018). Once per
+    /// An operator published a month's success rate. Once per
     /// month: the first publication stands.
     ReliabilityPublished {
         /// Which month.
@@ -156,12 +151,20 @@ pub enum Event {
         /// What was published, by whom, from which cut.
         publication: crate::reliability::Publication,
     },
-    /// A receipt was issued for a transaction about to settle or be refused
-    /// (spec 003).
+    /// Something about the year's THG-Quote was stated, made or filed.
+    Quota {
+        /// What.
+        entry: Box<crate::quota::Entry>,
+    },
+    /// A car fed energy back, was planned to, or a month of it was settled.
+    FeedBack {
+        /// What.
+        entry: Box<crate::feed_back::Entry>,
+    },
+    /// A receipt was issued for a transaction about to settle or be refused.
     ///
-    /// Recorded **before** the verdict fact, and idempotent: the token is a
-    /// function of the transaction's key, so a settlement the station retries
-    /// issues the same receipt again rather than a second one.
+    /// Recorded before the verdict fact, and idempotent: the token is a function of the
+    /// transaction's key, so a retried settlement issues the same receipt again.
     Receipted {
         /// Which station.
         station: String,
@@ -177,7 +180,7 @@ pub enum Event {
         /// What happened.
         outcome: Outcome,
         /// When `csmsd` decided it — the instant that dates the attempt it
-        /// ends (spec 007).
+        /// ends.
         #[serde(with = "time::serde::rfc3339")]
         at: time::OffsetDateTime,
     },
@@ -204,7 +207,7 @@ pub enum Event {
         at: time::OffsetDateTime,
     },
     /// A station was heard while the fold held it offline or unknown
-    /// (spec 012) — a transition, never a heartbeat (SR-138).
+    /// — a transition, never a heartbeat.
     Online {
         /// Which station.
         station: String,
@@ -235,8 +238,28 @@ pub enum Event {
         /// What it says it is.
         identity: StationIdentity,
     },
+    /// A station presented another certificate than the last one.
+    CertificatePresented {
+        /// Which station.
+        station: String,
+        /// What it says.
+        certificate: StationCertificate,
+        /// When.
+        #[serde(with = "time::serde::rfc3339")]
+        at: time::OffsetDateTime,
+    },
+    /// A certificate was signed for a station, before it is sent.
+    CertificateSigned {
+        /// Which station.
+        station: String,
+        /// What it says.
+        certificate: StationCertificate,
+        /// When.
+        #[serde(with = "time::serde::rfc3339")]
+        at: time::OffsetDateTime,
+    },
     /// A billed session's signed records name a meter other than the one the
-    /// fold holds for that point (SR-136).
+    /// fold holds for that point.
     Metered {
         /// Which station.
         station: String,
@@ -248,8 +271,8 @@ pub enum Event {
         #[serde(with = "time::serde::rfc3339")]
         at: time::OffsetDateTime,
     },
-    /// A station joined the registry (spec 021) — from the estate at start,
-    /// or from an operator. Only the password's hash is ever in it (SR-144).
+    /// A station joined the registry — from the estate at start,
+    /// or from an operator. Only the password's hash is ever in it.
     StationRegistered {
         /// Newly applicable public provider terms, atomic with the assignment.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -283,7 +306,7 @@ pub enum Event {
         #[serde(with = "time::serde::rfc3339")]
         at: time::OffsetDateTime,
     },
-    /// An operator's note on a station (spec 023).
+    /// An operator's note on a station.
     StationNoted {
         /// Which station.
         identity: String,
@@ -291,7 +314,7 @@ pub enum Event {
         number: u64,
         /// Who wrote it, as the actor reads.
         by: String,
-        /// What it says, cleaned and bounded (SR-154).
+        /// What it says, cleaned and bounded.
         text: String,
         /// When.
         #[serde(with = "time::serde::rfc3339")]
@@ -307,8 +330,8 @@ pub enum Event {
         #[serde(with = "time::serde::rfc3339")]
         at: time::OffsetDateTime,
     },
-    /// A point held for one card until a time (spec 025). The card is its
-    /// provider's reference and a masked tail, never the UID (SR-176).
+    /// A point held for one card until a time. The card is its
+    /// provider's reference and a masked tail, never the UID.
     Reserved {
         /// Which station.
         station: String,
@@ -329,7 +352,7 @@ pub enum Event {
         #[serde(with = "time::serde::rfc3339")]
         at: time::OffsetDateTime,
     },
-    /// A remote start was admitted on its station's feeder (spec 060): the feeder holds
+    /// A remote start was admitted on its station's feeder: the feeder holds
     /// `limit_kw` for it until its transaction ends, the start is released, or nobody
     /// plugged in within [`ADMISSION_LAPSES`] after its delay.
     Admitted {
@@ -345,11 +368,22 @@ pub enum Event {
         #[serde(with = "time::serde::rfc3339")]
         at: time::OffsetDateTime,
     },
-    /// An agent called the gate (spec 064): what it named, before anything was decided.
+    /// A station of a § 14a site confirmed what it may draw when nobody steers
+    /// it, or left the site (`None`). Put back after every boot.
+    StandingLimit {
+        /// Which station.
+        station: String,
+        /// The limit, in kW.
+        kw: Option<rust_decimal::Decimal>,
+        /// When.
+        #[serde(with = "time::serde::rfc3339")]
+        at: time::OffsetDateTime,
+    },
+    /// An agent called the gate: what it named, before anything was decided.
     AgentCalled {
         /// The agent.
         agent: String,
-        /// The call's id, which the answer and the signed record carry.
+        /// The call's id, which the answer carries.
         call: String,
         /// The case it named, when the call could be read.
         case: Option<String>,
@@ -359,8 +393,10 @@ pub enum Event {
         station: Option<String>,
         /// The body as sent, at most 4 KiB of it.
         sent: String,
-        /// The id of the key the agent signs with.
-        key: String,
+        /// SHA-256 of the manifest it was judged under.
+        manifest: String,
+        /// The agent's signature over `sent`; none when it does not count.
+        signed: Option<emob_service::agent::Proof>,
         /// When.
         #[serde(with = "time::serde::rfc3339")]
         at: time::OffsetDateTime,
@@ -385,12 +421,30 @@ pub enum Event {
         call: String,
         /// The case it acts in.
         case: String,
-        /// The id of the key the agent signs with; a case keeps its first.
-        key: String,
         /// Which station.
         station: String,
         /// Which tool.
         tool: String,
+        /// The key the agent asked under: asked again, the first answer stands.
+        once: String,
+        /// When.
+        #[serde(with = "time::serde::rfc3339")]
+        at: time::OffsetDateTime,
+    },
+    /// The desk paused an agent: the gate sends nothing for it.
+    AgentPaused {
+        /// The agent.
+        agent: String,
+        /// Who paused it, as the desk names them.
+        by: String,
+        /// When.
+        #[serde(with = "time::serde::rfc3339")]
+        at: time::OffsetDateTime,
+    },
+    /// The desk let a paused agent act again.
+    AgentResumed {
+        /// The agent.
+        agent: String,
         /// When.
         #[serde(with = "time::serde::rfc3339")]
         at: time::OffsetDateTime,
@@ -443,7 +497,7 @@ pub enum Event {
         #[serde(with = "time::serde::rfc3339")]
         at: time::OffsetDateTime,
     },
-    /// A station's firmware or security report (SR-140).
+    /// A station's firmware or security report.
     Reported {
         /// Which station.
         station: String,
@@ -468,12 +522,16 @@ impl Kinded for Event {
             Self::Receipted { .. } => "receipted",
             Self::Paid { .. } => "paid",
             Self::ReliabilityPublished { .. } => "reliability_published",
+            Self::Quota { .. } => "quota",
+            Self::FeedBack { .. } => "feed_back",
             Self::Noted { .. } => "noted",
             Self::Delivered { .. } => "delivered",
             Self::Refused { .. } => "refused",
             Self::Online { .. } => "online",
             Self::Offline { .. } => "offline",
             Self::Booted { .. } => "booted",
+            Self::CertificatePresented { .. } => "certificate_presented",
+            Self::CertificateSigned { .. } => "certificate_signed",
             Self::Metered { .. } => "metered",
             Self::Reported { .. } => "reported",
             Self::StationTariff { .. } => "station_tariff",
@@ -488,17 +546,20 @@ impl Kinded for Event {
             Self::ReservationEnded { .. } => "reservation_ended",
             Self::Admitted { .. } => "admitted",
             Self::Released { .. } => "released",
+            Self::StandingLimit { .. } => "standing_limit",
             Self::AgentCalled { .. } => "agent_called",
             Self::AgentRefused { .. } => "agent_refused",
             Self::AgentSent { .. } => "agent_sent",
             Self::AgentAnswered { .. } => "agent_answered",
             Self::AgentSettled { .. } => "agent_settled",
+            Self::AgentPaused { .. } => "agent_paused",
+            Self::AgentResumed { .. } => "agent_resumed",
         }
     }
 }
 
-/// What a driver's receipt rests on (spec 003): the signed records the chain
-/// read, and the SHA-256 of the token that opens it — never the token (SR-060).
+/// What a driver's receipt rests on: the signed records the chain
+/// read, and the SHA-256 of the token that opens it — never the token.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Receipt {
     /// `hex(SHA-256(token))`.
@@ -546,12 +607,14 @@ pub enum Target {
     Billd,
     /// The partner.
     Roamd,
+    /// The agents emob brings.
+    Agentd,
     /// A system outside the estate, by its `[[subscribers]] name`.
     Subscriber(String),
 }
 
 impl Target {
-    /// The two receivers inside the estate, in the order they are queued.
+    /// The two receivers of a record, in the order they are queued.
     pub const ESTATE: [Self; 2] = [Self::Billd, Self::Roamd];
 
     /// Its name.
@@ -560,6 +623,7 @@ impl Target {
         match self {
             Self::Billd => "billd",
             Self::Roamd => "roamd",
+            Self::Agentd => "agentd",
             Self::Subscriber(name) => name,
         }
     }
@@ -587,7 +651,7 @@ pub struct Delivery {
     pub to: Target,
     /// The event's `type`. A record (`de.emob.cdr.issued`) is kept after it is
     /// delivered, so it can be fetched again; any other type is a live update,
-    /// gone from the outbox once delivered or refused (spec 051).
+    /// gone from the outbox once delivered or refused.
     #[serde(default = "record_kind", skip_serializing_if = "is_record")]
     pub kind: String,
     /// The `CloudEvent`, already encoded, so every attempt sends the same bytes.
@@ -649,11 +713,114 @@ pub struct Presented {
     pub contract_id: ContractId,
 }
 
+/// What identifies an OCPP 1.6 `StartTransaction` until the CSMS has answered it
+/// with an id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Start {
+    /// The connector.
+    pub connector: i32,
+    /// The meter's register, as the station wrote it.
+    pub meter: i64,
+    /// When the station says it started.
+    #[serde(with = "time::serde::rfc3339")]
+    pub at: time::OffsetDateTime,
+    /// Two bytes of the card's digest: enough to tell two cards at one instant
+    /// apart, too few to say which card it was. This outlives the driver's data.
+    pub card: u16,
+}
+
+impl Start {
+    /// The start `card` made.
+    #[must_use]
+    pub fn new(connector: i32, meter: i64, at: time::OffsetDateTime, card: &str) -> Self {
+        use sha2::Digest as _;
+        let digest = sha2::Sha256::digest(card.as_bytes());
+        Self {
+            connector,
+            meter,
+            at,
+            card: u16::from_be_bytes([digest[0], digest[1]]),
+        }
+    }
+}
+
+/// The `seqNo`s that arrived, as sorted inclusive ranges that do not touch.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Seen(Vec<[i32; 2]>);
+
+impl Seen {
+    fn contains(&self, seq: i32) -> bool {
+        let at = self.0.partition_point(|[_, to]| *to < seq);
+        self.0.get(at).is_some_and(|[from, _]| *from <= seq)
+    }
+
+    fn insert(&mut self, seq: i32) {
+        if self.contains(seq) {
+            return;
+        }
+        let at = self.0.partition_point(|[_, to]| *to < seq);
+        let after = self.0.get(at).is_some_and(|[from, _]| from - 1 == seq);
+        let before = at > 0 && self.0[at - 1][1] + 1 == seq;
+        match (before, after) {
+            (true, true) => {
+                self.0[at - 1][1] = self.0[at][1];
+                self.0.remove(at);
+            }
+            (true, false) => self.0[at - 1][1] = seq,
+            (false, true) => self.0[at][0] = seq,
+            (false, false) => self.0.insert(at, [seq, seq]),
+        }
+    }
+
+    /// What is missing between 0, where a transaction starts counting
+    /// `[OCPP 2.1 Part 2 E01.FR.07]`, and the highest that arrived.
+    fn missing(&self) -> Vec<[i32; 2]> {
+        let mut next = 0;
+        let mut missing = Vec::new();
+        for &[from, to] in &self.0 {
+            if from > next {
+                missing.push([next, from - 1]);
+            }
+            next = next.max(to.saturating_add(1));
+        }
+        missing
+    }
+}
+
+/// What a message about a transaction is, against everything already recorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Arrival {
+    /// It has not been here before.
+    New,
+    /// The station sent it again.
+    Repeated,
+    /// Its transaction is already closed.
+    AfterEnd,
+}
+
+/// What is kept of a closed transaction, to know a late message as one.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Closed {
+    seen: Seen,
+    started: Option<time::OffsetDateTime>,
+    ended: Option<time::OffsetDateTime>,
+    /// Closed without a record: its id cannot bill a later charge.
+    refused: bool,
+}
+
 /// A transaction a station has opened and not yet closed.
 #[derive(Debug, Clone)]
 pub struct Open {
     /// What `emob-ocpp` assembles.
     pub transaction: Transaction,
+    /// The station as it was registered when the transaction opened. A tariff
+    /// or a point changed during a charge prices the next one
+    /// `[AFIR Art. 5(4)]`.
+    pub station: Option<Box<emob_service::estate::Station>>,
+    /// The `seqNo`s that arrived.
+    seen: Seen,
+    /// When the station started another transaction without ending this one.
+    pub superseded: Option<time::OffsetDateTime>,
     /// Messages delivered twice.
     pub retried_messages: usize,
     /// The `seqNo`s that have not arrived, as inclusive ranges.
@@ -663,8 +830,12 @@ pub struct Open {
 /// `csmsd`'s state: the fold of its journal.
 #[derive(Debug)]
 pub struct State {
-    /// Final refusals prevent a new charge from reusing the driver's original transaction identity.
-    pub(crate) closed_refusals: BTreeSet<Key>,
+    /// Every closed transaction, so a message about it is not a new charge.
+    pub(crate) closed: BTreeMap<Key, Closed>,
+    /// The last 1.6 start of each station and the id it was given.
+    starts: BTreeMap<String, (Start, i32)>,
+    /// The deliveries still owed, among all of [`Self::outbox`].
+    owed: BTreeSet<(String, Target)>,
     pub(crate) investigations: crate::investigation::Investigations,
     /// Revision used for consistent paged publication.
     pub publication_revision: u64,
@@ -682,44 +853,48 @@ pub struct State {
     pub authorized: BTreeMap<Key, Answer>,
     /// Index of each refused start in `answers`, for idempotent station retries.
     pub refused: BTreeMap<Key, usize>,
-    /// Every authorisation answer, in order — the operator's "why was this
-    /// card turned away".
+    /// Every authorisation answer, in order, for the operator's question why a card was turned
+    /// away.
     pub answers: Vec<(String, Answer)>,
     /// The outbox.
     pub outbox: BTreeMap<(String, Target), (Delivery, DeliveryState)>,
-    /// The zone an attempt's day is read in — the estate's `[desk]
-    /// time_zone` (spec 007).
+    /// The zone an attempt's day is read in — the estate's `[desk] time_zone`.
     pub zone: TimeZone,
     /// The charging success rate per day in [`State::zone`], folded from the
     /// same facts that bill.
     pub success: Daily,
     /// The position in [`State::outcomes`] of every refusal, ascending — what
-    /// the operator view pages without scanning the outcomes (SR-091).
+    /// the operator view pages without scanning the outcomes.
     pub refusals: Vec<u64>,
     /// The transaction each billed record's receipt is filed under, by CDR
-    /// key (FR-003).
+    /// key.
     pub receipt_for: BTreeMap<String, Key>,
-    /// Receipts by the digest of their token (spec 003).
+    /// Receipts by the digest of their token.
     pub receipts: BTreeMap<String, Issued>,
     /// The digest each transaction's receipt is filed under.
     pub receipt_of: BTreeMap<Key, String>,
-    /// What the platform knows of each station it has heard from (spec 012).
+    /// What the platform knows of each station it has heard from.
     pub stations: BTreeMap<String, Known>,
-    /// Who may connect, and as what (spec 021): the registered stations, by
+    /// Who may connect, and as what: the registered stations, by
     /// identity. A retired one is not here.
     pub registry: BTreeMap<String, emob_service::estate::Station>,
     /// Live point to registry identity, rebuilt on replay.
     pub evse_registry: BTreeMap<String, String>,
     /// Public offer versions retained for drivers.
     pub offer_archive: crate::provider_price::Archive,
-    /// Card payments the stations reported, by station and PSP reference
-    /// (spec 053).
+    /// Card payments the stations reported, by station and PSP reference.
     pub payments: BTreeMap<Key, Payment>,
-    /// The months published, each once (spec 018).
+    /// The months published, each once.
     pub published: BTreeMap<emob_session::reliability::Month, crate::reliability::Publication>,
-    /// Starts admitted on a feeder, by station (spec 060).
+    /// The THG-Quote of each obligation year.
+    pub quota: crate::quota::Quota,
+    /// What cars fed back.
+    pub feed_back: crate::feed_back::FeedBack,
+    /// Starts admitted on a feeder, by station.
     pub admitted: BTreeMap<String, Admitted>,
-    /// What the agents' gate decides on (spec 064): cases, sends and holds.
+    /// What each station of a § 14a site may draw when nobody steers it, in kW.
+    pub standing: BTreeMap<String, rust_decimal::Decimal>,
+    /// What the agents' gate decides on: cases, sends and holds.
     pub agents: crate::agent::guard::Agents,
 }
 
@@ -738,7 +913,7 @@ pub struct Admitted {
     pub lapses: time::OffsetDateTime,
 }
 
-/// A card payment the station's terminal settled, or failed to (spec 053).
+/// A card payment the station's terminal settled, or failed to.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Payment {
     /// The payment service provider's reference.
@@ -797,13 +972,12 @@ pub struct StationTariff {
     pub retry: bool,
 }
 
-/// What a point has shown, in operation, of the duties that bind from
-/// 1 January 2027: a settled card payment `[AFIR Art. 5(1)]` and a Plug &
-/// Charge contract under each ISO 15118 generation `[DA-656 Anh. 2.1.2]`.
+/// What a point has shown, in operation, of the duties that bind from 1 January 2027: a settled
+/// card payment `[AFIR Art. 5(1)]` and a Plug & Charge contract under each ISO 15118 generation
+/// `[DA-656 Anh. 2.1.2]`, each with its first and last time.
 ///
-/// Evidence, not a verdict: whether a duty binds this point is the obligation
-/// calendar's question, asked of the profile. What the journal can add is that
-/// the point did it, when first and when last.
+/// It is evidence, not a verdict: whether a duty binds this point is for the obligation
+/// calendar.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct Afir {
     /// Settled payments its own terminal reported (`NotifySettlement`).
@@ -860,8 +1034,14 @@ pub struct Known {
     pub boot_generation: u64,
     /// Device observation and the source boundaries that can invalidate it.
     connector: connector::ConnectorState,
+    /// The error code of the fault its last report named, dated or not.
+    pub fault_named: Option<String>,
     /// Online since, or offline since and last heard.
     pub presence: Option<Presence>,
+    /// The certificate it presented last, and since when.
+    pub certificate: Option<(StationCertificate, time::OffsetDateTime)>,
+    /// The certificates last signed for it, newest last.
+    pub signed: Vec<(time::OffsetDateTime, StationCertificate)>,
     /// What it said at its last boot, and when.
     pub identity: Option<(StationIdentity, time::OffsetDateTime)>,
     /// The meter each point's records named last, and since when.
@@ -878,9 +1058,9 @@ pub struct Known {
     pub notes: Vec<Note>,
     /// How many notes were ever written on it — the next one's number.
     pub notes_written: u64,
-    /// The reservation holding it, if one is open (spec 025).
+    /// The reservation holding it, if one is open.
     pub reservation: Option<Reservation>,
-    /// What it has shown of the AFIR 2027 duties in operation (spec 058).
+    /// What it has shown of the AFIR 2027 duties in operation.
     pub afir: Afir,
     /// How many reservations were ever made on it — the next one's number.
     pub reservations_made: u64,
@@ -899,6 +1079,12 @@ impl Known {
     ) -> Option<time::OffsetDateTime> {
         let until = self.reservation.as_ref()?.until;
         (until <= now && self.connector.reserved_as_of(until)).then_some(until)
+    }
+
+    /// The error code of the fault the station reports now, when it names one.
+    #[must_use]
+    pub fn fault(&self) -> Option<&str> {
+        self.connector.fault()
     }
 
     /// Current public connector evidence and the time the effective source state last changed.
@@ -945,7 +1131,7 @@ pub enum Ended {
     Removed,
 }
 
-/// How many notes a station's page and fold keep (SR-154).
+/// How many notes a station's page and fold keep.
 pub const NOTES: usize = 10;
 
 /// An operator's note on a station.
@@ -1041,7 +1227,9 @@ impl State {
     #[must_use]
     pub fn new(zone: TimeZone) -> Self {
         Self {
-            closed_refusals: BTreeSet::new(),
+            closed: BTreeMap::new(),
+            starts: BTreeMap::new(),
+            owed: BTreeSet::new(),
             investigations: Default::default(),
             publication_revision: 0,
             site_versions: BTreeMap::new(),
@@ -1060,7 +1248,10 @@ impl State {
             receipt_of: BTreeMap::new(),
             payments: BTreeMap::new(),
             published: BTreeMap::new(),
+            quota: crate::quota::Quota::default(),
+            feed_back: crate::feed_back::FeedBack::default(),
             admitted: BTreeMap::new(),
+            standing: BTreeMap::new(),
             agents: crate::agent::guard::Agents::default(),
             receipt_for: BTreeMap::new(),
             stations: BTreeMap::new(),
@@ -1086,16 +1277,154 @@ impl State {
 
     /// Deliveries still owed.
     pub fn pending(&self) -> impl Iterator<Item = &Delivery> {
-        self.outbox
-            .values()
-            .filter(|(_, state)| *state == DeliveryState::Pending)
-            .map(|(delivery, _)| delivery)
+        self.owed
+            .iter()
+            .filter_map(|key| self.outbox.get(key).map(|(delivery, _)| delivery))
+    }
+
+    /// How many deliveries are still owed.
+    #[must_use]
+    pub fn owed(&self) -> usize {
+        self.owed.len()
+    }
+
+    fn owe(&mut self, delivery: Delivery) {
+        let key = (delivery.id.clone(), delivery.to.clone());
+        self.owed.insert(key.clone());
+        self.outbox.insert(key, (delivery, DeliveryState::Pending));
+    }
+
+    /// An answer ended a delivery: one that carries no lasting record is dropped.
+    fn answered(&mut self, id: String, to: Target, state: DeliveryState) {
+        let key = (id, to);
+        self.owed.remove(&key);
+        if self
+            .outbox
+            .get(&key)
+            .is_some_and(|(sent, _)| sent.is_transient())
+        {
+            self.outbox.remove(&key);
+        } else if let Some(entry) = self.outbox.get_mut(&key) {
+            entry.1 = state;
+        }
+    }
+
+    /// Whether a vehicle is charging at a station: a transaction is open there
+    /// that no later one took the place of.
+    #[must_use]
+    pub fn charging(&self, station: &str) -> bool {
+        self.open_at(station)
+            .any(|(_, open)| open.superseded.is_none())
+    }
+
+    /// The open transactions of one station.
+    pub fn open_at<'a>(&'a self, station: &'a str) -> impl Iterator<Item = (&'a Key, &'a Open)> {
+        self.inflight
+            .range((station.to_owned(), String::new())..)
+            .take_while(move |((at, _), _)| at == station)
+    }
+
+    /// The id a 1.6 start was already given, when it is the same start again. A
+    /// station that has ended a transaction was given its id, so an equal start
+    /// after that (a clock counts whole seconds) is a new one.
+    pub(crate) fn allocated(&self, station: &str, start: &Start) -> Option<i32> {
+        let (known, id) = self.starts.get(station)?;
+        let key = (station.to_owned(), id.to_string());
+        // A refusal because nobody answered is asked again under its id.
+        let refused = (self.refused.get(&key)).is_some_and(|at| !self.answers[*at].1.unanswered);
+        (known == start && !refused && !self.closed.contains_key(&key)).then_some(*id)
+    }
+
+    /// What `event` is against everything recorded about its transaction.
+    pub(crate) fn arrival(&self, key: &Key, seq: Option<i32>, event: &TransactionEvent) -> Arrival {
+        if let Some(open) = self.inflight.get(key) {
+            let repeated = match seq {
+                Some(seq) => open.seen.contains(seq),
+                None => open.transaction.events.contains(event),
+            };
+            return if repeated {
+                Arrival::Repeated
+            } else {
+                Arrival::New
+            };
+        }
+        let Some(closed) = self.closed.get(key) else {
+            return Arrival::New;
+        };
+        let started = event.kind == emob_ocpp::EventKind::Started;
+        if started && closed.started != Some(event.at) {
+            // The id in use again for another charge.
+            return Arrival::New;
+        }
+        let repeated = match seq {
+            Some(seq) => closed.seen.contains(seq),
+            None => {
+                started
+                    || (event.kind == emob_ocpp::EventKind::Ended && closed.ended == Some(event.at))
+            }
+        };
+        if repeated {
+            Arrival::Repeated
+        } else {
+            Arrival::AfterEnd
+        }
+    }
+
+    /// A transaction of `station` closed without a record that ran between two
+    /// instants. Its energy is known to nobody.
+    pub(crate) fn closed_without_record(
+        &self,
+        station: &str,
+        from: time::OffsetDateTime,
+        to: time::OffsetDateTime,
+    ) -> Option<&str> {
+        self.closed
+            .range((station.to_owned(), String::new())..)
+            .take_while(|((at, _), _)| at == station)
+            .find(|(_, closed)| {
+                closed.refused
+                    && closed.started.is_some_and(|started| started < to)
+                    && closed.ended.is_none_or(|ended| ended > from)
+            })
+            .map(|((_, transaction), _)| transaction.as_str())
+    }
+
+    /// Whether the id of `key` belongs to a transaction closed without a record.
+    pub(crate) fn closed_refused(&self, key: &Key) -> bool {
+        self.closed.get(key).is_some_and(|closed| closed.refused)
+    }
+
+    fn close(&mut self, key: Key, open: Option<&Open>, refused: bool) {
+        let events = open.map_or(&[][..], |open| &open.transaction.events[..]);
+        let at = |kind| {
+            events
+                .iter()
+                .find(|event| event.kind == kind)
+                .map(|event| event.at)
+        };
+        self.closed.insert(
+            key,
+            Closed {
+                seen: open.map(|open| open.seen.clone()).unwrap_or_default(),
+                started: at(emob_ocpp::EventKind::Started),
+                ended: at(emob_ocpp::EventKind::Ended),
+                refused,
+            },
+        );
     }
 }
 
 /// Fold one fact.
 pub fn apply(state: &mut State, event: Event) {
+    state.quota.hear(&event, &state.cdrs, &state.feed_back);
+    state.feed_back.hear(&event);
     match event {
+        Event::Quota { .. } => {}
+        Event::FeedBack { entry } => {
+            for delivery in entry.deliveries() {
+                state.owe(delivery);
+            }
+        }
         Event::StationTariff { station, delivery } => {
             if !state.registry.contains_key(&station) {
                 return;
@@ -1122,6 +1451,7 @@ pub fn apply(state: &mut State, event: Event) {
             station,
             received_at,
             observation,
+            fault,
         } => {
             // A status report answers an unlock and a trigger, not a reset.
             for tool in ["unlock_connector", "trigger_message"] {
@@ -1131,6 +1461,7 @@ pub fn apply(state: &mut State, event: Event) {
                 && let Some(known) = state.stations.get_mut(&station)
                 && !matches!(known.presence, Some(Presence::Offline { .. }))
             {
+                known.fault_named.clone_from(&fault);
                 let expiry = received_at
                     .or_else(|| observation.as_ref().map(|report| report.at))
                     .and_then(|now| known.projected_expiry(now));
@@ -1140,6 +1471,7 @@ pub fn apply(state: &mut State, event: Event) {
                 let changed = match observation {
                     Some(report) => known.connector.observe(
                         report,
+                        fault,
                         received_at,
                         known.reservation.as_ref().map(|r| r.until),
                     ),
@@ -1265,30 +1597,52 @@ pub fn apply(state: &mut State, event: Event) {
         Event::Released { station, .. } => {
             state.admitted.remove(&station);
         }
-        // Only a call that reached a station is kept: a refused one binds nothing.
+        Event::StandingLimit { station, kw, .. } => match kw {
+            Some(kw) => {
+                state.standing.insert(station, kw);
+            }
+            None => {
+                state.standing.remove(&station);
+            }
+        },
+        // Only a call that reached a station is kept.
         Event::AgentCalled { .. } | Event::AgentRefused { .. } => {}
         Event::AgentSent {
             agent,
             call,
-            case,
-            key,
             station,
             tool,
+            once,
             at,
+            ..
         } => {
+            state.agents.sent(crate::agent::guard::Act {
+                agent,
+                call,
+                station,
+                tool,
+                once,
+                outcome: None,
+                at,
+            });
+        }
+        Event::AgentPaused { agent, by, at } => {
             state
                 .agents
-                .cases
-                .entry((agent.clone(), case))
-                .or_insert(key);
-            state.agents.sent(station, tool, agent, call, at);
+                .paused
+                .insert(agent, crate::agent::guard::Pause { by, at });
+        }
+        Event::AgentResumed { agent, .. } => {
+            state.agents.paused.remove(&agent);
         }
         Event::AgentAnswered {
+            call,
             station,
             tool,
             outcome,
             ..
         } => {
+            state.agents.answered(&call, &outcome);
             if outcome != crate::agent::guard::UNKNOWN {
                 state.agents.settle(&station, Some(&tool));
             }
@@ -1334,6 +1688,21 @@ pub fn apply(state: &mut State, event: Event) {
                 since: at,
                 last_heard,
             });
+        }
+        Event::CertificatePresented {
+            station,
+            certificate,
+            at,
+        } => {
+            state.stations.entry(station).or_default().certificate = Some((certificate, at));
+        }
+        Event::CertificateSigned {
+            station,
+            certificate,
+            at,
+        } => {
+            let known = state.stations.entry(station).or_default();
+            keep_last(&mut known.signed, (at, certificate));
         }
         Event::Booted {
             station,
@@ -1406,7 +1775,10 @@ pub fn apply(state: &mut State, event: Event) {
             &mut state.stations.entry(station).or_default().reports,
             (at, report),
         ),
-        Event::Allocated { id } => state.next_1_6 = id.saturating_add(1),
+        Event::Allocated { id, station, start } => {
+            state.next_1_6 = id.saturating_add(1);
+            state.starts.insert(station, (start, id));
+        }
         Event::Authorized {
             station,
             transaction,
@@ -1434,12 +1806,15 @@ pub fn apply(state: &mut State, event: Event) {
                     if let Some(open) = state.inflight.get_mut(&key) {
                         open.transaction.authorization = answer.authorization();
                     }
+                    state.refused.remove(&key);
                     state.authorized.insert(key, answer.clone());
                 } else {
                     // One attempt per transaction the provider turned away. The
                     // 1.6 pre-start `Authorize` carries no transaction and is not
-                    // counted: the start that follows asks again (SR-058).
-                    state.attempt(at, &key.0, Ending::Failed(Cause::Authorisation));
+                    // counted: the start that follows asks again.
+                    if !state.refused.contains_key(&key) {
+                        state.attempt(at, &key.0, Ending::Failed(Cause::Authorisation));
+                    }
                     // A 2.x transaction may open before its token is presented:
                     // the refusal closes it, since nothing sent under its id
                     // afterwards is taken, its end included.
@@ -1456,7 +1831,7 @@ pub fn apply(state: &mut State, event: Event) {
             transaction,
             evse,
             event,
-            missing,
+            seq,
         } => {
             let key = (station, transaction);
             // Recorded while the refusal was being decided.
@@ -1473,12 +1848,36 @@ pub fn apply(state: &mut State, event: Event) {
                 .authorized
                 .get(&key)
                 .map_or_else(emob_session::Authorization::ad_hoc, Answer::authorization);
-            let open = state.inflight.entry(key.clone()).or_insert_with(|| Open {
+            if !state.inflight.contains_key(&key) {
+                // One vehicle at a time: what is still open here was never ended.
+                let earlier: Vec<Key> = state.open_at(&key.0).map(|(key, _)| key.clone()).collect();
+                for earlier in earlier {
+                    if let Some(open) = state.inflight.get_mut(&earlier) {
+                        open.superseded.get_or_insert(event.at);
+                    }
+                }
+                // A remote start nobody took up says nothing about this charge.
+                if state
+                    .admitted
+                    .get(&key.0)
+                    .is_some_and(|admitted| admitted.lapses < event.at)
+                {
+                    state.admitted.remove(&key.0);
+                }
+            }
+            let station = state.registry.get(&key.0).cloned().map(Box::new);
+            let open = state.inflight.entry(key).or_insert_with(|| Open {
                 transaction: Transaction::new(id, evse, authorization),
+                station,
+                seen: Seen::default(),
+                superseded: None,
                 retried_messages: 0,
                 missing_messages: Vec::new(),
             });
-            open.missing_messages = missing;
+            if let Some(seq) = seq {
+                open.seen.insert(seq);
+                open.missing_messages = open.seen.missing();
+            }
             open.transaction.events.push(event);
         }
         Event::Paid {
@@ -1578,8 +1977,8 @@ pub fn apply(state: &mut State, event: Event) {
                     has_receipt,
                 );
             }
-            // A record stored is a success; a retry the ledger already held is
-            // not a second attempt; a conflict is a record nobody may bill.
+            // A record stored is a success; a retry the ledger already held is not a second
+            // attempt; a conflict may not be billed.
             match &outcome {
                 Outcome::Settled { .. } => {
                     state.attempt(at, &station, Ending::Billed);
@@ -1591,13 +1990,16 @@ pub fn apply(state: &mut State, event: Event) {
                 }
                 _ => {}
             }
+            let refused = !matches!(outcome, Outcome::Settled { .. });
+            if refused && state.closed.contains_key(&key) {
+                // An id used again: what is known of the first charge stays.
+            } else {
+                state.close(key, open.as_ref(), refused);
+            }
             let _ = state.cdrs.accept(*cdr);
             state.keep(outcome);
             for delivery in deliveries {
-                state.outbox.insert(
-                    (delivery.id.clone(), delivery.to.clone()),
-                    (delivery, DeliveryState::Pending),
-                );
+                state.owe(delivery);
             }
         }
         Event::Noted {
@@ -1654,41 +2056,22 @@ pub fn apply(state: &mut State, event: Event) {
                     let cause = cause_of_refusal(stopped, nothing_measured);
                     state.attempt(at, &key.0, Ending::Failed(cause));
                     state.remember(&key.0, &key.1, at, false);
-                    state.closed_refusals.insert(key);
+                    if !state.closed.contains_key(&key) {
+                        state.close(key, open.as_ref(), true);
+                    }
                 }
             }
             state.keep(outcome);
         }
         Event::Delivered { id, to, at } => {
-            let key = (id, to);
-            if state
-                .outbox
-                .get(&key)
-                .is_some_and(|(sent, _)| sent.is_transient())
-            {
-                state.outbox.remove(&key);
-            } else if let Some(entry) = state.outbox.get_mut(&key) {
-                entry.1 = DeliveryState::Delivered { at };
-            }
+            state.answered(id, to, DeliveryState::Delivered { at });
         }
         Event::Refused { id, to, reason, .. } => {
-            let key = (id, to);
-            if state
-                .outbox
-                .get(&key)
-                .is_some_and(|(sent, _)| sent.is_transient())
-            {
-                state.outbox.remove(&key);
-            } else if let Some(entry) = state.outbox.get_mut(&key) {
-                entry.1 = DeliveryState::Refused { reason };
-            }
+            state.answered(id, to, DeliveryState::Refused { reason });
         }
         Event::Announced { deliveries } => {
             for delivery in deliveries {
-                state.outbox.insert(
-                    (delivery.id.clone(), delivery.to.clone()),
-                    (delivery, DeliveryState::Pending),
-                );
+                state.owe(delivery);
             }
         }
     }
@@ -1726,32 +2109,116 @@ mod tests {
     }
 
     // 063-hostile-stations-from-the-kit/SR-120
-    /// The ledger answers with every gap it knows of each time, so the latest
-    /// answer is the transaction's: a gap a retry filled is no longer one,
-    /// and one lost `seqNo` is not counted again with every later event.
+    /// A gap that a late message filled is closed, and a lost `seqNo` is not counted again with
+    /// every later event.
     #[test]
-    fn sr_120_a_transaction_keeps_the_ledgers_latest_gaps_as_ranges() {
+    fn sr_120_a_transaction_keeps_its_gaps_as_ranges() {
         let mut state = berlin();
         let key = ("CP-1".to_owned(), "7".to_owned());
-        let observed = |missing: Vec<[i32; 2]>| Event::Observed {
+        let observed = |seq: i32| Event::Observed {
             station: key.0.clone(),
             transaction: key.1.clone(),
             evse: "DE*ABC*E00001".parse().unwrap(),
-            event: emob_ocpp::TransactionEvent::started(AT, vec![]),
-            missing,
+            event: emob_ocpp::TransactionEvent::updated(at(i64::from(seq % 60)), vec![]),
+            seq: Some(seq),
         };
         let gaps = |state: &State| state.inflight[&key].missing_messages.clone();
-        apply(&mut state, observed(vec![]));
-        apply(&mut state, observed(vec![[1, 1], [3, 2_147_483_646]]));
-        assert_eq!(gaps(&state), vec![[1, 1], [3, 2_147_483_646]]);
-        apply(&mut state, observed(vec![[1, 1], [3, 2_147_483_646]]));
-        assert_eq!(
-            gaps(&state),
-            vec![[1, 1], [3, 2_147_483_646]],
-            "counted once"
+        for (seq, expected) in [
+            (0, vec![]),
+            (2, vec![[1, 1]]),
+            (i32::MAX, vec![[1, 1], [3, i32::MAX - 1]]),
+            (4, vec![[1, 1], [3, 3], [5, i32::MAX - 1]]),
+            (3, vec![[1, 1], [5, i32::MAX - 1]]),
+            (1, vec![[5, i32::MAX - 1]]),
+        ] {
+            apply(&mut state, observed(seq));
+            assert_eq!(gaps(&state), expected, "after {seq}");
+        }
+    }
+
+    #[test]
+    fn a_message_about_a_closed_transaction_is_known_for_what_it_is() {
+        use emob_ocpp::TransactionEvent;
+        let mut state = berlin();
+        let key = ("CP-1".to_owned(), "7".to_owned());
+        let start = TransactionEvent::started(at(0), vec![]);
+        let end = TransactionEvent::ended(at(60), vec![], emob_session::EndReason::Local);
+        for (seq, event) in [(0, &start), (1, &end)] {
+            assert_eq!(state.arrival(&key, Some(seq), event), Arrival::New);
+            apply(
+                &mut state,
+                Event::Observed {
+                    station: key.0.clone(),
+                    transaction: key.1.clone(),
+                    evse: "DE*ABC*E00001".parse().unwrap(),
+                    event: event.clone(),
+                    seq: Some(seq),
+                },
+            );
+            assert_eq!(state.arrival(&key, Some(seq), event), Arrival::Repeated);
+        }
+        apply(
+            &mut state,
+            Event::Noted {
+                closes: Some(key.clone()),
+                outcome: Outcome::Refused {
+                    identity: key.0.clone(),
+                    transaction: key.1.clone(),
+                    reasons: vec!["no signed value".to_owned()],
+                    findings: vec![],
+                },
+                at: at(61),
+            },
         );
-        apply(&mut state, observed(vec![]));
-        assert!(gaps(&state).is_empty(), "a retry filled them");
+        assert_eq!(state.arrival(&key, Some(1), &end), Arrival::Repeated);
+        assert_eq!(state.arrival(&key, None, &end), Arrival::Repeated, "1.6");
+        let late = TransactionEvent::updated(at(30), vec![]);
+        assert_eq!(state.arrival(&key, Some(2), &late), Arrival::AfterEnd);
+        // The same id for another charge is not the old one's retry.
+        let again = TransactionEvent::started(at(600), vec![]);
+        assert_eq!(state.arrival(&key, Some(0), &again), Arrival::New);
+        assert!(state.closed_refused(&key));
+    }
+
+    #[test]
+    fn a_charge_keeps_the_station_it_opened_on_and_the_next_one_replaces_it() {
+        let mut state = registered_point();
+        let observe = |state: &mut State, transaction: &str, seconds: i64| {
+            apply(
+                state,
+                Event::Observed {
+                    station: "CP-1".into(),
+                    transaction: transaction.into(),
+                    evse: "DE*ABC*E00001".parse().unwrap(),
+                    event: emob_ocpp::TransactionEvent::started(at(seconds), vec![]),
+                    seq: Some(0),
+                },
+            );
+        };
+        observe(&mut state, "a", 0);
+        let mut changed = *state.inflight[&("CP-1".to_owned(), "a".to_owned())]
+            .station
+            .clone()
+            .expect("the registered station");
+        let shown = changed.tariff.clone();
+        changed.tariff = "another".to_owned();
+        apply(
+            &mut state,
+            Event::StationUpdated {
+                station: Box::new(changed),
+                reason: "a new tariff from today".into(),
+                at: at(10),
+                offers: vec![],
+            },
+        );
+        let open = |state: &State, transaction: &str| {
+            state.inflight[&("CP-1".to_owned(), transaction.to_owned())].clone()
+        };
+        assert_eq!(open(&state, "a").station.unwrap().tariff, shown);
+        observe(&mut state, "b", 60);
+        assert_eq!(open(&state, "b").station.unwrap().tariff, "another");
+        assert_eq!(open(&state, "a").superseded, Some(at(60)));
+        assert!(state.charging("CP-1"));
     }
 
     // 058-afir-evidence/SR-418
@@ -1807,6 +2274,7 @@ mod tests {
                     status: status.into(),
                     at: at(reported),
                 }),
+                fault: None,
             },
         );
     }
@@ -1855,6 +2323,7 @@ mod tests {
                 station: "CP-1".into(),
                 received_at: Some(at(21)),
                 observation: None,
+                fault: None,
             },
         );
         assert_eq!(status(&state, 21), (None, Some(at(21))));
@@ -2011,8 +2480,8 @@ mod tests {
         assert_eq!(rate.attempted, 2);
         assert_eq!(rate.billed, 0);
         assert_eq!(rate.failed_by(Cause::Authorisation), 1);
-        // No events were observed for it, so nothing was measured — but nobody
-        // said they stopped it, so it is the evidence's.
+        // No events were observed for it and nobody said they stopped it, so the cause is the
+        // evidence.
         assert_eq!(rate.failed_by(Cause::Evidence), 1);
         // Both refusals are indexed; the authorisation answer is no outcome.
         assert_eq!(state.refusals, [0, 1]);

@@ -1,132 +1,57 @@
 //! Who owes the VAT on a charging session, and in which country.
 //!
-//! # Why an EV platform cannot treat this as a field somebody fills in
+//! The VAT category is a conclusion from the two parties, the supply and where the
+//! electricity was drawn. [`TaxTreatment::decide`] draws it for electricity,
+//! [`TaxTreatment::decide_service`] for a subscription.
 //!
-//! Every other quantity in this workspace comes out of a meter or a tariff. The
-//! VAT category does not: it is a **conclusion** drawn from three facts about
-//! the parties and one fact about the supply, and getting it wrong is not a
-//! rounding error. A German CPO that puts 19 % on a settlement invoice to a
-//! French eMSP has charged tax it may not charge and the partner cannot reclaim;
-//! one that omits it where it was due owes it out of its own margin.
+//! # What is supplied
 //!
-//! Platforms model it as a string on the customer record. Here it is a function
-//! of the parties, so the same two counterparties always produce the same
-//! category and the reason is on the invoice.
+//! - **Charging is a supply of goods**, the electricity. Access to the equipment, support
+//!   and the app are ancillary to it (Case C‑282/22, *Dyrektor Krajowej Informacji
+//!   Skarbowej*, 20 April 2023) `[UStG §3]`.
+//! - **Roaming is two successive supplies**, CPO to eMSP and eMSP to driver: a commission
+//!   structure under Article 14(2)(c) of the VAT Directive `[UStG §3(3)]`, even though
+//!   the eMSP controls neither when, where nor how much is drawn (Case C-60/23, *Digital
+//!   Charging Solutions*, 17 October 2024). The eMSP buys and sells electricity, which
+//!   makes it a taxable dealer.
+//! - **A fixed subscription is a separate supply of services**, charged *"regardless of
+//!   whether the user actually purchased electricity during the relevant period"*
+//!   (C-60/23).
 //!
-//! # What is being supplied
+//! # Where it is taxed
 //!
-//! Recharging an electric vehicle is a **single composite supply of goods** —
-//! the electricity — and not a bundle of services with electricity attached.
-//! The Court of Justice settled that in Case C‑282/22 (*Dyrektor Krajowej
-//! Informacji Skarbowej*, 20 April 2023): the transfer of electricity is the
-//! characteristic element, and the access to the equipment, the technical
-//! support and the app around it are ancillary to it. German law reaches the
-//! same place from the other side, because electricity is a good for VAT
-//! purposes under `[UStG §3]`.
+//! | Supply | Place |
+//! |---|---|
+//! | electricity to a reseller | where the reseller is established `[UStG §3g]`, Article 38 of the VAT Directive |
+//! | electricity to anybody else | where it is consumed: the charge point, Article 39 |
+//! | a service to a taxable person | where the customer is established `[UStG §3a(2)]` |
+//! | a service to a private person | where the supplier is established `[UStG §3a(1)]` |
 //!
-//! That conclusion is what makes the rest of this module apply at all: the place
-//! of supply of *electricity* has its own rule, and the place of supply of a
-//! *service* does not.
+//! So two sessions at one post, one roaming and one paid by card, can carry different
+//! VAT, and one document can carry two categories. The category is stated per line
+//! ([`crate::InvoiceLine`]).
 //!
-//! # ...and who supplies it to whom, which is the case this workspace is about
+//! # Who owes it
 //!
-//! C-282/22 answers *what* is supplied, at one point, to one driver. It does not
-//! answer the three-party shape every roaming session has, and that second
-//! question is the one the reseller rule below stands on.
+//! Where a cross-border supply is taxed in the buyer's country, the recipient accounts
+//! for the tax, the reverse charge `[UStG §13b]`, only if the seller is **not established
+//! within that Member State** (Article 195). A seller with a branch or a registration
+//! there makes a local supply at that country's rate: state it in
+//! [`TaxStatus::also_established_in`].
 //!
-//! Case C-60/23 (*Digital Charging Solutions*, 17 October 2024) answers it. Where
-//! the driver holds a contract with an e-mobility provider rather than with the
-//! operator of the point, the chain is a **commission structure** under
-//! Article 14(2)(c) of the VAT Directive — `[UStG §3(3)]` — and the statutory
-//! fiction is **two successive supplies of goods**: CPO to eMSP, eMSP to driver.
-//! The eMSP is not an intermediary earning a fee on somebody else's supply. It
-//! buys electricity and sells electricity, and the Court reached that conclusion
-//! even though the eMSP controls neither when, where nor how much is drawn.
+//! # What this module does not decide
 //!
-//! That is what makes an eMSP a *taxable dealer* in Article 38's sense, and
-//! therefore what makes `[UStG §3g]` engage on the settlement leg at all. Citing
-//! only C-282/22 for it asserts the premise rather than sourcing it — and the
-//! premise is the whole reason a roaming invoice looks different from an ad-hoc
-//! one.
-//!
-//! **The fee that is not electricity.** The same judgment treats a periodic
-//! subscription an eMSP charges its driver — one that buys access rather than
-//! kilowatt-hours — as consideration for a **separate supply of services**. The
-//! Court is explicit about the facts: the provider *"bills the card users, first
-//! for the quantity of electricity supplied on a monthly basis, and second for
-//! access to the network and adjacent services"*, and the fixed fee is charged
-//! *"regardless of whether the user actually purchased electricity during the
-//! relevant period"*. Access to the network is **separate and independent** from
-//! the delivery of the electricity.
-//!
-//! Two supplies on one document, and they do not share a place of supply.
-//! Electricity is a good and follows Article 38 or 39; a service follows the
-//! general rule, which is **two rules**: `[UStG §3a(2)]` puts a supply to a
-//! taxable person where the *customer* is established, and `[UStG §3a(1)]` puts
-//! one to a private driver where the *supplier* is. So the same subscription,
-//! sold by a German provider to a Dutch fleet and to a Dutch driver, is taxed in
-//! two different countries at two different rates — beside electricity taxed in a
-//! third.
-//!
-//! [`TaxTreatment::decide`] answers the goods question and
-//! [`TaxTreatment::decide_service`] the services one. A document carrying both
-//! needs a VAT **category per line**, which is what [`crate::InvoiceLine`] now
-//! states.
-//!
-//! # The rule the roaming model runs into
-//!
-//! `[UStG §3g]` — Article 38 of the VAT Directive — says that a supply of
-//! electricity **to a taxable dealer** is made where that dealer "has established
-//! his business or has a fixed establishment for which the goods are supplied".
-//! An e-mobility provider buying sessions from a charge point operator in order
-//! to sell them on to its own drivers is exactly such a dealer: it does not
-//! consume the electricity, it resells it. So a German CPO settling with a French
-//! eMSP is not making a German supply at all — the place of supply is France, and
-//! German VAT does not arise.
-//!
-//! **What happens there next is a second question, and it has two answers.**
-//! Article 195 makes the *recipient* liable — the reverse charge `[UStG §13b]` —
-//! only "if the supplies are carried out by a taxable person **not established
-//! within that Member State**". A CPO with a fixed establishment or a VAT
-//! registration in the buyer's own country is making an ordinary **local** supply
-//! there, at that country's rate; an invoice stating a reverse charge instead has
-//! dropped tax that was due, and the buyer cannot reclaim against it either. The
-//! place of supply moving and the liability shifting are two facts, and a model
-//! that reads the second off `seller.country != buyer.country` has only asked
-//! about the first. [`TaxStatus::also_established_in`] is where the second is
-//! stated.
-//!
-//! The driver leg is the ordinary one: the eMSP supplies its own customer, and
-//! that supply *is* where the electricity is consumed — Article 39, the rule for
-//! every supply of electricity Article 38 does not catch.
-//!
-//! **This is the case the ad-hoc leg does not share.** A driver paying at the
-//! point with a card is not a reseller, so `[UStG §3g]` never engages and the
-//! supply is taxed where the charge point stands, whatever passport the driver
-//! carries. Two sessions at one post, one minute apart, can therefore carry
-//! different VAT — which is why the treatment is decided per invoice from the
-//! parties rather than per station from a configuration field.
-//!
-//! # What this module does not do
-//!
-//! It does not decide whether a party is a reseller, whether its VAT
-//! identifier is valid today, or whether a small-business exemption applies.
-//! Those are facts about a counterparty that live in a customer master and are
-//! checked against VIES, which is I/O. What it does is take those facts as
-//! stated and turn them into the one category code an invoice may carry — and
-//! refuse the combinations that have no code, rather than picking the nearest.
+//! Whether a party is a reseller, whether its VAT identifier is valid today, or whether a
+//! small-business exemption applies. Those facts come from the caller. A combination
+//! without a category is refused.
 
 use rust_decimal::Decimal;
 
 use crate::error::BillingError;
 
-/// A VAT category from UNCL 5305 — **`en16931`'s own type**, re-exported.
+/// A VAT category from UNCL 5305: `en16931`'s own type, re-exported.
 ///
-/// # Why the codes are not this crate's
-///
-/// `en16931::codes::VatCategory` carries all ten codes with four predicates
-/// generated from the CEN validation artefacts, and two of them decide whether a
-/// document is valid at all:
+/// Its predicates are generated from the CEN validation artefacts:
 ///
 /// | | `carries_tax` | `requires_exemption_reason` | `forbids_exemption_reason` | `states_rate` |
 /// |---|---|---|---|---|
@@ -134,66 +59,37 @@ use crate::error::BillingError;
 /// | `AE` Reverse charge | | ✓ | | ✓ |
 /// | `O` Outside scope | | ✓ | | **✗** |
 ///
-/// `forbids_exemption_reason` is a different question from "does not require
-/// one" — `S` *forbids* a reason. And `states_rate` is false for exactly one
-/// category, `O`, which is what `[UStG §3g]` produces for a reseller outside the
-/// Union: `BR-O-05` refuses a line carrying BT-152 at all, and a rate of zero is
-/// carrying it.
-///
-/// So the codes and their rules come from the artefacts, and this crate states
-/// only what `en16931` cannot: which category two *parties* produce, in
-/// [`TaxTreatment::decide`]. The tax law is domain knowledge; the code list is a
-/// table (D183).
+/// `O` is what `[UStG §3g]` produces for a reseller outside the Union: `BR-O-05` refuses
+/// a line carrying BT-152 at all, even at zero.
 pub use en16931::codes::VatCategory;
 
-/// What a counterparty is, for the purpose of deciding the tax.
-///
-/// Three facts, and every one of them is somebody else's to establish. This type
-/// is where they arrive, already established.
+/// What a counterparty is, for the purpose of deciding the tax. The caller establishes
+/// every fact.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct TaxStatus {
     /// The ISO 3166-1 alpha-2 country the party is established in.
     pub country: String,
-    /// Its VAT identifier, when it has one.
+    /// Its VAT identifier, when it has one; `None` for a consumer.
     ///
-    /// `None` for a consumer. Not validated here — a syntactically well-formed
-    /// identifier that VIES does not know is worse than none at all, and finding
-    /// that out is a network call.
+    /// Not validated here: check it against VIES before.
     pub vat_identifier: Option<String>,
-    /// Whether this party buys electricity in order to resell it — the test
-    /// `[UStG §3g]` turns on.
+    /// Whether this party buys electricity in order to resell it, the test of
+    /// `[UStG §3g]`.
     ///
-    /// True for an e-mobility provider buying sessions through roaming. False
-    /// for a driver, and false for a fleet operator whose vehicles consume what
-    /// it buys.
+    /// True for an e-mobility provider buying sessions through roaming. False for a
+    /// driver, and for a fleet operator whose vehicles consume what it buys.
     pub reseller: bool,
-    /// The **other** countries this party has a fixed establishment or a VAT
-    /// registration in.
+    /// The **other** countries this party has a fixed establishment or a VAT registration
+    /// in.
     ///
-    /// # Why one country is not enough
+    /// Article 195 asks it of the **seller**: the recipient accounts for the tax only
+    /// where the supplier is *not* established in the member state the tax is due in.
+    /// Empty means established in [`Self::country`] and nowhere else.
     ///
-    /// [`Self::country`] answers "where is this party established" — one place,
-    /// and the one Article 38 puts a reseller's supply at. It cannot answer
-    /// "is this party established *there*", and Article 195 asks exactly that
-    /// of the **seller**: the recipient accounts for the tax only where the
-    /// supplier is *not* established in the member state the tax is due in.
-    ///
-    /// A charge point operator running posts across Europe is routinely
-    /// registered in several member states, and with one field the question
-    /// "is the seller established in the buyer's country" collapses into
-    /// "is it the seller's own country" — which answers `no` for every operator
-    /// that has a branch there, and produces a reverse-charge invoice for a
-    /// supply that owed local VAT.
-    ///
-    /// Empty is the ordinary case and means what it says: established in
-    /// [`Self::country`] and nowhere else.
-    ///
-    /// This does **not** model Article 38's second limb — "a fixed
-    /// establishment *for which the goods are supplied*". Which establishment a
-    /// supply is made to is a fact about the transaction rather than about the
-    /// party, and a caller that knows it states it by naming that country in
-    /// [`Self::country`] on the status it passes for this invoice.
+    /// Article 38's second limb, "a fixed establishment *for which the goods are
+    /// supplied*", is not modelled: a caller that knows it names that country in
+    /// [`Self::country`] for this invoice.
     pub also_established_in: Vec<String>,
 }
 
@@ -233,11 +129,8 @@ impl TaxStatus {
         }
     }
 
-    /// Also established — or VAT-registered — in these countries.
-    ///
-    /// The fact Article 195 turns on, stated by the caller because it lives in a
-    /// customer master and a registration file, like every other fact this type
-    /// carries. See [`Self::also_established_in`].
+    /// Also established, or VAT-registered, in these countries
+    /// ([`Self::also_established_in`]).
     #[must_use]
     pub fn also_established_in<I, S>(mut self, countries: I) -> Self
     where
@@ -251,10 +144,8 @@ impl TaxStatus {
         self
     }
 
-    /// Whether this party is established in a country — its own, or one of the
-    /// others it stated.
-    ///
-    /// Article 195's test, asked of the seller against the place of supply.
+    /// Whether this party is established in a country, its own or one of the others it
+    /// stated: Article 195's test.
     #[must_use]
     pub fn established_in(&self, country: &str) -> bool {
         let country = country.to_ascii_uppercase();
@@ -267,30 +158,13 @@ impl TaxStatus {
 
     /// Whether this party is established inside the European Union.
     ///
-    /// A list rather than a lookup, because it decides whether a supply leaves
-    /// the Union, and a platform that got that from a runtime table would answer
-    /// a two-year-old dispute with today's membership.
+    /// The list is compiled in, so a replay does not judge an old supply by a changed
+    /// runtime table.
     ///
-    /// # `EL` is Greece, and getting that wrong is silent
-    ///
-    /// [`Self::country`] is documented as ISO 3166-1 alpha-2, where Greece is
-    /// `GR`. Every Greek **VAT identifier** begins `EL` — the one member state
-    /// whose VAT prefix is not its ISO code — and a customer master that derives
-    /// the country from the identifier, which is the obvious thing to do, hands
-    /// this `EL`.
-    ///
-    /// The failure has no symptom. A Greek reseller read as outside the Union
-    /// produces category `O`, *outside the scope of EU VAT*, on a supply that
-    /// owed a reverse charge: a valid document, every `BR-O-*` rule satisfied,
-    /// and the tax dropped. So the one code that is not an ISO code is accepted
-    /// as the country it names — no other member state uses `EL`, so there is
-    /// nothing for it to be confused with (D296).
-    ///
-    /// `XI` — Northern Ireland under the Windsor Framework — is deliberately
-    /// **not** here. It is a goods prefix rather than an establishment, the
-    /// arrangement covers goods moving to and from Northern Ireland rather than
-    /// electricity drawn at a charge point, and a party established there states
-    /// `GB`. Adding it would be a tax reading this crate has no source for.
+    /// `EL`, the prefix of every Greek VAT identifier, is accepted beside the ISO code
+    /// `GR`: a Greek reseller read as outside the Union would drop the reverse charge in
+    /// a valid document. `XI`, Northern Ireland, is not in the list: it is a prefix for
+    /// goods moving there, not an establishment.
     #[must_use]
     pub fn in_the_union(&self) -> bool {
         const MEMBER_STATES: [&str; 28] = [
@@ -301,30 +175,13 @@ impl TaxStatus {
     }
 }
 
-/// The standard VAT rates in force, by country, at the moment an invoice is
-/// issued.
+/// The standard VAT rates in force, by country, at the moment an invoice is issued.
 ///
-/// # Why a table and not one number
-///
-/// [`TaxTreatment::decide`] works out **where** a supply is taxed before it
-/// works out at what rate, and the two are not always the same country. A German
-/// operator selling sessions from charge points in France to a German e-mobility
-/// provider is taxed in Germany, because `[UStG §3g]` moves the place of supply
-/// to where the *reseller* is established — so the invoice needs the German rate
-/// even though every kilowatt-hour on it was drawn in France.
-///
-/// A single `standard_rate` argument cannot express that: it is the rate of one
-/// country, and the branch that moves the place of supply moves it to a
-/// different one. Handing that one figure through produces an invoice whose
-/// stated place of supply and stated rate disagree — 20 % French VAT under a
-/// German place of supply — which is a document that reconciles against nothing
-/// and is wrong by the difference between two rates.
-///
-/// So the caller states the rates it knows, each with its country, and
-/// [`TaxTreatment::decide`] looks up the one that belongs to the place of supply
-/// it derived. Rates are arguments rather than a lookup for the reason every
-/// instant in this workspace is: rates move, and an invoice replayed two years
-/// later has to reproduce the rate that was in force rather than today's.
+/// A table, because the supply can be taxed in another country than the one the points
+/// stand in: sessions drawn in France and sold to a German reseller are taxed in Germany,
+/// at the German rate `[UStG §3g]`. [`TaxTreatment::decide`] looks up the rate of the
+/// place of supply it derived. Rates are arguments, so an invoice replayed later
+/// reproduces the rate that was in force.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct VatRates(Vec<(String, Decimal)>);
@@ -336,11 +193,8 @@ impl VatRates {
         Self(Vec::new())
     }
 
-    /// The standard rate in force in one country.
-    ///
-    /// Stating a country twice replaces the earlier figure, so a caller
-    /// assembling a table from several sources cannot end up with two answers
-    /// for one place of supply.
+    /// The standard rate in force in one country. Stating a country twice replaces the
+    /// earlier figure.
     #[must_use]
     pub fn at(mut self, country: impl AsRef<str>, rate: Decimal) -> Self {
         let country = country.as_ref().to_ascii_uppercase();
@@ -369,10 +223,6 @@ impl VatRates {
 }
 
 /// The tax treatment of one invoice, and why.
-///
-/// Carried on the invoice rather than recomputed by each consumer, so the
-/// reason travels with the document — which is what `BT-120` asks for and what a
-/// tax audit asks for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct TaxTreatment {
@@ -383,35 +233,28 @@ pub struct TaxTreatment {
     pub rate: Decimal,
     /// Which country's VAT applies — the place of supply.
     pub place_of_supply: String,
-    /// The sentence that goes on the invoice, and the reason a reader needs.
+    /// The sentence that goes on the invoice (BT-120).
     ///
-    /// Mandatory in EN 16931 for four of the five categories, and mandatory in
-    /// German law for a reverse charge `[UStG §14a]`.
+    /// Mandatory in EN 16931 where the category levies no tax, and in German law for a
+    /// reverse charge `[UStG §14a]`.
     pub reason: Option<String>,
 }
 
 impl TaxTreatment {
-    /// Decide the treatment from the two parties, where the electricity was
-    /// drawn, and the standard rates in force.
+    /// Decide the treatment from the two parties, where the electricity was drawn, and
+    /// the standard rates in force.
     ///
-    /// `point_country` is where the charge point stands, which is where an
-    /// ordinary supply of electricity is taxed. `rates` is consulted only for
-    /// the country this function concludes the supply is taxed in — which is
-    /// `point_country` for every supply but the one `[UStG §3g]` moves. See
-    /// [`VatRates`].
+    /// `point_country` is where the charge point stands. `rates` is consulted only for
+    /// the country the supply is taxed in, which is `point_country` unless `[UStG §3g]`
+    /// moves it. See [`VatRates`].
     ///
     /// # Errors
     ///
-    /// [`BillingError::NoTaxTreatment`] where the combination has no category —
-    /// a reverse charge with no VAT identifier on one side of it, above all,
-    /// because EN 16931's `BR-AE-*` refuses that invoice and so does the
-    /// Finanzamt.
+    /// [`BillingError::NoTaxTreatment`] where the combination has no category, such as a
+    /// reverse charge with no VAT identifier on one side of it (`BR-AE-*`).
     ///
-    /// [`BillingError::NoVatRate`] where the supply is standard-rated and
-    /// `rates` states no rate for the place of supply. Refused rather than
-    /// defaulted: a rate nobody supplied is not zero, and an invoice that
-    /// silently under-declares its own VAT is the failure this module exists to
-    /// prevent.
+    /// [`BillingError::NoVatRate`] where the supply is standard-rated and `rates` states
+    /// no rate for the place of supply.
     pub fn decide(
         seller: &TaxStatus,
         buyer: &TaxStatus,
@@ -421,22 +264,13 @@ impl TaxTreatment {
         let point = point_country.to_ascii_uppercase();
         let buyer_country = buyer.country.to_ascii_uppercase();
 
-        // `[UStG §3g]`: a supply of electricity to a taxable dealer is made
-        // where that dealer is established. This is the roaming leg, and it is
-        // the only branch in which the charge point's own country stops
-        // deciding.
+        // A supply of electricity to a taxable dealer is made where that dealer is
+        // established `[UStG §3g]`: the roaming leg, and the only branch in which the
+        // charge point's own country does not decide.
         if buyer.reseller {
-            // Article 195: the recipient accounts for the tax only where the
-            // supplier is **not established** in the member state the tax is due
-            // in. A seller that *is* established there — its own country, or one
-            // it stated a branch or a registration in — is making an ordinary
-            // local supply, taxed at **that** country's rate and not at the rate
-            // where the point stands.
-            //
-            // Reading this off `buyer_country == seller_country` alone, which is
-            // what this branch used to do, answers `not established` for every
-            // operator with a branch in the buyer's country and states a reverse
-            // charge on a supply that owed local VAT (D211).
+            // Article 195: a seller established in the member state the tax is due in, by
+            // a branch or a registration too, makes a local supply at that country's
+            // rate.
             if seller.established_in(&buyer_country) {
                 return Ok(Self {
                     rate: standard_rate(rates, &buyer_country, &point)?,
@@ -460,11 +294,9 @@ impl TaxTreatment {
                 });
             }
 
-            // Cross-border inside the Union: the recipient accounts for the tax.
-            // Both identifiers are what makes that statement checkable, and
-            // EN 16931's BR-AE-2 and BR-AE-3 refuse the document without them —
-            // so the refusal happens here, where the reason can be stated, and
-            // not as an unexplained validation finding two layers on.
+            // Cross-border inside the Union: the recipient accounts for the tax. EN
+            // 16931's BR-AE-2 and BR-AE-3 refuse the document without both identifiers,
+            // so it is refused here, where the reason can be stated.
             let (Some(seller_vat), Some(buyer_vat)) =
                 (&seller.vat_identifier, &buyer.vat_identifier)
             else {
@@ -491,10 +323,8 @@ impl TaxTreatment {
             });
         }
 
-        // Everything else is consumed where it was drawn, which for a charging
-        // session is where the charge point stands. A driver's passport does not
-        // move it, and neither does a fleet's VAT registration: only a reseller
-        // moves the place of supply, and this party is not one.
+        // Everything else is consumed where it was drawn: where the charge point stands,
+        // whatever the buyer's nationality or registration.
         Ok(Self {
             rate: standard_rate(rates, &point, &point)?,
             category: VatCategory::Standard,
@@ -503,44 +333,24 @@ impl TaxTreatment {
         })
     }
 
-    /// Decide the treatment of a **service** — the subscription C-60/23 keeps
-    /// apart from the electricity.
+    /// Decide the treatment of a **service**: the subscription C-60/23 keeps apart from
+    /// the electricity.
     ///
-    /// # Two general rules, not one
+    /// - To a **taxable person** it is supplied where that person is established
+    ///   `[UStG §3a(2)]`, Article 44. Cross-border inside the Union the recipient
+    ///   accounts for the tax `[UStG §13b]`.
+    /// - To anybody else it is supplied where the **supplier** is `[UStG §3a(1)]`,
+    ///   Article 45: a German provider's monthly fee to a Dutch driver is taxed in
+    ///   Germany.
     ///
-    /// A supply of goods has its own place-of-supply article and
-    /// [`Self::decide`] applies it. A service has the *general* rule, and the
-    /// general rule branches on what the customer is:
-    ///
-    /// - `[UStG §3a(2)]` — Article 44 — a service to a **taxable person** is
-    ///   supplied where that person is established. Cross-border inside the
-    ///   Union the recipient accounts for the tax `[UStG §13b]`, which is the
-    ///   same reverse charge the electricity leg reaches by a different route.
-    /// - `[UStG §3a(1)]` — Article 45 — a service to anybody else is supplied
-    ///   where the **supplier** is. A German provider's monthly fee to a Dutch
-    ///   driver is a German supply at the German rate, and no amount of the
-    ///   driver's own geography moves it.
-    ///
-    /// The two are decided by whether the customer holds a VAT identifier,
-    /// because that is the fact a supplier actually has and the one Article 44
-    /// turns on in practice. It is [`TaxStatus::vat_identifier`], stated by the
-    /// caller from a customer master, exactly as every other fact this type
-    /// carries.
-    ///
-    /// # This is not the reseller question
-    ///
-    /// [`TaxStatus::reseller`] decides where **electricity** is taxed and says
-    /// nothing here: an eMSP buying sessions to sell on is a reseller of goods
-    /// and an ordinary business customer for a service. Reading one field for
-    /// both questions is how a subscription ends up taxed where a kilowatt-hour
-    /// is.
+    /// A customer with a [`TaxStatus::vat_identifier`] counts as a taxable person.
+    /// [`TaxStatus::reseller`] says nothing here: it decides where electricity is taxed.
     ///
     /// # Errors
     ///
-    /// [`BillingError::NoTaxTreatment`] for a cross-border business supply with
-    /// no VAT identifier on the seller — `BR-AE-2` refuses that document — and
-    /// [`BillingError::NoVatRate`] where `rates` states no rate for the place
-    /// this concludes the service is taxed in.
+    /// [`BillingError::NoTaxTreatment`] for a cross-border business supply with no VAT
+    /// identifier on the seller (`BR-AE-2`), and [`BillingError::NoVatRate`] where
+    /// `rates` states no rate for the place this concludes the service is taxed in.
     pub fn decide_service(
         seller: &TaxStatus,
         buyer: &TaxStatus,
@@ -607,14 +417,10 @@ impl TaxTreatment {
         })
     }
 
-    /// A treatment stated outright, for a caller whose tax engine already
-    /// decided.
+    /// A treatment stated outright, for a caller whose tax engine already decided.
     ///
-    /// The escape hatch, and named so it is visible in a diff: nothing checks
-    /// that the category and the rate agree, or that the reason a category
-    /// requires is present — [`crate::en16931::to_en16931`] does that
-    /// against the standard's own rules, and that is where a stated treatment
-    /// gets checked.
+    /// Nothing here checks that the category, the rate and the reason agree;
+    /// [`crate::en16931::to_en16931`] does, against the standard's own rules.
     #[must_use]
     pub fn stated(
         category: VatCategory,
@@ -756,10 +562,8 @@ mod tests {
 
     #[test]
     fn a_seller_established_where_the_tax_is_due_owes_local_vat_not_a_reverse_charge() {
-        // Article 195 shifts the liability only where the supplier is **not
-        // established** in the member state the tax is due in. A German CPO with
-        // a French branch, selling to a French eMSP, is making an ordinary
-        // French supply — and a reverse charge there drops 20 % that was due.
+        // Article 195: a German CPO with a French branch, selling to a French eMSP, makes
+        // an ordinary French supply.
         let emsp = TaxStatus::reseller("FR", "FR12345678901");
         let rates = VatRates::new().at("DE", dec("19")).at("FR", dec("20"));
 
@@ -796,18 +600,14 @@ mod tests {
     fn a_subscription_is_a_service_and_does_not_follow_the_electricity() {
         // C-60/23: the fixed fee for access to the network is *"separate and
         // independent"* from the electricity, and a service has the general
-        // place-of-supply rule rather than Article 38 or 39. So the same monthly
-        // fee is taxed in three different places depending on who buys it —
-        // beside kilowatt-hours taxed in a fourth.
+        // place-of-supply rule.
         let cpo = TaxStatus::business("DE", "DE123456789");
         let rates = VatRates::new()
             .at("DE", dec("19"))
             .at("NL", dec("21"))
             .at("FR", dec("20"));
 
-        // `[UStG §3a(1)]` — to a private driver, where the **supplier** is. The
-        // driver's own country never enters into it, which is the opposite of
-        // what the electricity beside it does.
+        // `[UStG §3a(1)]`: to a private driver, where the **supplier** is.
         let dutch_driver = TaxStatus::consumer("NL");
         let fee = TaxTreatment::decide_service(&cpo, &dutch_driver, &rates).unwrap();
         assert_eq!(fee.place_of_supply, "DE");
@@ -819,7 +619,7 @@ mod tests {
         assert_eq!(energy.place_of_supply, "FR");
         assert_eq!(energy.rate, dec("20"));
 
-        // `[UStG §3a(2)]` — to a taxable person, where **that person** is, and
+        // `[UStG §3a(2)]`: to a taxable person, where **that person** is, and
         // cross-border inside the Union the recipient accounts for it.
         let dutch_fleet = TaxStatus::business("NL", "NL123456789B01");
         let fee = TaxTreatment::decide_service(&cpo, &dutch_fleet, &rates).unwrap();
@@ -838,10 +638,8 @@ mod tests {
 
     #[test]
     fn the_reseller_flag_decides_electricity_and_says_nothing_about_a_service() {
-        // Reading one field for both questions is how a subscription ends up
-        // taxed where a kilowatt-hour is. An eMSP is a reseller of **goods** and
-        // an ordinary business customer for a **service**, and the two answers
-        // differ even when the parties do not.
+        // An eMSP is a reseller of **goods** and an ordinary business customer for a
+        // **service**.
         let cpo = TaxStatus::business("DE", "DE123456789");
         let emsp = TaxStatus::reseller("DE", "DE987654321");
         let rates = VatRates::new().at("DE", dec("19"));
@@ -895,11 +693,7 @@ mod tests {
 
     #[test]
     fn greece_is_in_the_union_under_the_prefix_its_vat_numbers_carry() {
-        // The one member state whose VAT prefix is not its ISO code. A customer
-        // master that derives the country from the identifier — the obvious
-        // thing to do — hands `EL`, and reading that as a third country produces
-        // an *outside the scope* invoice on a supply that owed a reverse charge:
-        // a valid document with the tax dropped and nothing to notice it.
+        // The one member state whose VAT prefix is not its ISO code.
         assert!(TaxStatus::consumer("EL").in_the_union());
         assert!(TaxStatus::consumer("el").in_the_union());
 
@@ -921,10 +715,8 @@ mod tests {
 
     #[test]
     fn the_category_predicates_are_en16931s_and_not_a_reading_of_them() {
-        // The four this crate reaches for, and the two it used to have. `S`
-        // *forbids* an exemption reason where `AE` and `O` require one, which is
-        // a distinction the hand-rolled enum could not express — and `O` states
-        // no rate at all, which is the one that made a Swiss settlement invalid.
+        // `S` forbids an exemption reason where `AE` and `O` require one, and `O` states
+        // no rate at all.
         assert!(VatCategory::Standard.carries_tax());
         assert!(VatCategory::Standard.forbids_exemption_reason());
         assert!(VatCategory::Standard.states_rate());
@@ -955,11 +747,8 @@ mod tests {
 
     #[test]
     fn the_rate_belongs_to_the_place_of_supply_and_not_to_the_charge_point() {
-        // A German operator running points in France, selling to a German
-        // e-mobility provider. `[UStG §3g]` taxes that supply in Germany
-        // because that is where the reseller is established, so the invoice
-        // carries 19 % — even though every kilowatt-hour on it was drawn under
-        // a 20 % regime.
+        // A German operator running points in France, selling to a German e-mobility
+        // provider: taxed in Germany `[UStG §3g]`, at 19 %.
         let german_emsp = TaxStatus::reseller("DE", "DE811111111");
         let rates = VatRates::new().at("FR", dec("20")).at("DE", dec("19"));
         let t = TaxTreatment::decide(&cpo(), &german_emsp, "FR", &rates).unwrap();

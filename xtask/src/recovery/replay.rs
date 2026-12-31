@@ -56,9 +56,10 @@ fn debts(
     has_receiver: bool,
     roaming: &roamd::Roamd,
 ) -> BTreeMap<&'static str, usize> {
-    let mut counts = BTreeMap::from([("billd", 0), ("roamd", 0), ("subscriber", 0)]);
+    let mut counts = BTreeMap::from([("agentd", 0), ("billd", 0), ("roamd", 0), ("subscriber", 0)]);
     for delivery in state.pending() {
         let class = match delivery.to {
+            Target::Agentd => "agentd",
             Target::Billd => "billd",
             Target::Roamd => "roamd",
             Target::Subscriber(_) => "subscriber",
@@ -119,7 +120,8 @@ pub(super) fn run(
         let data = Arc::new(key(&state, "billd")?);
         ok(billd::Books::open(
             "emob",
-            billd::Numbering::series(&bill.billing.series, at.year()),
+            bill.billing.time_zone.clone(),
+            billd::Numbering::series(&bill.billing.series),
             billd::ChartOfAccounts::new(),
             ok(Store::options()
                 .sealed(data, "billd/journal")
@@ -287,6 +289,11 @@ pub(super) fn run(
         books: Arc::clone(&books),
         secret: secret.clone(),
         partners: bill.billing_issuers(),
+        provider: bill
+            .billing
+            .retail_seller
+            .as_ref()
+            .map(|_| bill.parties.provider.clone()),
         csmsd: bill.deployment.source("csmsd"),
         roamd: bill.deployment.source("roamd"),
         refused: Arc::new(AtomicU64::new(0)),

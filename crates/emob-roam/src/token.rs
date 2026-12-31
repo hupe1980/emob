@@ -1,53 +1,21 @@
-//! The token OCPI requires and a canonical session deliberately does not hold.
+//! The token OCPI requires and a canonical session does not hold.
 //!
-//! # A gap that is a design, not an omission
+//! OCPI's `cdr_token.uid` is "the unique ID by which this Token can be identified", for an RFID
+//! card the UID of its chip. [`emob_session::Authorization`] stores only a keyed hash, a
+//! [`TokenRef`](emob_session::TokenRef), because a UID identifies a person's card for life. The
+//! token store, `empd`, holds the mapping and passes a [`RoamingToken`] to the crossing, so the
+//! UID appears only on the records that leave.
 //!
-//! OCPI makes `cdr_token` a required member, and its `uid` is *"the unique ID
-//! by which this Token can be identified"* — for an RFID card, the UID printed
-//! into the chip. [`emob_session::Authorization`] refuses to store that. It
-//! keeps a [`TokenRef`](emob_session::TokenRef): a keyed hash, constructed so
-//! that a caller who passes a raw UID gets an error rather than a privacy
-//! incident. The reasoning is in that crate — a UID is a lifelong identifier
-//! of a physical object a person carries, and a session row holding one builds
-//! a movement profile nothing in this platform needs.
-//!
-//! Those two facts do not compose, and the resolution is not to weaken either.
-//! A [`RoamingToken`] is **presented to the crossing** by the party that holds
-//! the mapping — the token store, which is a service with a key and a database
-//! and no place in a domain crate; `empd` is where it belongs here. So the UID
-//! appears exactly at the edge that has to send it, on exactly the records that
-//! are leaving, and nowhere else.
-//!
-//! The shape of the argument is the one used throughout this workspace, in the
-//! other direction: an [`EvidenceRef`](emob_cdr::EvidenceRef) is *read off*
-//! the evidence rather than filled in, because a hand-filled field defeats the
-//! check it feeds. Here nothing is being checked, so the field is an argument
-//! — and the type system says the CDR could not have leaked it, because the
-//! CDR never had it.
-//!
-//! # The check digit is verified here, because here is the last place anyone
-//! looks
-//!
-//! A contract id ends in a digit whose only job is to catch a transcription
-//! error. Once the record is at the eMSP, an id that has lost a character
-//! still parses, still routes, and bills the session to somebody else's
-//! contract — and the CPO has already been paid, so nobody has a reason to
-//! look. [`RoamingToken::new`] refuses it.
-//!
-//! `ocpi-kit` parses the check digit off a contract id and does not verify it,
-//! which is right for a wire library — a peer's malformed id must still
-//! decode, or one bad record poisons a page. Verifying is this layer's job,
-//! and `emob-core` knows all three grammars and both algorithms.
+//! [`RoamingToken::new`] verifies the contract id's check digit. `ocpi-kit` parses it without
+//! verifying, so that a malformed id still decodes. An id with a wrong character would route
+//! the session to somebody else's contract.
 
 use emob_core::{ContractId, Emaid, PartyId};
 
 use crate::error::RoamError;
 
-/// What kind of credential the driver presented.
-///
-/// OCPI's own list `[OCPI 2.3.0 §mod_tokens_tokentype_enum]`. It is a
-/// narrower question than [`AuthPath`](emob_session::AuthPath) asks: the path
-/// is *how the session was authorised*, this is *what was held up*.
+/// What kind of credential the driver presented `[OCPI 2.3.0 §mod_tokens_tokentype_enum]`.
+/// [`AuthPath`](emob_session::AuthPath) says *how the session was authorised*.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum TokenType {
@@ -103,29 +71,16 @@ pub struct RoamingToken {
 }
 
 impl RoamingToken {
-    /// Present a token for a crossing, verifying the identifier that routes
-    /// the money.
+    /// Present a token for a crossing, verifying the contract id that routes the money.
+    ///
+    /// An id is checked when its length and characters match a known grammar: 11 or 12 characters
+    /// for DIN SPEC 91286, 14 or 15 for ISO 15118-1 or eMI3. Any other id is accepted, because an
+    /// eMSP may use its own scheme. A provider's own id that looks like a DIN id is checked as one
+    /// and can be refused. [`Self::canonical_contract`] returns `None` for an id nothing checked.
     ///
     /// # Errors
     ///
-    /// [`RoamError::ContractCheckDigit`] when the contract id is in one of the
-    /// three grammars this workspace knows and its check digit is not the one
-    /// that grammar computes.
-    ///
-    /// An id whose **shape** matches no grammar is accepted, because an eMSP
-    /// is free to use its own scheme and refusing one would make this crate the
-    /// reason a perfectly ordinary partner cannot be settled with.
-    ///
-    /// Shape is the test, and it is not a registry of schemes anybody opted
-    /// into: a grammar is chosen by length and character class alone — 11 or
-    /// 12 characters is DIN SPEC 91286, 14 or 15 is ISO 15118-1 or eMI3. So a
-    /// provider's own scheme that *happens* to be twelve alphanumerics
-    /// beginning with two letters is checked as a DIN identifier and can be
-    /// refused by it. That is the right answer rather than a false positive:
-    /// such an id is indistinguishable from a DIN card with a character
-    /// transcribed, and telling those apart is the whole job of the digit.
-    /// [`Self::canonical_contract`] returns `None` for an id nothing checked,
-    /// which is how a caller finds out that this refusal could not have fired.
+    /// [`RoamError::ContractCheckDigit`] when the check digit is not the one the grammar computes.
     pub fn new(
         issuer: PartyId,
         uid: impl Into<String>,
@@ -145,14 +100,10 @@ impl RoamingToken {
         })
     }
 
-    /// The contract in its canonical form, when it is in a grammar this
-    /// workspace knows.
+    /// The contract in its canonical form, when it is in a known grammar.
     ///
-    /// Two spellings of one contract — `NL-TNM-012204-5` on a German card and
-    /// `NL-TNM-C00122045-K` in an ISO certificate — are the same driver, and a
-    /// partner keying its whitelist on the text will not think so. `None` for
-    /// a provider's own scheme, which is *"not comparable"* rather than *"no
-    /// match"*.
+    /// `NL-TNM-012204-5` on a German card and `NL-TNM-C00122045-K` in an ISO certificate are the
+    /// same contract. `None` for a provider's own scheme means *not comparable*, not *no match*.
     #[must_use]
     pub fn canonical_contract(&self) -> Option<String> {
         Emaid::parse(self.contract_id.as_str())
@@ -175,9 +126,7 @@ mod tests {
 
     #[test]
     fn a_transcribed_contract_id_does_not_leave() {
-        // `NL-TNM-000122045-U` is the ISO 15118-1 reference vector. One
-        // character of the check digit wrong is a session billed to a contract
-        // nobody holds, and this is the last place anybody looks at it.
+        // `NL-TNM-000122045-U` is the ISO 15118-1 reference vector.
         let err = RoamingToken::new(
             party("NL", "TNM"),
             "045F2C",
@@ -220,11 +169,8 @@ mod tests {
 
     #[test]
     fn a_scheme_that_borrows_a_grammars_shape_is_checked_as_that_grammar() {
-        // `ACCT99312026` is twelve alphanumerics beginning with two letters,
-        // which is exactly a DIN EVCOID carrying its check digit. Passing it
-        // through unchecked would mean a DIN card with one character
-        // transcribed also passes — and telling those two apart is the entire
-        // job of the digit.
+        // `ACCT99312026` has the form of a DIN EVCOID with its check digit. Accepting it unchecked
+        // would also accept a DIN card with one wrong character.
         let err = RoamingToken::new(
             party("DE", "XYZ"),
             "u-9931",

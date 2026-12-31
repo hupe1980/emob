@@ -1,31 +1,22 @@
 //! The pages a daemon serves: one look, one shell, one set of headers.
 //!
-//! Pages are server-rendered HTML with their assets compiled in — no npm, no
-//! build step, no external URL. A page renders a document a daemon already
-//! holds and computes nothing that decides: every figure on it comes from the
-//! function that billed, published or refused. Script, where a page has any,
-//! only enhances; every page works without it.
-//!
-//! What lives here and nowhere else:
+//! Pages are server-rendered HTML with their assets compiled in: no build step and no
+//! external URL. Script only enhances; every page works without it.
 //!
 //! - [`STYLESHEET`], served at [`STYLESHEET_PATH`] by [`assets`]: the stack's
-//!   `stack.css`, copied unchanged, then emob's own rules in its tokens —
-//!   light, dark and more contrast, 320 px reflow;
-//! - [`ICONS`], the stack's sprite at [`ICONS_PATH`], and [`Status`] with
-//!   [`status`] and [`icon`]: status as the word, an icon and the tint;
+//!   `stack.css`, copied unchanged, then emob's own rules in its tokens (light, dark and
+//!   more contrast, 320 px reflow);
+//! - [`ICONS`], the stack's sprite at [`ICONS_PATH`], and [`Status`] with [`status`] and
+//!   [`icon`]: status as the word, an icon and the tint;
 //! - [`gallery`], every shared part in light and dark at [`GALLERY_PATH`];
 //! - [`page`], the document shell (skip link, header, `lang`, viewport);
-//! - [`hardened`], the headers every page carries (a `default-src 'self'`
-//!   content security policy, no framing, no sniffing, no referrer);
+//! - [`hardened`], the headers every page carries (a `default-src 'self'` content
+//!   security policy, no framing, no sniffing, no referrer);
 //! - [`escape`], the only way text reaches markup;
-//! - [`Lang`], German first with English typed against it, and the way a date
-//!   and a decimal are written in each;
-//! - [`operator_page`], the door an operator's browser comes through — HTTP
-//!   Basic over the estate's operator tokens, so a page needs no login form,
-//!   no session store and no script.
+//! - [`Lang`], German or English, and the way a date and a decimal are written in each.
 //!
-//! The operator desk is a React app (`web/desk`); it takes [`hardened`],
-//! [`nonce`] and [`operator_page`] from here and draws itself.
+//! The operator desk is a React app (`web/desk`); it takes [`hardened`] and [`nonce`]
+//! from here and draws itself.
 
 use axum::Router;
 use axum::http::{HeaderValue, header};
@@ -365,61 +356,6 @@ pub fn hardened(mut response: Response, csp: &'static str) -> Response {
     response
 }
 
-/// Put pages behind the estate's operator tokens, for a browser.
-///
-/// A browser does not send `Authorization: Bearer`; it sends HTTP Basic, and it
-/// asks for it natively when answered `401` with a challenge — so the page
-/// needs no login form, no cookie and no script. The **password** is checked
-/// as an operator token by [`crate::authority::Operators`] (constant time; an
-/// empty set admits nobody); the user name is ignored. The `401` carries the
-/// page headers too, so even the refusal cannot be framed or cached.
-///
-/// Basic sends the token on every request, which is why a page daemon binds
-/// loopback unless it is told otherwise and belongs behind TLS when it is.
-pub fn operator_page(routes: Router, operators: crate::authority::Operators) -> Router {
-    routes.layer(axum::middleware::from_fn(
-        move |request: axum::extract::Request, next: axum::middleware::Next| {
-            let operators = operators.clone();
-            async move {
-                let password = request
-                    .headers()
-                    .get(header::AUTHORIZATION)
-                    .and_then(|value| value.to_str().ok())
-                    .and_then(basic_password);
-                let admitted = password
-                    .as_deref()
-                    .and_then(|password| operators.identify(password));
-                if let Some((actor, access)) = admitted {
-                    let mut request = request;
-                    crate::serve::acting(&mut request, actor.clone());
-                    request.extensions_mut().insert(access);
-                    next.run(request).await
-                } else {
-                    let mut refused =
-                        hardened(axum::http::StatusCode::UNAUTHORIZED.into_response(), CSP);
-                    refused.headers_mut().insert(
-                        header::WWW_AUTHENTICATE,
-                        HeaderValue::from_static("Basic realm=\"emob\", charset=\"UTF-8\""),
-                    );
-                    refused
-                }
-            }
-        },
-    ))
-}
-
-/// The password of an `Authorization: Basic` value.
-fn basic_password(value: &str) -> Option<String> {
-    use base64::Engine as _;
-    let encoded = value.strip_prefix("Basic ")?;
-    let decoded = base64::engine::general_purpose::STANDARD
-        .decode(encoded.trim())
-        .ok()?;
-    let text = String::from_utf8(decoded).ok()?;
-    let (_, password) = text.split_once(':')?;
-    Some(password.to_owned())
-}
-
 /// A compiled-in asset with the page headers, cacheable for an hour.
 fn asset(body: &'static str, content_type: &'static str) -> Response {
     let mut response = hardened(body.into_response(), CSP);
@@ -454,9 +390,8 @@ struct GalleryQuery {
 
 /// Every shared part of a page, light and dark side by side, at [`GALLERY_PATH`].
 ///
-/// It shows invented text and no data, so a daemon may serve it publicly; one
-/// whose pages are an operator's mounts it behind [`operator_page`]. Under the
-/// system's "more contrast" both sides show the stack's more-contrast values.
+/// It shows invented text and no data, so a daemon may serve it publicly. Under
+/// the system's "more contrast" both sides show the stack's more-contrast values.
 pub fn gallery() -> Router {
     Router::new().route(
         GALLERY_PATH,
@@ -711,84 +646,6 @@ mod tests {
         let value = rust_decimal::Decimal::new(833, 1);
         assert_eq!(Lang::De.decimal(value), "83,3");
         assert_eq!(Lang::En.decimal(value), "83.3");
-    }
-
-    async fn status_of(router: Router, authorization: Option<&str>) -> Response {
-        use tower_service::Service as _;
-        let mut request = axum::http::Request::builder().uri("/");
-        if let Some(value) = authorization {
-            request = request.header(header::AUTHORIZATION, value);
-        }
-        let mut router = router;
-        router
-            .call(request.body(axum::body::Body::empty()).unwrap())
-            .await
-            .unwrap()
-    }
-
-    fn page_router(tokens: Vec<&str>) -> Router {
-        let operators = crate::authority::Operators::new(
-            tokens
-                .into_iter()
-                .map(|token| {
-                    (
-                        crate::Actor::operator("ops").unwrap(),
-                        crate::authority::Token::new(token),
-                    )
-                })
-                .collect(),
-        );
-        operator_page(
-            Router::new().route("/", get(|| async { html("<p>x</p>".to_owned()) })),
-            operators,
-        )
-    }
-
-    fn basic(user_password: &str) -> String {
-        use base64::Engine as _;
-        format!(
-            "Basic {}",
-            base64::engine::general_purpose::STANDARD.encode(user_password)
-        )
-    }
-
-    #[tokio::test]
-    async fn sr_050_a_browser_gets_in_with_an_operator_token_as_its_password_and_nothing_else() {
-        let ok = status_of(
-            page_router(vec!["op-token"]),
-            Some(&basic("anyone:op-token")),
-        )
-        .await;
-        assert_eq!(ok.status(), axum::http::StatusCode::OK);
-
-        for offered in [
-            None,
-            Some(basic("anyone:wrong")),
-            Some(basic("op-token")),
-            Some("Bearer op-token".to_owned()),
-            Some("Basic ???".to_owned()),
-        ] {
-            let refused = status_of(page_router(vec!["op-token"]), offered.as_deref()).await;
-            assert_eq!(
-                refused.status(),
-                axum::http::StatusCode::UNAUTHORIZED,
-                "{offered:?}"
-            );
-            assert!(
-                refused.headers()[header::WWW_AUTHENTICATE]
-                    .to_str()
-                    .unwrap()
-                    .starts_with("Basic realm=")
-            );
-            // SR-052: the refusal carries the page headers too.
-            assert_eq!(refused.headers()[header::CONTENT_SECURITY_POLICY], CSP);
-            assert_eq!(refused.headers()[header::X_FRAME_OPTIONS], "DENY");
-            assert_eq!(refused.headers()[header::CACHE_CONTROL], "no-store");
-        }
-
-        // Nobody configured: nobody admitted, not everybody.
-        let empty = status_of(page_router(Vec::new()), Some(&basic("a:"))).await;
-        assert_eq!(empty.status(), axum::http::StatusCode::UNAUTHORIZED);
     }
 
     #[test]

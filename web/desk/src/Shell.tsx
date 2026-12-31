@@ -1,12 +1,20 @@
 // The frame around every view: the rail (a sheet on narrow screens), the top bar with the place and
 // the command palette, and the keys.
 import { type ReactNode, useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { type Problem, signOut } from "./api/client.ts";
 import { AREAS, type Area, areasOf } from "./areas";
 import { Icon } from "./design/Icon";
 import { hand, Link, navigate, toContent } from "./navigation";
-import { type Appearance, appearance, chooseAppearance, chooseLanguage } from "./preferences";
+import {
+  type Appearance,
+  appearance,
+  chooseAppearance,
+  chooseKeys,
+  chooseLanguage,
+  singleKeys,
+} from "./preferences";
 import { useSession } from "./session";
-import { Segments } from "./ui";
+import { Failure, Segments, Submit } from "./ui";
 import { lang, t } from "./words.ts";
 
 const narrow = window.matchMedia("(width < 48rem)");
@@ -99,7 +107,7 @@ function Rail({
                     <Link
                       href={AREAS[area].href}
                       aria-current={area === current ? "page" : undefined}
-                      aria-keyshortcuts={`g ${t.keys[area]}`}
+                      aria-keyshortcuts={singleKeys ? `g ${t.keys[area]}` : undefined}
                       onClickCapture={shut}
                       className="flex min-h-8 items-center gap-2.5 rounded-control px-2 text-text no-underline hover:bg-fill hover:no-underline focus-visible:-outline-offset-3 aria-[current]:bg-fill-strong aria-[current]:font-semibold"
                     >
@@ -129,6 +137,15 @@ function Rail({
           ]}
           choose={chooseLanguage}
         />
+        <Segments
+          label={t.shell.singleKeys}
+          value={singleKeys ? "on" : "off"}
+          options={[
+            ["on", t.shell.keysOn],
+            ["off", t.shell.keysOff],
+          ]}
+          choose={(value) => chooseKeys(value === "on")}
+        />
         <button
           type="button"
           onClick={(e) => {
@@ -137,7 +154,7 @@ function Rail({
           }}
           className="inline-flex min-h-7 items-center gap-2 rounded-control px-2 text-callout text-text-2 hover:bg-fill"
         >
-          {t.shell.shortcuts} <Key>?</Key>
+          {t.shell.shortcuts} {singleKeys && <Key>?</Key>}
         </button>
       </div>
     </div>
@@ -149,9 +166,13 @@ function Shortcuts({ areas, close }: { areas: Area[]; close: () => void }) {
     [["↑", "↓"], t.shortcuts.move],
     [["↵"], t.shortcuts.open],
     [["Esc"], t.shortcuts.back],
-    [["/"], t.shortcuts.search],
     [[`${command}K`], t.shortcuts.palette],
-    [["?"], t.shortcuts.list],
+    ...(singleKeys
+      ? ([
+          [["/"], t.shortcuts.search],
+          [["?"], t.shortcuts.list],
+        ] as [string[], string][])
+      : []),
   ];
   return (
     <Sheet
@@ -176,7 +197,7 @@ function Shortcuts({ areas, close }: { areas: Area[]; close: () => void }) {
             <dd>{does}</dd>
           </div>
         ))}
-        {areas.map((area) => (
+        {(singleKeys ? areas : []).map((area) => (
           <div key={area} className="contents">
             <dt className="flex items-center gap-1">
               <Key>g</Key> <span className="text-caption text-text-2">{t.shortcuts.after}</span>{" "}
@@ -186,6 +207,69 @@ function Shortcuts({ areas, close }: { areas: Area[]; close: () => void }) {
           </div>
         ))}
       </dl>
+    </Sheet>
+  );
+}
+
+/** Ends the session, or says why it could not. */
+export function SignOut() {
+  const [busy, setBusy] = useState(false);
+  const [problem, setProblem] = useState<Problem>();
+  return (
+    <>
+      <Submit
+        type="button"
+        look="quiet"
+        busy={busy}
+        className="justify-self-start"
+        onClick={() => {
+          setBusy(true);
+          setProblem(undefined);
+          signOut().catch((refused: Problem) => {
+            setProblem(refused);
+            setBusy(false);
+          });
+        }}
+      >
+        {t.account.signOut}
+      </Submit>
+      {problem && <Failure problem={problem} />}
+    </>
+  );
+}
+
+/** Who is signed in, what they may do here, and the way out. */
+function Account({ close }: { close: () => void }) {
+  const { name, write, finance, privacy } = useSession();
+  const may = [
+    t.account.read,
+    write && t.account.write,
+    finance && t.account.finance,
+    privacy && t.account.privacy,
+  ].filter((words) => words !== false);
+  return (
+    <Sheet
+      label={t.account.title}
+      close={close}
+      className="mt-[calc(var(--topbar)+0.25rem)] mr-4 mb-auto ml-auto w-[min(20rem,calc(100vw-2rem))] rounded-panel border border-separator bg-surface-raised p-4 md:mr-(--page-gutter)"
+    >
+      <div className="grid gap-3">
+        <div className="flex items-start justify-between gap-4">
+          <h2 className="min-w-0 text-title3 font-semibold wrap-anywhere">{name ?? t.account.signedIn}</h2>
+          <button type="button" aria-label={t.shell.close} onClick={shut} className={QUIET_ICON}>
+            <Icon name="close" />
+          </button>
+        </div>
+        <div>
+          <p className="text-callout text-text-2">{t.account.may}</p>
+          <ul className="mt-1 grid gap-1">
+            {may.map((words) => (
+              <li key={words}>{words}</li>
+            ))}
+          </ul>
+        </div>
+        <SignOut />
+      </div>
     </Sheet>
   );
 }
@@ -218,14 +302,20 @@ function Palette({ areas, keys, close }: { areas: Area[]; keys: () => void; clos
       id: area,
       kind: t.palette.area,
       name: t.areas[area],
-      hint: `g ${t.keys[area]}`,
+      hint: singleKeys ? `g ${t.keys[area]}` : undefined,
       run: () => {
         navigate(AREAS[area].href);
         toContent();
       },
     })),
     ...actions,
-    { id: "keys", kind: t.palette.action, name: t.shell.shortcuts, hint: "?", run: keys },
+    {
+      id: "keys",
+      kind: t.palette.action,
+      name: t.shell.shortcuts,
+      hint: singleKeys ? "?" : undefined,
+      run: keys,
+    },
     {
       id: "language",
       kind: t.palette.action,
@@ -336,7 +426,26 @@ function Palette({ areas, keys, close }: { areas: Area[]; keys: () => void; clos
 const typing = (target: EventTarget | null) =>
   target instanceof Element && target.closest("input, textarea, select, [contenteditable]") !== null;
 
-/** One view in the frame. `up` is where Esc and the arrow beside the title step back to. */
+/** What was typed or chosen in a form of the view and is not sent. */
+function changed(control: Element) {
+  if (control instanceof HTMLSelectElement) {
+    const first = [...control.options].findIndex((option) => option.defaultSelected);
+    return control.selectedIndex !== Math.max(0, first);
+  }
+  return (
+    (control instanceof HTMLInputElement || control instanceof HTMLTextAreaElement) &&
+    (control.value !== control.defaultValue || control.validity.badInput)
+  );
+}
+/** Whether leaving loses something: a password shown once, or a form somebody has begun. */
+const holds = () =>
+  document.querySelector("#workspace [data-secret]") !== null ||
+  [...document.querySelectorAll("#workspace form :is(input, select, textarea)")].some(changed);
+
+/**
+ * One view in the frame. `up` is where Esc and the arrow beside the title step back to; Esc stays
+ * where it would lose something.
+ */
 export function Page({
   area,
   title,
@@ -350,9 +459,10 @@ export function Page({
   width?: "reading" | "wide";
   children: ReactNode;
 }) {
-  const areas = areasOf(useSession());
+  const session = useSession();
+  const areas = areasOf(session);
   const isNarrow = useNarrow();
-  const [sheet, setSheet] = useState<"menu" | "palette" | "keys">();
+  const [sheet, setSheet] = useState<"menu" | "palette" | "keys" | "account">();
   const close = useCallback((which: string) => setSheet((open) => (open === which ? undefined : open)), []);
   const armed = useRef(0);
   const back = up?.href;
@@ -368,6 +478,13 @@ export function Page({
       }
       if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return;
       if (typing(e.target) || document.querySelector("dialog[open]")) return;
+      if (e.key === "Escape") {
+        if (!back || holds()) return;
+        e.preventDefault();
+        navigate(back);
+        return;
+      }
+      if (!singleKeys) return;
       const after = armed.current > e.timeStamp;
       armed.current = 0;
       const target = after && areas.find((area) => t.keys[area] === e.key);
@@ -385,9 +502,6 @@ export function Page({
       } else if (e.key === "?") {
         e.preventDefault();
         setSheet("keys");
-      } else if (e.key === "Escape" && back) {
-        e.preventDefault();
-        navigate(back);
       }
     }
     window.addEventListener("keydown", onKey);
@@ -450,6 +564,16 @@ export function Page({
                 <Key>{command}K</Key>
               </span>
             </button>
+            <button
+              type="button"
+              aria-haspopup="dialog"
+              aria-label={`${t.account.title}: ${session.name ?? t.account.signedIn}`}
+              onClick={() => setSheet("account")}
+              className="flex h-8 max-w-48 shrink-0 items-center gap-2 rounded-control px-2 text-text-2 hover:bg-fill"
+            >
+              <Icon name="person" className="shrink-0" />
+              <span className="truncate max-lg:hidden">{session.name ?? t.account.signedIn}</span>
+            </button>
           </header>
           <main
             id="workspace"
@@ -472,6 +596,7 @@ export function Page({
       {sheet === "palette" && (
         <Palette areas={areas} keys={() => setSheet("keys")} close={() => close("palette")} />
       )}
+      {sheet === "account" && <Account close={() => close("account")} />}
       {sheet === "keys" && <Shortcuts areas={areas} close={() => close("keys")} />}
     </>
   );

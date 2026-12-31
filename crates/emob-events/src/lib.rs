@@ -1,9 +1,9 @@
 //! The `CloudEvents` emob sends: the catalogue, the payloads, the envelope.
 //!
-//! For a receiver of `de.emob.*` events (an ERP, a data warehouse, another
-//! platform) as much as for emob's own daemons. With default features it has no
-//! dependencies and no `std`; `serde` adds the payload types, `envelope` the
-//! envelope a sender builds and a receiver opens.
+//! For a receiver of `de.emob.*` events (an ERP, a data warehouse, another platform) as
+//! much as for emob's own daemons. With default features it has no dependencies and no
+//! `std`; `serde` adds the payload types, `envelope` the envelope a sender builds and a
+//! receiver opens.
 //!
 //! ```
 //! use emob_events::{EventType, Level, cdr, matches};
@@ -17,47 +17,43 @@
 //!
 //! # The catalogue
 //!
-//! One [`EventType`] per type: its name, the schema its `data` follows and
-//! the classification it carries. An envelope is built only from an
-//! `&'static EventType` ([`envelope::Emitter::event`]), and outside this crate
-//! the only way to write one is [`EventType::role`], so a type is either here
-//! or a role event its sender declares. The test
-//! `every_type_is_emitted_by_the_daemon_it_names` holds each entry to its
-//! emitter's source: a type is added with its emitter, in one change.
+//! One [`EventType`] per type: its name, the schema its `data` follows and the
+//! classification it carries. An envelope is built only from an `&'static EventType`
+//! ([`envelope::Emitter::event`]), and outside this crate the only way to write one is
+//! [`EventType::role`], so a type is either here or a role event its sender declares. The
+//! test `every_type_is_emitted_by_the_daemon_it_names` checks each entry against its
+//! emitter's source: add a type together with its emitter.
 //!
-//! Every event leaves through a daemon's journalled outbox, signed per Standard
-//! Webhooks, to the receivers inside the estate and to every `[[subscribers]]`
-//! entry whose `types` admit it.
+//! Every event leaves through a daemon's journalled outbox, signed per Standard Webhooks,
+//! to the receivers inside the estate and to every `[[subscribers]]` entry whose `types`
+//! admit it.
 //!
 //! # Conventions
 //!
-//! - `de.emob.<entity>.<fact>`, entirely lowercase; a multi-word segment joins
-//!   its words with `-`, never `_`. [`segments_are_well_formed`] enforces it.
-//! - A namespace belongs to its owner. emob emits only `de.emob.*`, and every
-//!   entry here has a schema emob publishes. Where a role contract of the Open
-//!   Utility Stack covers the fact, the type is still emob's but the contract
-//!   is not: the daemon that sends it declares it with [`EventType::role`],
-//!   the contract's URN as its `dataschema`. Consumers route by `dataschema`,
-//!   never by another system's `type`.
-//! - The last segment is a **past participle**: an event is a fact, not a
-//!   command.
-//! - Every event about a person or their contract is `confidential`, under
-//!   `GDPR`, category `standard`. An emitter may raise a classification, never
-//!   lower it.
+//! - `de.emob.<entity>.<fact>`, entirely lowercase; a multi-word segment joins its words
+//!   with `-`, never `_`. [`segments_are_well_formed`] enforces it.
+//! - emob emits only `de.emob.*`, and every entry here has a schema emob publishes. Where
+//!   a role contract of the Open Utility Stack covers the fact, the daemon declares the
+//!   type with [`EventType::role`] and the contract's URN as its `dataschema`. Route by
+//!   `dataschema`, never by another system's `type`.
+//! - The last segment is a past participle: an event is a fact, not a command.
+//! - Every event about a person or their contract is `confidential`, under `GDPR`,
+//!   category `standard`. An emitter may raise a classification, never lower it.
 //!
 //! | Type | Emitted by | `dataschema` | Classification | When |
 //! |---|---|---|---|---|
 //! | `de.emob.cdr.received` | `roamd` | [v1](https://hupe1980.github.io/emob/schemas/events/v1/de.emob.cdr.received.json) | confidential · GDPR · standard | a partner CPO's record for this provider's driver was received and its signed values checked |
 //! | `de.emob.cdr.issued` | `csmsd` | [v1](https://hupe1980.github.io/emob/schemas/events/v1/de.emob.cdr.issued.json) | confidential · GDPR · standard | a session's evidence verified and its record was stored |
 //! | `de.emob.invoice.issued` | `billd` | [v1](https://hupe1980.github.io/emob/schemas/events/v1/de.emob.invoice.issued.json) | confidential · GDPR · standard | an invoice was issued; `data` is the UBL or CII file |
-//! | `de.emob.card.changed` | `empd` | [v1](https://hupe1980.github.io/emob/schemas/events/v1/de.emob.card.changed.json) | confidential · GDPR · standard | a charging card was activated, first used, blocked, unblocked or ended |
+//! | `de.emob.card.changed` | `empd` | [v1](https://hupe1980.github.io/emob/schemas/events/v1/de.emob.card.changed.json) | confidential · GDPR · standard | a charging card was activated, blocked, unblocked or ended |
 //! | `de.emob.session.changed` | `csmsd` | [v1](https://hupe1980.github.io/emob/schemas/events/v1/de.emob.session.changed.json) | confidential · GDPR · standard | a roaming partner's card started, charged or ended a session here |
+//! | `de.emob.session.refused` | `csmsd` | [v1](https://hupe1980.github.io/emob/schemas/events/v1/de.emob.session.refused.json) | internal | a session reached no billable record; its explanation is `csmsd`'s to read |
 //! | `de.emob.point.changed` | `csmsd` | [v1](https://hupe1980.github.io/emob/schemas/events/v1/de.emob.point.changed.json) | internal | a charging point's status or presence changed |
 //!
-//! # What a subscription may say
+//! # Subscriptions
 //!
-//! A pattern is a concrete type or a `*`-terminated prefix; [`fn@matches`] is
-//! the one matcher every subscription uses.
+//! A pattern is a concrete type or a `*`-terminated prefix; [`fn@matches`] is the matcher
+//! every subscription uses.
 
 #![cfg_attr(not(any(feature = "serde", test)), no_std)]
 #![forbid(unsafe_code)]
@@ -207,11 +203,9 @@ impl Classification {
 
 /// One type emob sends: a catalogue entry, or a role event its sender declares.
 ///
-/// `#[non_exhaustive]`: outside this crate an `EventType` is written only by
-/// [`EventType::role`], which refuses at compile time what a catalogue entry
-/// could not be either. So a sender cannot declare one of emob's own schemas,
-/// a type outside `de.emob.`, or personal data below `confidential`, and hand
-/// it to the emitter.
+/// `#[non_exhaustive]`: outside this crate only [`EventType::role`] writes one. It
+/// refuses at compile time emob's own schemas, a type outside `de.emob.`, and personal
+/// data below `confidential`.
 #[derive(Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct EventType {
@@ -354,9 +348,9 @@ pub mod cdr {
     /// was stored, and it is owed to the invoice and the partner.
     pub static ISSUED: EventType = own!("de.emob.cdr.issued", Classification::PERSONAL, "csmsd");
 
-    /// A partner CPO's record for a charge by one of this provider's drivers
-    /// was received, its signed values checked against emob's own meter keys:
-    /// the input to the driver's retail line (spec 043).
+    /// A partner CPO's record for a charge by one of this provider's drivers was
+    /// received, its signed values checked against emob's own meter keys: the input to
+    /// the driver's retail line.
     pub static RECEIVED: EventType =
         own!("de.emob.cdr.received", Classification::PERSONAL, "roamd");
 
@@ -405,11 +399,11 @@ pub mod invoice {
 pub mod card {
     use super::{Classification, EventType};
 
-    /// A card was activated, first used, blocked, unblocked or ended.
+    /// A card was activated, blocked, unblocked or ended.
     pub static CHANGED: EventType = own!("de.emob.card.changed", Classification::PERSONAL, "empd");
 }
 
-/// Sessions at this estate's points that a roaming partner's card runs (spec 051).
+/// Sessions at this estate's points that a roaming partner's card runs.
 pub mod session {
     use super::{Classification, EventType};
 
@@ -417,6 +411,29 @@ pub mod session {
     /// It names the card, so it is personal data.
     pub static CHANGED: EventType =
         own!("de.emob.session.changed", Classification::PERSONAL, "csmsd");
+
+    /// A session reached no billable record. It names the point and neither the
+    /// card nor the transaction: a receiver reads why from `csmsd`.
+    pub static REFUSED: EventType =
+        own!("de.emob.session.refused", Classification::INTERNAL, "csmsd");
+
+    /// `data` of `de.emob.session.refused`.
+    #[cfg(feature = "serde")]
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    #[cfg_attr(
+        feature = "serde",
+        derive(serde::Deserialize, serde::Serialize),
+        serde(deny_unknown_fields)
+    )]
+    pub struct Refused {
+        /// The station.
+        pub station: String,
+        /// The point.
+        pub evse: emob_core::EvseId,
+        /// When it was decided.
+        #[cfg_attr(feature = "serde", serde(with = "time::serde::rfc3339"))]
+        pub at: time::OffsetDateTime,
+    }
 
     /// Where a session stands.
     #[cfg(feature = "serde")]
@@ -500,7 +517,7 @@ pub mod session {
     }
 }
 
-/// Charging points (spec 051).
+/// Charging points.
 pub mod point {
     use super::{Classification, EventType};
 
@@ -525,6 +542,13 @@ pub mod point {
         /// (`available`, `charging`, `occupied`, `reserved`, `faulted`,
         /// `unavailable`, `unknown`); `unknown` while the station is offline.
         pub status: String,
+        /// What the station calls the fault while it is `faulted`: an OCPP 1.6
+        /// error code. Absent when it names none; OCPP 2.x states no code here.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        pub fault: Option<String>,
         /// When the station said so, or went silent.
         #[cfg_attr(feature = "serde", serde(with = "time::serde::rfc3339"))]
         pub at: time::OffsetDateTime,
@@ -539,6 +563,7 @@ pub static ALL: &[&EventType] = &[
     &invoice::ISSUED,
     &card::CHANGED,
     &session::CHANGED,
+    &session::REFUSED,
     &point::CHANGED,
 ];
 
@@ -550,14 +575,9 @@ pub fn find(kind: &str) -> Option<&'static EventType> {
 
 /// Whether a subscription pattern admits an event type.
 ///
-/// The one matcher every subscription mechanism uses. Two forms and no more —
-/// a concrete type, or a `*`-terminated prefix — for the reason
-/// `emob_service::authority::Capabilities` gives: a richer grammar makes containment
-/// undecidable, and a subscription table nobody can reason about is one nobody
-/// can audit.
-///
-/// The prefix widens at a **segment** boundary, so `de.emob.cdr.*` does not
-/// admit `de.emob.cdrs.issued`.
+/// A pattern is a concrete type or a `*`-terminated prefix, nothing richer, so that a
+/// subscription table can be audited. The prefix ends at a segment boundary:
+/// `de.emob.cdr.*` does not admit `de.emob.cdrs.issued`.
 ///
 /// ```
 /// use emob_events::{self as events, matches};
@@ -578,9 +598,6 @@ pub fn matches(pattern: &str, event_type: &str) -> bool {
 }
 
 /// Whether a type follows the conventions the module documents.
-///
-/// Exposed so a workspace adding a type gets the same answer the test does,
-/// rather than a review comment.
 #[must_use]
 pub fn segments_are_well_formed(event_type: &str) -> bool {
     event_type.starts_with(PREFIX)
@@ -688,18 +705,18 @@ mod tests {
         }
     }
 
-    /// FR-006: the guide integrators read, the interface manifest and the
+    /// The guide integrators read, the interface manifest and the
     /// catalogue name the same types and schemas.
     #[test]
     fn the_docs_and_the_manifest_list_every_type_and_schema() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let read = |path: &str| std::fs::read_to_string(root.join(path)).expect(path);
-        let guide = read("site/content/docs/run-the-estate.md");
+        let guide = read("site/content/docs/interfaces.md");
         let manifest = read("platform.toml");
         for entry in ALL {
             assert!(
                 guide.contains(&format!("`{}`", entry.kind)),
-                "run-the-estate.md does not list {}",
+                "interfaces.md does not list {}",
                 entry.kind
             );
             let schema = entry.dataschema;
@@ -734,10 +751,8 @@ mod tests {
 
     #[test]
     fn every_type_is_a_fact_rather_than_a_command() {
-        // A type in the imperative is a command wearing an event's clothes, and
-        // a subscriber cannot tell the difference at runtime — so the last word
-        // of every type is a past participle. The proxy is "ends in `ed`"; an
-        // irregular participle is added here with its reason.
+        // The last word of every type is a past participle, tested as "ends in `ed`". Add
+        // an irregular participle here with its reason.
         const IRREGULAR: &[&str] = &[];
 
         for entry in ALL {
@@ -763,6 +778,7 @@ mod tests {
             ("invoice::ISSUED", &invoice::ISSUED),
             ("card::CHANGED", &card::CHANGED),
             ("session::CHANGED", &session::CHANGED),
+            ("session::REFUSED", &session::REFUSED),
             ("point::CHANGED", &point::CHANGED),
         ] {
             let mut source = String::new();
@@ -786,7 +802,7 @@ mod tests {
         }
         assert_eq!(
             ALL.len(),
-            6,
+            7,
             "a type added to ALL is added to this test with its emitter"
         );
     }

@@ -1,10 +1,8 @@
 +++
-title = "Documentation"
-description = "emob documentation: Eichrecht-verified EV charging billing, OCPP 2.1 and OCPI 2.3.0, AFIR price transparency, roaming, settlement and the compliance calendar."
+title = "emob documentation"
+description = "Run emob, connect OCPP stations, set AFIR prices, bill under Eichrecht and roam over OCPI: the documentation of the open-source EV charging platform."
 sort_by = "weight"
 template = "section.html"
 +++
 
-# Documentation
-
-Run the [standalone estate](@/docs/run-the-estate.md) to try an operator shift and sign in as a payer. To embed the Rust libraries, start with [Getting started](@/docs/getting-started.md). The [interface reference](@/docs/interfaces.md) covers service contracts and event delivery. The [glossary](@/docs/glossary.md) explains charging and billing terminology.
+New here? [Run the demo](@/docs/run-the-estate.md), or [use the Rust crates](@/docs/getting-started.md).

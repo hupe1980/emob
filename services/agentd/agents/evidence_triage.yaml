@@ -1,0 +1,18 @@
+# Groups the refused sessions by meter and cause. It reads and reports.
+apiVersion: agentplane.hupe1980.github.io/v1alpha1
+kind: Agent
+metadata:
+  name: evidence_triage
+  version: "1.0.0"
+  annotations:
+    emob.de/title-de: "Messfehler bündeln"
+    emob.de/title-en: "Evidence triage"
+    emob.de/purpose-de: "Fasst abgelehnte Ladevorgänge nach Zähler und Ursache zusammen: eine Ursache, ein Eintrag."
+    emob.de/purpose-en: "Groups refused sessions by meter and cause: one cause, one entry."
+    emob.de/events: "de.emob.session.refused"
+spec:
+  capabilities: { provides: [emob.agent.evidence_triage] }
+  budgets: { max_effects: 20 }
+  tools:
+    - ref: "tool://csmsd/refusals"
+      mutates: false

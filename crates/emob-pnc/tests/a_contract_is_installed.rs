@@ -1,22 +1,13 @@
-//! M6c, for the half that decides *whose* contract this is.
+//! A contract is installed for a vehicle, and a session is authorised by it.
 //!
-//! > A contract certificate is installed against a vehicle, and a session is
-//! > authorised by it.
+//! * a sound chain to another ecosystem's root is refused `[V2G2-925]`;
+//! * a certificate without a known status is not good, over leaf and chain
+//!   `[OPCP §Provisioning Certificate Pool]`;
+//! * the identifier comes off the certificate `[V2G2-108]`, not from the caller;
+//! * one vehicle holds several contracts.
 //!
-//! Every assertion here is about a fact that spans two artefacts, and is
-//! therefore invisible to a crate that validates one chain at a time:
-//!
-//! * a chain that validates **beautifully** against the wrong ecosystem's root
-//!   is a driver this platform has no relationship with `[V2G2-925]`;
-//! * a certificate nobody can vouch for is not one to read as good, and *"leaf
-//!   and chain"* is what `[OPCP §Provisioning Certificate Pool]` asks about;
-//! * the identifier a session is attributed to comes **off the certificate**
-//!   `[V2G2-108]`, so a caller cannot name a different one;
-//! * and one vehicle holds several contracts, which is the shape a map keyed by
-//!   PCID answers with whichever arrived last.
-//!
-//! The DER is OpenSSL's — see [`emob_pnc::fixtures`] — and the last test in the
-//! file runs Hubject's own published test PKI where the working copy has it.
+//! The DER is OpenSSL's, see [`emob_pnc::fixtures`]; the last test runs Hubject's
+//! published test PKI where the working copy has it.
 
 use emob_pnc::fixtures;
 use emob_pnc::{
@@ -57,7 +48,7 @@ fn provisioning_chain() -> Vec<Vec<u8>> {
     ]
 }
 
-/// A contract minted in a **different** ecosystem, whose chain is impeccable.
+/// A contract minted in a different ecosystem, with a sound chain.
 fn foreign_chain() -> Vec<Vec<u8>> {
     vec![
         der(fixtures::FOREIGN_CONTRACT),
@@ -134,8 +125,8 @@ fn a_contract_is_installed_against_a_vehicle_and_both_halves_are_checked() {
     assert!(emob_pnc::may_publish_for(&vehicle.pcid, &["WVW"]).is_ok());
     assert!(emob_pnc::may_publish_for(&vehicle.pcid, &["HUB"]).is_err());
 
-    // Then the contract. The identifier comes **off the certificate**: nothing
-    // in this call names an eMAID, because a check fed by a caller is not one.
+    // Then the contract. The identifier comes off the certificate; the call names no
+    // eMAID.
     let chain = contract_chain();
     let contract = verify_contract(
         &platform,
@@ -167,10 +158,8 @@ fn a_contract_is_installed_against_a_vehicle_and_both_halves_are_checked() {
 
 #[test]
 fn a_contract_from_another_ecosystem_validates_and_is_still_refused() {
-    // The whole of R10, and the reason this crate has no global trust store.
-    // Every signature on this chain checks. Every Annex F profile holds. It
-    // reaches a V2G root — *a* V2G root — and the driver has no relationship
-    // with this platform `[V2G2-925]`.
+    // Every signature and every Annex F profile on this chain is right, and it reaches
+    // the V2G root of another ecosystem `[V2G2-925]`.
     let platform = platform();
     let status = nothing_withdrawn(at());
     let chain = foreign_chain();
@@ -206,10 +195,8 @@ fn a_contract_from_another_ecosystem_validates_and_is_still_refused() {
 
 #[test]
 fn a_certificate_nobody_can_vouch_for_is_not_read_as_good() {
-    // `iso15118::pnc::pki::validate` is handed no evidence, so revocation is
-    // this crate's question to answer. The default `RevocationList` holds nothing, so every answer is
-    // `Unknown` — and `Unknown` is not `Good`, which is the whole reason there
-    // are four standings and not a `bool`.
+    // The default `RevocationList` holds nothing, so every answer is `Unknown`, which
+    // does not authorise.
     let platform = platform();
     let chain = contract_chain();
     let refused = verify_contract(
@@ -231,10 +218,8 @@ fn a_certificate_nobody_can_vouch_for_is_not_read_as_good() {
 
 #[test]
 fn a_withdrawn_sub_ca_takes_the_contracts_under_it_and_not_only_its_own_leaf() {
-    // `[OPCP §Provisioning Certificate Pool]`'s third control step is *"each
-    // delivered certificate (leaf and chain)"*. A check that asked only about
-    // the contract certificate would pass this: the leaf is not listed, and the
-    // sub-CA that signed it was withdrawn this morning.
+    // The leaf is not listed; the sub-CA that signed it is withdrawn. *"each delivered
+    // certificate (leaf and chain)"* `[OPCP §Provisioning Certificate Pool]`.
     let platform = platform();
     let pool = PoolId::new("hubject-ccp");
     let chain = contract_chain();
@@ -273,10 +258,7 @@ fn a_withdrawn_sub_ca_takes_the_contracts_under_it_and_not_only_its_own_leaf() {
 
 #[test]
 fn a_status_older_than_the_operator_vouches_for_is_not_evidence_of_good_standing() {
-    // The failure mode of published data, one PKI along: the file parses, every
-    // signature checks, and the answer is about a world that has moved. A list
-    // from March consulted in September is not evidence that a contract
-    // cancelled in June is still good.
+    // A list from March does not say that a contract is good in September.
     let platform = platform();
     let pool = PoolId::new("hubject-ccp");
     let chain = contract_chain();
@@ -318,10 +300,8 @@ fn a_status_older_than_the_operator_vouches_for_is_not_evidence_of_good_standing
 
 #[test]
 fn a_contract_that_belongs_to_another_provider_is_refused_by_name() {
-    // `[OPCP §Contract Certificate Pool]` keeps each MO's contracts separated.
-    // The identifier's own provider section says which MO a contract belongs
-    // to, so an installation that names the provider it asked about has the
-    // comparison made once rather than at every call site.
+    // The provider section of the identifier says which MO a contract belongs to
+    // `[OPCP §Contract Certificate Pool]`.
     let platform = platform();
     let pool = PoolId::new("hubject-ccp");
     let chain = contract_chain();
@@ -358,10 +338,7 @@ fn a_contract_that_belongs_to_another_provider_is_refused_by_name() {
 
 #[test]
 fn a_certificate_outside_its_own_validity_is_refused_and_the_instant_is_an_argument() {
-    // Every instant in this workspace is an argument, and here it is the whole
-    // demonstration: the same bytes are a contract in 2030 and are not one in
-    // 2019, and a replay two years from now asks the question exactly as it was
-    // asked today.
+    // The same bytes are a contract in 2030 and not in 2019: the instant is an argument.
     let platform = platform();
     let pool = PoolId::new("hubject-ccp");
     let chain = contract_chain();
@@ -435,19 +412,13 @@ fn one_vehicle_holds_several_contracts_and_retiring_it_takes_all_of_them() {
     assert_eq!(book.contracts().count(), 0);
 }
 
-/// The leg CI cannot repeat, run where the working copy has the archive.
+/// Hubject's published chain, run where the working copy has the archive.
 ///
-/// Hubject's provisioning leaves carry `digitalSignature, keyEncipherment` and no
-/// `keyAgreement`, which `[V2G2-822]` requires of the key that does the envelope's ECDH.
-/// So the chain is genuine — it validates against Hubject's own root under no profile —
-/// and it is still not an OEM provisioning certificate, and the refusal names the bit.
-/// The fixture is Hubject's and stays as published; the check is not relaxed to admit it.
+/// Its provisioning leaves carry `digitalSignature, keyEncipherment` and no
+/// `keyAgreement`, which `[V2G2-822]` requires. So the chain validates against Hubject's
+/// root under no profile, and the refusal as a provisioning certificate names the bit.
 ///
-/// `concepts/reference/` is gitignored — it holds third-party publications, indexed with
-/// retrieval URLs so it can be rebuilt — so this skips **by name** rather than
-/// silently, which is the same discipline `check-concepts` keeps about
-/// `concepts/` (D228). A test that quietly passes when its input is missing
-/// reads exactly like one that ran.
+/// `concepts/reference/` is gitignored, so without it the test says that it skipped.
 #[test]
 fn hubjects_own_published_vehicle_certificate_is_genuine_and_refused_for_its_key_usage() {
     let archive = concat!(
@@ -495,10 +466,8 @@ fn hubjects_own_published_vehicle_certificate_is_genuine_and_refused_for_its_key
     );
     let pool = PoolId::new("hubject-open-pnc");
 
-    // Inside every one of those certificates' windows — the sub-CAs run to
-    // December 2022 and the leaf to November 2022. That the instant is an
-    // argument is what makes a published test PKI usable years after it
-    // expired, and it is the same property a disputed session rests on.
+    // Inside every one of those certificates' windows: the sub-CAs run to December 2022
+    // and the leaf to November 2022.
     let at = datetime!(2020-06-01 12:00 UTC);
 
     let mut status = RevocationList::new();

@@ -1,31 +1,13 @@
-//! **M6c: a Plug & Charge session, end to end.**
+//! A Plug & Charge session, from the presented contract to a settled record.
 //!
-//! > A vehicle presents its contract, and the kilowatt-hours it draws become a
-//! > settled record.
+//! Only the car is simulated. OpenSSL encoded the certificates and `iso15118::pnc::pki`
+//! validates them; a private key signed the OCMF records and `ocmf` verifies them; the
+//! transaction goes through the OCPP conversion and `emob_tariff::rate` prices it.
 //!
-//! Everything in this file is real except the car. The certificates are DER
-//! **OpenSSL** encoded, validated against ISO 15118's own Annex F profiles by
-//! `iso15118::pnc::pki`; the meter records are OCMF a private key actually
-//! signed, verified by `ocmf` against a registry entry a provisioning run would
-//! have written; the transaction is assembled through the same OCPP seam every
-//! session in this workspace goes through; and the money is
-//! `emob_tariff::rate`'s.
-//!
-//! # The one thing this proves that a chain validation cannot
-//!
-//! A contract certificate establishes **who**. A signed meter record
-//! establishes **how much**, and — the part that matters here — it states in
-//! its own signed bytes *how strongly the driver was identified*
-//! `[OCMF Tab. 11]`. Those are two independent claims about one session, made
-//! by two parties, and the whole reason `emob-core` owns
-//! `IdentificationStrength` is that they can then be compared.
-//!
-//! So the assertion at the end is not that a certificate parsed. It is that a
-//! session authorised by a contract certificate carries a record whose own
-//! signature says `SECURE`, that `SECURE` is what
-//! `AuthPath::PlugAndCharge` is allowed to claim, and that the eMAID in the
-//! signed payload is the one that came **off the certificate** — never a value
-//! a caller put there.
+//! The contract certificate says who charged. The signed meter record says how much, and
+//! how strongly the driver was identified `[OCMF Tab. 11]`. The test compares the two:
+//! the record says `SECURE`, `AuthPath::PlugAndCharge` may claim it, and the eMAID in the
+//! signed payload is the one on the certificate.
 
 use emob_cdr::{CdrBuilder, EvidenceRef};
 use emob_core::{Direction, PartyId, V2gProtocol};
@@ -126,10 +108,7 @@ fn a_vehicles_contract_authorises_a_session_and_its_kilowatt_hours_settle() {
 
     // ── 2. The contract the Mobility Operator wrote against it ──────────────
     //
-    // Nothing in this call names an eMAID. `[V2G2-108]` puts it in the leaf's
-    // Common Name and that is where it is read: a platform that took it as an
-    // argument would attribute the session to whichever contract the caller
-    // named, and the certificate would be decoration.
+    // The eMAID is read off the leaf's Common Name `[V2G2-108]`; the call names none.
     let contract_chain = vec![
         der(fixtures::CONTRACT),
         der(fixtures::MO_SUB_CA_2),
@@ -164,10 +143,7 @@ fn a_vehicles_contract_authorises_a_session_and_its_kilowatt_hours_settle() {
 
     // ── 4. A station that signs the assignment, rather than being told it ───
     //
-    // The eMAID goes into the payload the private key covers. An identifier a
-    // backend typed beside a session is a claim; one inside the signed bytes is
-    // evidence, and it is the half a dispute two years later can be answered
-    // from.
+    // The eMAID goes into the payload the private key covers.
     let mut rng = Rng::new(6);
     let mut station = VirtualStation::new(0, &mut rng).identifying(Identification::PlugAndCharge {
         emaid: verified.emaid.canonical(),
@@ -196,12 +172,9 @@ fn a_vehicles_contract_authorises_a_session_and_its_kilowatt_hours_settle() {
         "Plug & Charge over ISO 15118-2 is the pairing that exists"
     );
 
-    // The two facts the roadmap kept apart until there was somewhere to put the
-    // second one. `V2gCommunication` is what the **charger implements**, which
-    // is what every `[DA-656 Anh. 2.1.x]` duty is judged on; `Session::negotiated`
-    // is what two parties agreed on the wire, once. A point that implements
-    // both generations and negotiated -2 with a 2018 car is compliant and had a
-    // -2 session, and a record carrying only the first cannot say so.
+    // `V2gCommunication` is what the charger implements, which every
+    // `[DA-656 Anh. 2.1.x]` duty is judged on; `Session::negotiated` is what the two
+    // parties agreed on. This point implements both and negotiated -2.
     let implements = emob_core::station::V2gCommunication::both_generations();
     assert!(
         implements
@@ -238,11 +211,8 @@ fn a_vehicles_contract_authorises_a_session_and_its_kilowatt_hours_settle() {
     assert!(emob_cdr::validate(&cdr).is_settleable());
     assert!(cdr.total_cost().is_some(), "and it carries its own price");
 
-    // The claim the whole file exists for. The record's **own signature** says
-    // the assignment was `SECURE` — `[OCMF Tab. 11]`'s example for a contract
-    // certificate the signature component verified — and that is exactly what
-    // `AuthPath::PlugAndCharge` is allowed to claim. Neither side was told the
-    // other's answer.
+    // The record's own signature says the assignment was `SECURE`, and
+    // `AuthPath::PlugAndCharge` may claim that `[OCMF Tab. 11]`.
     assert_eq!(
         cdr.evidence
             .as_ref()
@@ -262,11 +232,8 @@ fn a_vehicles_contract_authorises_a_session_and_its_kilowatt_hours_settle() {
 
 #[test]
 fn a_din_session_cannot_claim_a_contract_certificate_authorised_it() {
-    // DIN SPEC 70121 is external identification only — a card or an app — so a
-    // session recorded as `din70121` and authorised by a contract certificate
-    // is two stories about one event. Each half is an ordinary value; only the
-    // pair is a contradiction, which is why the check is on the session and not
-    // on either field.
+    // DIN SPEC 70121 is external identification only, so a `din70121` session authorised
+    // by a contract certificate contradicts itself.
     let mut rng = Rng::new(7);
     let mut station = VirtualStation::new(0, &mut rng);
     let plan = SessionPlan::draw(datetime!(2030-06-01 08:00 +2), &mut rng);

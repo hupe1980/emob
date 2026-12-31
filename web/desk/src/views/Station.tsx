@@ -6,7 +6,7 @@ import type { Afir, Map as Drawn, RateView, Shown as Seen, Sheet, StationView } 
 import { clock, count, date, left, percent, quantity, years } from "../format.ts";
 import { Link, navigate } from "../navigation";
 import { Page } from "../Shell";
-import { useSession } from "../session";
+import { useSession, useWho } from "../session";
 import {
   Area,
   Button,
@@ -35,7 +35,6 @@ import { PresenceStatus } from "./Stations";
 import { toolName } from "./Today";
 
 type Part = { view: StationView; api: string; again: () => void };
-const person = (by: string) => by.replace(/^operator:/, "");
 
 function Head({ view }: { view: StationView }) {
   const { write } = useSession();
@@ -101,8 +100,48 @@ function Agents({ view, api, again }: Part) {
   );
 }
 
+/** The certificate the station proves itself with, and a way to a new one. */
+function Certificate({ view, api, again }: Part) {
+  const { write } = useSession();
+  const renew = useAct<Record<string, never>>(`${api}/certificate`);
+  const held = view.station.certificate;
+  if (!held) return null;
+  return (
+    <Panel id="certificate" title={t.station.certificate}>
+      <Facts
+        rows={[
+          [
+            t.station.certificateKey,
+            held.key === "P-384" ? (
+              held.key
+            ) : (
+              <>
+                {held.key} <Status tone="soon">{t.station.oldCurve}</Status>
+              </>
+            ),
+          ],
+          [t.station.validUntil, <Time key="expires" at={held.expires} />],
+          held.signed_unused && [
+            t.station.renewal,
+            <>
+              {t.station.signedUnused} <Time at={held.signed_unused} relative />
+            </>,
+          ],
+        ]}
+      />
+      {write && held.renewable && (
+        <Button disabled={renew.busy} onClick={() => void renew.run({}, again)}>
+          {t.station.renew}
+        </Button>
+      )}
+      <Refusal act={renew} />
+    </Panel>
+  );
+}
+
 const HOLDS = [15, 30, 60, 120, 240, 480];
 function Reservation({ view, api, again }: Part) {
+  const who = useWho();
   const { write } = useSession();
   const reserve = useAct<{ uid: string; minutes: number; reason: string }>(`${api}/reservations`, {
     confirms: true,
@@ -118,7 +157,7 @@ function Reservation({ view, api, again }: Part) {
             {t.station.until(clock(held.until), left(held.until, new Date().toISOString()))}
           </p>
           <p className="text-text-2">
-            {t.station.forCard} {held.card}, {t.station.by} {person(held.by)}
+            {t.station.forCard} {held.card}, {t.station.by} {who(held.by)}
           </p>
           {write && (
             <Button
@@ -179,10 +218,13 @@ function Reservation({ view, api, again }: Part) {
 
 const UNDO_MS = 10_000;
 function Notes({ view, api, again }: Part) {
+  const who = useWho();
   const { write } = useSession();
   const add = useAct<{ text: string }>(`${api}/notes`, { confirms: true });
   const remove = useAct<{ number: number }>(({ number }) => `${api}/notes/${number}/remove`);
   const [gone, setGone] = useState<string>();
+  // Only a note of one's own empties the form; a colleague's leaves what is being written.
+  const [saved, setSaved] = useState(0);
   useEffect(() => {
     if (!gone) return;
     const timer = window.setTimeout(() => setGone(undefined), UNDO_MS);
@@ -197,7 +239,7 @@ function Notes({ view, api, again }: Part) {
           <li key={note.number} className="grid gap-0.5 border-l-2 border-separator pl-3">
             <p className="whitespace-pre-wrap">{note.text}</p>
             <p className="flex flex-wrap items-center gap-2 text-callout text-text-2">
-              {person(note.by)}, <Time at={note.at} />
+              {who(note.by)}, <Time at={note.at} />
               {write && (
                 <Button
                   aria-label={t.station.removeNote(note.number)}
@@ -222,6 +264,7 @@ function Notes({ view, api, again }: Part) {
             {t.station.removed}
             <Button
               icon="undo"
+              disabled={add.busy}
               onClick={() =>
                 void add.run({ text: gone }, () => {
                   setGone(undefined);
@@ -238,8 +281,13 @@ function Notes({ view, api, again }: Part) {
       {write && (
         <Disclosure summary={t.station.addNote}>
           <Form
-            key={notes.at(-1)?.number ?? 0}
-            send={(fields) => void add.run({ text: (fields.text ?? "").trim() }, again)}
+            key={saved}
+            send={(fields) =>
+              void add.run({ text: (fields.text ?? "").trim() }, () => {
+                setSaved((n) => n + 1);
+                again();
+              })
+            }
           >
             <Area
               label={t.station.note}
@@ -295,6 +343,11 @@ function Success({ view }: { view: StationView }) {
               <Link href={`/sessions/${session.position}`} className="tap grow">
                 {t.today.session} {session.transaction}
               </Link>
+              {session.fed_back_kwh !== null && (
+                <span className="text-text-2">
+                  {t.station.fedBack(quantity(session.fed_back_kwh, "kWh"))}
+                </span>
+              )}
               <span className="text-text-2">
                 <Time at={session.at} />
               </span>
@@ -652,6 +705,7 @@ export function Station({ identity }: { identity: string }) {
                 <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(0,24rem)]">
                   <div className="grid min-w-0 gap-4">
                     <Agents {...part} />
+                    <Certificate {...part} />
                     <Success view={view} />
                     <Asset view={view} />
                     <Meters view={view} />

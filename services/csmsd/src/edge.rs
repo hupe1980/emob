@@ -2,10 +2,9 @@
 //!
 //! # A provisioned identity is not a credential
 //!
-//! An OCPP identity is printed on the station's housing. Until spec 005 that was
-//! all `csmsd` asked for: anyone who read it could connect as that station. Now
-//! every `[[stations]]` entry names the security profile it connects with
-//! `[OCPP 2.0.1 Part 2 §A00]`, and [`Gate`] checks the matching credential:
+//! An OCPP identity is printed on the station's housing. Every `[[stations]]` entry therefore
+//! names the security profile it connects with `[OCPP 2.0.1 Part 2 §A00]`, and [`Gate`] checks
+//! the credential:
 //!
 //! | Profile | Transport | Credential checked |
 //! |---|---|---|
@@ -13,29 +12,24 @@
 //! | 2 | TLS (or a declared terminating proxy) | the same |
 //! | 3 | TLS with a client certificate | the chain to `[csms] client_ca` (rustls) and its CN = the identity |
 //!
-//! The estate holds the password's **hash**: a copy of the estate or of the
-//! environment is not a station's password. The kit already refuses a Basic
-//! user name that is not the URL identity (A00.FR.204/207) before [`Gate`] is
-//! asked; an identity nobody provisioned is answered 404, a wrong credential
-//! 401 — both counted on [`Edge`] and logged with the identity.
+//! The estate holds the password's hash, never the password. The kit refuses a Basic user name
+//! that is not the URL identity (A00.FR.204/207) before [`Gate`] is asked. An identity nobody
+//! provisioned is answered 404, a wrong credential 401; both are counted on [`Edge`] and logged
+//! with the identity.
 //!
-//! # TLS, or a reason there is none
+//! # TLS
 //!
-//! [`Security::from_estate`] refuses a non-loopback bind without
-//! `[csms] tls_cert` unless `tls_terminated_by_proxy` is declared — a CSMS that
-//! takes Basic passwords in clear on a public address is handing them out. With
-//! a client CA, a certificate is *offered* — verified when presented, absent
-//! for a profile-2 station — and [`Gate`] decides per station whether it was
-//! required.
+//! [`Security::from_estate`] refuses a non-loopback bind without `[csms] tls_cert` unless
+//! `tls_terminated_by_proxy` is declared: Basic passwords would cross the network in clear.
+//! With a client CA, a certificate is *offered*, verified when presented and absent for a
+//! profile-2 station, and [`Gate`] decides per station whether it was required.
 //!
 //! # How much a station may say
 //!
-//! The kit bounds all of it: sessions (`max_connections`, answered 503),
-//! handshakes (count and timeout), dead peers (keepalive), a live peer that
-//! talks too much (`messages_per_minute`, answered `SecurityError` before the
-//! handler) and one that says nothing at all (`idle_timeout_secs`, measured on
-//! OCPP messages, never pings). [`Edge`] counts each refusal from the kit's
-//! session events.
+//! The kit bounds sessions (`max_connections`, answered 503), handshakes (count and timeout),
+//! dead peers (keepalive), a peer that talks too much (`messages_per_minute`, answered
+//! `SecurityError` before the handler) and one that says nothing (`idle_timeout_secs`, measured
+//! on OCPP messages, never pings). [`Edge`] counts each refusal from the kit's session events.
 
 use std::net::SocketAddr;
 use std::path::Path;
@@ -172,6 +166,7 @@ impl Security {
                 &cert,
                 &key,
                 csms.client_ca.as_deref().map(|ca| csms.path(ca)).as_deref(),
+                csms.p384_only,
             )?),
             None => None,
         };
@@ -204,12 +199,26 @@ fn pem_error(path: &Path, error: impl std::fmt::Display) -> EstateError {
 /// The listener's TLS: profile 2 alone, or profiles 2 and 3 side by side when
 /// a client CA is configured — a certificate is then verified when presented
 /// and may be absent, and `Gate` decides per station which one it requires.
-fn server_tls(cert: &Path, key: &Path, client_ca: Option<&Path>) -> Result<ServerTls, EstateError> {
-    match client_ca {
-        Some(ca) => ServerTls::with_optional_client_auth(cert, key, ca),
-        None => ServerTls::new(cert, key),
+fn server_tls(
+    cert: &Path,
+    key: &Path,
+    client_ca: Option<&Path>,
+    p384_only: bool,
+) -> Result<ServerTls, EstateError> {
+    let mut builder = ServerTls::builder();
+    if p384_only {
+        builder = builder.p384_only();
     }
-    .map_err(|e| pem_error(cert, e))
+    builder
+        .certificate(cert, key)
+        .and_then(|tls| match client_ca {
+            Some(ca) => tls
+                .client_roots(ca)?
+                .allow_missing_client_certificate()
+                .build(),
+            None => tls.build(),
+        })
+        .map_err(|e| pem_error(cert, e))
 }
 
 /// What the edge refused, counted.
@@ -271,29 +280,30 @@ impl Edge {
     /// Follow the kit's session events: count its refusals, log the opens.
     pub async fn watch(self: Arc<Self>, csms: CsmsHandle) {
         let mut events = csms.events();
-        loop {
-            match events.recv().await {
-                Ok(SessionEvent::Opened {
+        while let Some(event) = events.recv().await {
+            match event {
+                SessionEvent::Opened {
                     identity, version, ..
-                }) => {
+                } => {
                     tracing::info!(station = %identity, ocpp = %version, "station connected");
                 }
-                Ok(SessionEvent::RateLimited { identity }) => {
+                SessionEvent::RateLimited { identity } => {
                     self.counters.rate_limited.fetch_add(1, Ordering::Relaxed);
                     tracing::warn!(station = %identity, "a station is over its message budget");
                 }
-                Ok(SessionEvent::Closed {
+                SessionEvent::Closed {
                     identity,
                     reason: DisconnectReason::Idle(idle),
-                }) => {
+                    ..
+                } => {
                     self.counters.idle_closed.fetch_add(1, Ordering::Relaxed);
                     tracing::warn!(station = %identity, ?idle, "closed a silent session");
                 }
-                Ok(SessionEvent::Refused {
+                SessionEvent::Refused {
                     identity,
                     reason,
                     remote,
-                }) => {
+                } => {
                     let station = identity
                         .as_ref()
                         .map(ToString::to_string)
@@ -307,9 +317,7 @@ impl Edge {
                     };
                     counter.fetch_add(1, Ordering::Relaxed);
                 }
-                Ok(_) => {}
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                _ => {}
             }
         }
     }
@@ -360,12 +368,15 @@ fn credential_of(station: &Station) -> Result<Credential, (&'static str, String)
     }
 }
 
-/// Where admission finds a station (spec 021): the registry, read on every
+/// Where admission finds a station: the registry, read on every
 /// connection, so a registered station connects and a retired one is refused
-/// without a restart (SR-146).
+/// without a restart.
 pub trait Registry: Send + Sync + 'static {
     /// The station registered under `identity`, and the point it is.
     fn admit(&self, identity: &str) -> Option<(ChargePoint, Station)>;
+
+    /// The certificate an admitted station presented.
+    fn presented(&self, identity: &str, certificate: crate::certificates::StationCertificate);
 }
 
 /// Decides whether a station may connect: its provisioning, its version and
@@ -383,9 +394,8 @@ impl Gate {
     }
 
     async fn decide(&self, auth: Auth) -> AuthOutcome {
-        // An identity nobody provisioned is answered 404 rather than 401, so
-        // an operator can tell a typo from a bad password
-        // `[OCPP 2.0.1 Part 4 §3.1.1]` — and before any hash is computed.
+        // 404 and not 401 for an identity nobody provisioned, so an operator can tell a typo from a
+        // bad password `[OCPP 2.0.1 Part 4 §3.1.1]`, and before any hash is computed.
         let Some((point, station)) = self.registry.admit(auth.identity.as_str()) else {
             return AuthOutcome::Unknown;
         };
@@ -393,12 +403,16 @@ impl Gate {
             tracing::warn!(station = %auth.identity, remote = %auth.remote, profile = %auth.profile, "{why}");
             AuthOutcome::Reject
         };
-        // The station speaks the version it was provisioned for, whatever it
-        // would rather: the admission pins it, and one that does not offer
-        // it is refused `[OCPP 2.0.1 Part 4 §3.2]`.
+        // The admission pins the station to the version it was provisioned for; one that does not
+        // offer it is refused `[OCPP 2.0.1 Part 4 §3.2]`.
         let version = point.ocpp;
-        let admit =
-            move |point| AuthOutcome::from(Admission::new().context(point).version(version));
+        let admit = move |point| {
+            let admitted = crate::registry::Admitted {
+                point,
+                queue: Arc::default(),
+            };
+            AuthOutcome::from(Admission::new().context(admitted).version(version))
+        };
         let Ok(credential) = credential_of(&station) else {
             return refuse("the station has no credential provisioned");
         };
@@ -425,8 +439,11 @@ impl Gate {
             }
             (Credential::Password { .. }, _) => refuse("the station sent no Basic password"),
             (Credential::Certificate, Credentials::ClientCertificate { der }) => {
-                match common_name(&der) {
-                    Some(name) if name == auth.identity.as_str() => admit(point),
+                match crate::certificates::read(&der) {
+                    Some((name, certificate)) if name == auth.identity.as_str() => {
+                        self.registry.presented(&name, certificate);
+                        admit(point)
+                    }
                     _ => refuse("the station's certificate names another identity"),
                 }
             }
@@ -454,9 +471,9 @@ pub fn verify_password(hash: &str, password: &[u8]) -> bool {
     })
 }
 
-/// The Argon2id hash of the password a station of `version` is configured
-/// with: hex for 1.6's `AuthorizationKey`, UTF-8 of at least 16 characters for
-/// 2.x's `BasicAuthPassword` — the octets the station will send.
+/// The Argon2id hash of the password a station of `version` is configured with: hex for 1.6's
+/// `AuthorizationKey`, UTF-8 of at least 16 characters for 2.x's `BasicAuthPassword`. It covers
+/// the octets the station will send.
 ///
 /// # Errors
 ///
@@ -472,77 +489,6 @@ pub fn hash_password(version: Version, configured: &str) -> Result<String, Strin
         .hash_password(password.as_bytes(), &salt)
         .map(|hash| hash.to_string())
         .map_err(|error| error.to_string())
-}
-
-/// The subject Common Name of a DER certificate, if it has one.
-///
-/// Enough DER to walk `Certificate → tbsCertificate → subject` and find the
-/// last `2.5.4.3` attribute. The certificate has already been verified by
-/// rustls against `client_ca`; this only reads who it names.
-#[must_use]
-pub fn common_name(der: &[u8]) -> Option<String> {
-    /// One TLV: (tag, contents, rest).
-    fn tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
-        let (&tag, rest) = input.split_first()?;
-        let (&first, mut rest) = rest.split_first()?;
-        let len = if first < 0x80 {
-            usize::from(first)
-        } else {
-            let count = usize::from(first & 0x7f);
-            if count == 0 || count > 4 || rest.len() < count {
-                return None;
-            }
-            let (bytes, after) = rest.split_at(count);
-            rest = after;
-            bytes
-                .iter()
-                .fold(0_usize, |acc, b| (acc << 8) | usize::from(*b))
-        };
-        (rest.len() >= len).then(|| (tag, &rest[..len], &rest[len..]))
-    }
-    const SEQUENCE: u8 = 0x30;
-    const SET: u8 = 0x31;
-    const CN: &[u8] = &[0x55, 0x04, 0x03];
-
-    let (SEQUENCE, certificate, _) = tlv(der)? else {
-        return None;
-    };
-    let (SEQUENCE, tbs, _) = tlv(certificate)? else {
-        return None;
-    };
-    let mut fields = tbs;
-    // version [0] EXPLICIT is optional.
-    if fields.first() == Some(&0xa0) {
-        fields = tlv(fields)?.2;
-    }
-    // serialNumber, signature, issuer, validity — then subject.
-    for _ in 0..4 {
-        fields = tlv(fields)?.2;
-    }
-    let (SEQUENCE, mut subject, _) = tlv(fields)? else {
-        return None;
-    };
-    let mut found = None;
-    while !subject.is_empty() {
-        let (SET, mut set, rest) = tlv(subject)? else {
-            return None;
-        };
-        subject = rest;
-        while !set.is_empty() {
-            let (SEQUENCE, attribute, rest) = tlv(set)? else {
-                return None;
-            };
-            set = rest;
-            let (0x06, oid, value) = tlv(attribute)? else {
-                return None;
-            };
-            if oid == CN {
-                let (_, text, _) = tlv(value)?;
-                found = Some(String::from_utf8(text.to_vec()).ok()?);
-            }
-        }
-    }
-    found
 }
 
 #[cfg(test)]
@@ -561,8 +507,10 @@ mod tests {
 
     #[test]
     fn sr_041_the_common_name_is_read_from_the_certificate() {
-        assert_eq!(common_name(&der(CP_1)).as_deref(), Some("CP-1"));
-        assert_eq!(common_name(b"not a certificate"), None);
+        let (name, certificate) = crate::certificates::read(&der(CP_1)).unwrap();
+        assert_eq!(name, "CP-1");
+        assert_eq!(certificate.key, crate::certificates::P256);
+        assert!(crate::certificates::read(b"not a certificate").is_none());
     }
 
     #[test]

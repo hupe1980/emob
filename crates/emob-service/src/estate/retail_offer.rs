@@ -81,14 +81,13 @@ impl RetailTerms {
     }
 }
 
-/// The reference a roaming partner echoes for a charge under agreement
-/// `agreement`: `A` and the first 35 hex digits of its SHA-256 (spec 043).
+/// The reference a roaming partner echoes for a charge under agreement `agreement`: `A`
+/// and the first 35 hex digits of its SHA-256.
 ///
 /// OCPI bounds `authorization_reference` at 36 characters
-/// `[OCPI 2.3.0 §mod_tokens_authorizationinfo_object]`, and an agreement's own
-/// id is 64. The reference is a function of the id alone, so the provider that
-/// answers the authorisation and the biller that reads it back from the record
-/// compute the same one, and nothing has to be stored to recover it.
+/// `[OCPI 2.3.0 §mod_tokens_authorizationinfo_object]`, and an agreement's own id is 64.
+/// The provider that answers the authorisation and the biller that reads the record back
+/// both compute it from the id, so nothing is stored.
 #[must_use]
 pub fn roaming_reference(agreement: &str) -> String {
     let digest = hex::encode(Sha256::digest(format!("roaming-reference-v1:{agreement}")));

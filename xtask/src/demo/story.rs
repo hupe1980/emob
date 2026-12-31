@@ -1,10 +1,9 @@
 //! The morning the demo plays, and the one clock it is played on.
 //!
-//! The story is fixed — which station, which card, when, for how long, and the
-//! one tampered record — and the seed decides the rest: the meters' keys and
-//! registers and every session's energy. Its events are walked in simulated
-//! order, so what reaches the wire, and therefore every 1.6 transaction id, CDR
-//! key and invoice number, is the same at any `--speed`.
+//! The story is fixed: which station, which card, when, for how long, and the one
+//! tampered record. The seed decides the meters' keys and registers and every session's
+//! energy. Events are walked in simulated order, so every 1.6 transaction id, CDR key and
+//! invoice number is the same at any `--speed`.
 
 use std::sync::Mutex;
 use std::time::Instant;

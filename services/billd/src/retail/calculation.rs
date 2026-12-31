@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 use emob_billing::handover;
 use emob_billing::{Counterparty, InvoiceBuilder, Subscription, TaxStatus};
 use emob_cdr::Cdr;
-use emob_core::{Currency, Money, PartyId};
-use emob_service::estate::{Billing, RetailAccountKind};
+use emob_core::{Currency, Money, PartyId, TimeZone};
+use emob_service::estate::{Billing, FeedBackVat, RetailAccountKind};
 use rust_decimal::Decimal;
 use sha2::{Digest as _, Sha256};
 
@@ -39,7 +39,9 @@ fn fee_evidence(agreement: &str, offer: &str, month: time::Date) -> String {
 
 impl Candidate {
     pub(super) fn confirmation(&self, actor: &emob_service::Actor, revision: u32) -> String {
-        digest(&("retail-confirm/2", actor, &self.content, revision))
+        // A credit given since the review is one the clerk has not seen.
+        let credited: Vec<_> = self.summary.lines.iter().map(|l| &l.credited).collect();
+        digest(&("retail-confirm/3", actor, &self.content, revision, credited))
     }
 
     /// Name the close: every line gets the reference it is handed over under.
@@ -53,7 +55,26 @@ impl Candidate {
     }
 }
 
+/// What a line is for; the word it is kept under.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Session,
+    Monthly,
+    FeedBack,
+}
+
+impl Kind {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Session => "session",
+            Self::Monthly => "monthly",
+            Self::FeedBack => "feed_back",
+        }
+    }
+}
+
 struct Item<'a> {
+    kind: Kind,
     /// Whether the document carries it.
     billed: bool,
     description: String,
@@ -61,8 +82,7 @@ struct Item<'a> {
     evidence: String,
     agreement: &'a Agreement,
     source: String,
-    monthly: bool,
-    /// A partner record's CPO and stated gross (spec 043).
+    /// A partner record's CPO and stated gross.
     roamed: Option<&'a crate::Roamed>,
     gross: Decimal,
     net: Decimal,
@@ -74,18 +94,19 @@ fn rounded(value: Decimal) -> Decimal {
         .amount()
 }
 
-fn rated(
+/// Whether a record may be settled under `agreement`: it names it, falls into
+/// its time and its offer, and its signed evidence holds.
+fn authorized(
     agreement: &Agreement,
     received: &crate::Received,
     provider: &PartyId,
-    rate: Decimal,
-) -> Result<Cdr, &'static str> {
+) -> Result<(), &'static str> {
     let original = &received.cdr;
     let terms = &agreement.offer.terms;
     let bound = received.retail.as_ref().ok_or("missing_authorization")?;
-    // A partner's record names the agreement only through the reference
-    // emob gave the partner when it authorised the card (spec 043); a local
-    // record carries the agreement and its offer from `csmsd`.
+    // A partner's record names the agreement only through the reference emob
+    // gave the partner when it authorised the card; a local record carries the
+    // agreement and its offer from `csmsd`.
     let named = if received.roamed.is_some() {
         bound.emaid == agreement.emaid
             && original.authorization_reference.as_deref()
@@ -114,13 +135,8 @@ fn rated(
             &terms.code,
             original.started_at,
         )
-        // A partner's record is unpriced here: its own amount is kept beside it.
-        || (received.roamed.is_none() && !original.was_priced_with(&terms.base))
     {
         return Err("authorization_mismatch");
-    }
-    if terms.fees.vat != rate || terms.point.country_code() != "DE" {
-        return Err("unsupported_tax_evidence");
     }
     if original.supersedes.is_some() {
         return Err("cdr_correction_requires_review");
@@ -133,18 +149,114 @@ fn rated(
     {
         return Err("unverified_evidence");
     }
-    original
+    Ok(())
+}
+
+fn rated(
+    agreement: &Agreement,
+    received: &crate::Received,
+    provider: &PartyId,
+    rate: Decimal,
+) -> Result<Cdr, &'static str> {
+    let terms = &agreement.offer.terms;
+    authorized(agreement, received, provider)?;
+    // A partner's record is unpriced here: its own amount is kept beside it.
+    if received.roamed.is_none() && !received.cdr.was_priced_with(&terms.base) {
+        return Err("authorization_mismatch");
+    }
+    if terms.fees.vat != rate || terms.point.country_code() != "DE" {
+        return Err("unsupported_tax_evidence");
+    }
+    received
+        .cdr
         .rerated_with(&terms.retail_tariff().map_err(|_| "unsupported_offer")?)
         .map_err(|_| "unrateable_evidence")
 }
 
+/// What a driver is paid for a record of energy fed back: the credit `csmsd`
+/// recorded, under the price the agreement was made with.
+fn credited(
+    agreement: &Agreement,
+    received: &crate::Received,
+    credit: &emob_cdr::FeedBackCredit,
+    provider: &PartyId,
+    vat: Option<FeedBackVat>,
+) -> Result<Decimal, &'static str> {
+    authorized(agreement, received, provider)?;
+    if credit.tariff_fingerprint != agreement.offer.terms.base.fingerprint() {
+        return Err("authorization_mismatch");
+    }
+    match vat {
+        None => Err("feed_back_vat_not_stated"),
+        Some(FeedBackVat::NotSubject) => Ok(credit.amount.amount()),
+    }
+}
+
+/// The line of a credit: its own, and negative.
+fn credit_item<'a>(
+    agreement: &'a Agreement,
+    received: &crate::Received,
+    amount: Decimal,
+    zone: &TimeZone,
+) -> Item<'a> {
+    let key = received.cdr.key.to_string();
+    Item {
+        kind: Kind::FeedBack,
+        billed: true,
+        description: fed_back(&received.cdr, zone),
+        evidence: session_evidence(&key, payloads(received), &agreement.offer.reference),
+        agreement,
+        source: key,
+        roamed: None,
+        gross: -amount,
+        net: -amount,
+    }
+}
+
+/// The line of a session; its net is set when the document is built.
+fn session_item<'a>(
+    agreement: &'a Agreement,
+    received: &'a crate::Received,
+    record: &Cdr,
+    zone: &TimeZone,
+) -> Item<'a> {
+    let key = received.cdr.key.to_string();
+    let gross = record
+        .cost
+        .as_ref()
+        .expect("rerating returns a rated CDR")
+        .gross()
+        .amount();
+    Item {
+        kind: Kind::Session,
+        billed: false,
+        description: described(&received.cdr, zone),
+        evidence: session_evidence(&key, payloads(received), &agreement.offer.reference),
+        agreement,
+        source: key,
+        roamed: received.roamed.as_ref(),
+        gross: rounded(gross),
+        net: Decimal::ZERO,
+    }
+}
+
 /// A session as its line reads: where, how much and the day.
-fn described(cdr: &Cdr) -> String {
+fn described(cdr: &Cdr, zone: &TimeZone) -> String {
     format!(
         "{} · {} kWh · {}",
         cdr.evse_id,
         cdr.total_energy.kwh().normalize(),
-        cdr.ended_at.to_offset(time::UtcOffset::UTC).date()
+        zone.local(cdr.ended_at).date
+    )
+}
+
+/// The same for energy fed back.
+fn fed_back(cdr: &Cdr, zone: &TimeZone) -> String {
+    format!(
+        "{} · {} kWh zurückgespeist · {}",
+        cdr.evse_id,
+        cdr.total_energy.kwh().normalize(),
+        zone.local(cdr.ended_at).date
     )
 }
 
@@ -158,13 +270,13 @@ fn payloads(received: &crate::Received) -> &[[u8; 32]] {
 }
 
 /// Rate a record whose signed values were not billed yet this month, and
-/// remember them: one signed measurement bills once, so a second record
-/// restating it under another id is set aside (spec 043, SR-030).
-fn once(
+/// remember them. A second record with the same signed values under another id
+/// restates the charge and is set aside.
+fn once<T>(
     measured: &mut std::collections::BTreeSet<[u8; 32]>,
     received: &crate::Received,
-    rate: impl FnOnce() -> Result<Cdr, &'static str>,
-) -> Result<Cdr, &'static str> {
+    rate: impl FnOnce() -> Result<T, &'static str>,
+) -> Result<T, &'static str> {
     let digests = payloads(received).to_vec();
     if digests.iter().any(|d| measured.contains(d)) {
         return Err("measurement_already_billed");
@@ -196,12 +308,14 @@ pub(super) fn prepare(
     input: &super::http::Request,
     period: Period,
     profile: &Profile,
+    vat: Option<FeedBackVat>,
 ) -> Candidate {
     let rate = Decimal::from(19); // Domestic standard-rated retail supply (UStG §12(1)).
     let mut summary = Summary::empty(&input.account, &input.period);
     let mut records = Vec::new();
     let mut subs = Vec::new();
     let mut items = Vec::new();
+    let mut credits: Vec<Item<'_>> = Vec::new();
     if unsupported_account(seller, profile, &input.account) {
         summary.hold(&input.account, "unsupported_tax_evidence");
     }
@@ -218,7 +332,7 @@ pub(super) fn prepare(
             summary.hold(&input.account, "conflicting_agreement");
             continue;
         }
-        match monthly(ag, rate, period) {
+        match monthly(ag, rate, period, state.zone()) {
             Ok(Some((sub, item))) => {
                 subs.push(sub);
                 items.push(item);
@@ -227,11 +341,15 @@ pub(super) fn prepare(
             Err(reason) => summary.hold(&ag.id, reason),
         }
     }
-    // One signed measurement bills once: a second record carrying the same
-    // signed values under another id is a partner restating a charge
-    // (spec 043, SR-030).
+    // One signed measurement bills once.
     let mut measured = std::collections::BTreeSet::new();
-    for received in state.received().filter(|r| period.contains(r.cdr.ended_at)) {
+    // A discharge rests on the same signed values as the draw beside it.
+    let mut measured_back = std::collections::BTreeSet::new();
+    let (first, following) = period.bounds(state.zone());
+    for received in state
+        .received()
+        .filter(|r| first <= r.cdr.ended_at && r.cdr.ended_at < following)
+    {
         let Some(binding) = received.retail.as_ref() else {
             continue;
         };
@@ -242,27 +360,26 @@ pub(super) fn prepare(
             continue;
         };
         let key = received.cdr.key.to_string();
+        if let Some(credit) = &received.feed_back {
+            // A business that feeds back makes a supply and is owed a credit
+            // note of its own `[UStG §14(2)]`: not billed, and reported.
+            if profile.account.kind == RetailAccountKind::Fleet {
+                summary.set_aside(&key, "feed_back_of_a_business");
+                continue;
+            }
+            match once(&mut measured_back, received, || {
+                credited(ag, received, credit, provider, vat)
+            }) {
+                Ok(amount) => credits.push(credit_item(ag, received, amount, state.zone())),
+                Err(reason) => summary.hold(&key, reason),
+            }
+            continue;
+        }
         match once(&mut measured, received, || {
             rated(ag, received, provider, rate)
         }) {
             Ok(record) => {
-                let gross = record
-                    .cost
-                    .as_ref()
-                    .expect("rerating returns a rated CDR")
-                    .gross()
-                    .amount();
-                items.push(Item {
-                    billed: false,
-                    description: described(&received.cdr),
-                    evidence: session_evidence(&key, payloads(received), &ag.offer.reference),
-                    agreement: ag,
-                    source: key,
-                    monthly: false,
-                    roamed: received.roamed.as_ref(),
-                    gross: rounded(gross),
-                    net: Decimal::ZERO,
-                });
+                items.push(session_item(ag, received, &record, state.zone()));
                 records.push(record);
             }
             // A partner's record that does not hold is not billed and does
@@ -271,23 +388,25 @@ pub(super) fn prepare(
             Err(reason) => summary.hold(&key, reason),
         }
     }
-    if items.is_empty() && summary.withheld.is_empty() {
+    if items.is_empty() && credits.is_empty() && summary.withheld.is_empty() {
         summary.hold(&input.account, "no_billable_items");
     }
+    let when = (period, state.zone());
+    // A month a car only fed back in has no invoice, only its credit.
+    let invoice =
+        (!items.is_empty()).then(|| build(seller, profile, when, rate, &records, subs, &mut items));
+    items.append(&mut credits);
     let (keys, known) = section_keys(state, &mut summary, &items);
-    if !items.is_empty() {
-        match build(seller, profile, period, rate, &records, subs, &mut items) {
-            Some(invoice) => totals(&mut summary, &items, &keys, rate, &invoice),
-            None => summary.hold(&input.account, "invalid_invoice"),
-        }
+    match invoice {
+        Some(None) => summary.hold(&input.account, "invalid_invoice"),
+        built => totals(&mut summary, &items, &keys, rate, built.flatten().as_ref()),
     }
     if summary.withheld.is_empty() {
         summary.state = "ready".into();
     }
-    let content = digest(&("retail-month/2", provider, &summary));
     Candidate {
+        content: digest(&("retail-month/2", provider, &summary)),
         summary,
-        content,
         sections: keys
             .into_iter()
             .skip(known)
@@ -336,19 +455,28 @@ fn totals(
     items: &[Item<'_>],
     keys: &[(String, String)],
     rate: Decimal,
-    invoice: &Invoice,
+    invoice: Option<&Invoice>,
 ) {
     summary.tax_rate = (rate / Decimal::ONE_HUNDRED).normalize().to_string();
-    summary.net = money(invoice.taxable_total().amount());
-    summary.tax = money(invoice.tax_total().amount());
-    summary.gross = money(invoice.gross_total().amount());
-    summary.rounding = money(invoice.payable_rounding().amount());
-    summary.payable = money(invoice.payable_total().amount());
+    let mut payable = Decimal::ZERO;
+    if let Some(invoice) = invoice {
+        summary.net = money(invoice.taxable_total().amount());
+        summary.tax = money(invoice.tax_total().amount());
+        summary.gross = money(invoice.gross_total().amount());
+        summary.rounding = money(invoice.payable_rounding().amount());
+        payable = invoice.payable_total().amount();
+    }
+    let credits = || items.iter().filter(|item| item.kind == Kind::FeedBack);
+    if credits().next().is_some() {
+        let earned: Decimal = credits().map(|item| -item.gross).sum();
+        payable -= earned;
+        summary.fed_back = Some(money(earned));
+    }
+    summary.payable = money(payable);
     for item in items {
-        let kind = if item.monthly { "monthly" } else { "session" };
         summary.lines.push(Line {
             reference: None,
-            kind: kind.into(),
+            kind: item.kind.as_str().into(),
             source: item.source.clone(),
             agreement: item.agreement.id.clone(),
             section: keys
@@ -366,6 +494,7 @@ fn totals(
             cpo: item.roamed.map(|r| r.cpo.to_string()),
             cpo_net: item.roamed.map(|r| money(r.stated_net)),
             cpo_gross: item.roamed.and_then(|r| r.stated_gross).map(money),
+            credited: None,
         });
     }
     summary.sections = keys
@@ -382,14 +511,14 @@ fn totals(
         .collect();
 }
 
-fn monthly(
-    ag: &Agreement,
+fn monthly<'a>(
+    ag: &'a Agreement,
     rate: Decimal,
     period: Period,
-) -> Result<Option<(Subscription, Item<'_>)>, &'static str> {
+    zone: &TimeZone,
+) -> Result<Option<(Subscription, Item<'a>)>, &'static str> {
     let terms = &ag.offer.terms;
-    let first = period.start.midnight().assume_utc();
-    let following = period.next.midnight().assume_utc();
+    let (first, following) = period.bounds(zone);
     let ends = terms.until().into_iter().chain(ag.ended_at).min();
     if ag.at.max(terms.from()) >= following || ends.is_some_and(|at| at <= first) {
         return Ok(None);
@@ -421,12 +550,12 @@ fn monthly(
     Ok(Some((
         subscription,
         Item {
+            kind: Kind::Monthly,
             billed: false,
             description: format!("{} · {} · {}", terms.name, ag.emaid, period.start),
             evidence: fee_evidence(&ag.id, &ag.offer.reference, period.start),
             agreement: ag,
             source: ag.id.clone(),
-            monthly: true,
             roamed: None,
             gross: fee,
             net,
@@ -437,7 +566,7 @@ fn monthly(
 fn build(
     seller: &Billing,
     profile: &Profile,
-    period: Period,
+    (period, zone): (Period, &TimeZone),
     rate: Decimal,
     records: &[Cdr],
     subscriptions: Vec<Subscription>,
@@ -457,6 +586,7 @@ fn build(
         "PREVIEW",
         period.next,
         (period.start, period.end()),
+        zone.clone(),
         crate::daemon::counterparty(seller),
         buyer,
     )
@@ -474,7 +604,7 @@ fn build(
     let mut by_record = BTreeMap::new();
     let mut monthly = Vec::new();
     for (index, item) in items.iter().enumerate() {
-        if item.monthly {
+        if item.kind == Kind::Monthly {
             monthly.push(index);
         } else if by_record.insert(item.source.clone(), index).is_some() {
             return None;

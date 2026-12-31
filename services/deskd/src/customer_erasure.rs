@@ -3,7 +3,6 @@
 
 use std::sync::Arc;
 
-use axum::extract::State;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use schemars::JsonSchema;
@@ -11,8 +10,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::Page;
-use crate::api::{Answer, Body, Operator, Privacy, Problem, at, valid_reference};
+use crate::api::{Answer, Body, Privacy, Problem, at, valid_reference};
 use crate::fetch::Why;
+use crate::signin::Desk;
 
 pub(crate) fn routes() -> Router<Arc<Page>> {
     Router::new()
@@ -23,15 +23,12 @@ pub(crate) fn routes() -> Router<Arc<Page>> {
 }
 
 async fn ask<T: serde::de::DeserializeOwned>(
-    desk: &Page,
-    operator: &Operator,
+    desk: &Desk,
     action: &str,
     input: &Value,
 ) -> Result<T, Why> {
     let url = at(&desk.empd, &format!("/v1/empd/customer/erasure/{action}"));
-    desk.reader
-        .operator_action(&url, &operator.token, input)
-        .await
+    desk.reader.act(&url, input).await
 }
 
 /// `GET /api/customer-erasure`: what other platforms asked for, due first.
@@ -71,11 +68,8 @@ pub struct ErasureReference {
     pub scheme: Option<String>,
 }
 
-async fn requests(
-    State(desk): State<Arc<Page>>,
-    Privacy(operator): Privacy,
-) -> Answer<ErasureRequests> {
-    ask(&desk, &operator, "requests", &json!({}))
+async fn requests(desk: Desk, _: Privacy) -> Answer<ErasureRequests> {
+    ask(&desk, "requests", &json!({}))
         .await
         .map(|items| Json(ErasureRequests { items }))
         .map_err(|why| Problem::asked("empd", why))
@@ -172,13 +166,12 @@ impl Action<'_> {
 }
 
 async fn run(
-    desk: &Page,
-    operator: &Operator,
+    desk: &Desk,
     action: Action<'_>,
     subject: &str,
     input: &Value,
 ) -> Result<Json<Erasure>, Why> {
-    let answer: Erasure = ask(desk, operator, action.name(), input).await?;
+    let answer: Erasure = ask(desk, action.name(), input).await?;
     if answer.subject == subject && action.accepts(&answer) {
         Ok(Json(answer))
     } else {
@@ -186,48 +179,24 @@ async fn run(
     }
 }
 
-async fn status(
-    State(desk): State<Arc<Page>>,
-    Privacy(operator): Privacy,
-    Body(asked): Body<Subject>,
-) -> Answer<Erasure> {
-    run(
-        &desk,
-        &operator,
-        Action::Status,
-        &asked.subject,
-        &json!(asked),
-    )
-    .await
-    .map_err(|why| Problem::asked("empd", why))
+async fn status(desk: Desk, _: Privacy, Body(asked): Body<Subject>) -> Answer<Erasure> {
+    run(&desk, Action::Status, &asked.subject, &json!(asked))
+        .await
+        .map_err(|why| Problem::asked("empd", why))
 }
 
-async fn review(
-    State(desk): State<Arc<Page>>,
-    Privacy(operator): Privacy,
-    Body(asked): Body<Subject>,
-) -> Answer<Erasure> {
-    run(
-        &desk,
-        &operator,
-        Action::Review,
-        &asked.subject,
-        &json!(asked),
-    )
-    .await
-    .map_err(|why| Problem::asked("empd", why))
+async fn review(desk: Desk, _: Privacy, Body(asked): Body<Subject>) -> Answer<Erasure> {
+    run(&desk, Action::Review, &asked.subject, &json!(asked))
+        .await
+        .map_err(|why| Problem::asked("empd", why))
 }
 
-async fn confirm(
-    State(desk): State<Arc<Page>>,
-    Privacy(operator): Privacy,
-    Body(asked): Body<Confirm>,
-) -> Answer<Erasure> {
+async fn confirm(desk: Desk, _: Privacy, Body(asked): Body<Confirm>) -> Answer<Erasure> {
     if !valid_reference(&asked.operation) {
         return Err(Problem::invalid());
     }
     let action = Action::Confirm(&asked.operation);
-    run(&desk, &operator, action, &asked.subject, &json!(asked))
+    run(&desk, action, &asked.subject, &json!(asked))
         .await
         .map_err(|why| Problem::confirmed("empd", why))
 }

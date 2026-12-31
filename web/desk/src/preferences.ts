@@ -1,10 +1,11 @@
-// The two things the desk remembers in the browser: the language and the appearance.
+// What the desk remembers in the browser: the language, the appearance, and whether single keys act.
 import { useSyncExternalStore } from "react";
 import { type Lang, lang, speak } from "./words.ts";
 
 export type Appearance = "system" | "light" | "dark";
 const LANGUAGE = "emob-language";
 const APPEARANCE = "emob-appearance";
+const KEYS = "emob-keys";
 
 const listeners = new Set<() => void>();
 let turn = 0;
@@ -40,6 +41,8 @@ function keep(key: string, value: string) {
 const language = (value: string | null | undefined): Lang | undefined =>
   value === "de" || value === "en" ? value : undefined;
 export let appearance: Appearance = "system";
+/** Whether a key alone acts. Who dictates or shakes switches it off [WCAG 2.2 SC 2.1.4]. */
+export let singleKeys = true;
 
 function dress() {
   if (appearance === "system") delete document.documentElement.dataset.theme;
@@ -52,6 +55,12 @@ export function begin() {
   const look = kept(APPEARANCE);
   appearance = look === "light" || look === "dark" ? look : "system";
   dress();
+  singleKeys = kept(KEYS) !== "off";
+}
+export function chooseKeys(on: boolean) {
+  keep(KEYS, on ? "on" : "off");
+  singleKeys = on;
+  changed();
 }
 export function chooseLanguage(next: Lang) {
   if (next === lang) return;

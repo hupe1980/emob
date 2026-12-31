@@ -1,59 +1,28 @@
-//! `poid` — the service that publishes an operator's charge points.
+//! `poid`: the service that publishes an operator's charge points.
 //!
-//! # What it decides, and what it must not
+//! `[AFIR Art. 20(2)]` makes an operator's static and dynamic point data available free
+//! of charge through the national access point, and `[AFIR Art. 20(3)]` makes the API
+//! registered there free and unrestricted. In Germany the format is the **DATEX II
+//! Recharging profile**, mandatory from 14.04.2026 `[DATEX-II-Profil]`.
 //!
-//! `[AFIR Art. 20(2)]` makes an operator's static and dynamic point data
-//! available free of charge through the national access point, and
-//! `[AFIR Art. 20(3)]` makes the API registered there free and unrestricted.
-//! In Germany the format is not a choice: from 14.04.2026 the feed speaks the
-//! **DATEX II Recharging profile** `[DATEX-II-Profil]`.
+//! The documents are [`emob_poi`]'s. This service decides *when* a snapshot goes out,
+//! *which* dynamic updates have accumulated since the last one, and records *whether the
+//! access point took it*.
 //!
-//! The documents are [`emob_poi`]'s. What is here is the half a domain crate
-//! cannot have: *when* a snapshot goes out, *which* dynamic updates have
-//! accumulated since the last one, and *whether the access point took it*. The
-//! service composes; it does not describe.
+//! - **[`Poid::snapshot`]** builds the table and first asks [`Feed::check`]. It refuses a
+//!   station whose power claim contradicts its own points, and a rate published at a site
+//!   on a different clock: a `22:00` night price written in `Europe/Berlin` starts an
+//!   hour late in `Europe/Lisbon`.
+//! - **[`Poid::status`]** builds a change. It addresses a facility at the version the
+//!   table published it at, and a consumer silently drops a reference to a version it
+//!   never received `[DATEX-II-Profil]`. So it resolves against the snapshot the access
+//!   point **took**, and refuses without one, or when the estate has changed since:
+//!   publish the table first.
+//! - **[`Poid::accepted`]** records a push the access point took, and keeps what that
+//!   document put on the record ([`emob_poi::datex::Published`]). A push that failed
+//!   leaves the feed unconfirmed, and [`Poid::stale`] reports it.
 //!
-//! # A snapshot is a claim about now, so it is refused before it is sent
-//!
-//! [`Feed::check`] is not a formality and it runs before every publication:
-//! a station whose power claim contradicts its own points, and — the half that
-//! is otherwise silent — a **rate published at a site on a different clock**. A
-//! `22:00` night price written in `Europe/Berlin` and published at a site in
-//! `Europe/Lisbon` is a well-formed document, a lawful tariff, a real site, and
-//! a price that starts an hour after the driver standing there thinks it does.
-//! Nothing fails until somebody compares a bill against a map.
-//!
-//! # The dynamic half references the static half at a version
-//!
-//! A status message addresses a facility **at the version the table published
-//! it at**, and `[DATEX-II-Profil]` gives a consumer no way to resolve a
-//! reference to a version it never received. So a status publication that
-//! preceded its own table is a document every consumer silently drops — which is
-//! why [`Poid::status`] refuses to produce one before a snapshot has been
-//! accepted, rather than sending it and hoping.
-//!
-//! **And "a snapshot" is not the question — *which* snapshot is.** Recording
-//! only that one was taken, and checking an update's references against the
-//! service's own current inventory, leaves every change an operator makes
-//! between the two facts: a point added, a facility revised, a station
-//! renumbered. The update resolved perfectly against the estate and named
-//! versions the access point had never received, and the consumer dropped it in
-//! the silence the paragraph above describes — the very failure this service
-//! says it exists to prevent, reached through the *inventory* rather than
-//! through the order (D308).
-//!
-//! So [`Poid::accepted`] takes the publication itself and keeps
-//! [`emob_poi::datex::Published`] — what that document put on the record — and
-//! [`Poid::status`] resolves against **that**. The remedy for a refusal is to
-//! publish the table first, which is what the operator owed anyway.
-//!
-//! # No I/O
-//!
-//! Nothing here opens a socket. [`Poid::snapshot`] and [`Poid::status`] return
-//! the documents and the daemon sends them; [`Poid::accepted`] records a push
-//! the access point **took**. A push that failed leaves the feed unconfirmed,
-//! so [`Poid::stale`] reports it rather than the service forgetting — the same
-//! separation `tariffd` keeps between attempting a delivery and recording one.
+//! Nothing here opens a socket; the daemon sends the documents.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs, clippy::pedantic)]
@@ -74,10 +43,7 @@ use emob_poi::{Feed, PoiError, Rate};
 /// What a national access point was last told, and when.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Accepted {
-    /// When the publication this service built was written.
-    ///
-    /// The document's own instant, read off it rather than supplied beside it:
-    /// a caller that stated this separately could state it differently.
+    /// When the publication this service built was written, read off the document.
     #[serde(with = "time::serde::rfc3339")]
     pub published_at: time::OffsetDateTime,
     /// When the access point accepted it.
@@ -99,11 +65,9 @@ pub enum PublishError {
 
     /// A dynamic update was asked for before any snapshot was accepted.
     ///
-    /// A status message addresses a facility at the version the **table**
-    /// published it at, and a consumer that never received that table cannot
-    /// resolve the reference. `[DATEX-II-Profil]` gives it no way to ask, so
-    /// the message is dropped in silence — a charger that reads `available`
-    /// here and is missing from every map, with nothing failing anywhere.
+    /// A status message addresses a facility at the version the **table** published it
+    /// at; a consumer without that table drops the message in silence
+    /// `[DATEX-II-Profil]`.
     #[error(
         "no snapshot has been accepted yet, so a status message would reference facility versions \
          no consumer has: publish the table first [DATEX-II-Profil]"
@@ -156,10 +120,8 @@ pub struct Poid<'a> {
     pub sites: Vec<Site>,
     /// The published rate for a point, when it has one.
     ///
-    /// A closure rather than a field on the point, for [`Feed`]'s own reason:
-    /// prices change on a different clock from concrete, and the same point may
-    /// be published under different rates to different access points. In a
-    /// deployment this reads what `tariffd` published.
+    /// A closure rather than a field on the point, because prices change without the
+    /// point changing, and a point may have different rates at different access points.
     pub rate_for: &'a (dyn Fn(&ChargingPoint) -> Option<Rate> + Sync),
     /// What the access point last accepted.
     accepted: Option<Accepted>,
@@ -185,11 +147,8 @@ impl<'a> Poid<'a> {
         }
     }
 
-    /// The feed this service publishes, assembled from its own inventory.
-    ///
-    /// One value, so the references in a status message address facilities at
-    /// the versions the table publishes them at. There is no second inventory
-    /// to drift from — which is the whole reason [`Feed`] takes both halves.
+    /// The feed this service publishes, assembled from its own inventory, so the
+    /// references in a status message are the table's.
     fn feed(&self) -> Feed<'_> {
         Feed {
             publisher: self.publisher.clone(),
@@ -201,18 +160,14 @@ impl<'a> Poid<'a> {
         }
     }
 
-    /// The static publication — `[AFIR Art. 20(2)(a)–(b)]`.
+    /// The static publication `[AFIR Art. 20(2)(a)–(b)]`.
     ///
-    /// `published_at` is an argument rather than a clock, because a snapshot
-    /// replayed two years later has to produce the same bytes: a national
-    /// access point keeps what it was sent, and an operator asked to show what
-    /// it published has to be able to produce it again.
+    /// `published_at` is an argument, so a replayed snapshot produces the same bytes.
     ///
     /// # Errors
     ///
-    /// [`PublishError::Feed`] when the inventory contradicts itself, or a rate
-    /// is published at a site on a different clock. A feed is not published
-    /// before its own contradictions are.
+    /// [`PublishError::Feed`] when the inventory contradicts itself, or a rate is
+    /// published at a site on a different clock.
     pub fn snapshot(
         &self,
         published_at: time::OffsetDateTime,
@@ -220,13 +175,12 @@ impl<'a> Poid<'a> {
         Ok(self.feed().table(published_at)?)
     }
 
-    /// The dynamic publication — `[AFIR Art. 20(2)(f)]`.
+    /// The dynamic publication `[AFIR Art. 20(2)(f)]`.
     ///
     /// # Errors
     ///
-    /// [`PublishError::NoSnapshotYet`] before any table has been accepted — see
-    /// the type for why that is a refusal rather than a warning — and
-    /// [`PublishError::Feed`] when an update addresses something the table does
+    /// [`PublishError::NoSnapshotYet`] before any table has been accepted, and
+    /// [`PublishError::Feed`] when an update addresses something the accepted table does
     /// not carry at that version.
     pub fn status(
         &self,
@@ -242,16 +196,10 @@ impl<'a> Poid<'a> {
             .status(&accepted.published, delivery, updates, published_at)?)
     }
 
-    /// Record a snapshot the access point **took**.
+    /// Record a snapshot the access point **took**. Call it after the push, never before.
     ///
-    /// Called after the push, never before it. A push that failed leaves the
-    /// feed unconfirmed and [`Self::stale`] reports it, which is the whole
-    /// reason recording a delivery is a separate act from attempting one.
-    ///
-    /// It takes the **publication**, not a description of one: what a status
-    /// message may address is the set of facility versions and rate names that
-    /// document carried, and only the document knows them. Its instant comes
-    /// off it for the same reason.
+    /// It takes the **publication**, because what a status message may address is the set
+    /// of facility versions and rate names that document carried.
     pub fn accepted(&mut self, publication: &TablePublication, at: time::OffsetDateTime) {
         self.accepted = Some(Accepted {
             published_at: publication.published_at(),
@@ -260,11 +208,8 @@ impl<'a> Poid<'a> {
         });
     }
 
-    /// Put back what the journal says the access point took.
-    ///
-    /// The fold's half of [`Self::accepted`]. Not a second way to state the
-    /// answer: [`crate::Ledger`] is the only caller, and what it hands over is
-    /// what a publication already put on the record.
+    /// Put back what the journal says the access point took: [`crate::Ledger`]'s half of
+    /// [`Self::accepted`].
     pub fn restore(&mut self, accepted: Accepted) {
         self.accepted = Some(accepted);
     }
@@ -275,12 +220,8 @@ impl<'a> Poid<'a> {
         self.accepted.as_ref()
     }
 
-    /// Whether the feed has gone unrefreshed for longer than `within`.
-    ///
-    /// `None` while it is current. A feed nobody refreshed is one route
-    /// planners and comparison sites are reading as though it were, which is
-    /// the failure mode of published data: nothing errors, and the map is
-    /// simply wrong.
+    /// Whether the feed has gone unrefreshed for longer than `within`; `None` while it is
+    /// current.
     #[must_use]
     pub fn stale(&self, now: time::OffsetDateTime, within: time::Duration) -> Option<Stale> {
         match &self.accepted {
@@ -299,14 +240,54 @@ impl<'a> Poid<'a> {
     }
 }
 
-/// Each point's price at `at`: the version of its station's tariff in force
-/// then, as the feed publishes it, named `<tariff>-<Preisstand>` — the code
-/// the price page, the display and the receipt show (specs 015, 016).
+/// `tariff` as the feed can state it, or why it cannot.
+///
+/// A price with a restriction the profile has no field for would read as
+/// unconditional, and one with a fraction of a cent has no `AmountOfMoney`
+/// `[DATEX-II-Profil]`. Neither is rounded or trimmed: the point goes out
+/// without a price.
+pub(crate) fn statable(tariff: &emob_tariff::Tariff, id: String) -> Result<Rate, String> {
+    let (rate, notes) = emob_poi::rate::publish(tariff, id);
+    if let Some(note) = notes.iter().find(|note| {
+        !matches!(
+            note,
+            emob_poi::rate::RateNote::OccupancyFeeHasNoPriceType { .. }
+        )
+    }) {
+        return Err(note.to_string());
+    }
+    rate.in_cents().map_err(|error| error.to_string())?;
+    Ok(rate)
+}
+
+/// The tariffs in force at `at` whose price the feed leaves out, by id, each
+/// with the reason.
 ///
 /// # Errors
 ///
 /// [`emob_service::estate::EstateError`] for tariffs that do not build into a
 /// history.
+pub fn unpublishable(
+    tariffs: &[emob_service::estate::TariffSpec],
+    at: time::OffsetDateTime,
+) -> Result<std::collections::BTreeMap<String, String>, emob_service::estate::EstateError> {
+    Ok(emob_service::estate::histories(tariffs)?
+        .into_iter()
+        .filter_map(|(id, history)| {
+            let reason = statable(history.in_force_at(at)?, id.clone()).err()?;
+            Some((id, reason))
+        })
+        .collect())
+}
+
+/// Each point's price at `at`: the version of its station's tariff in force then, as the
+/// feed publishes it, named `<tariff>-<Preisstand>`, the code the price page, the display
+/// and the receipt show. A point whose price the feed cannot state is absent
+/// ([`unpublishable`]).
+///
+/// # Errors
+///
+/// [`emob_service::estate::EstateError`] for tariffs that do not build into a history.
 pub fn rates(
     estate: &http::Estate,
     at: time::OffsetDateTime,
@@ -319,8 +300,7 @@ pub fn rates(
         .filter_map(|station| {
             let tariff = histories.get(&station.tariff)?.in_force_at(at)?;
             let id = format!("{}-{}", station.tariff, tariff.fingerprint().code());
-            let (rate, _notes) = emob_poi::rate::publish(tariff, id);
-            Some((station.evse.clone(), rate))
+            Some((station.evse.clone(), statable(tariff, id).ok()?))
         })
         .collect())
 }

@@ -177,7 +177,6 @@ fn day(at: OffsetDateTime) -> String {
 ///
 /// The operator reads it, signs it and names it in `[security] file`. It has one
 /// `Canonical` per public URL the estate's daemons answer on [RFC 9116 §2.5.2].
-#[cfg(feature = "serde")]
 #[must_use]
 pub fn draft(security: &crate::estate::Security, public_urls: &[String]) -> String {
     let mut text = String::from(
@@ -225,7 +224,6 @@ pub fn draft(security: &crate::estate::Security, public_urls: &[String]) -> Stri
 }
 
 /// The estate sections a draft reads: `[security]` and every public URL.
-#[cfg(feature = "serde")]
 #[derive(serde::Deserialize)]
 struct Draftable {
     #[serde(default)]
@@ -239,7 +237,6 @@ struct Draftable {
 }
 
 /// A section's `public_url`, and nothing else it holds.
-#[cfg(feature = "serde")]
 #[derive(serde::Deserialize)]
 struct PublicUrl {
     #[serde(default)]
@@ -255,7 +252,6 @@ struct PublicUrl {
 ///
 /// The estate does not parse, has no `[security]`, or lacks the `contact` or
 /// `expires` without which a file is never served.
-#[cfg(feature = "serde")]
 pub fn draft_estate(text: &str) -> Result<String, String> {
     let draftable: Draftable = crate::estate::from_str(text).map_err(|error| error.to_string())?;
     let security = draftable

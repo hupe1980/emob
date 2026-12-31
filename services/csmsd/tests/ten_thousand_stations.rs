@@ -1,10 +1,9 @@
-//! Spec 021, SC-002: the registry at the size of a real network.
+//! The registry at the size of a large network.
 //!
-//! Ten thousand stations seeded into one CSMS, then searched the way the
-//! station page's search box does. The bound is the release build's (50 ms);
-//! a debug build is held to ten times that, so the test still catches a
-//! quadratic step rather than a slow machine. The fleet is spread over
-//! Germany, so the map (spec 022) has an extent to lay its grid over.
+//! Ten thousand stations seeded into one CSMS, then searched the way the station page's search
+//! box does. The bound is 50 ms in a release build and ten times that in a debug build, which
+//! still catches a quadratic step. The fleet is spread over Germany, so the map has an extent
+//! for its grid.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -61,6 +60,7 @@ fn ten_thousand_stations_are_searched_in_one_pass() {
         per_minute: None,
         occupancy_per_minute: None,
         session_fee: None,
+        feed_back: None,
         valid_from: None,
     }
     .to_tariff(0)
@@ -97,7 +97,7 @@ fn ten_thousand_stations_are_searched_in_one_pass() {
     assert!(page.total > 3_000);
     assert!(started.elapsed().as_millis() < bound);
 
-    // Spec 022: the whole fleet is a bounded grid, and a cell's area is a search.
+    // The whole fleet is a bounded grid, and a cell's area is a search.
     let started = std::time::Instant::now();
     let map = csmsd::read::map_of(&csmsd, "", None);
     assert!(started.elapsed().as_millis() < bound);

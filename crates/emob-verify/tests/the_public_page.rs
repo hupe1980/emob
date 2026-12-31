@@ -1,4 +1,4 @@
-//! Spec 017: the public verifier's worked example verifies, and its tampered
+//! The public verifier's worked example verifies, and its tampered
 //! copy does not — checked with the very functions the WebAssembly module
 //! exports, on the text the page carries.
 

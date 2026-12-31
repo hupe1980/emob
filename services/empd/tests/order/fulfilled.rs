@@ -1,4 +1,4 @@
-//! Spec 049: an order another platform hands over is acknowledged, fulfilled by
+//! An order another platform hands over is acknowledged, fulfilled by
 //! an operator issuing the card, then suspended, resumed and ended — each step
 //! told as `order@1`, `product-lifecycle@1` and `de.emob.card.changed`.
 use std::sync::{Arc, Mutex};
@@ -12,6 +12,10 @@ use empd::roles;
 use serde_json::{Value, json};
 
 use super::{authorize_card, demo, enrol_action, journal_path, retail_fixture, start_with_clock};
+
+fn operator() -> &'static str {
+    emob_service::idp::bearer("leitstelle", &["read", "write"])
+}
 
 const ESALES_SEND: &str = "whsec_WG6FzUJcaV9z6Y+T+PxbTpKBPKd1oPsK";
 const KONTO_SEND: &str = "whsec_GvZKN+qcJ8DGI6w4AYhHNuBUAJyoxcXr";
@@ -215,7 +219,7 @@ async fn an_order_is_fulfilled_suspended_resumed_and_ended() {
     assert_eq!(running.book.lock().unwrap().journal().head().unwrap(), head);
 
     // The operator issues the card for it.
-    let writer = Some("operator-token");
+    let writer = Some(operator());
     let input = json!({"account":"PAYER-FLEET","stock":"STOCK-1004","point":live.terms.point,"plan":live.terms.code});
     let (status, review) = enrol_action(addr, "preview", writer, &input).await;
     assert_eq!(status, 200, "{review}");
@@ -333,7 +337,7 @@ async fn an_order_is_fulfilled_suspended_resumed_and_ended() {
 /// The operator issues stock card `STOCK-1004` (`04AB0000000004`) on the
 /// fleet account, for `order` when one is named; the agreement's id.
 async fn enrol(o: &Ordering, order: Option<Value>) -> String {
-    let writer = Some("operator-token");
+    let writer = Some(operator());
     let input = json!({"account":"PAYER-FLEET","stock":"STOCK-1004","point":o.live.terms.point,"plan":o.live.terms.code});
     let (status, review) = enrol_action(o.addr, "preview", writer, &input).await;
     assert_eq!(status, 200, "{review}");
@@ -409,6 +413,57 @@ async fn sr_141_an_operator_enrolled_agreement_is_not_the_senders_to_change() {
         assert!(fact.get("suspend").is_none(), "{fact}");
         assert!(fact.get("ended").is_none(), "{fact}");
     }
+    o.running.kill().await;
+}
+
+/// A `resume` lifts a suspension. On an agreement that is running, or that has
+/// ended, there is none: the item fails and nothing is told as active.
+// 068-audit-fixes/FR-034
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_resume_without_a_suspension_is_refused() {
+    let o = ordering("fr-034").await;
+    let add = json!({
+        "profile": "order@1", "client_reference": "ORD-34", "account": "PAYER-FLEET",
+        "items": [{ "id": "1", "action": "add",
+                    "extensions": { "de.emob": { "point": o.live.terms.point.to_string(), "plan": o.live.terms.code } } }]
+    });
+    assert_eq!(order(o.addr, ESALES_SEND, o.frozen, &add).await.0, 202);
+    let agreement = enrol(
+        &o,
+        Some(json!({"sender":"esales","client_reference":"ORD-34","item":"1"})),
+    )
+    .await;
+    let change = |action: &str, reference: &str| {
+        json!({
+            "profile": "order@1", "client_reference": reference,
+            "items": [{ "id": "1", "action": action, "product": { "id": agreement } }]
+        })
+    };
+    let refused = async |body: Value| {
+        let (_, answer) = order(o.addr, ESALES_SEND, o.frozen, &body).await;
+        assert_eq!(answer["items"][0]["state"], "failed", "{answer}");
+        assert_eq!(
+            answer["items"][0]["reason"]["code"], "order.refused",
+            "{answer}"
+        );
+    };
+
+    refused(change("resume", "RES-RUNNING")).await;
+    // Ended while suspended: still nothing to resume.
+    let stop = suspend("SUSP-34", &agreement);
+    assert_eq!(order(o.addr, ESALES_SEND, o.frozen, &stop).await.0, 202);
+    let end = change("delete", "END-34");
+    let (_, ended) = order(o.addr, ESALES_SEND, o.frozen, &end).await;
+    assert_eq!(ended["items"][0]["state"], "completed", "{ended}");
+    refused(change("resume", "RES-ENDED")).await;
+
+    for fact in facts(&o.running, "order_received") {
+        assert!(fact.get("resume").is_none(), "{fact}");
+    }
+    assert_eq!(
+        authorize_card(o.addr, "04AB0000000004").await["status"],
+        "Blocked"
+    );
     o.running.kill().await;
 }
 

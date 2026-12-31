@@ -1,9 +1,9 @@
-//! The tokens of the `OpenID` Connect provider customers sign in at.
+//! The tokens of the `OpenID` Connect providers customers and staff sign in at.
 //!
 //! [`Provider`] reads the provider's discovery document and keys and checks
-//! what it signed: an access token ([`Provider::access`], for `empd`), an ID
+//! what it signed: an access token ([`Provider::access`], in every daemon), an ID
 //! token ([`Provider::id`]) and a logout token ([`Provider::logout`], both for
-//! `portald`). Signatures are asymmetric only, and every instant is an argument.
+//! [`crate::session`]). Signatures are asymmetric only, and every instant is an argument.
 
 use std::time::Duration;
 
@@ -91,13 +91,36 @@ impl Cache {
     }
 }
 
-/// The person an access token names.
+/// What a verified access token says.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Person {
-    /// [`subject`] of the token's issuer and `sub`.
+pub struct Access {
+    /// [`subject`] of the token's issuer and `sub`: the person, or the agent.
     pub subject: String,
     /// When the token expires, in Unix seconds.
     pub expires: i64,
+    /// The client it was issued to [RFC 9068 §2.2].
+    pub client: Option<String>,
+    claims: serde_json::Map<String, serde_json::Value>,
+}
+
+impl Access {
+    /// The texts under `claim`: a string or a list of them. The claim is taken
+    /// by its exact name, else as a path (`realm_access.roles`).
+    #[must_use]
+    pub fn values(&self, claim: &str) -> Vec<&str> {
+        let found = self.claims.get(claim).or_else(|| {
+            let mut parts = claim.split('.');
+            let first = self.claims.get(parts.next()?)?;
+            parts.try_fold(first, |value, part| value.get(part))
+        });
+        match found {
+            Some(serde_json::Value::String(one)) => vec![one],
+            Some(serde_json::Value::Array(many)) => {
+                many.iter().filter_map(serde_json::Value::as_str).collect()
+            }
+            _ => Vec::new(),
+        }
+    }
 }
 
 /// What a verified ID token says.
@@ -107,6 +130,8 @@ pub struct Login {
     pub subject: String,
     /// The provider's session, which a logout token names.
     pub sid: String,
+    /// What the person is called, when the provider says so (`profile`).
+    pub name: Option<String>,
 }
 
 /// What a verified logout token says.
@@ -150,7 +175,7 @@ impl core::fmt::Debug for Provider {
 }
 
 impl Provider {
-    /// The provider `[portal.sign_in]` names. Nothing is fetched yet.
+    /// The provider a `sign_in` section names. Nothing is fetched yet.
     ///
     /// # Panics
     /// When the TLS backend cannot start, which a build with its features never does.
@@ -284,6 +309,78 @@ impl Provider {
         self.metadata_in(&mut cache, now).await
     }
 
+    /// An access token for the client itself [RFC 6749 §4.4], and when it
+    /// expires in Unix seconds: how `agentd` signs an agent in.
+    ///
+    /// # Errors
+    /// [`Refused::Provider`] when the provider cannot be asked, refuses the
+    /// client or answers no bearer token.
+    pub async fn client_credentials(
+        &self,
+        secret: &crate::config::Secret,
+        now: i64,
+    ) -> Result<(crate::config::Secret, i64), Refused> {
+        #[derive(Deserialize)]
+        struct Granted {
+            access_token: String,
+            token_type: String,
+            #[serde(default)]
+            expires_in: Option<i64>,
+        }
+        let metadata = self.metadata(now).await?;
+        let unusable =
+            |why: String| Refused::Provider(format!("{}: {why}", metadata.token_endpoint));
+        // `client_secret_basic` is the default [OIDC Discovery 1.0 §3].
+        let basic = metadata
+            .token_endpoint_auth_methods_supported
+            .as_ref()
+            .is_none_or(|methods| methods.iter().any(|m| m == "client_secret_basic"));
+        // Some providers take the audience from the request, the others ignore it.
+        let mut form = vec![
+            ("grant_type", "client_credentials"),
+            ("audience", self.audience.as_str()),
+        ];
+        let mut request = self.http.post(&metadata.token_endpoint);
+        if basic {
+            let encode = crate::session::form_encode;
+            let pair = format!("{}:{}", encode(&self.client_id), encode(secret.expose()));
+            let pair = base64::engine::general_purpose::STANDARD.encode(pair);
+            request = request.header("Authorization", format!("Basic {pair}"));
+        } else {
+            form.push(("client_id", &self.client_id));
+            form.push(("client_secret", secret.expose()));
+        }
+        let mut answer = request
+            .header("Accept", "application/json")
+            .form(&form)
+            .send()
+            .await
+            .map_err(|e| unusable(e.without_url().to_string()))?;
+        if !answer.status().is_success() {
+            return Err(unusable(format!("answered {}", answer.status())));
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = answer
+            .chunk()
+            .await
+            .map_err(|e| unusable(e.without_url().to_string()))?
+        {
+            if body.len() + chunk.len() > MAX_ANSWER {
+                return Err(unusable("the answer is larger than 256 KiB".into()));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        // The body holds a token: a parse error names its place, never its text.
+        let granted: Granted = serde_json::from_slice(&body)
+            .map_err(|e| unusable(format!("the token answer: {:?}", e.classify())))?;
+        if !granted.token_type.eq_ignore_ascii_case("bearer") {
+            return Err(unusable("the token is no bearer token".into()));
+        }
+        // Without a lifetime it is used once [RFC 6749 §5.1].
+        let expires = now + granted.expires_in.unwrap_or(0).clamp(0, 86_400);
+        Ok((crate::config::Secret::new(granted.access_token), expires))
+    }
+
     /// The discovery document as it was last read; the provider is not asked.
     #[must_use]
     pub fn known(&self) -> Option<Metadata> {
@@ -369,18 +466,23 @@ impl Provider {
     /// # Errors
     /// [`Refused::Token`] with the check that failed; [`Refused::Provider`]
     /// when the keys cannot be read.
-    pub async fn access(&self, text: &str, now: i64) -> Result<Person, Refused> {
+    pub async fn access(&self, text: &str, now: i64) -> Result<Access, Refused> {
         let (header, claims) = self.verified(text, now).await?;
         if kind(&header) != Some("at+jwt") {
-            return Err(token("not an access token (typ is not at+jwt)"));
+            return Err(token(
+                "not an access token: its typ is not at+jwt [RFC 9068 §2.1]; Keycloak sets it with the \
+                 client's \"Use \\\"at+jwt\\\" as access token header type\"",
+            ));
         }
         if !claims.aud.all().contains(&self.audience) {
             return Err(token("another audience"));
         }
         let expires = claims.unexpired(now)?;
-        Ok(Person {
+        Ok(Access {
             subject: subject(&self.issuer, claims.sub()?),
             expires,
+            client: claims.client_id.or(claims.azp),
+            claims: claims.rest,
         })
     }
 
@@ -400,8 +502,13 @@ impl Provider {
             return Err(token("another nonce"));
         }
         let subject = subject(&self.issuer, claims.sub()?);
+        let name = ["name", "preferred_username"]
+            .iter()
+            .find_map(|claim| claims.rest.get(*claim)?.as_str())
+            .map(called)
+            .filter(|name| !name.is_empty());
         let sid = claims.sid.ok_or_else(|| token("no sid"))?;
-        Ok(Login { subject, sid })
+        Ok(Login { subject, sid, name })
     }
 
     /// Check a logout token [OIDC BCL 1.0 §2.6].
@@ -453,6 +560,12 @@ impl Provider {
         }
         Ok(())
     }
+}
+
+/// A name as it is shown: one line, 80 characters at most.
+fn called(name: &str) -> String {
+    let line: String = name.chars().filter(|c| !c.is_control()).take(80).collect();
+    line.trim().to_owned()
 }
 
 /// The `typ` of a token, lower case and without `application/` [RFC 9068 §2.1].
@@ -539,7 +652,12 @@ struct Claims {
     #[serde(default)]
     jti: Option<String>,
     #[serde(default)]
+    client_id: Option<String>,
+    #[serde(default)]
     events: Option<serde_json::Map<String, serde_json::Value>>,
+    /// Everything else: the roles, under the name the estate gives.
+    #[serde(flatten)]
+    rest: serde_json::Map<String, serde_json::Value>,
 }
 
 impl Claims {

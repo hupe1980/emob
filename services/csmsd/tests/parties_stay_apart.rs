@@ -1,25 +1,20 @@
-//! N72: one party's credentials never reach another party's stations,
-//! sessions, records or bills.
+//! One party's credentials never reach another party's stations, sessions, records or bills.
 //!
-//! One deployment is one tenant (`<origin>/tenants/<tenant>/emob/<daemon>`), so
-//! "another tenant" inside an estate is another **party**: a partner CPO or
-//! eMSP, a station, a customer. The estate runs in-process — `empd`, `billd`,
-//! `roamd`, `csmsd` on loopback over the demo estate — with two partners,
-//! `DE*AAA` and `DE*BBB` (each an eMSP and a CPO), a hub `DE*HUB` that declares
-//! `DE*AAA` alone, two stations and two customers, an `agentd` principal
-//! delegated over `DE*AAA`, and two agents at `csmsd`'s gate: one of the CPO's
-//! own party and one of `DE*AAA`'s.
+//! One deployment is one tenant (`<origin>/tenants/<tenant>/emob/<daemon>`), so the parties
+//! inside an estate are partner CPOs and eMSPs, stations and customers. `empd`, `billd`,
+//! `roamd` and `csmsd` run in-process on loopback over the demo estate, with two partners,
+//! `DE*AAA` and `DE*BBB` (each an eMSP and a CPO), a hub `DE*HUB` that declares `DE*AAA` alone,
+//! two stations, two customers, and two agents at `csmsd`'s gate: one of the CPO's own party
+//! and one of `DE*AAA`'s.
 //!
-//! B's objects are put in place through B's own credentials, then every
-//! credential kind that is not B's tries every resource family of B's it can
-//! name: a table of rows, each named, each with the refusal it must get. A
-//! few rows are **controls** — the same credential on its own object — so a
-//! refusal cannot pass because the credential works nowhere. After the
-//! attempts, B's objects are what they were.
+//! B's objects are made with B's own credentials. Then every credential kind that is not B's
+//! tries every resource family of B's it can name: a table of rows, each with the refusal it
+//! must get. Control rows use the same credential on its own object, so that a refusal cannot
+//! pass because the credential works nowhere. Afterwards B's objects are unchanged.
 //!
-//! The table is held complete: every credential kind × resource family pair,
-//! and every capability in `emob_service::authority::caps::ALL`, has a row or
-//! an entry saying why it is not reachable by construction.
+//! Every pair of credential kind and resource family has a row, or an entry saying why it
+//! cannot be reached, and every capability in `emob_service::authority::caps::ALL` acts on a
+//! family here.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
@@ -27,11 +22,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use emob_core::{PartyId, Role};
+use emob_core::PartyId;
 use emob_service::authority::caps;
 use emob_service::estate::{self, Env};
 use emob_service::journal::Journal as _;
-use emob_service::{Actor, Capabilities, Identity, PartyScope, Principal, Shutdown};
+use emob_service::{Actor, Identity, Shutdown};
 use ocpi_kit::client::{ClientConfig, OcpiClient};
 use ocpi_kit::server::{InMemoryTokenStore, OcpiRouter};
 use ocpi_kit::transport::CredentialsToken;
@@ -39,8 +34,12 @@ use ocpi_kit::types::Url as KitUrl;
 use ocpp_kit::v1_6;
 use serde_json::{Value, json};
 
-const DEMO: &str = include_str!("../../../deploy/estate.example.toml");
-const OPERATOR: &str = "operator-token";
+static DEMO: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    emob_service::idp::shared().in_estate(include_str!("../../../deploy/estate.example.toml"))
+});
+fn operator() -> &'static str {
+    emob_service::idp::bearer("leitstelle", &["read", "write"])
+}
 const SERVICE: &str = "service-token";
 const GOOD_CARD: &str = "04A1B2C3D4E5F6";
 /// The demo station's password, hex of `mock-station-secret`.
@@ -48,18 +47,15 @@ const CP1_PASSWORD: &str = "6d6f636b2d73746174696f6e2d736563726574";
 const TOKEN_A_OF_A: &str = "token-a-for-de-aaa";
 const TOKEN_A_OF_B: &str = "token-a-for-de-bbb";
 const TOKEN_A_OF_HUB: &str = "token-a-for-de-hub";
-/// The demo partner's Token A, never used to register here.
+/// The demo partner's Token A, which is not used to register here.
 const TOKEN_A_UNUSED: &str = "token-a-for-de-msp";
 /// What every partner platform accepts when `roamd` reads it back.
 const TOKEN_B: &str = "token-b-of-the-partner-platforms";
 const CUSTOMER_A: &str = "customer-a";
 const CUSTOMER_B: &str = "customer-b";
 const MANIFEST: &str = include_str!("../../../deploy/agents/support.yaml");
-/// The gate's agents: name, party, bearer, key seed.
-const GATE_AGENTS: [(&str, &str, &str, [u8; 32]); 2] = [
-    ("support", "DE*ABC", "support-agent-token", [7; 32]),
-    ("field", "DE*AAA", "field-agent-token", [8; 32]),
-];
+/// The gate's agents: name and party.
+const GATE_AGENTS: [(&str, &str); 2] = [("support", "DE*ABC"), ("field", "DE*AAA")];
 
 /// The partners this test adds to the demo estate.
 const ADDED: &str = r#"
@@ -106,14 +102,12 @@ enum Kind {
     OperatorToken,
     /// The estate's service token between its daemons.
     ServiceToken,
-    /// An `agentd` principal, attenuated from a party's.
-    Agent,
-    /// An `[[agents]]` bearer at `csmsd`'s gate (spec 064).
+    /// An `[[agents]]` bearer at `csmsd`'s gate.
     GateAgent,
 }
 
 impl Kind {
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 10] = [
         Self::PeerToken,
         Self::HubToken,
         Self::BootstrapToken,
@@ -123,7 +117,6 @@ impl Kind {
         Self::InvoiceLink,
         Self::OperatorToken,
         Self::ServiceToken,
-        Self::Agent,
         Self::GateAgent,
     ];
 
@@ -140,8 +133,7 @@ impl Kind {
             Self::InvoiceLink => 6,
             Self::OperatorToken => 7,
             Self::ServiceToken => 8,
-            Self::Agent => 9,
-            Self::GateAgent => 10,
+            Self::GateAgent => 9,
         }
     }
 }
@@ -336,7 +328,7 @@ const UNREACHABLE: &[(Kind, &[Family], &str)] = &[
             Family::Customers,
         ],
         "the estate's own staff: one deployment is one tenant, and an operator reaches every \
-         party of it by design (PartyScope::Every); what it must not do is speak as a partner",
+         party of it by design ; what it must not do is speak as a partner",
     ),
     (
         Kind::ServiceToken,
@@ -354,18 +346,6 @@ const UNREACHABLE: &[(Kind, &[Family], &str)] = &[
             Family::Customers,
         ],
         "held by the estate's daemons and no party; what it must not do is speak as a partner",
-    ),
-    (
-        Kind::Agent,
-        &[
-            Family::Stations,
-            Family::Commands,
-            Family::Receipts,
-            Family::Registrations,
-            Family::Customers,
-        ],
-        "agentd is advisory: no capability names these, and an agent is never handed a token \
-         or a socket",
     ),
 ];
 
@@ -428,7 +408,6 @@ enum Attempt {
     Post,
     Command,
     ConnectAs,
-    Widen,
 }
 
 struct Table {
@@ -532,15 +511,6 @@ impl Table {
                 }
             }
         }
-        // Every capability is tried by the delegated agent, for its family.
-        for capability in caps::ALL {
-            if let Some(family) = Family::of(capability)
-                && !reachable.contains(&(Kind::Agent, family))
-            {
-                self.failures
-                    .push(format!("no agent row tries {capability}"));
-            }
-        }
     }
 
     fn assert(self) {
@@ -575,8 +545,7 @@ fn env() -> Env {
             "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw",
         ),
         ("EMOB_SERVICE_TOKEN", SERVICE),
-        ("EMOB_DESK_READ_TOKEN", "reader-token"),
-        ("EMOB_OPERATOR_TOKEN", OPERATOR),
+        ("SITED_BETRIEBSHOF_TOKEN", "the-betriebshof-token"),
         (
             "EMPD_DATA_KEY",
             "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
@@ -602,8 +571,6 @@ fn env() -> Env {
         ("EMOB_PARTNER_DE_AAA_TOKEN_A", TOKEN_A_OF_A),
         ("EMOB_PARTNER_DE_BBB_TOKEN_A", TOKEN_A_OF_B),
         ("EMOB_PARTNER_DE_HUB_TOKEN_A", TOKEN_A_OF_HUB),
-        ("EMOB_AGENT_SUPPORT_TOKEN", GATE_AGENTS[0].2),
-        ("EMOB_AGENT_FIELD_TOKEN", GATE_AGENTS[1].2),
     ]
     .into_iter()
     .map(|(name, value)| (name, value.to_owned()))
@@ -665,22 +632,19 @@ impl Estate {
             .replace(r#"tls_cert = "../target/dev-tls/server.pem""#, "")
             .replace(r#"tls_key = "../target/dev-tls/server.key""#, "")
             .replace(r#"client_ca = "../target/dev-tls/ca.pem""#, "")
-            .replace("\n[billing]\n", &format!("{ADDED}\n[billing]\n"))
-            .replace("[csms]\n", "[csms]\nagent_store = \"agents.redb\"\n");
-        // Each gate agent's key and manifest lie beside the estate.
+            .replace("\n[billing]\n", &format!("{ADDED}\n[billing]\n"));
+        // Each gate agent's manifest lies beside the estate.
         std::fs::create_dir_all(&dir).unwrap();
         let mut text = text;
-        for (name, party, _, seed) in GATE_AGENTS {
-            std::fs::write(dir.join(format!("{name}.key")), hex::encode(seed)).unwrap();
+        for (name, party) in GATE_AGENTS {
             std::fs::write(
                 dir.join(format!("{name}.yaml")),
                 MANIFEST.replace("support", name),
             )
             .unwrap();
             text += &format!(
-                "\n[[agents]]\nname = \"{name}\"\nparty = \"{party}\"\ntoken_env = \"EMOB_AGENT_{}_TOKEN\"\nkey_file = \"{name}.key\"\npublic_key = \"{}\"\nmanifest = \"{name}.yaml\"\n",
-                name.to_uppercase(),
-                estate::agent_public_key(&seed).unwrap(),
+                "\n[[agents]]\nname = \"{name}\"\nparty = \"{party}\"\nclient_id = \"{name}\"\nmanifest = \"{name}.yaml\"\npublic_key = \"{}\"\n",
+                emob_service::idp::agent_key(name).public()
             );
         }
         Self {
@@ -702,7 +666,16 @@ impl Estate {
 
 /// An `Authorization` header for an OCPI token.
 fn token_header(token: &str) -> String {
-    CredentialsToken::new(token).unwrap().to_header_value()
+    use base64::Engine as _;
+    // A person's or an agent's token is longer than OCPI's 64 characters: it is
+    // presented all the same.
+    CredentialsToken::new(token).map_or_else(
+        |_| {
+            let token = base64::engine::general_purpose::STANDARD.encode(token);
+            format!("Token {token}")
+        },
+        |token| token.to_header_value(),
+    )
 }
 
 async fn ocpi(method: reqwest::Method, url: &str, header: &str, body: Option<Value>) -> Answer {
@@ -973,14 +946,9 @@ const NOT_DECLARED: Expect = Expect::Status(404, 2000);
 // N72
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn n72_no_credential_reaches_another_partys_stations_sessions_records_or_bills() {
-    let mut estate = Estate::new();
-    // Customers sign in at a local identity provider, which signs their tokens.
-    let idp = portald::idp::start(portald::idp::Options::local(emob_service::system_clock()))
-        .await
-        .unwrap();
-    estate.text = estate
-        .text
-        .replace("https://id.example/realms/kunden", &idp.issuer);
+    let estate = Estate::new();
+    // Customers and staff sign in at the local provider.
+    let idp = emob_service::idp::shared();
     let empd = empd::daemon::run(empd::daemon::Options {
         http: estate.empd,
         ops: "127.0.0.1:0".parse().unwrap(),
@@ -997,7 +965,11 @@ async fn n72_no_credential_reaches_another_partys_stations_sessions_records_or_b
         http: estate.billd,
         ops: "127.0.0.1:0".parse().unwrap(),
         journal: estate.dir.join("journals/billd"),
-        estate: estate.sections(),
+        estate: {
+            let mut sections: billd::daemon::Estate = estate.sections();
+            sections.dir.clone_from(&estate.dir);
+            sections
+        },
         env: env(),
         shutdown: Shutdown::new(),
         identity: Identity::new("billd", "test"),
@@ -1033,7 +1005,6 @@ async fn n72_no_credential_reaches_another_partys_stations_sessions_records_or_b
     .await
     .expect("roamd starts");
 
-    let a_party: PartyId = "DE*AAA".parse().unwrap();
     let b_party: PartyId = "DE*BBB".parse().unwrap();
     let platform = partner_platform().await;
     let response_url = format!("http://{platform}/ocpi/results/1");
@@ -1224,7 +1195,7 @@ async fn n72_no_credential_reaches_another_partys_stations_sessions_records_or_b
     let onboarded = http(
         reqwest::Method::POST,
         &format!("http://{}/v1/csmsd/stations", estate.csmsd),
-        Some(OPERATOR),
+        Some(operator()),
         Some(json!({
             "identity": "CP-2", "security_profile": 1, "ocpp": "1.6", "evse": "DE*ABC*E00002",
             "rated_power_kw": "22", "tariff": "ad-hoc", "connector": "iec62196_t2",
@@ -1247,7 +1218,7 @@ async fn n72_no_credential_reaches_another_partys_stations_sessions_records_or_b
         let invited = http(
             reqwest::Method::POST,
             &format!("http://{}/v1/empd/customer/invitations", estate.empd),
-            Some(OPERATOR),
+            Some(operator()),
             Some(json!({ "kind": "account", "reference": account })),
         )
         .await;
@@ -1622,7 +1593,7 @@ async fn n72_no_credential_reaches_another_partys_stations_sessions_records_or_b
         (Kind::BootstrapToken, unused_a.clone(), "a Token A"),
         (
             Kind::OperatorToken,
-            token_header(OPERATOR),
+            token_header(operator()),
             "an operator token",
         ),
         (
@@ -1819,53 +1790,32 @@ async fn n72_no_credential_reaches_another_partys_stations_sessions_records_or_b
         .await,
     );
 
-    // ── an agent delegated over A ───────────────────────────────────────────
-    let over_a = Principal::peer(a_party.clone(), Role::Cpo, Capabilities::root());
-    let agent = agentd::advisory(&over_a).expect("A may delegate its reads");
-    assert_eq!(agent.scope, PartyScope::just(&a_party));
-    let now = time::OffsetDateTime::now_utc();
-    for capability in caps::ALL {
-        let family = Family::of(capability).unwrap_or(Family::Customers);
-        let refused = {
-            let node = roamd.node.lock().unwrap();
-            node.state()
-                .may(&agent, capability, &b_party, "B-CDR-1", now)
-                .is_err()
-        } && !agent.may_act_for(capability, &b_party);
-        table.row(
-            &format!("the agent over A uses {capability} on B's records"),
-            (Kind::Agent, family, Attempt::Read),
-            Expect::Refused,
-            Answer::verdict(refused),
-        );
-    }
-    table.row(
-        "control: the agent over A reads A's records",
-        (Kind::Agent, Family::Cdrs, Attempt::Read),
-        Expect::Allowed,
-        Answer::verdict(!agent.may_act_for(caps::CDR_READ, &a_party)),
-    );
-    table.row(
-        "the agent over A widens its scope to B",
-        (Kind::Agent, Family::Cdrs, Attempt::Widen),
-        Expect::Refused,
-        Answer::verdict(
-            agent
-                .attenuate(agent.capabilities.clone(), PartyScope::just(&b_party))
-                .is_none(),
-        ),
-    );
-
     // ── an agent at csmsd's gate ────────────────────────────────────────────
-    let gate = |token: &'static str, tool: &'static str, arguments: Value| {
-        let url = format!("http://{}/v1/csmsd/agent/calls", estate.csmsd);
-        let call =
-            json!({ "case": "N72", "tool": tool, "station": "CP-2", "arguments": arguments });
+    let gate = |name: &'static str, tool: &'static str, arguments: Value| {
+        const PATH: &str = "/v1/csmsd/agent/calls";
+        let url = format!("http://{}{PATH}", estate.csmsd);
+        let body =
+            json!({ "case": "N72", "tool": tool, "station": "CP-2", "arguments": arguments })
+                .to_string();
         async move {
-            let answer = http(reqwest::Method::POST, &url, Some(token), Some(call)).await;
-            let body: Value = serde_json::from_str(&answer.body).unwrap_or(Value::Null);
+            let answer = reqwest::Client::new()
+                .post(&url)
+                .bearer_auth(emob_service::idp::agent_bearer(name))
+                .header("content-type", "application/json")
+                .headers(emob_service::idp::agent_signs(
+                    name,
+                    PATH,
+                    &format!("{name}-{tool}"),
+                    body.as_bytes(),
+                ))
+                .body(body)
+                .send()
+                .await
+                .expect("the gate answers");
+            let http = answer.status().as_u16();
+            let body: Value = answer.json().await.unwrap_or(Value::Null);
             (
-                answer.http,
+                http,
                 body["outcome"].as_str().unwrap_or_default().to_owned(),
                 body["reason"].as_str().unwrap_or_default().to_owned(),
             )
@@ -1877,9 +1827,14 @@ async fn n72_no_credential_reaches_another_partys_stations_sessions_records_or_b
             records.iter().filter(|record| record.kind == kind).count()
         })
     };
-    let (own, other) = (GATE_AGENTS[0].2, GATE_AGENTS[1].2);
+    let own = emob_service::idp::agent_bearer("support");
     // CP-2 answers every command NotSupported: sent, answered, nothing held.
-    let asked = gate(own, "trigger_message", json!({ "message": "Heartbeat" })).await;
+    let asked = gate(
+        "support",
+        "trigger_message",
+        json!({ "message": "Heartbeat" }),
+    )
+    .await;
     table.row(
         "control: the CPO's gate agent triggers a heartbeat on the CPO's CP-2",
         (Kind::GateAgent, Family::Commands, Attempt::Command),
@@ -1892,7 +1847,12 @@ async fn n72_no_credential_reaches_another_partys_stations_sessions_records_or_b
         ),
     );
     let (sent, refusals) = (gate_facts("agent_sent"), gate_facts("agent_refused"));
-    let asked = gate(other, "trigger_message", json!({ "message": "Heartbeat" })).await;
+    let asked = gate(
+        "field",
+        "trigger_message",
+        json!({ "message": "Heartbeat" }),
+    )
+    .await;
     table.row(
         "DE*AAA's gate agent triggers a heartbeat on the CPO's CP-2",
         (Kind::GateAgent, Family::Commands, Attempt::Command),

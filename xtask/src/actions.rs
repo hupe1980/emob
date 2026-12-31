@@ -1,19 +1,11 @@
-//! `check-actions` — every reference the build pulls from somebody else is
-//! pinned to something that cannot move.
+//! `check-actions`: every reference the build pulls from somebody else is pinned to
+//! something that cannot move.
 //!
-//! A tag is a pointer its owner can repoint. A release workflow that says
-//! `actions/checkout@v4` runs whatever `v4` points at on the day it runs —
-//! including the day somebody else's account is compromised — and the release
-//! it builds carries a provenance attestation vouching for it. The same holds
-//! for `FROM rust:1.96-bookworm`. A commit and a digest cannot move; the tag
-//! stays beside them as a comment, so a reader still sees which release it is.
+//! An action is pinned to a full commit and a base image to a digest, with the tag beside
+//! it as a comment: a tag's owner can repoint it. A workflow needs a top-level
+//! `permissions:`; without one every job runs with the repository's default token scopes.
 //!
-//! The third check is the blast radius: a workflow without a top-level
-//! `permissions:` runs every job with the repository's default token scopes,
-//! so one compromised step in a lint job can write.
-//!
-//! There is no update bot. A pin moves by hand, in a reviewed diff, and this
-//! guard is what keeps the hand from writing a tag.
+//! There is no update bot: a pin moves by hand, in a reviewed diff.
 
 use std::path::{Path, PathBuf};
 

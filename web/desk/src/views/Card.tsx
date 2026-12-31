@@ -4,9 +4,8 @@ import { useState } from "react";
 import { useAct } from "../api/client.ts";
 import type { CardChange, CardReview, Card as View } from "../api/schema.ts";
 import { hand } from "../navigation";
-import { useSession } from "../session";
+import { useSession, useWho } from "../session";
 import {
-  Button,
   Disclosure,
   Facts,
   Form,
@@ -14,6 +13,7 @@ import {
   Panel,
   Reference,
   Refusal,
+  Revise,
   Row,
   Said,
   Select,
@@ -84,7 +84,7 @@ function Change({ card, done }: { card: View; done: (change: CardChange) => void
         >
           {held.blocked ? t.card.confirmBlock : t.card.confirmUnblock}
         </Submit>
-        <Button onClick={review.reset}>{t.common.change}</Button>
+        <Revise review={review} confirm={confirm} />
       </Row>
       <Refusal act={confirm} check={{ words: t.card.check, go: again }} />
     </Panel>
@@ -92,6 +92,7 @@ function Change({ card, done }: { card: View; done: (change: CardChange) => void
 }
 
 export function Card({ card: opened }: { card: View }) {
+  const who = useWho();
   const { write } = useSession();
   const [card, setCard] = useState(opened);
   const [changed, setChanged] = useState<CardChange>();
@@ -123,7 +124,7 @@ export function Card({ card: opened }: { card: View }) {
                 <strong className="font-semibold">
                   {change.blocked ? t.card.blocked : t.card.unblocked}
                 </strong>{" "}
-                · {reason(change.reason)} · {change.actor}
+                · {reason(change.reason)} · {who(change.actor)}
               </p>
               <p className="text-callout text-text-2">
                 {t.card.reviewed} <Time at={change.reviewed_at} />, {t.card.applied} <Time at={change.at} />

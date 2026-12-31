@@ -135,8 +135,7 @@ function Withheld({ title, note, items }: { title: string; note: string; items: 
 
 function Line({ line, currency }: { line: MonthLine; currency: string }) {
   const amount = (text: string) => money(text, currency);
-  const name =
-    line.kind === "monthly" ? t.months.kinds.monthly : line.cpo ? t.months.partner : t.months.kinds.session;
+  const name = line.kind === "session" && line.cpo ? t.months.partner : t.months.kinds[line.kind];
   return (
     <li className="grid gap-1 border-b border-separator py-2.5 last:border-0">
       <p className="flex flex-wrap justify-between gap-x-4">
@@ -198,6 +197,12 @@ function Month({ view, close, busy }: { view: MonthView; close: () => void; busy
                 {amount(view.rounding)}
               </span>,
             ],
+            view.fed_back !== null && [
+              t.months.earned,
+              <span key="earned" className="num">
+                {amount(view.fed_back)}
+              </span>,
+            ],
             [
               t.months.payable,
               <strong key="payable" className="num text-title2 font-semibold">
@@ -254,8 +259,8 @@ export function MonthClose() {
           only(action === "lookup" ? "lookup" : "review", { account, period })
         }
       >
-        <Submit busy={busy}>{t.months.review}</Submit>
-        <Submit busy={busy} look="quiet" value="lookup">
+        <Submit busy={busy || close.busy}>{t.months.review}</Submit>
+        <Submit busy={busy || close.busy} look="quiet" value="lookup">
           {t.months.lookup}
         </Submit>
       </PickMonth>

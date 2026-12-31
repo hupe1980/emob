@@ -1,34 +1,20 @@
-//! Energy, money and time — exact, signed where the physics is signed, and
-//! never a binary float.
+//! Energy and money as exact decimals, never a binary float.
 //!
-//! # Why `Decimal` and not `f64`
-//!
-//! OCMF *defines* a session's energy as a subtraction of two register readings
-//! `[OCMF Tab. 7]`, and that number ends up on an invoice between two
-//! companies. In `f64`, `10.1 - 0.1` is `10.000000000000002`. Cents decide real
-//! disputes, and a kWh that is wrong in the fifteenth decimal is a kWh that
-//! reconciles against nothing.
-//!
-//! `cargo xtask no-floats` fails the build if any public field or signature in
-//! the workspace mentions `f32` or `f64`.
+//! `cargo xtask no-floats` fails on a public field or signature that mentions `f32` or
+//! `f64`.
 //!
 //! # Scale is information
 //!
-//! `Decimal` keeps trailing zeros, and this module never strips them.
-//! A register that reports `2935.600 kWh` is stating three decimal places of
-//! resolution; rewriting it as `2935.6` throws away a statement the meter made
-//! about its own accuracy. OCMF says so explicitly — the representation "must
-//! not be transformed by further handling methods … since this would change the
-//! representation of the physical quantity and thus potentially the number of
-//! valid digits" `[OCMF Tab. 7, RV]`.
+//! `Decimal` keeps trailing zeros, and this module never strips them: a register that
+//! reports `2935.600 kWh` states three decimal places of resolution. The representation
+//! "must not be transformed by further handling methods … since this would change the
+//! representation of the physical quantity and thus potentially the number of valid
+//! digits" `[OCMF Tab. 7, RV]`.
 //!
 //! # Direction is a field, not a sign
 //!
-//! [`Energy`] is a non-negative magnitude and [`Direction`] says which way it
-//! flowed. Netting the two directions inside one billing period would let a
-//! V2G discharge cancel a draw — and both would leave their supplier's
-//! Bilanzkreis unaccounted for. `mako-emob` enforces the same separation on the
-//! market side `[A6 §IV.1]`, and the two must not disagree.
+//! [`Energy`] is a non-negative magnitude and [`Direction`] says which way it flowed,
+//! because import and export must not be netted inside a billing period `[A6 §IV.1]`.
 
 use core::fmt;
 use core::iter::Sum;
@@ -87,21 +73,10 @@ impl fmt::Display for Direction {
 #[cfg_attr(feature = "serde", serde(transparent))]
 pub struct Energy(Decimal);
 
-/// Read back through [`Energy::from_kwh`], because a derived `Deserialize` is a
-/// constructor nothing wrote.
+/// Read back through [`Energy::from_kwh`], so a negative or unbillable amount is refused.
+/// A derive would accept a period of `-10.000` kWh and net it against the others.
 ///
-/// # The invariant this exists to keep
-///
-/// [`Energy`] is a non-negative magnitude and [`Direction`] is a separate field,
-/// so that a V2G discharge can never cancel a draw inside one billing period.
-/// `from_kwh` refuses a negative and every arithmetic operator here is fallible
-/// for the same reason — and a `#[serde(transparent)]` derive walked past all of
-/// it. A charge detail record carrying a period of `-10.000` kWh deserialised,
-/// **conserved**, and validated as settleable: import and export netted inside
-/// one record, through the one door nobody had put a check on (D264).
-///
-/// Serialisation stays transparent: the decimal goes out with the scale the
-/// meter stated, which is the other half of what this type is for.
+/// Serialisation keeps the scale the meter stated.
 #[cfg(feature = "serde")]
 impl<'de> serde::Deserialize<'de> for Energy {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -117,28 +92,10 @@ impl Energy {
 
     /// One terawatt-hour: the most this type will carry.
     ///
-    /// # Why there is an upper bound at all
-    ///
-    /// `Decimal` **panics** on overflow rather than saturating, and this type's
-    /// own [`Energy::wh`] multiplies by a thousand. Without a bound,
-    /// `Energy::from_kwh(Decimal::MAX / 10)` is accepted here and takes the
-    /// process down three crates later — inside `emob_tariff::rate`, on a
-    /// quantity that arrived on a partner's charge detail record (D305). A
-    /// quantity that cannot be multiplied is not one this workspace can bill,
-    /// and the place to say so is the door rather than the arithmetic.
-    ///
-    /// # Why a terawatt-hour
-    ///
-    /// The largest charge point that exists is a Megawatt Charging System unit
-    /// at 3.75 MW. Running flat out, without stopping, for a thirty-year
-    /// service life, it delivers about 0.99 terawatt-hours — so this bound is the entire
-    /// lifetime output of the largest charger ever built, and a register that
-    /// reached it would have rolled over long before. It is not a limit any
-    /// real value approaches; it is the line past which a number stopped being
-    /// a measurement.
-    ///
-    /// It also leaves sixteen orders of magnitude before `Decimal` overflows,
-    /// which is the room a price is multiplied into.
+    /// `Decimal` panics on overflow and quantities are multiplied by prices and by 1000,
+    /// so a partner's absurd value is refused here. The bound is above the thirty-year
+    /// output of a 3.75 MW charger (about 0.99 `TWh`) and sixteen orders of magnitude below
+    /// the overflow.
     pub const MAX_KWH: Decimal = Decimal::from_parts(0xD4A5_1000, 0xE8, 0, false, 0);
 
     /// An energy in kWh.
@@ -165,24 +122,16 @@ impl Energy {
         Ok(Self(kwh))
     }
 
-    /// An energy in watt-hours, converted to kWh **without losing resolution**.
+    /// An energy in watt-hours, converted to kWh without losing resolution.
     ///
-    /// The conversion moves the decimal point rather than dividing, so a meter
-    /// reporting `29500 Wh` yields `29.500 kWh` and not `29.5 kWh`. The
-    /// difference is not cosmetic: the first states a resolution of one
-    /// watt-hour, which is what the meter actually claimed, and the second
-    /// states a hundred times less. Scale is a statement about accuracy
-    /// `[OCMF Tab. 7, RV]`, and a unit conversion has no business weakening it.
-    ///
-    /// Falls back to division in the one case the shift cannot represent — a
-    /// value already at `Decimal`'s maximum scale.
+    /// The decimal point is moved, not divided: `29500 Wh` yields `29.500 kWh`, which
+    /// keeps the stated resolution of one watt-hour `[OCMF Tab. 7, RV]`. A value already
+    /// at `Decimal`'s maximum scale is divided.
     ///
     /// # Errors
     ///
     /// [`QuantityError::Negative`] for a negative magnitude, and
-    /// [`QuantityError::Unbillable`] past [`Energy::MAX_KWH`] — the same door as
-    /// [`Energy::from_kwh`], so a partner sending watt-hours does not get past a
-    /// check that reads kilowatt-hours.
+    /// [`QuantityError::Unbillable`] past [`Energy::MAX_KWH`].
     pub fn from_wh(wh: Decimal) -> Result<Self, QuantityError> {
         let mut shifted = wh;
         if shifted.set_scale(wh.scale() + 3).is_ok() {
@@ -257,52 +206,22 @@ impl fmt::Display for Energy {
     }
 }
 
-/// How many decimal places an **apportioned** quantity is quoted to.
-///
-/// See [`apportion`]. Twelve is a nanowatt-hour, nine orders of magnitude finer
-/// than the milli-kilowatt-hour a meter states.
+/// How many decimal places an apportioned quantity is quoted to: a nanowatt-hour. See
+/// [`apportion`].
 pub const APPORTIONED_SCALE: u32 = 12;
 
-/// The cumulative value `offset` units into a window of `span` units across
-/// which a register moved by `delta`, counting from `base`.
+/// The cumulative value `offset` units into a window of `span` units across which a
+/// register moved by `delta`, counting from `base`.
 ///
-/// The one arithmetic two crates share: `emob-session` places a boundary
-/// between two meter readings, and `emob-tariff` places a tariff threshold
-/// inside a period. Both are "how far along is the register", both settle
-/// money, and two spellings of it would eventually be two answers.
+/// `emob-session` places a boundary between two meter readings with it, and `emob-tariff`
+/// a tariff threshold inside a period.
 ///
-/// # Multiply, then divide
+/// It computes `delta × offset / span`, multiplying first to keep the digits, and rounds
+/// to [`APPORTIONED_SCALE`] places. The rounding makes the pieces sum back to the whole
+/// exactly: an unrounded repeating fraction fills all of `Decimal`'s digits, and adding
+/// two of them would round.
 ///
-/// `delta × offset / span` keeps every digit the arithmetic allows;
-/// `delta × (offset / span)` has already spent the decimal's precision on a
-/// repeating fraction before the multiplication. Seven kilowatt-hours two
-/// thirds of the way through a window is `4.666…` either way, and the first
-/// form is exact wherever the ratio terminates.
-///
-/// # …and then round, because conservation is a statement about a sum
-///
-/// Both callers build a series of boundary values and take **differences**, so
-/// that the pieces telescope back to the whole: every interior boundary appears
-/// once positive and once negative and cancels, whatever it was rounded to.
-/// That argument is arithmetic rather than floating-point folklore, and it has
-/// one precondition — the additions themselves must be exact.
-///
-/// `Decimal` carries a 96-bit mantissa, which is about twenty-nine significant
-/// digits. A ratio that does not terminate spends **all** of them on the
-/// fraction, and adding two such values needs more digits than there are: the
-/// sum is rounded, the interior boundaries no longer cancel, and a conservation
-/// check that reads `==` fails by one unit in the last place. It is a
-/// microscopic error and it is in exactly the assertion that exists to prove
-/// there is none.
-///
-/// So an apportioned value is quoted to [`APPORTIONED_SCALE`] places. Every
-/// difference then carries at most that many, every sum of them is exact up to
-/// totals no charging session reaches, and the telescoping identity holds as
-/// written rather than nearly. A nanowatt-hour is three microjoules; the meter
-/// that could measure one has not been built.
-///
-/// `base` is returned unrounded and unchanged for a window of no span, which is
-/// a window nothing can be apportioned across.
+/// `base` is returned unchanged for a window of no span.
 ///
 /// ```
 /// use emob_core::quantity::apportion;
@@ -328,13 +247,7 @@ pub fn apportion(base: Decimal, delta: Decimal, offset: u64, span: u64) -> Decim
     base + (delta * Decimal::from(offset) / Decimal::from(span)).round_dp(APPORTIONED_SCALE)
 }
 
-/// An ISO 4217 currency code.
-///
-/// Written on the wire as the three letters — `"EUR"` — and never as the three
-/// bytes. A `#[serde(transparent)]` newtype over `[u8; 3]` serialises to
-/// `[69, 85, 82]`, which round-trips through this crate perfectly and is
-/// unreadable to every partner, invoice format and human that a rated CDR
-/// passes.
+/// An ISO 4217 currency code. On the wire the three letters, `"EUR"`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Currency([u8; 3]);
 
@@ -384,16 +297,8 @@ impl Currency {
         core::str::from_utf8(&self.0).unwrap_or("???")
     }
 
-    /// How many decimal places this currency's minor unit has — the ISO 4217
-    /// exponent.
-    ///
-    /// Two for almost everything, and the exceptions are the point: a total
-    /// rounded to two decimals in yen invents a hundredth of a unit that does
-    /// not exist, and one rounded to two in Kuwaiti dinar throws a fils away.
-    /// Hard-coding `2` works until the day it does not, and that day arrives on
-    /// an invoice.
-    ///
-    /// Unknown codes get two, which is the right guess and a documented one.
+    /// How many decimal places this currency's minor unit has: the ISO 4217 exponent. Two
+    /// for most, none for yen, three for Kuwaiti dinar. An unknown code gets two.
     #[must_use]
     pub fn minor_unit_digits(self) -> u32 {
         match self.as_str() {
@@ -467,26 +372,12 @@ impl Money {
         self.currency
     }
 
-    /// Round to the currency's minor unit, half away from zero — the rule
-    /// German invoicing practice and EN 16931 both assume.
+    /// Round to the currency's minor unit, half away from zero: the rule of German
+    /// invoicing practice and EN 16931.
     ///
-    /// The number of places comes from [`Currency::minor_unit_digits`], not
-    /// from a hard-coded two, so a yen total is a whole number and a dinar
-    /// total keeps its third decimal.
-    ///
-    /// # It rounds *to* the minor unit, in both directions
-    ///
-    /// `round_dp` narrows a value that is too precise and leaves one that is
-    /// not alone, so `11.90 / 1.19` comes back as `10` — scale zero — and an
-    /// invoice line beside `8.44` prints `10`. That is the same money and it is
-    /// a document that looks broken, and worse, a partner diffing two exports
-    /// sees a change where none happened.
-    ///
-    /// So the scale is **set**, not merely capped. Money is the one quantity in
-    /// this workspace where scale is a property of the *currency* rather than a
-    /// claim by the instrument that measured it — a euro has two decimal places
-    /// whatever arithmetic produced the figure, which is exactly the opposite of
-    /// the rule [`Energy`] keeps and the reason the two are separate types.
+    /// The places come from [`Currency::minor_unit_digits`]. The scale is set, not only
+    /// capped, so `11.90 / 1.19` becomes `10.00` and not `10`. This is the opposite of
+    /// [`Energy`], whose scale is the meter's statement.
     #[must_use]
     pub fn round_to_minor_unit(self) -> Self {
         let digits = self.currency.minor_unit_digits();
@@ -507,9 +398,7 @@ impl Money {
     /// # Errors
     ///
     /// [`QuantityError::CurrencyMismatch`] when the currencies differ, and
-    /// [`QuantityError::Unbillable`] when the difference is one no `Decimal`
-    /// holds — it panics on overflow, and the amounts here are a partner's own
-    /// totals off a charge detail record (D305).
+    /// [`QuantityError::Unbillable`] when no `Decimal` holds the difference.
     pub fn checked_sub(self, rhs: Self) -> Result<Self, QuantityError> {
         if self.currency != rhs.currency {
             return Err(QuantityError::CurrencyMismatch {
@@ -541,9 +430,7 @@ impl Money {
     /// # Errors
     ///
     /// [`QuantityError::CurrencyMismatch`] when the currencies differ, and
-    /// [`QuantityError::Unbillable`] when the sum is one no `Decimal` holds. An
-    /// invoice reconciliation adds one partner-stated total per record the
-    /// invoice names, for as many records as the partner names (D305).
+    /// [`QuantityError::Unbillable`] when no `Decimal` holds the sum.
     pub fn checked_add(self, rhs: Self) -> Result<Self, QuantityError> {
         if self.currency != rhs.currency {
             return Err(QuantityError::CurrencyMismatch {
@@ -645,10 +532,7 @@ mod tests {
     #[cfg(feature = "serde")]
     #[test]
     fn a_negative_energy_cannot_arrive_over_the_wire_either() {
-        // The invariant the whole workspace rests on, at the one door that had
-        // no check on it: `Direction` is a field so that a discharge can never
-        // cancel a draw, and a derived `Deserialize` restored the decimal
-        // without asking `from_kwh` anything (D264).
+        // A discharge can never cancel a draw, also not through `Deserialize`.
         let refused = serde_json::from_str::<Energy>("\"-5.000\"");
         assert!(refused.is_err(), "{refused:?}");
         assert!(refused.unwrap_err().to_string().contains("energy"));
@@ -690,10 +574,7 @@ mod tests {
 
     #[test]
     fn rounding_sets_the_scale_rather_than_only_capping_it() {
-        // `11.90 / 1.19` is exactly 10, at scale zero — and an invoice line
-        // printing `10 EUR` beside one printing `8.44 EUR` is a document that
-        // looks broken. A euro has two decimal places whatever arithmetic
-        // produced the figure, which is the opposite of the rule `Energy` keeps.
+        // `11.90 / 1.19` is exactly 10, at scale zero; an invoice prints `10.00`.
         let exact = Money::new(dec("11.90") / dec("1.19"), Currency::EUR);
         assert_eq!(exact.round_to_minor_unit().to_string(), "10.00 EUR");
         assert_eq!(
@@ -781,10 +662,8 @@ mod tests {
 
     #[test]
     fn apportioning_telescopes_however_many_pieces_there_are() {
-        // The property both callers rest on: a window cut into pieces sums back
-        // to the window. Without the scale floor the additions round — a ratio
-        // that does not terminate spends the whole 96-bit mantissa on its
-        // fraction, and two of them cannot be added exactly.
+        // A window cut into pieces sums back to the window exactly, also when the ratio
+        // does not terminate.
         for span in [21_u64, 3600, 4497, 5400] {
             for delta in ["7", "22.163", "31.077", "0.001"] {
                 let delta = dec(delta);

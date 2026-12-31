@@ -1,6 +1,6 @@
 [package]
 name        = "empd"
-description = "The provider daemon: driver cards and agreements, authorisation, the price quoted before a session, and customer access"
+description = "The provider daemon: driver cards and agreements, authorisation, orders and customer access"
 publish     = false
 
 version.workspace      = true
@@ -11,11 +11,10 @@ repository.workspace   = true
 rust-version.workspace = true
 
 [dependencies]
-emob-billing = { workspace = true }
 emob-core    = { workspace = true }
 emob-roam    = { workspace = true }
 emob-events = { workspace = true, features = ["envelope"] }
-emob-service = { workspace = true, features = ["webhook-client", "dataschema", "oidc"] }
+emob-service = { workspace = true, features = ["dataschema"] }
 jsonschema   = { workspace = true }
 emob-session = { workspace = true }
 emob-tariff  = { workspace = true }
@@ -26,7 +25,6 @@ axum         = { workspace = true }
 serde        = { workspace = true }
 serde_json   = { workspace = true }
 reqwest      = { version = "0.13", default-features = false, features = ["rustls"] }
-rust_decimal = { workspace = true }
 sha2         = { workspace = true }
 hex          = { workspace = true }
 thiserror    = { workspace = true }
@@ -35,8 +33,8 @@ tokio        = { workspace = true, features = ["rt-multi-thread", "macros", "sig
 tracing      = { workspace = true }
 
 [dev-dependencies]
-# The local identity provider signs the customers' tokens in tests.
-portald = { path = "../portald", features = ["local-idp"] }
-base64 = { workspace = true }
+# The local identity provider signs people in in tests.
+emob-service = { workspace = true, features = ["local-idp"] }
+rust_decimal = { workspace = true }
 time  = { workspace = true, features = ["macros"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "time", "io-util"] }

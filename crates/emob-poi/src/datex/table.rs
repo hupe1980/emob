@@ -1,11 +1,8 @@
-//! `EnergyInfrastructureTablePublication` — the static half of the feed.
+//! `EnergyInfrastructureTablePublication` — the static half of the feed: where the points
+//! are, what they are, what they cost `[AFIR Art. 20(2)(a)–(b)]`.
 //!
-//! What `[AFIR Art. 20(2)(a)–(b)]` calls static data: where the points are,
-//! what they are, what they cost. It changes when somebody sends an engineer,
-//! and the dynamic publication addresses it by `idG` and `versionG` — so
-//! republishing a table with a bumped version and not telling the status feed
-//! is how a working status feed stops being delivered. [`crate::feed`] is where
-//! the two are checked against each other.
+//! The dynamic publication addresses it by `idG` and `versionG`; [`crate::feed`] checks
+//! the two against each other.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -32,10 +29,8 @@ use crate::site::{ChargingPoint, Connector, Site, Station};
 /// The profile version this module writes `[DATEX-II-Profil]`.
 pub const PROFILE_VERSION: &str = json::mobilithek::PROFILE_VERSION;
 
-/// Who is publishing, and under what national identifier.
-///
-/// The Mobilithek issues the `nationalIdentifier`; it is not something a
-/// producer chooses, which is why it is an argument rather than a default.
+/// Who is publishing, and under what national identifier. The Mobilithek issues the
+/// `nationalIdentifier`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Publisher {
     /// ISO 3166-1 alpha-2 of the publishing country.
@@ -46,11 +41,8 @@ pub struct Publisher {
     pub language: String,
 }
 
-/// Whether a publication describes reality or a test.
-///
-/// `informationStatus` is not decoration: a consumer routes on `real` and is
-/// expected to discard `test`. A production feed published as `test` is
-/// invisible; a test feed published as `real` sends drivers to a fiction.
+/// Whether a publication describes reality or a test. A consumer discards
+/// `informationStatus` `test`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InformationStatus {
     /// Describes infrastructure that exists.
@@ -92,30 +84,17 @@ pub(super) fn header(status: InformationStatus) -> HeaderInformation {
 #[derive(Debug, Clone)]
 pub struct TablePublication {
     publication: Publication,
-    /// What this document says it published, read back off the document.
-    ///
-    /// Not written — it is the table's own contents, not a field of the
-    /// profile. It is here because a status publication addresses a facility
-    /// **at the version the table published it at**, and the only party that
-    /// can answer *which* version that was is the document that carried it. A
-    /// service holding its own second copy of the inventory answers a different
-    /// question: what it runs now (D308).
+    /// What this document published, read back off the document. Not a member of the
+    /// profile. A status publication has to address a facility at the version the table
+    /// carried, which may be older than the inventory's.
     published: Published,
     /// The instant this document was written for.
-    ///
-    /// Carried rather than re-supplied by the caller: a service recording what
-    /// the access point accepted was passing this in beside the publication,
-    /// which is a fact the document already states and a caller could state
-    /// differently.
     published_at: time::OffsetDateTime,
 }
 
-/// What one [`TablePublication`] put on the record.
-///
-/// Every facility it carried, at the version it carried it at, and every rate
-/// it gave an `idG` to. This is what a dynamic update has to resolve against:
-/// `[DATEX-II-Profil]` gives a consumer no way to ask about a version it never
-/// received, so a status message referencing one is dropped in silence.
+/// What one [`TablePublication`] published: every facility with its version, and every
+/// rate `idG`. A status update has to resolve against this, because a consumer drops a
+/// reference to a version it never received `[DATEX-II-Profil]`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Published {
     /// Facility `idG` → the `versionG` this table published it at, as written.
@@ -137,10 +116,7 @@ impl Published {
         self.rates.contains(rate_id)
     }
 
-    /// Read back off the table this publication actually built.
-    ///
-    /// Off the built document rather than off the inventory it was built from,
-    /// so there is no second walk to disagree with the first.
+    /// Read back off the table this publication built, not off the inventory.
     fn of(table: &EnergyInfrastructureTable) -> Self {
         let mut published = Self::default();
         published.facility(table.id.as_ref(), table.version.as_ref());
@@ -176,15 +152,12 @@ impl Published {
 
 /// Build the static publication for one table of sites.
 ///
-/// `published_at` is an argument rather than a clock reading: this crate has no
-/// I/O and no clock, which is what lets an export be replayed years later and
-/// produce the same bytes `[MessEG §33]`. It becomes both `publicationTime` and
-/// every object's `lastUpdated`.
+/// `published_at` becomes `publicationTime` and every object's `lastUpdated`. It is an
+/// argument so that a replay produces the same bytes.
 ///
-/// `rate_for` supplies the published prices for a point. A missing rate
-/// omits the rate from this table. A public point with a genuinely free
-/// service needs an explicit zero tariff to communicate that fact under
-/// `[AFIR Art. 20(2)(f)]`. The absence of a rate cannot establish its price.
+/// `rate_for` supplies the published prices for a point; `None` omits the rate. For a
+/// free public point pass an explicit zero tariff, because a missing rate does not state
+/// a price `[AFIR Art. 20(2)(f)]`.
 #[must_use]
 pub fn publication(
     publisher: &Publisher,
@@ -243,32 +216,20 @@ impl TablePublication {
     ///
     /// # Errors
     ///
-    /// [`datex2::Error`], naming the member and the rule, for anything the
-    /// profile's schemas would reject — an amount with a tenth of a cent in
-    /// it, for one, which [`crate::feed::Feed::check`] refuses first.
+    /// [`datex2::Error`], naming the member and the rule, for anything the profile's
+    /// schemas would reject.
     pub fn to_json(&self) -> Result<String, datex2::Error> {
         json::mobilithek::to_string(&self.publication)
     }
 }
 
-/// The site's zone, in the only spelling `[DATEX-II-Profil]` accepts.
+/// The site's zone as `[DATEX-II-Profil]` spells it: the offset in force at the moment of
+/// publication.
 ///
-/// # The profile asks for an offset where the fact is a zone
-///
-/// `FacilityLocation.timeZone` is typed as a string that "identifies a time zone
-/// by specifying the difference to UTC in hours and minutes, as defined in
-/// ISO 8601", and the profile's own reference instance publishes `"+01:00"` for
-/// a site in Aachen. An ISO 8601 offset cannot express a zone that observes
-/// summer time: `+01:00` is wrong for that site from the last Sunday in March
-/// to the last Sunday in October, and it is the field a consumer would read the
-/// crate's own daily price windows against.
-///
-/// There is no honest fixed value, so this publishes the offset **in force at
-/// the moment of publication** — the one reading that is true of the document
-/// when it is issued — and [`crate::rate::RateNote::TimeZoneIsAnOffset`] says
-/// so beside it. Republishing the table across a clock change republishes the
-/// right offset, which is the behaviour the profile's shape forces on anybody
-/// filling this field in.
+/// `FacilityLocation.timeZone` "identifies a time zone by specifying the difference to
+/// UTC in hours and minutes, as defined in ISO 8601", which cannot express summer time.
+/// Publish the table again after a clock change.
+/// [`crate::rate::RateNote::DailyWindowHasOnlyAnOffset`] reports the gap.
 fn profile_time_zone(site: &Site, published_at: time::OffsetDateTime) -> String {
     let seconds = site.time_zone.local(published_at).offset_seconds;
     let sign = if seconds < 0 { '-' } else { '+' };
@@ -466,10 +427,8 @@ pub(super) fn price_of(price: &Price) -> aegi::EnergyPrice {
         value: money(price.value),
         tax_included: price.tax_included,
         tax_rate: price.tax_rate.and_then(float),
-        // `en`, not the publication's language: the sentence is generated by
-        // this crate and is English, and a `MultilingualString` labelled `de`
-        // carrying English is a document that lies about a field whose only
-        // job is to say what language the text is in.
+        // `en`, not the publication's language, because this crate writes the sentence in
+        // English.
         additional_information: price
             .additional_information
             .as_ref()

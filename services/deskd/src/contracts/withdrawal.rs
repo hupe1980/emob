@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 
-use axum::extract::State;
 use axum::routing::post;
 use axum::{Json, Router};
 use schemars::JsonSchema;
@@ -13,9 +12,10 @@ use time::OffsetDateTime;
 
 use super::{Lookup, endpoint};
 use crate::Page;
-use crate::api::{Answer, Body, Operator, Problem, Writer, valid_reference};
+use crate::api::{Answer, Body, Problem, Writer, valid_reference};
 use crate::fetch::Why;
 use crate::retail::valid_account;
+use crate::signin::Desk;
 
 pub(super) fn routes() -> Router<Arc<Page>> {
     Router::new()
@@ -25,16 +25,9 @@ pub(super) fn routes() -> Router<Arc<Page>> {
         .route("/contracts/withdrawal/confirm", post(confirm))
 }
 
-async fn provider<T: DeserializeOwned>(
-    desk: &Page,
-    operator: &Operator,
-    action: &str,
-    input: &Value,
-) -> Result<T, Why> {
+async fn provider<T: DeserializeOwned>(desk: &Desk, action: &str, input: &Value) -> Result<T, Why> {
     let url = endpoint(desk, &format!("withdrawal/{action}"));
-    desk.reader
-        .operator_action(&url, &operator.token, input)
-        .await
+    desk.reader.act(&url, input).await
 }
 
 #[derive(Deserialize, Serialize)]
@@ -236,22 +229,18 @@ struct AgreementId {
     agreement: String,
 }
 
-async fn lookup(
-    State(desk): State<Arc<Page>>,
-    Writer(operator): Writer,
-    Body(asked): Body<Lookup>,
-) -> Answer<WithdrawalFile> {
+async fn lookup(desk: Desk, _: Writer, Body(asked): Body<Lookup>) -> Answer<WithdrawalFile> {
     if !valid_reference(&asked.agreement) {
         return Err(Problem::invalid());
     }
     let input = json!(asked);
-    let case = match provider::<WithdrawalCase>(&desk, &operator, "lookup", &input).await {
+    let case = match provider::<WithdrawalCase>(&desk, "lookup", &input).await {
         Ok(case) if case.valid(&asked.agreement) => Some(case),
         // No case yet: one can be recorded when the agreement itself exists.
         Err(Why::Status(404)) => {
             let id = desk
                 .reader
-                .operator_action::<AgreementId>(&endpoint(&desk, "lookup"), &operator.token, &input)
+                .act::<AgreementId>(&endpoint(&desk, "lookup"), &input)
                 .await
                 .map_err(|why| Problem::asked("empd", why))?;
             if id.agreement != asked.agreement {
@@ -268,18 +257,14 @@ async fn lookup(
     }))
 }
 
-async fn intake(
-    State(desk): State<Arc<Page>>,
-    Writer(operator): Writer,
-    Body(asked): Body<Intake>,
-) -> Answer<WithdrawalCase> {
+async fn intake(desk: Desk, _: Writer, Body(asked): Body<Intake>) -> Answer<WithdrawalCase> {
     if !valid_reference(&asked.agreement) {
         return Err(Problem::invalid());
     }
     if !dossier(&asked.request_ref) {
         return Err(Problem::invalid().at("request_ref"));
     }
-    match provider::<WithdrawalCase>(&desk, &operator, "intake", &json!(asked)).await {
+    match provider::<WithdrawalCase>(&desk, "intake", &json!(asked)).await {
         Ok(case)
             if case.valid(&asked.agreement)
                 && case.request_ref == asked.request_ref
@@ -293,18 +278,14 @@ async fn intake(
     }
 }
 
-async fn review(
-    State(desk): State<Arc<Page>>,
-    Writer(operator): Writer,
-    Body(asked): Body<Proposal>,
-) -> Answer<WithdrawalReview> {
+async fn review(desk: Desk, _: Writer, Body(asked): Body<Proposal>) -> Answer<WithdrawalReview> {
     if !valid_reference(&asked.agreement) {
         return Err(Problem::invalid());
     }
     if !dossier(&asked.evidence_ref) {
         return Err(Problem::invalid().at("evidence_ref"));
     }
-    let review = provider::<WithdrawalReview>(&desk, &operator, "review", &json!(asked))
+    let review = provider::<WithdrawalReview>(&desk, "review", &json!(asked))
         .await
         .map_err(|why| Problem::asked("empd", why))?;
     let answers = review.agreement == asked.agreement
@@ -319,15 +300,11 @@ async fn review(
     Ok(Json(review))
 }
 
-async fn confirm(
-    State(desk): State<Arc<Page>>,
-    Writer(operator): Writer,
-    Body(asked): Body<Confirm>,
-) -> Answer<WithdrawalCase> {
+async fn confirm(desk: Desk, _: Writer, Body(asked): Body<Confirm>) -> Answer<WithdrawalCase> {
     if !valid_reference(&asked.agreement) || !valid_reference(&asked.operation) {
         return Err(Problem::invalid());
     }
-    match provider::<WithdrawalCase>(&desk, &operator, "confirm", &json!(asked)).await {
+    match provider::<WithdrawalCase>(&desk, "confirm", &json!(asked)).await {
         Ok(case)
             if case.valid(&asked.agreement)
                 && case

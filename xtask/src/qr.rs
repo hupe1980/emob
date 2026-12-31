@@ -1,13 +1,11 @@
-//! `cargo xtask qr <estate.toml> <evse>` — the price page's code, for print (spec 015).
+//! `cargo xtask qr <estate.toml> <evse>`: the price page's code, for print.
 //!
-//! An SVG of the QR code for `<receipts.public_url>/p/<evse>`, with the address
-//! in plain text beneath it, because a code a person cannot read is the one a
-//! sticker can replace. Black on white, a four-module quiet zone, and a
-//! `viewBox` so it prints at any size. The Preisstand is not on it: it changes
-//! with the price, and a sticker does not.
+//! An SVG of the QR code for `<receipts.public_url>/p/<evse>`, with the address in plain
+//! text beneath it, so a person can see where it leads. Black on white, a four-module
+//! quiet zone, and a `viewBox` so it prints at any size. The Preisstand is not on it,
+//! because it changes with the price.
 //!
-//! Exit status: `0` written · `1` the estate or the EVSE id is refused · `2`
-//! usage.
+//! Exit status: `0` written · `1` the estate or the EVSE id is refused · `2` usage.
 
 use std::fmt::Write as _;
 use std::io::Write;

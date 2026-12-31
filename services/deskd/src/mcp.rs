@@ -1,13 +1,12 @@
-//! What an operator's AI assistant may read, and nothing it may do (spec 046).
+//! What an operator's AI assistant may read.
 //!
-//! `POST /mcp` speaks MCP over Streamable HTTP, statelessly. The estate's
-//! operator gate wraps it: no bearer, no tool. Every call reads what the desk
-//! itself shows that operator, from the same owners, bounded. No tool writes,
-//! so an assistant cannot move money, change a contract or switch a station by
-//! construction, whatever it is told (AUT-3).
+//! `POST /mcp` speaks MCP over Streamable HTTP, statelessly. It takes a staff access token as a
+//! bearer and never the desk's cookie. Every call reads what the desk itself shows that
+//! operator, bounded. No tool writes, so an assistant cannot move money, change a contract or
+//! switch a station here.
 //!
-//! Every tool declares its level in `_meta["x-mcp"]` (AUT-1) from [`LEVELS`],
-//! and its annotations say the same. A tool not in [`LEVELS`] is not served.
+//! Every tool declares its level in `_meta["x-mcp"]` from [`LEVELS`], and its annotations say
+//! the same. A tool not in [`LEVELS`] is not served.
 //!
 //! | Tool | Level | Reads |
 //! |---|---|---|
@@ -18,6 +17,8 @@
 
 use std::sync::Arc;
 
+use axum::http::request::Parts;
+use rmcp::handler::server::common::Extension;
 use rmcp::handler::server::{router::tool::ToolRouter, wrapper::Parameters};
 use rmcp::model::{
     CallToolResult, Implementation, JsonObject, MetaObject, ServerCapabilities, ServerConfig,
@@ -31,9 +32,10 @@ use serde_json::{Value, json};
 use crate::Page;
 use crate::fetch::Why;
 use crate::model;
+use crate::signin;
 
-/// Every tool and its level. The one table the tools, the test and the docs
-/// read: a tool added without a line here is not served.
+/// Every tool and its level, read by the tools, the test and the docs. A tool without a line
+/// here is not served.
 pub const LEVELS: &[(&str, &str)] = &[
     ("find_sessions", "read"),
     ("session", "read"),
@@ -86,7 +88,7 @@ pub(crate) fn declared<'a>(
 ///
 /// As [`declared`].
 pub(crate) fn served() -> Result<(), String> {
-    let tools = Desk::tool_router().list_all();
+    let tools = Tools::tool_router().list_all();
     declared(tools.iter().map(|tool| tool.name.as_ref()), LEVELS)
 }
 
@@ -121,9 +123,9 @@ impl Limit {
     }
 }
 
-/// The desk's tools, over the desk's own reader.
+/// The desk's tools, each read with the caller's own token.
 #[derive(Clone)]
-pub struct Desk {
+pub struct Tools {
     page: Arc<Page>,
     tool_router: ToolRouter<Self>,
 }
@@ -147,20 +149,26 @@ fn unavailable(owner: &str, why: Why) -> String {
 }
 
 #[tool_router]
-impl Desk {
+impl Tools {
     #[tool(
         description = "Find charging sessions by the station's transaction id. Returns each match's position (for `session`), station and decision time.",
         annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false),
         meta = level("find_sessions")
     )]
-    async fn find_sessions(&self, Parameters(input): Parameters<FindSessions>) -> CallToolResult {
+    async fn find_sessions(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(input): Parameters<FindSessions>,
+    ) -> CallToolResult {
         let url = format!(
             "{}/v1/csmsd/sessions/search",
             self.page.csmsd.trim_end_matches('/')
         );
-        // The id travels as a JSON value, never in a URL (SR-095).
-        let result = self
-            .page
+        // The id travels as a JSON value, never in a URL.
+        let Some(desk) = signin::Desk::of(&self.page, &parts) else {
+            return answer(Err("nobody is signed in".to_owned()));
+        };
+        let result = desk
             .reader
             .lookup::<Value>(
                 &url,
@@ -182,14 +190,20 @@ impl Desk {
         annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false),
         meta = level("session")
     )]
-    async fn session(&self, Parameters(input): Parameters<Session>) -> CallToolResult {
+    async fn session(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(input): Parameters<Session>,
+    ) -> CallToolResult {
         let url = format!(
             "{}/v1/csmsd/sessions/{}",
             self.page.csmsd.trim_end_matches('/'),
             input.position
         );
-        let result = self
-            .page
+        let Some(desk) = signin::Desk::of(&self.page, &parts) else {
+            return answer(Err("nobody is signed in".to_owned()));
+        };
+        let result = desk
             .reader
             .fetch::<Value>(&url)
             .await
@@ -203,14 +217,20 @@ impl Desk {
         annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false),
         meta = level("faults")
     )]
-    async fn faults(&self, Parameters(input): Parameters<Limit>) -> CallToolResult {
+    async fn faults(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(input): Parameters<Limit>,
+    ) -> CallToolResult {
         let url = format!(
             "{}/v1/csmsd/today?limit={}",
             self.page.csmsd.trim_end_matches('/'),
             input.rows()
         );
-        let result = self
-            .page
+        let Some(desk) = signin::Desk::of(&self.page, &parts) else {
+            return answer(Err("nobody is signed in".to_owned()));
+        };
+        let result = desk
             .reader
             .fetch::<model::Csmsd>(&url)
             .await
@@ -248,14 +268,20 @@ impl Desk {
         annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false),
         meta = level("disputes")
     )]
-    async fn disputes(&self, Parameters(input): Parameters<Limit>) -> CallToolResult {
+    async fn disputes(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(input): Parameters<Limit>,
+    ) -> CallToolResult {
         let url = format!(
             "{}/v1/roamd/today?limit={}",
             self.page.roamd.trim_end_matches('/'),
             input.rows()
         );
-        let result = self
-            .page
+        let Some(desk) = signin::Desk::of(&self.page, &parts) else {
+            return answer(Err("nobody is signed in".to_owned()));
+        };
+        let result = desk
             .reader
             .fetch::<model::Roamd>(&url)
             .await
@@ -276,7 +302,7 @@ impl Desk {
 
 /// The evidence an assistant sees: everything the investigation page shows
 /// except the card reference and the receipt link, which is a bearer
-/// capability (SR-118).
+/// capability.
 fn evidence_view(evidence: &Value, position: u64) -> Result<Value, String> {
     if evidence["position"] != json!(position) {
         return Err("csmsd answered for another session".to_owned());
@@ -312,7 +338,7 @@ fn evidence_view(evidence: &Value, position: u64) -> Result<Value, String> {
 }
 
 #[tool_handler(router = self.tool_router)]
-impl ServerHandler for Desk {
+impl ServerHandler for Tools {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("emob-desk", env!("CARGO_PKG_VERSION")))
@@ -343,9 +369,9 @@ pub(crate) fn routes(page: Arc<Page>) -> axum::Router {
         .with_max_request_body_bytes(BODY_LIMIT);
     let service = StreamableHttpService::new(
         move || {
-            Ok(Desk {
+            Ok(Tools {
                 page: Arc::clone(&page),
-                tool_router: Desk::tool_router(),
+                tool_router: Tools::tool_router(),
             })
         },
         Arc::new(NeverSessionManager::default()),
@@ -360,7 +386,7 @@ pub(crate) fn routes(page: Arc<Page>) -> axum::Router {
 mod tests {
     use super::*;
 
-    /// FR-008: the interfaces page lists every tool with its level.
+    /// The interfaces page lists every tool with its level.
     #[test]
     fn every_tool_is_documented_with_its_level() {
         let page = std::fs::read_to_string(
@@ -388,11 +414,10 @@ mod tests {
     }
 
     // 046-agent-read-tools/SR-119
-    /// SR-119: every tool the router serves is in `LEVELS`, at `read`, with
-    /// matching annotations.
+    /// Every tool the router serves is in `LEVELS`, at `read`, with matching annotations.
     #[test]
     fn sr_119_every_tool_declares_read_and_says_so() {
-        let tools = Desk::tool_router().list_all();
+        let tools = Tools::tool_router().list_all();
         assert_eq!(tools.len(), LEVELS.len());
         for tool in tools {
             let meta = tool.meta.as_ref().expect("x-mcp is declared");

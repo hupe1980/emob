@@ -1,51 +1,23 @@
-//! The tariff, so the partner can re-rate with the numbers that priced it.
+//! The tariff, so that the partner can re-rate with the numbers that priced the record.
 //!
-//! # The one loss that is not a loss but an enlargement
+//! # Restrictions that cannot cross
 //!
-//! `emob-tariff` refuses to match an element carrying a restriction it cannot
-//! evaluate — an OCPI `reservation` condition, a partner extension — and says
-//! so in a note that travels with the record. Treating an unknown condition as
-//! absent applies a price under conditions nobody checked, which is the same
-//! mistake as billing on an unverified signature, one layer up.
+//! An element whose restriction this build cannot evaluate is refused:
+//! [`RoamError::UnevaluableRestriction`]. Without the restriction it would match more sessions
+//! at the partner than here. So is a bound that OCPI's `LocalTime` or `LocalDate` cannot hold:
+//! [`RoamError::RestrictionNotExpressible`]. Dropped, it would widen the element; replaced by
+//! midnight, it would publish a night tariff as an all-day one.
 //!
-//! Crossing such an element **outwards** inverts the failure. Dropping the
-//! restriction does not narrow the element, it widens it: at the partner it
-//! then matches wherever the rest of the conditions hold, and their re-rating
-//! of the same session disagrees with ours — in the driver's disfavour, from a
-//! document we published. That is [`RoamError::UnevaluableRestriction`], not a
-//! note, because there is no version of the sentence "we published a wider
-//! price than we charge" that a partner can act on.
+//! Inbound, an unknown restriction goes into
+//! [`Restrictions::unevaluable`](emob_tariff::Restrictions::unevaluable), and the rating engine
+//! does not match the element.
 //!
-//! Inbound, the same field is a note in the other direction: a restriction
-//! this build does not know goes into
-//! [`Restrictions::unevaluable`](emob_tariff::Restrictions::unevaluable), and
-//! the rating engine will decline to match the element. The invariant survives
-//! the round trip in both directions, which is the property worth having.
+//! # The time zone
 //!
-//! # …and the same argument for a restriction that will not *fit*
-//!
-//! OCPI's `LocalTime` and `LocalDate` are narrower than the types this
-//! workspace restricts on, and a bound that does not fit has exactly two silent
-//! outcomes: dropped, which widens the element at the partner, or replaced with
-//! a default, which moves it. A `start_time` falling back to midnight publishes
-//! a night tariff as an all-day one — a *different* price, from a document this
-//! operator signed off. So it is [`RoamError::RestrictionNotExpressible`], for
-//! the reason the unevaluable one is refused.
-//!
-//! # The zone the wall clock is read in travels beside the tariff, not in it
-//!
-//! `22:00` is local civil time at the charge point, and OCPI puts the zone that
-//! is read in on the **Location** — `time_zone`, an IANA name, cardinality 1
-//! `[OCPI 2.3.0 §mod_locations_location_object]` — rather than on the Tariff.
-//! So this crossing cannot state it in the object it produces, and the
-//! constraint is on what the operator publishes *beside* it: every Location a
-//! tariff applies at has to carry the zone the tariff was written in.
-//!
-//! That is worth a note rather than a shrug, because it is the one fact a
-//! partner needs to reproduce a price and the one this document structurally
-//! cannot carry. [`to_ocpi`] names [`Tariff::time_zone`] by JSON Pointer, so an
-//! operator has the value to check their Locations against and a partner
-//! settling a disputed session has it in the account of the crossing.
+//! `22:00` is local time at the charge point, and OCPI states the zone on the Location
+//! `[OCPI 2.3.0 §mod_locations_location_object]`, not on the Tariff. Every Location a tariff
+//! applies at has to carry the zone the tariff was written in. [`to_ocpi`] notes
+//! [`Tariff::time_zone`] so that the operator can check it.
 
 use emob_tariff::{
     Dimension, ReservationRestriction, Restrictions, Tariff, TariffKind, TaxIncluded,
@@ -64,10 +36,10 @@ use crate::ocpi::location::bounded;
 ///
 /// # Errors
 ///
-/// [`RoamError::UnevaluableRestriction`] when an element restricts on
-/// something this build cannot evaluate — see the module documentation for why
-/// that is a refusal rather than a note — and [`RoamError::TooLong`] or
-/// [`RoamError::InvalidString`] for an id that does not fit OCPI's bound.
+/// [`RoamError::UnevaluableRestriction`] or [`RoamError::RestrictionNotExpressible`] for a
+/// restriction that cannot cross, [`RoamError::NoRateForPriceLimit`] for a gross bound at mixed
+/// VAT rates, and [`RoamError::TooLong`] or [`RoamError::InvalidString`] for an id that does
+/// not fit OCPI's bound.
 pub fn to_ocpi(
     tariff: &Tariff,
     party: &emob_core::PartyId,
@@ -105,14 +77,9 @@ pub fn to_ocpi(
         );
     }
 
-    // OCPI puts the zone a tariff's wall clock is read in on the **Location**,
-    // where it is mandatory, and not on the Tariff — so this document carries
-    // `22:00` and nothing that says which 22:00
-    // `[OCPI 2.3.0 §mod_locations_location_object]`. That is not a gap a
-    // sender can close inside this object; it is a constraint on what the
-    // sender must publish beside it. Naming the zone here gives the operator
-    // the value their Locations have to agree with, and gives a partner
-    // reconciling a disputed session the one fact the tariff cannot state.
+    // OCPI states the zone on the Location, where it is mandatory
+    // `[OCPI 2.3.0 §mod_locations_location_object]`. The note gives the value the operator's
+    // Locations have to agree with.
     if tariff
         .elements
         .iter()
@@ -164,37 +131,20 @@ pub fn to_ocpi(
 
 /// A price bound, in the two figures OCPI states one in.
 ///
-/// # `before_taxes` means before taxes
+/// OCPI requires `before_taxes`: "the total cost of a Charging Session before taxes can never
+/// be lower than the value of the `min_price`'s `before_taxes` field" `[OCPI 2.3.0 §Tariff]`. A
+/// gross bound is therefore converted at the rate the tariff's components carry
+/// ([`emob_tariff::Tariff::vat_basis`]). Written there unconverted, it would be enforced 19 %
+/// too high.
 ///
-/// OCPI's `PriceLimit` requires `before_taxes` and makes `after_taxes`
-/// optional, and the requirement it expresses is a *net* one: "the total cost
-/// of a Charging Session before taxes can never be lower than the value of the
-/// `min_price`'s `before_taxes` field" `[OCPI 2.3.0 §Tariff]`. A gross bound
-/// written into that field is a bound the partner will enforce nineteen per
-/// cent too high, against the driver, out of a document we published — and no
-/// note can repair a number a partner is entitled to read at face value.
-///
-/// So a gross tariff's bound is converted, at the rate the tariff's own
-/// components carry — [`emob_tariff::Tariff::vat_basis`], the same question the
-/// OCPP crossing asks and the same choice the rating engine makes when a
-/// minimum charge lands on a session with no lines.
-///
-/// # A tariff that states no rate is not a tariff that cannot answer
-///
-/// The two are distinct answers, and collapsing them into one `None` means an ordinary
-/// gross price list carrying a `min_price` and no VAT rate anywhere could not be
-/// published to a partner at all — over a diagnostic that said its components
-/// carried more than one rate, which was not true of it. A basis nobody stated
-/// is zero per cent for the arithmetic, exactly as
-/// [`emob_tariff::Rated::tax_summary`] already reads it, so `before_taxes`
-/// equals the bound and there is nothing to note. Only [`VatBasis::Mixed`] has
-/// no answer.
+/// A tariff that states no rate counts as zero per cent, as in
+/// [`emob_tariff::Rated::tax_summary`], and `before_taxes` equals the bound. Only
+/// [`VatBasis::Mixed`] has no answer.
 ///
 /// # Errors
 ///
-/// [`RoamError::NoRateForPriceLimit`] when the tariff's prices are gross and
-/// its components carry more than one VAT rate, so no single taxable amount
-/// corresponds to the bound.
+/// [`RoamError::NoRateForPriceLimit`] when the prices are gross and the components carry more
+/// than one VAT rate.
 fn limit(
     bound: emob_tariff::PriceLimit,
     tariff: &Tariff,
@@ -231,10 +181,8 @@ fn limit(
                     field: pointer.trim_start_matches('/').to_owned(),
                 })?;
             let factor = rust_decimal::Decimal::ONE + rate / rust_decimal::Decimal::from(100);
-            // A rate of exactly −100 % makes the factor zero and no net grosses
-            // up to a non-zero amount at it — the same hole the rating engine
-            // reports rather than dividing into. Its own variant, because the
-            // fix is to correct the rate and not to find a second one.
+            // At exactly −100 % the factor is zero and no net amount corresponds to a gross one. It
+            // has its own variant, because the rate itself has to be corrected.
             if factor.is_zero() {
                 return Err(RoamError::ImpossibleVatRateForPriceLimit {
                     field: pointer.trim_start_matches('/').to_owned(),
@@ -280,11 +228,8 @@ pub const fn dimension(dimension: Dimension) -> TariffDimensionType {
 
 /// Who the tariff is for.
 ///
-/// OCPI's list has three *profile* variants beside `REGULAR` — cheap, fast and
-/// green — which are a driver's preference rather than a contract's shape.
-/// `emob-tariff` models the contract, so a contract tariff crosses as
-/// `REGULAR`: claiming one of the three would advertise a preference the
-/// tariff does not encode.
+/// A contract tariff crosses as `REGULAR`. OCPI's cheap, fast and green profiles are a driver's
+/// preference, which `emob-tariff` does not model.
 #[must_use]
 pub const fn kind(kind: TariffKind) -> TariffType {
     match kind {
@@ -307,11 +252,8 @@ pub const fn tax_included(tax: TaxIncluded) -> OcpiTaxIncluded {
 ///
 /// # Errors
 ///
-/// [`RoamError::RestrictionNotExpressible`] when a bound does not fit the field
-/// OCPI carries it in. Neither silent outcome is a translation: a dropped
-/// restriction **widens** the element at the partner, and a defaulted one moves
-/// it — a `start_time` falling back to midnight publishes a night tariff as an
-/// all-day one.
+/// [`RoamError::RestrictionNotExpressible`] when a bound does not fit OCPI's field. It is
+/// neither dropped nor replaced by a default, because both change the price.
 fn restrictions(
     restrictions: &Restrictions,
     index: usize,
@@ -399,12 +341,8 @@ pub const fn reservation(kind: ReservationRestriction) -> ReservationRestriction
     }
 }
 
-/// The same, read back off a partner's document.
-///
-/// A `match` with no catch-all, deliberately. An outcome a later revision of
-/// OCPI adds is one this build cannot price, and a `_ => Reservation` arm would
-/// price it as an ordinary one — so the arm does not exist and the upgrade is a
-/// compile error here rather than a silent reading.
+/// The same, read back off a partner's document. The `match` has no catch-all, so an outcome
+/// added to OCPI is a compile error here and not a wrong price.
 #[must_use]
 pub const fn reservation_from_ocpi(kind: &ReservationRestrictionType) -> ReservationRestriction {
     match kind {
@@ -415,17 +353,10 @@ pub const fn reservation_from_ocpi(kind: &ReservationRestrictionType) -> Reserva
     }
 }
 
-/// Read a partner's tariff into the canonical model.
+/// The restrictions of a partner's tariff element that this build cannot evaluate, by name, for
+/// [`Restrictions::unevaluable`]. [`emob_tariff::rate`] then does not match the element.
 ///
-/// Every restriction OCPI carries that this build cannot evaluate is named in
-/// [`Restrictions::unevaluable`], which is what makes
-/// [`emob_tariff::rate`] decline to match the element rather than silently
-/// treat the condition as absent.
-///
-/// `reservation` is **not** on that list any more: it is evaluated, by
-/// [`emob_tariff::rate_reservation`], against a window the session does not
-/// have. What is left is the pair OCPI states in amperes, which needs a current
-/// series no CDR carries.
+/// These are the two OCPI states in amperes: no CDR carries a current series.
 #[must_use]
 pub fn unevaluable_of(restrictions: &TariffRestrictions) -> Vec<String> {
     let mut out = Vec::new();
@@ -497,10 +428,8 @@ mod tests {
 
     #[test]
     fn a_gross_bound_crosses_as_the_bound_before_taxes_ocpi_asks_for() {
-        // OCPI's `min_price.before_taxes` constrains the session's cost
-        // **before taxes**. A gross figure written there is a minimum the
-        // partner enforces nineteen per cent too high, against the driver,
-        // from a document this operator published.
+        // `min_price.before_taxes` is a net figure. A gross one written there would be enforced 19
+        // % too high.
         let mut tariff = simple();
         tariff.min_price = Some(emob_tariff::PriceLimit::gross(dec("5.95")));
 
@@ -514,8 +443,7 @@ mod tests {
             crossing.notes()
         );
 
-        // …and where the minor unit cannot hold the conversion exactly, the
-        // partner is told by how much their copy fails to round-trip.
+        // Where the minor unit cannot hold the conversion exactly, a note gives the difference.
         let mut awkward = simple();
         awkward.min_price = Some(emob_tariff::PriceLimit::gross(dec("5.00")));
         let crossing = to_ocpi(&awkward, &party(), datetime!(2026-01-02 10:00 UTC)).unwrap();
@@ -540,9 +468,8 @@ mod tests {
 
     #[test]
     fn a_gross_bound_on_a_tariff_mixing_vat_rates_is_refused() {
-        // There is no single taxable amount the bound corresponds to, and OCPI
-        // makes the pre-tax figure mandatory — so the honest answer is that the
-        // tariff cannot state this bound, not a number a partner would enforce.
+        // No single taxable amount corresponds to the bound, and OCPI makes the pre-tax figure
+        // mandatory.
         let mut mixed = simple();
         mixed.elements[0]
             .components
@@ -558,14 +485,8 @@ mod tests {
 
     #[test]
     fn a_gross_bound_on_a_tariff_that_states_no_rate_at_all_is_published() {
-        // The case the previous reading could not tell from the one above, and
-        // refused with its diagnostic: an ordinary gross price list that names
-        // no VAT rate anywhere. There is nothing to strip out, so the bound
-        // before taxes *is* the bound — which is what `Rated::tax_summary`
-        // already computes one layer down, reading an absent rate as zero.
-        //
-        // Refusing it stopped a lawful tariff reaching a partner at all, over a
-        // message that said its components carried more than one rate.
+        // A gross price list without any VAT rate: the bound before taxes equals the bound, because
+        // `Rated::tax_summary` reads an absent rate as zero.
         let mut unstated = Tariff::simple(
             "tariff-1".parse().unwrap(),
             emob_core::Currency::new("EUR").unwrap(),
@@ -641,16 +562,8 @@ mod tests {
 
     #[test]
     fn every_restriction_this_build_can_express_reaches_the_partner() {
-        // The failure this guards is a *silent* one: a bound that does not fit
-        // the field OCPI carries it in has two quiet outcomes and both are
-        // wrong — dropped, the element widens at the partner; defaulted, it
-        // moves. A `start_time` defaulting to midnight publishes a night tariff
-        // as an all-day one.
-        //
-        // Both conversions refuse rather than repair, and neither is reachable
-        // from a `time::Time` or a `time::Date` — so what is worth asserting is
-        // the property rather than the error: every field set here arrives,
-        // with the value it was set to.
+        // A bound that is dropped widens the element at the partner, and one that is defaulted
+        // moves it. Every field set here arrives with its value.
         let mut tariff = simple();
         tariff.elements[0].restrictions = Restrictions {
             start_time: Some(time::macros::time!(22:00)),
@@ -686,7 +599,7 @@ mod tests {
             r.reservation,
             Some(ReservationRestrictionType::ReservationExpires)
         );
-        // …and the one thing the crossing genuinely cannot carry is said.
+        // The one thing the crossing genuinely cannot carry is said.
         assert!(crossing.reasons().any(|reason| reason.contains("zone")));
     }
 
@@ -704,10 +617,8 @@ mod tests {
 
     #[test]
     fn a_reservation_restriction_is_evaluated_rather_than_refused() {
-        // It used to be on the unevaluable list, which made a whole class of
-        // tariff `[OCPI 2.3.0]` defines unpublishable and unpriceable. It is
-        // now `emob_tariff::rate_reservation`'s, and both spellings are one
-        // spelling.
+        // A `reservation` restriction is evaluated by `emob_tariff::rate_reservation` and is not in
+        // the unevaluable list.
         for (ours, theirs) in [
             (
                 ReservationRestriction::Reservation,

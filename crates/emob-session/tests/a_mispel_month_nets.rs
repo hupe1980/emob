@@ -1,21 +1,13 @@
-//! The `MiSpeL` month, held to the figures the Bundesnetzagentur printed and to
-//! the properties no single example can state.
-//!
-//! Every expected figure in the worked examples is one the Festlegung wrote
-//! down: Anlage 1's Beispielrechnungen 1 and 2 (§ 2.1.5, p. 15 and p. 16) and
-//! Anlage 2's two Rumpfjahre (§ 9.3, p. 56) — BNetzA 618-25-02 of 01.10.2026,
-//! in the sibling `hems` corpus. The Rumpfjahr limits are printed "zur
-//! vereinfachten Darstellung gerundet", so those are compared after rounding
-//! to whole kilowatt-hours; everything else is exact.
+//! The `MiSpeL` month against the figures of the Festlegung's own worked
+//! examples (Anlage 1, § 2.1.5, p. 15 and p. 16; BNetzA 618-25-02 of
+//! 01.10.2026), and against properties over random months.
 
 use std::collections::BTreeSet;
 
 use emob_core::{Direction, Energy, EvseId, Formelsatz, QuarterHour};
-use emob_session::mispel::{
-    self, Choice, Conditions, GridQuarter, Month, Refusal, Site, pauschal_limits, pauschal_year,
-};
+use emob_session::mispel::{self, Conditions, GridQuarter, Month, Refusal, Site};
 use emob_session::{Provenance, SessionSplit, Slot};
-use rust_decimal::{Decimal, RoundingStrategy};
+use rust_decimal::Decimal;
 use time::macros::{date, datetime};
 
 fn kwh(v: i64) -> Energy {
@@ -50,7 +42,6 @@ fn november(set: &[(i64, i64, i64)]) -> Vec<GridQuarter> {
                 quarter: quarter(i),
                 draw: kwh(draw),
                 feed_in: kwh(feed_in),
-                spot_negative: false,
             }
         })
         .collect()
@@ -83,14 +74,13 @@ fn site(formelsatz: Formelsatz) -> Site {
     }
 }
 
-/// An installation switched on 1 November 2027, the earliest any plant could
-/// without consent.
+/// An installation switched on 1 November 2027, the earliest day without
+/// consent.
 fn conditions() -> Conditions {
     Conditions {
         assigned_from: date!(2027 - 11 - 01),
         first_assignment: false,
         operator_consent: false,
-        state_aid_approved_on: None,
     }
 }
 
@@ -109,19 +99,15 @@ fn net(
     )
 }
 
-fn whole(v: Decimal) -> Decimal {
-    v.round_dp_with_strategy(0, RoundingStrategy::MidpointAwayFromZero)
-}
-
 // ── Anlage 1, § 2.1.5 ───────────────────────────────────────────────────────
 
-/// Evidence for SR-107.
+// 009-mispel-month/SR-107
 #[test]
 fn sr_107_beispielrechnung_1_the_point_is_charged_from_the_grid_first() {
     // p. 15: "Im Stromspeicher werden 100 kWh Strom bei der Einspeicherung
     // verbraucht. Über die Entnahmestelle werden 130 kWh Strom aus dem Netz
     // bezogen. Außerdem werden in der Solaranlage 50 kWh erzeugt." The 50 kWh
-    // from the roof are not metered under A2 — they are what Z1 does not see.
+    // are not metered under A2.
     let grid = november(&[(0, 130, 0)]);
     let month = net(
         Formelsatz::A2,
@@ -143,7 +129,7 @@ fn sr_107_beispielrechnung_1_the_point_is_charged_from_the_grid_first() {
     assert_eq!(month.grid_draw, d(130), "(3)");
 }
 
-/// Evidence for SR-107.
+// 009-mispel-month/SR-107
 #[test]
 fn sr_107_beispielrechnung_2_the_feed_in_comes_out_of_the_point_first() {
     // p. 16: "Im Stromspeicher werden 100 kWh und in der Solaranlage 50 kWh
@@ -173,42 +159,14 @@ fn sr_107_beispielrechnung_2_the_feed_in_comes_out_of_the_point_first() {
     assert_eq!(a2.device_generation - a2.device_feed_in_base, d(20));
 }
 
-/// Evidence for SR-107.
-#[test]
-fn sr_107_the_two_rumpfjahre_of_section_9_3() {
-    // p. 56: an 8 kWp roof, a change on 16 May of an ordinary year; the day of
-    // the change counts to the Rumpfjahr before it. Days and (P1)R do not
-    // depend on the Basisfall; (P3)R and (P4)R printed there are P1's.
-    let before = pauschal_limits(d(8), date!(2027 - 01 - 01), date!(2027 - 05 - 16)).expect("P2");
-    assert_eq!((before.days, before.summer_days), (136, 46));
-    assert_eq!(whole(before.support_cap), d(1005), "(P1)R = 1.005 kWh");
-
-    let after = pauschal_limits(d(8), date!(2027 - 05 - 17), date!(2027 - 12 - 31)).expect("P2");
-    assert_eq!((after.days, after.summer_days), (229, 137));
-    assert_eq!(whole(after.support_cap), d(2995), "(P1)R = 2.995 kWh");
-
-    // A whole year is its own Rumpfjahr, exactly: (P1) = 8 · 500, and P2's
-    // factor of 0,2 puts the band at 800 and the threshold at 4 800.
-    let year = pauschal_limits(d(8), date!(2027 - 01 - 01), date!(2027 - 12 - 31)).expect("P2");
-    assert_eq!(year.support_cap, d(4000));
-    assert_eq!(year.factor, Decimal::new(2, 1));
-    assert_eq!(year.indifference_band, d(800));
-    assert_eq!(year.settlement_threshold, d(4800));
-}
-
 // ── The governed window ─────────────────────────────────────────────────────
 
-/// Evidence for SR-110.
+// 009-mispel-month/SR-110
 #[test]
 fn sr_110_nothing_before_the_bekanntgabe_and_nothing_before_october_2027_without_consent() {
     let c = conditions();
-    let refused = mispel::governed(
-        Choice::Abgrenzung,
-        &c,
-        date!(2026 - 09 - 01),
-        date!(2026 - 09 - 30),
-    )
-    .expect_err("before the rules");
+    let refused = mispel::governed(&c, date!(2026 - 09 - 01), date!(2026 - 09 - 30))
+        .expect_err("before the rules");
     assert_eq!(refused, Refusal::BeforeTheRules);
     assert!(refused.to_string().contains("Tenorziffer 8"));
 
@@ -216,13 +174,8 @@ fn sr_110_nothing_before_the_bekanntgabe_and_nothing_before_october_2027_without
         assigned_from: date!(2027 - 03 - 01),
         ..conditions()
     };
-    let refused = mispel::governed(
-        Choice::Abgrenzung,
-        &c,
-        date!(2027 - 03 - 01),
-        date!(2027 - 03 - 31),
-    )
-    .expect_err("no consent");
+    let refused =
+        mispel::governed(&c, date!(2027 - 03 - 01), date!(2027 - 03 - 31)).expect_err("no consent");
     assert!(refused.to_string().contains("Tenorziffer 9 a"), "{refused}");
 
     // With consent, the same month is whole.
@@ -230,107 +183,11 @@ fn sr_110_nothing_before_the_bekanntgabe_and_nothing_before_october_2027_without
         operator_consent: true,
         ..c
     };
-    let g = mispel::governed(
-        Choice::Abgrenzung,
-        &c,
-        date!(2027 - 03 - 01),
-        date!(2027 - 03 - 31),
-    )
-    .expect("governed");
+    let g = mispel::governed(&c, date!(2027 - 03 - 01), date!(2027 - 03 - 31)).expect("governed");
     assert!(!g.rumpf);
 }
 
-/// Evidence for SR-109.
-#[test]
-fn sr_109_the_pauschaloption_waits_for_the_month_after_state_aid() {
-    let c = Conditions {
-        assigned_from: date!(2027 - 01 - 01),
-        operator_consent: true,
-        ..conditions()
-    };
-    let refused = pauschal_year(2027, d(8), &c, &[]).expect_err("no approval");
-    assert_eq!(refused, Refusal::NoStateAid);
-    assert!(refused.to_string().contains("Tenorziffer 9 b"));
-
-    let c = Conditions {
-        state_aid_approved_on: Some(date!(2027 - 03 - 10)),
-        ..c
-    };
-    let g = mispel::governed(
-        Choice::Pauschal,
-        &c,
-        date!(2027 - 01 - 01),
-        date!(2027 - 12 - 31),
-    )
-    .expect("governed");
-    assert_eq!((g.first, g.rumpf), (date!(2027 - 04 - 01), true));
-
-    let c = Conditions {
-        state_aid_approved_on: Some(date!(2027 - 12 - 15)),
-        ..c
-    };
-    assert_eq!(
-        mispel::governed(
-            Choice::Pauschal,
-            &c,
-            date!(2027 - 01 - 01),
-            date!(2027 - 12 - 31)
-        ),
-        Err(Refusal::BeforeStateAid {
-            applicable_from: date!(2028 - 01 - 01)
-        })
-    );
-}
-
-/// Evidence for SR-109: the year's arithmetic, once it is available.
-#[test]
-fn sr_109_a_pauschal_year_settles_only_feed_in_above_the_threshold_at_non_negative_prices() {
-    let c = Conditions {
-        assigned_from: date!(2027 - 01 - 01),
-        operator_consent: true,
-        state_aid_approved_on: Some(date!(2026 - 11 - 05)),
-        first_assignment: false,
-    };
-    let start = datetime!(2027-01-01 00:00 +01:00);
-    let quarters = 365 * 96;
-    let grid: Vec<GridQuarter> = (0..quarters)
-        .map(|i| {
-            let (draw, feed_in, spot_negative) = match i {
-                0..50 => (0, 100, false), // 5 000 kWh at non-negative prices
-                50 => (0, 1000, true),    // 1 000 kWh at a negative price
-                51 => (150, 0, false),
-                _ => (0, 0, false),
-            };
-            GridQuarter {
-                quarter: QuarterHour::containing(start + time::Duration::minutes(15 * i)),
-                draw: kwh(draw),
-                feed_in: kwh(feed_in),
-                spot_negative,
-            }
-        })
-        .collect();
-    let year = pauschal_year(2027, d(8), &c, &grid).expect("a year");
-    assert!(!year.governed.rumpf);
-    assert_eq!(year.feed_in_at_non_negative_prices, d(5000), "(P7)");
-    assert_eq!(year.above_threshold, d(200), "(P8) = 5 000 − 4 800");
-    assert_eq!(
-        year.settleable_feed_in,
-        d(150),
-        "(P10): no more than the draw"
-    );
-    assert_eq!(year.levied_grid_draw, d(0), "(P11)");
-
-    assert_eq!(
-        pauschal_limits(d(0), start.date(), start.date()),
-        Err(Refusal::NoSolar)
-    );
-    assert_eq!(
-        pauschal_limits(d(31), start.date(), start.date()),
-        Err(Refusal::SolarTooLarge(d(31)))
-    );
-}
-
-/// Evidence for SR-111.
+// 009-mispel-month/SR-111
 #[test]
 fn sr_111_a_switch_is_on_the_first_and_a_first_assignment_makes_a_rumpfmonat() {
     let grid = november(&[(0, 40, 0), (14 * 96, 7, 0)]);
@@ -373,7 +230,7 @@ fn sr_111_a_switch_is_on_the_first_and_a_first_assignment_makes_a_rumpfmonat() {
 
 // ── What the month refuses ──────────────────────────────────────────────────
 
-/// Evidence for SR-112.
+// 009-mispel-month/SR-112
 #[test]
 fn sr_112_a_discharge_the_messkonzept_does_not_cover_is_refused_by_name() {
     let grid = november(&[(3, 0, 5)]);
@@ -409,7 +266,7 @@ fn sr_112_a_discharge_the_messkonzept_does_not_cover_is_refused_by_name() {
     .expect("an ordinary draw");
 }
 
-/// Evidence for SR-113.
+// 009-mispel-month/SR-113
 #[test]
 fn sr_113_an_interpolated_quarter_hour_is_not_a_measurement() {
     let grid = november(&[(3, 5, 0)]);
@@ -428,7 +285,7 @@ fn sr_113_an_interpolated_quarter_hour_is_not_a_measurement() {
     net(Formelsatz::A11, &grid, &points).expect("A11 has no Z2");
 }
 
-/// Evidence for SR-108.
+// 009-mispel-month/SR-108
 #[test]
 fn sr_108_the_grid_series_covers_every_quarter_hour_once() {
     let mut grid = november(&[]);
@@ -457,7 +314,6 @@ fn sr_108_the_grid_series_covers_every_quarter_hour_once() {
             quarter: QuarterHour::containing(start + time::Duration::minutes(15 * i)),
             draw: kwh(0),
             feed_in: kwh(0),
-            spot_negative: false,
         })
         .collect();
     let c = Conditions {
@@ -475,7 +331,7 @@ fn sr_108_the_grid_series_covers_every_quarter_hour_once() {
     .expect("the long month is complete");
 }
 
-/// Evidence for SR-114.
+// 009-mispel-month/SR-114
 #[test]
 fn sr_114_energy_a_car_brought_from_elsewhere_is_taken_back_out() {
     let grid = november(&[(0, 10, 0), (1, 0, 30)]);
@@ -508,7 +364,7 @@ fn sr_114_energy_a_car_brought_from_elsewhere_is_taken_back_out() {
     assert_eq!(a11.levy_reducing, d(10), "(20)A11 = MIN[(16)A11 ; (3)]");
 }
 
-/// Evidence for SR-115.
+// 009-mispel-month/SR-115
 #[test]
 fn sr_115_the_nachweis_round_trips_whole() {
     let grid = november(&[(0, 10, 0), (1, 0, 30)]);
@@ -534,8 +390,8 @@ fn sr_115_the_nachweis_round_trips_whole() {
 
 // ── Over random months ──────────────────────────────────────────────────────
 
-/// SplitMix64 — the workspace takes no `rand`, and a seeded sequence is what a
-/// replayable property test wants anyway.
+/// SplitMix64: a seeded sequence can be replayed, and the workspace has no
+/// `rand`.
 struct Rng(u64);
 
 impl Rng {
@@ -554,7 +410,7 @@ impl Rng {
     }
 }
 
-/// Evidence for SR-106 and SC-002.
+// 009-mispel-month/SR-106
 #[test]
 fn sr_106_the_netting_conserves_over_random_months() {
     let mut rng = Rng(0x0009_2027);
@@ -572,7 +428,6 @@ fn sr_106_the_netting_conserves_over_random_months() {
                 } else {
                     Energy::ZERO
                 },
-                spot_negative: false,
             })
             .collect();
         let mut points = Vec::new();

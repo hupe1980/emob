@@ -1,29 +1,21 @@
-//! Properties of [`split::into_periods`] that no single example can state, over
-//! pseudo-random meter series, cuts and idle intervals.
+//! Properties of [`split::into_periods`] over pseudo-random meter series, cuts
+//! and idle intervals:
 //!
-//! 1. **Conservation.** The slots sum to the session total, exactly. Not nearly:
-//!    `[A6 §IV.1]` allocates each quarter hour to a different supplier's balance
-//!    group, and a residual shoved into the last slot misattributes energy to
-//!    whoever held it.
-//! 2. **The slots partition the session.** They begin at the first reading, end
-//!    at the last, and leave no gap and no overlap — so every second of the
-//!    session is settled exactly once.
-//! 3. **Cutting does not change the session.** The same series split with cuts
-//!    and idle intervals, and without them, has the same total and the same
-//!    market series; the cuts only divide slices further.
-//! 4. **The market series is the grid.** One entry per Messperiode, labelled by
-//!    its end `[PTB-A 50.7 §3.1.7.2]`, summing to the total.
-//! 5. **A held register is held.** No slot inside an idle interval carries
-//!    energy: the session says nothing flowed there, and a straight line drawn
-//!    across it is the contradiction the CDR builder would refuse (D190).
+//! 1. The slots sum to the session total exactly `[A6 §IV.1]`.
+//! 2. They begin at the first reading, end at the last, and leave no gap or
+//!    overlap.
+//! 3. Cuts and idle intervals change neither the total nor the market series.
+//! 4. The market series has one entry per Messperiode, labelled by its end
+//!    `[PTB-A 50.7 §3.1.7.2]`.
+//! 5. No slot inside an idle interval carries energy.
 
 use emob_core::{Direction, Energy, QuarterHour};
 use emob_session::{MeterReading, MeterSeries, ReadingContext, split};
 use rust_decimal::Decimal;
 use time::macros::datetime;
 
-/// SplitMix64 — the workspace takes no `rand`, and a seeded sequence is what a
-/// replayable property test wants anyway.
+/// SplitMix64: a seeded sequence can be replayed, and the workspace has no
+/// `rand`.
 struct Rng(u64);
 
 impl Rng {
@@ -62,8 +54,7 @@ struct Generated {
 /// A session of between two and forty readings, some clock-aligned, some
 /// periodic, with idle stretches in which the register does not move.
 fn generate(rng: &mut Rng) -> Generated {
-    // A register that has already run for a while, at the resolution a German
-    // meter states: milli-kilowatt-hours.
+    // A register that has already run, in milli-kilowatt-hours.
     let mut register = Decimal::new(i64::try_from(rng.between(1, 9_000_000)).unwrap_or(1), 3);
     let mut at = START;
 
@@ -165,9 +156,7 @@ fn cutting_divides_the_session_and_does_not_change_it() {
             cut.slots.len() >= plain.slots.len(),
             "case {case}: a cut removed a boundary"
         );
-        // The market side settles a whole Messperiode against one balance
-        // group, so however finely the slots were cut for pricing, the series
-        // handed over is the same one.
+        // However finely the slots were cut, the market series is the same.
         assert_eq!(
             plain.market_series().len(),
             cut.market_series().len(),
@@ -178,7 +167,6 @@ fn cutting_divides_the_session_and_does_not_change_it() {
             g.total,
             "case {case}: the market series lost energy"
         );
-        // Every Messperiode is labelled by its end, and they ascend.
         for pair in cut.market_series().windows(2) {
             assert!(pair[0].0 < pair[1].0, "case {case}");
         }

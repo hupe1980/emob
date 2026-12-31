@@ -1,18 +1,8 @@
-//! What a record read back from a store has to have gone through.
+//! A record read back from a store passes the same checks as a new one.
 //!
-//! Every value in this workspace that carries a rule states it in a constructor
-//! — `Energy::from_kwh` refuses a negative, `TokenRef::new` refuses anything
-//! that is not a keyed digest, `Chargeable::new` refuses overlapping periods —
-//! and `serde` was the door none of them was on. A derived `Deserialize`
-//! restores the fields and asks the type nothing, which is exactly the path a
-//! value takes out of an outbox, an evidence store or a partner's document.
-//!
-//! This is the composition, not the pieces. Each constructor's own test passed
-//! before and after; what did not hold was the seam (rule 5): a charge detail
-//! record carrying a period of **−10.000 kWh** deserialised, **conserved**, and
-//! validated as **settleable** — import and export netting inside one record,
-//! which is the one outcome `Direction` exists as a separate field to prevent
-//! (D264).
+//! Constructors state the rules: `Energy::from_kwh` refuses a negative, `TokenRef::new`
+//! anything that is not a keyed digest, `Chargeable::new` overlapping periods. `Deserialize`
+//! goes through them, so a CDR with a period of −10.000 kWh cannot be read.
 
 use emob_cdr::Cdr;
 
@@ -51,8 +41,7 @@ fn a_record_whose_meter_ran_backwards_does_not_arrive_at_all() {
     let error = refused.expect_err("a negative energy is not a quantity this model has");
     assert!(error.to_string().contains("energy"), "{error}");
 
-    // …and the record it was a corruption of still reads, so the refusal is
-    // about the value rather than about the shape.
+    // The unchanged record still reads, so the refusal is about the value.
     let ordinary: Cdr = serde_json::from_str(&record_with("10.000")).expect("an ordinary record");
     assert!(ordinary.conserves());
     assert_eq!(ordinary.total_energy.to_string(), "20.000 kWh");

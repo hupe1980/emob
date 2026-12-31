@@ -1,22 +1,12 @@
-//! The provider's ledgers, kept where they outlive the process.
+//! The provider's ledgers, journalled.
 //!
-//! Three facts, and each fails in a different direction when it is lost. A lost
-//! **token store** refuses every driver — loud, and fixed in an hour. A lost
-//! **block** admits a card its owner reported stolen. A lost **running total**
-//! reads zero, so every session is authorised past the credit limit that was
-//! the point of holding it, and nothing raises: a limit that is never reached
-//! looks exactly like a limit that is never exceeded.
-//!
-//! None of the three is a document, which is why no crate holds them and why
-//! losing them is invisible until a month is wrong.
+//! A lost block would admit a card its owner reported stolen.
 
-use emob_core::Money;
 use emob_service::Actor;
 use emob_service::journal::{Folded, Journal, JournalError, Kinded};
 
 use crate::{
-    Allowed, Contract, ContractId, Counted, Empd, ProviderError, SessionId, Token, TokenRef,
-    TokenType, Whitelist,
+    Allowed, Contract, ContractId, Empd, ProviderError, Token, TokenRef, TokenType, Whitelist,
 };
 
 /// One fact this provider decided.
@@ -33,9 +23,8 @@ pub enum Event {
     Issued {
         /// The keyed digest the token is known by.
         token: TokenRef,
-        /// The data key the reference was derived and the uid sealed under
-        /// (SR-047) — so a key can be rotated and a record under a destroyed
-        /// one is recognised as erased rather than as a forgery.
+        /// The data key the reference was derived and the uid sealed under, so a record
+        /// under a destroyed key is recognised as erased rather than as a forgery.
         key: emob_service::vault::KeyId,
         /// What it carries.
         held: Box<Token>,
@@ -101,8 +90,8 @@ pub enum Event {
         subject_tag: String,
         /// Original immutable erasure operation.
         operation: String,
-        /// The `erasure@1` events and final answers this erasure owes, decided
-        /// in the same fact so no restart can separate them (SR-113).
+        /// The `erasure@1` events and final answers this erasure owes, decided in the
+        /// same fact so no restart can separate them.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         owed: Vec<crate::outbox::Owed>,
         /// The requests this erasure answered for good.
@@ -179,26 +168,6 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         owed: Vec<crate::outbox::Owed>,
     },
-    /// A session was counted against a contract.
-    RanUp {
-        /// Which contract.
-        contract: ContractId,
-        /// Which session, because a running total cannot tell one session from
-        /// two that cost the same (D309).
-        session: SessionId,
-        /// What it came to.
-        amount: Money,
-        /// The card's first use, owed on its first session.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        owed: Vec<crate::outbox::Owed>,
-    },
-    /// Sessions were invoiced and came off the running total.
-    Invoiced {
-        /// Which contract.
-        contract: ContractId,
-        /// Which sessions the document covers.
-        sessions: Vec<SessionId>,
-    },
 }
 
 impl Kinded for Event {
@@ -220,8 +189,6 @@ impl Kinded for Event {
             Self::Labelled { .. } => "labelled",
             Self::Blocked { .. } => "blocked",
             Self::CardChanged { .. } => "card_changed",
-            Self::RanUp { .. } => "ran_up",
-            Self::Invoiced { .. } => "invoiced",
         }
     }
 }
@@ -233,10 +200,6 @@ pub enum BookError {
     /// The decision itself was refused.
     #[error(transparent)]
     Provider(Box<ProviderError>),
-
-    /// A quantity could not be added to the running total.
-    #[error(transparent)]
-    Core(#[from] emob_core::CoreError),
 
     /// The journal could not take the record.
     #[error("the journal refused a record for {about}: {source}")]
@@ -286,13 +249,10 @@ impl<J: Journal> core::fmt::Debug for Book<J> {
 impl<J: Journal> Book<J> {
     /// Rebuild the provider from its journal.
     ///
-    /// The key the token references are derived under is **not** journalled and
-    /// is supplied here: it is a secret, and a journal that carried it would
-    /// make every digest in the file reversible by anybody holding the file —
-    /// which is the whole property [`TokenRef`] exists for. The consequence is
-    /// stated rather than hidden: a provider restarted under a different key
-    /// cannot resolve the tokens it issued under the old one, exactly as it
-    /// could not before.
+    /// The key the token references are derived under is **not** journalled and is
+    /// supplied here: with it, anybody holding the file could confirm a uid by guessing.
+    /// A provider restarted under another key cannot resolve the tokens it issued under
+    /// the old one.
     ///
     /// # Errors
     ///
@@ -327,25 +287,6 @@ impl<J: Journal> Book<J> {
         // A restart between a settlement and its erasure erases now.
         book.forget(&Actor::Timer)?;
         Ok(book)
-    }
-
-    /// The card's first-use event, owed on its agreement's first session.
-    fn first_use(&self, contract: &ContractId) -> Vec<crate::outbox::Owed> {
-        let (Some(announcer), Some(agreement)) = (
-            self.announcer.as_deref(),
-            self.state().agreements.for_contract(contract),
-        ) else {
-            return Vec::new();
-        };
-        if self.state().orders.has_first_use(&agreement.agreement) {
-            return Vec::new();
-        }
-        announcer.first_use(
-            &self.state().key,
-            &agreement.agreement,
-            &agreement.card,
-            time::OffsetDateTime::now_utc(),
-        )
     }
 
     /// Announce agreement, card and order changes through `announcer`.
@@ -429,9 +370,9 @@ impl<J: Journal> Book<J> {
 
     /// Take a contract on, as `by`.
     ///
-    /// Every fact names who caused it (SR-100): the estate at start, `csmsd`
-    /// for what its authorisation request or a delivery drove, an operator by
-    /// the name the gate authenticated — never a name read from a body.
+    /// `by` is who caused the fact: the estate at start, `csmsd` for what its request or
+    /// a delivery drove, an operator by the name the gate authenticated, never a name
+    /// read from a body.
     ///
     /// # Errors
     ///
@@ -536,9 +477,8 @@ impl<J: Journal> Book<J> {
     /// # Errors
     ///
     /// [`BookError::Provider`] for a token this provider never issued, and
-    /// [`BookError::Journal`] where the block could not be recorded — which is
-    /// the one that matters most here, because a block that is forgotten is a
-    /// lost card that authorises again after a restart.
+    /// [`BookError::Journal`] where the block could not be recorded: the card would
+    /// authorise again after a restart.
     pub fn block(&mut self, by: &Actor, token: &TokenRef) -> Result<(), BookError> {
         self.guard()?;
         self.state()
@@ -554,71 +494,7 @@ impl<J: Journal> Book<J> {
         )
     }
 
-    /// Count a session against a contract's running total.
-    ///
-    /// # Errors
-    ///
-    /// [`BookError::Core`] where the amount is in another currency than the
-    /// contract's running total, and [`BookError::Journal`] otherwise.
-    pub fn ran_up(
-        &mut self,
-        by: &Actor,
-        contract: &ContractId,
-        session: &SessionId,
-        amount: Money,
-    ) -> Result<Counted, BookError> {
-        self.guard()?;
-        let counted = self.folded.state_mut().ran_up(contract, session, amount)?;
-        // A session already counted **at the same figure** changes nothing, so
-        // it records nothing: a journal that grew by one line per retry would
-        // make a replay's cost proportional to a partner's flakiness. A
-        // *restatement* is not that — a re-rated record moves the total, and a
-        // fold that skipped it would rebuild a contract owing the old figure.
-        if !matches!(counted, Counted::Already) {
-            let owed = self.first_use(contract);
-            self.commit(
-                by,
-                &Event::RanUp {
-                    contract: contract.clone(),
-                    session: session.clone(),
-                    amount,
-                    owed,
-                },
-                contract.as_str(),
-            )?;
-        }
-        Ok(counted)
-    }
-
-    /// Take invoiced sessions off a contract's running total.
-    ///
-    /// # Errors
-    ///
-    /// [`BookError::Provider`] where a session named is not one this contract
-    /// ran up, and [`BookError::Journal`] otherwise.
-    pub fn invoiced(
-        &mut self,
-        by: &Actor,
-        contract: &ContractId,
-        sessions: &[SessionId],
-    ) -> Result<Option<Money>, BookError> {
-        self.guard()?;
-        let total = self.folded.state_mut().invoiced(contract, sessions)?;
-        self.commit(
-            by,
-            &Event::Invoiced {
-                contract: contract.clone(),
-                sessions: sessions.to_vec(),
-            },
-            contract.as_str(),
-        )?;
-        Ok(total)
-    }
-
     /// What an operator asking about a token is told.
-    ///
-    /// A read, and here because a caller holding a [`Book`] should not have to
-    /// reach through it for the one question this service exists to answer.
     ///
     /// # Errors
     ///
@@ -714,22 +590,6 @@ impl Empd {
                 }
                 self.orders.record(*order, &suspend, &resume);
                 self.outbox.owe(owed);
-            }
-            Event::RanUp {
-                contract,
-                session,
-                amount,
-                owed,
-            } => {
-                if let Some(agreement) = self.agreements.for_contract(&contract) {
-                    let agreement = agreement.agreement.clone();
-                    self.orders.mark_first_use(&agreement);
-                }
-                self.outbox.owe(owed);
-                let _ = self.ran_up(&contract, &session, amount);
-            }
-            Event::Invoiced { contract, sessions } => {
-                let _ = self.invoiced(&contract, &sessions);
             }
         }
     }

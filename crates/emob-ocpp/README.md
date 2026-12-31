@@ -1,19 +1,8 @@
 # emob-ocpp
 
-The OCPP 1.6 / 2.0.1 / 2.1 seam for CSMS developers: turns a charging station's
-transaction events and signed OCMF meter values into a billable session, and carries tariffs and § 14a grid limits back to the
-station.
+From OCPP to a bill, for CSMS developers: turns the transaction events of an OCPP 1.6J, 2.0.1 or 2.1 charging station into a session made of its signed OCMF meter values, and carries tariffs, § 14a limits and discharge orders back to the station.
 
 [![crates.io](https://img.shields.io/crates/v/emob-ocpp.svg)](https://crates.io/crates/emob-ocpp) [![docs.rs](https://img.shields.io/docsrs/emob-ocpp)](https://docs.rs/emob-ocpp) [![MSRV 1.96](https://img.shields.io/badge/MSRV-1.96-blue)](#) [![License](https://img.shields.io/crates/l/emob-ocpp.svg)](#license)
-
-OCPP carries two kinds of meter value, and only one is money. The numeric ones
-(`meterStart`, `meterStop`, `SampledValue.value`) are operational telemetry; the
-signed one — an OCMF record inside a `SignedMeterValueType` — is the only thing
-that becomes a billed kilowatt-hour. This crate makes that structural: its input
-vocabulary has **no numeric meter value at all**, so there is no path from
-telemetry to a CDR. In the other direction it puts the tariff that rates the
-session onto the station's display via OCPP 2.1, and a grid operator's limit
-onto the station as a charging profile.
 
 ```console
 cargo add emob-ocpp
@@ -22,164 +11,86 @@ cargo add emob-ocpp
 ## Example
 
 ```rust
-use emob_ocpp::{SignedMeterValue, SignedReading, Transaction, TransactionEvent};
-use emob_session::{Authorization, EndReason};
 use emob_core::Direction;
+use emob_ocpp::{SignedMeterValue, SignedReading, Transaction, TransactionEvent, fixtures};
+use emob_session::{Authorization, EndReason};
+use time::macros::datetime;
 
-let transaction = Transaction::new(
-    "t-96".parse()?,
-    "DE*SIM*E00001".parse()?,
-    Authorization::ad_hoc(),
-)
-.with(TransactionEvent::started(started, vec![]))
-.with(TransactionEvent::ended(
-    ended,
-    vec![SignedReading::new(
-        SignedMeterValue::new(raw_ocmf),
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // The example message of the Open Charge Alliance.
+    let signed = SignedReading::new(
+        SignedMeterValue::new(fixtures::OCA_OCMF),
         Some("Transaction.End".to_owned()),
-    )],
-    EndReason::Local,
-));
+    );
+    let transaction = Transaction::new(
+        "t-96".parse()?,
+        "DE*SIM*E00001".parse()?,
+        Authorization::ad_hoc(),
+    )
+    .with(TransactionEvent::started(datetime!(2023-05-19 15:52:39 +2), vec![]))
+    .with(TransactionEvent::ended(
+        datetime!(2023-05-19 15:53:58 +2),
+        vec![signed],
+        EndReason::Local,
+    ));
 
-let assembled = transaction.assemble(Direction::Import)?;
-assert_eq!(
-    assembled.session.total(Direction::Import).unwrap().to_string(),
-    "0.636 kWh",
-);
-# Ok::<(), Box<dyn std::error::Error>>(())
+    let assembled = transaction.assemble(Direction::Import)?;
+    let energy = assembled.session.total(Direction::Import).expect("a draw");
+    assert_eq!(energy.to_string(), "0.636 kWh");
+    Ok(())
+}
 ```
 
-## What it guarantees
+`emob_ocpp::kit::event_from` makes a `TransactionEvent` from the version-neutral `DomainEvent` of [`ocpp-kit`](https://crates.io/crates/ocpp-kit), which speaks the protocol.
 
-- **No telemetry number reaches an invoice.** The Open Charge Alliance's own
-  example sends `meterStop` = **108814** (the meter's lifetime register, in Wh)
-  for a transaction whose signed difference is **0.636 kWh** `[OCA SMV §5.2]`.
-  Only the signed value is lifted.
-- **A transport retry is not a reading.** Records are de-duplicated by the digest
-  of their signed bytes, so a retried `MeterValues` does not look like a missing
-  record. Records that differ under one pagination counter are both kept — that
-  is a fault the chain must see. `Assembled::duplicates_dropped` counts retries.
-- **The price on the screen is the price on the invoice.** The OCPP 2.1 tariff is
-  built from the same `emob_tariff::Tariff` that rates the CDR.
-- **What the wire cannot carry exactly is refused or accounted for**, never
-  silently rounded.
-- **The money crates stay protocol-free.** `emob-core`, `emob-session`,
-  `emob-eichrecht`, `emob-tariff` and `emob-cdr` build with no OCPP in their
-  dependency tree; this crate is the only one on both sides.
-- **No I/O, no clock.** `just purity` fails the build if that changes.
+**This crate does not verify signatures.** Hand `Assembled::records` to `Evidence::assemble` of [`emob-eichrecht`](https://crates.io/crates/emob-eichrecht) with keys from your own registry. The key a station sends is only a claim.
 
-## Inbound: from transaction events to a session
+## From the station to the session
 
-`ocpp-kit` decodes the protocol — OCPP 1.6 nests the signed record as a string
-holding JSON holding Base64 `[OCA SMV §3.2.1]`, and the `publicKey` envelope has
-two spellings `[OCA SMV §3.2.2]` — and delivers a version-neutral
-`csms::events::DomainEvent`. `emob_ocpp::kit` maps that event onto a
-`TransactionEvent`, and `Transaction::assemble` builds the session:
+- **Only signed values count.** A `TransactionEvent` has no field for a numeric meter value. In the message above `meterStop` is 108814, the meter's lifetime register in Wh; the signed difference is 0.636 kWh `[OCA SMV §5.2]`.
+- **Start, end and whether the car was charging come from the OCPP events**, the register from the signed record. Where a signed `S` marker `[OCMF Tab. 7, TX]` contradicts the events, `Assembled::charging_disagreements` says so.
+- **A repeated message is counted once.** `Assembled::duplicates_dropped` says how many there were. Two different records under one pagination number are both kept, for the evidence check to refuse.
+- **What a car fed back** is `Transaction::discharge`: signed, unsigned or nothing. Unsigned energy may not be paid for `[MessEG §33]`.
 
-| Fact | Source | Why not the other |
-|---|---|---|
-| The register, and its scale | the **signed record** | OCPP's numbers are telemetry |
-| When the transaction opened and closed | the **OCPP events** | OCMF's clock is often only informative, and the CSMS knows when it authorised |
-| Charging, or merely connected | the **OCPP events** | the meter cannot tell a taper from occupancy, and `[AFIR Art. 5(4)]` prices them differently |
-| Whether a reading is clock-aligned | the **OCPP `ReadingContext`** | nothing in the record says why it was taken |
+## From you to the station
 
-Where the signed record has its own opinion — OCMF's `S` (suspended) marker
-`[OCMF Tab. 7, TX]` — disagreements with the OCPP events are reported in
-`Assembled::charging_disagreements` for an operator, not silently resolved.
-
-The public key a station sends is only a claim; the key that decides anything
-comes from `emob_eichrecht::KeyRegistry`. This crate does not verify:
-`emob_eichrecht::Evidence::assemble` does.
-
-## Outbound: the tariff on the station's display
-
-AFIR requires the ad-hoc price to be known *before* the driver starts
-`[AFIR Art. 5(4)]`, and the station display is where that happens. OCPP 2.1's
-*Tariff and Cost* block makes it structured:
-
-```rust
-let crossing = emob_ocpp::to_ocpp(&tariff, at)?;          // the same Tariff that rates
-let request = v2_1::SetDefaultTariffRequest::new(0, crossing.value);
-for note in crossing.reasons() { /* what the wire could not carry exactly */ }
-```
-
-OCPI orders elements and picks the first match per dimension; OCPP 2.1 orders
-prices within each dimension and picks the first match. Projecting one onto the
-other is exactly `emob_tariff::matching_component`, so the station selects the
-component the invoice is built from. The required `description` is
-`describe().full_disclosure()`, and `cost_updated` turns a `Rated` into the
-running total `CostUpdated` carries.
-
-A loss in the driver's disfavour is a **refusal**:
+**The price on the display** `[AFIR Art. 5(4)]`. `to_ocpp` writes an `emob_tariff::Tariff` as the OCPP 2.1 tariff for `SetDefaultTariff`, and `cost_updated` the running total for `CostUpdated`. What changes nothing that is charged, such as a missing field for `step_size`, is a note in the returned `Crossing`. What would charge the driver differently is refused:
 
 | Refused | Why |
 |---|---|
-| a time price with no exact per-minute spelling | OCPP's field is `priceMinute`; €2.50/h is €0.041666…/min. Quote an hourly rate divisible by three |
-| a dimension charged at two VAT rates | OCPP carries one `taxRates` list per dimension |
-| a session fee conditioned on a quantity | `TariffConditionsFixed` carries only the wall clock, so the fee would be charged on every session |
-| an unevaluable restriction | the station could not check the condition |
+| a time price without an exact price per minute | OCPP has a price per minute only; 2.50 EUR/h is 0.041666… |
+| two VAT rates in one dimension | OCPP has one list of tax rates per dimension |
+| a session fee that depends on energy, power or duration | OCPP can tie it to the wall clock only |
+| a reservation price, a restriction emob cannot evaluate | the station would show or apply it as the price of charging |
 
-What only affects *display* is carried with a note in the `Crossing`: a
-`step_size` or `valid_until` OCPP has no field for, the residual when a gross
-price is quoted net, and tiers beyond the ten `description` lines OCPP allows.
-The finished document is then checked by `ocpp-kit`'s own schema validator.
+**Charging profiles**, for 1.6, 2.0.1 and 2.1:
 
-## Outbound: § 14a grid limits as charging profiles
+| Type | Profile | Purpose |
+|---|---|---|
+| `StationLimit::standing` | station maximum, stack level 0, no end | what the station may draw when nobody steers it |
+| `StationLimit::leased` | station maximum, stack level 1, ends by itself | a grid operator's limit now `[BK6-22-300 Ziff. 4.6]`; without renewal the station falls back to the standing one |
+| `StartProfile::of` | `TxProfile` with a limit and a delay | a remote start admitted by an `emob_smart::Feeder` |
+| `feed_back::discharge_request` | `TxProfile` with `CentralSetpoint`, OCPP 2.1 only | asks a car to feed back a power for a limited time |
 
-`to_charging_profiles` carries an `emob_smart::Allocation` — what a site may draw
-under a distribution grid operator's setpoint (§ 14a EnWG, German controllable
-loads) — to its stations at the purpose `ChargingStationExternalConstraints`.
-The purpose is fixed: OCPP resolves overlapping profiles by purpose first, and a
-`TxDefaultProfile` would sit in the same tier as the operator's own optimiser,
-which the grid operator outranks `[BK6-22-300 Ziff. 4.6]`.
-
-Three facts have no OCPP field and are reported through the `Crossing`: the site
-ceiling (OCPP addresses EVSEs), the headroom (curtailed vs. nobody plugged in),
-and whether full power is granted or the grid operator has gone silent.
-
-## Outbound: a start that does not herd
-
-`StartProfile::of` carries an `emob_smart::Admission` onto the `TxProfile` a
-remote start sends. It has no `transactionId`, a relative schedule, and the
-limit in exact watts. The delay is a leading 0 W period on 1.6 and 2.0.1, and
-`randomizedDelay` on 2.1. A figure that does not fit the wire exactly gives
-`None`, not a rounded limit. A station that cannot take the profile answers
-`Rejected` `[OCPP 2.0.1 F01.FR.26]`.
+`StationLimit` rounds down to whole watts. `in_amps` is the same limit for a station that refuses watts, `on_phases` states the phases; OCPP assumes three. The other two return `None` for a power OCPP cannot carry exactly.
 
 ## API at a glance
 
 | Item | Purpose |
 |---|---|
-| `Transaction`, `TransactionEvent`, `SignedReading` | Inbound events, signed values only |
-| `Transaction::assemble`, `Assembled` | Session + records, duplicates dropped, disagreements reported |
-| `kit::event_from` and helpers | Map `ocpp-kit`'s `DomainEvent` onto this vocabulary |
-| `record_of` | Extract the OCMF record from a signed value |
-| `to_ocpp`, `cost_updated` | Tariff and running cost onto OCPP 2.1 |
-| `to_charging_profiles`, `Setpoint` | § 14a allocation onto charging profiles |
-| `StartProfile` | a feeder's admission onto a remote start's `TxProfile`, per version |
-| `SignedMeterValue` | Re-exported from `ocpp-kit` |
+| `Transaction`, `TransactionEvent`, `SignedReading`, `Assembled` | events in, session and records out |
+| `Transaction::discharge`, `Discharge` | what a transaction fed back |
+| `kit` | from `ocpp-kit`'s events to this vocabulary |
+| `record_of` | the OCMF record of one signed value |
+| `to_ocpp`, `cost_updated` | tariff and running cost for OCPP 2.1 |
+| `StationLimit`, `StartProfile` | charging profiles per version |
+| `feed_back::{car, discharge_request, release_request}` | what a car says of itself in `NotifyEVChargingNeeds`, the order to feed back, and taking it back |
+| `command`, `fault` | reset, unlock and trigger per version, and which fault a reset may answer |
 
-## Feature flags
+No I/O, no clock. The feature `serde` (on by default) adds `Serialize` and `Deserialize`.
 
-| Feature | Default | Effect |
-|---|---|---|
-| `serde` | yes | `Serialize`/`Deserialize` for every public type |
-
-OCPP 1.6J, 2.0.1 and 2.1 support comes from
-[`ocpp-kit`](https://github.com/hupe1980/ocpp-kit) and is always enabled.
-
-## Standards and sources
-
-OCPP 1.6J, 2.0.1, 2.1 (Tariff and Cost, smart charging); OCA Signed Meter Values
-whitepaper; OCMF; AFIR Art. 5(4); BNetzA BK6-22-300 (§ 14a EnWG).
-
-## Part of emob
-
-emob is an open-source e-mobility stack for charge point operators and
-e-mobility service providers. This crate is the library under the `csmsd`
-daemon. See [the OCPP seam](https://hupe1980.github.io/emob/docs/ocpp/) on the
-documentation site and the [root README](https://github.com/hupe1980/emob).
+Background: [OCPP](https://hupe1980.github.io/emob/docs/ocpp/). Part of [emob](https://github.com/hupe1980/emob), an open-source EV charging platform.
 
 ## License
 
-Licensed under either of Apache License 2.0 or MIT, at your option.
+MIT OR Apache-2.0

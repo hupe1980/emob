@@ -16,9 +16,13 @@ registered one.
 from __future__ import annotations
 
 import base64
+import functools
+import hashlib
 import json
 import os
 import re
+import subprocess
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -47,11 +51,11 @@ ESTATE_ORIGIN = os.environ.get("EMOB_ORIGIN", "http://127.0.0.1/tenants/musterst
 pytestmark = pytest.mark.skipif(not TOKEN, reason="needs EMOB_OPERATOR_TOKEN for csmsd")
 
 
-def _api(path: str, body: dict | None = None) -> dict:
+def _api(path: str, body: dict | None = None, *, token: str | None = None) -> dict:
     request = urllib.request.Request(
         CSMSD + path,
         data=json.dumps(body).encode() if body is not None else None,
-        headers={"authorization": f"Bearer {TOKEN}", "content-type": "application/json"},
+        headers={"authorization": f"Bearer {token or TOKEN}", "content-type": "application/json"},
     )
     with urllib.request.urlopen(request, timeout=10) as answer:
         return json.load(answer)
@@ -209,25 +213,52 @@ def test_a_blocked_card_does_not_charge(cp):
     cp.charge(card=BLOCKED, minutes=5).assert_refused("Blocked")
 
 
+def _signature(agent: str, path: str, once: str, body: bytes) -> dict[str, str]:
+    """An agent's own signature over one call [RFC 9421], by the `openssl` command."""
+    digest = f"sha-256=:{base64.b64encode(hashlib.sha256(body).digest()).decode()}:"
+    covered = '("@method" "@path" "content-digest" "idempotency-key")'
+    params = f'{covered};created={int(time.time())};keyid="{agent}";alg="ed25519"'
+    base = (
+        f'"@method": POST\n"@path": {path}\n"content-digest": {digest}\n'
+        f'"idempotency-key": {once}\n"@signature-params": {params}'
+    )
+    with tempfile.NamedTemporaryFile() as message:
+        message.write(base.encode())
+        message.flush()
+        key = os.environ["EMOB_AGENT_SUPPORT_KEY"]
+        signature = subprocess.check_output(
+            ["openssl", "pkeyutl", "-sign", "-rawin", "-inkey", key, "-in", message.name]
+        )
+    return {
+        "content-digest": digest,
+        "signature-input": f"sig={params}",
+        "signature": f"sig=:{base64.b64encode(signature).decode()}:",
+    }
+
+
 @pytest.mark.skipif(
     not os.environ.get("EMOB_PARTNER_NL_TNM_TOKEN_A"), reason="needs a CPO partner's Token A"
 )
 def test_an_agent_reaches_a_station_only_through_its_manifest():
-    """csmsd's gate: no manifest grants a start, and an agent's token opens nothing else."""
+    """csmsd's gate: an unsigned call is refused, no manifest grants a start, and an
+    agent's token opens nothing else."""
 
-    def ask(path: str, body: dict | None = None) -> dict:
-        request = urllib.request.Request(
-            CSMSD + path,
-            data=json.dumps(body).encode() if body is not None else None,
-            headers={
-                "authorization": f"Bearer {os.environ['EMOB_AGENT_SUPPORT_TOKEN']}",
-                "content-type": "application/json",
-            },
-        )
+    def ask(path: str, body: dict | None = None, signed: bool = True) -> dict:
+        data = json.dumps(body).encode() if body is not None else None
+        headers = {
+            "authorization": f"Bearer {os.environ['EMOB_AGENT_SUPPORT_TOKEN']}",
+            "content-type": "application/json",
+            "idempotency-key": uuid.uuid4().hex,
+        }
+        if data is not None and signed:
+            headers |= _signature("support", path, headers["idempotency-key"], data)
+        request = urllib.request.Request(CSMSD + path, data=data, headers=headers)
         with urllib.request.urlopen(request, timeout=10) as answer:
             return json.load(answer)
 
     call = {"case": "E2E-1", "tool": "remote_start", "station": "CP-1", "arguments": {}}
+    answer = ask("/v1/csmsd/agent/calls", call, signed=False)
+    assert (answer["outcome"], answer["reason"]) == ("refused", "signature_missing")
     answer = ask("/v1/csmsd/agent/calls", call)
     assert (answer["outcome"], answer["reason"]) == ("refused", "not_granted")
     with pytest.raises(urllib.error.HTTPError) as refused:
@@ -415,7 +446,7 @@ def test_a_station_tariff_has_a_separate_receiver_result(station, tariff, gross,
     assert len(bytes.fromhex(delivery["version"])) == 32
     assert datetime.fromisoformat(delivery["at"]) >= datetime.fromisoformat(delivery["boot"])
     assert "physical" not in delivery
-    points = _api("/v1/csmsd/public-points")
+    points = _api("/v1/csmsd/public-points", token=os.environ["EMOB_SERVICE_TOKEN"])
     point = next(p for p in points["points"] if p["identity"] == identity)
     assert point["evse"] == evse and point["version"] == delivery["facility_version"]
     assert point["site_version"] >= 1
@@ -487,10 +518,50 @@ class _Page(HTMLParser):
         return next(form for form in self.forms if form[0].split("?")[0] == path)
 
 
+class _Stay(urllib.request.HTTPRedirectHandler):
+    """Leaves a redirect to whoever asked."""
+
+    def redirect_request(self, *_):
+        return None
+
+
+@functools.cache
+def _signed_in(desk, sub):
+    """The desk's cookie for `sub`, signed in at the provider as a browser does it."""
+    browser = urllib.request.build_opener(_Stay)
+
+    def follow(url, form=None, cookie=""):
+        data = None if form is None else urllib.parse.urlencode(form).encode()
+        request = urllib.request.Request(url, data=data, headers={"Cookie": cookie})
+        with pytest.raises(urllib.error.HTTPError) as moved:
+            browser.open(request, timeout=10)
+        with moved.value as answer:
+            assert answer.code == 303, f"{url}: {answer.code}"
+            held = (answer.headers["Set-Cookie"] or "").split(";")[0]
+            return urllib.parse.urljoin(url, answer.headers["Location"]), held
+
+    authorize, binding = follow(desk + "/signin?to=/")
+    page, _, asked = authorize.partition("?")
+    back, _ = follow(page, {**dict(urllib.parse.parse_qsl(asked)), "sub": sub})
+    return follow(back, cookie=binding)[1]
+
+
+def _claims(token):
+    claims = token.split(".")[1]
+    return json.loads(base64.urlsafe_b64decode(claims + "=" * (-len(claims) % 4)))
+
+
+def _actor(token=TOKEN):
+    """How a record names the person whose access token `token` is: by a digest."""
+    claims = _claims(token)
+    digest = hashlib.sha256(f"{claims['iss']}\0{claims['sub']}".encode()).digest()
+    return "operator:" + base64.urlsafe_b64encode(digest).decode().rstrip("=")
+
+
 def _desk(path, body=None, *, token=TOKEN, origin=None, method=None):
-    """One call of the desk's own API, as the operator `token` names."""
+    """One call of the desk's own API, as the person whose access token `token` is."""
     desk = os.environ.get("EMOB_DESKD", "http://127.0.0.1:9587")
-    headers = {"Authorization": "Basic " + base64.b64encode(f"desk:{token}".encode()).decode()}
+    headers = {"Cookie": _signed_in(desk, _claims(token)["sub"])}
     if body is not None:
         headers["Origin"] = origin or desk
         headers["Sec-Fetch-Site"] = "same-origin" if headers["Origin"] == desk else "cross-site"
@@ -549,8 +620,10 @@ def test_follow_a_refused_session_from_the_operator_desk(station, onboarded):
         assert card["visual"] in found and value not in found and KNOWN not in found
     hits = _desk("/lookup", {"kind": "transaction", "value": last["transaction"]})
     assert last["position"] in [hit["position"] for hit in hits["items"]]
-    for address in (path, "/api" + path):
-        _refused(401, lambda address=address: urllib.request.urlopen(desk + address, timeout=10))
+    _refused(401, lambda: urllib.request.urlopen(desk + "/api" + path, timeout=10))
+    # Somebody without a session gets the app, which holds nothing and leads to the sign-in.
+    with urllib.request.urlopen(desk + path, timeout=10) as page:
+        assert last["transaction"] not in page.read().decode()
 
 
 def _open_card(reference, *, token=TOKEN):
@@ -569,7 +642,7 @@ def _find_card(printed, *, token=TOKEN):
 def test_named_card_actions_change_online_charging(station):
     """Block one card and recover another. Leave both decisions for the real restart test."""
     cp = station("CP-1", password=CP1_KEY, ocpp="1.6", **ESTATE_METER)
-    reader = os.environ["EMOB_DESK_READ_TOKEN"]
+    reader = os.environ["EMOB_READER_TOKEN"]
     for printed, uid, blocking, reason in (
         ("MOB-1001", KNOWN, True, "lost"),
         ("MOB-1003", BLOCKED, False, "recovered"),
@@ -596,7 +669,7 @@ def test_named_card_actions_change_online_charging(station):
         change = _desk(
             "/cards/confirm", {"operation": review["operation"], "reference": card["reference"]}
         )
-        assert change["blocked"] is blocking and "demo operator" in change["actor"]
+        assert change["blocked"] is blocking and change["actor"] == _actor()
         attempt = cp.charge(card=uid, minutes=5)
         if blocking:
             attempt.assert_refused("Blocked")
@@ -611,8 +684,8 @@ def test_named_card_actions_survive_provider_restart(station):
     """heute-acts/SR-033. Query the restored owner and charge on its replayed standing."""
     cp = station("CP-1", password=CP1_KEY, ocpp="1.6", **ESTATE_METER)
     for printed, uid, blocked in (("MOB-1001", KNOWN, True), ("MOB-1003", BLOCKED, False)):
-        card = _find_card(printed, token=os.environ["EMOB_DESK_READ_TOKEN"])
-        assert card["blocked"] is blocked and "demo operator" in card["history"][0]["actor"]
+        card = _find_card(printed, token=os.environ["EMOB_READER_TOKEN"])
+        assert card["blocked"] is blocked and card["history"][0]["actor"] == _actor()
         assert uid not in json.dumps(card)
         attempt = cp.charge(card=uid, minutes=5)
         if blocked:
@@ -636,7 +709,7 @@ def test_enrol_a_stocked_card_at_its_agreed_point(station, onboarded):
     """native-driver-enrolment/SR-303 and native-driver-enrolment/SR-306."""
     intake = _intake("DE*ABC*E00001", STOCK_CODE, "PAYER-FLEET")
     for token, origin in (
-        (os.environ["EMOB_DESK_READ_TOKEN"], None),
+        (os.environ["EMOB_READER_TOKEN"], None),
         (TOKEN, "https://other.example"),
     ):
         _refused(
@@ -654,7 +727,7 @@ def test_enrol_a_stocked_card_at_its_agreed_point(station, onboarded):
     operation = review["operation"]
     assert re.fullmatch(r"[0-9a-f]{64}", operation)
     receipt = _desk("/contracts/confirm", {"operation": operation})
-    assert receipt["reference"] == operation and "demo operator" in receipt["actor"]
+    assert receipt["reference"] == operation and receipt["actor"] == _actor()
     assert STOCK_UID not in json.dumps(receipt) and STOCK_CODE not in json.dumps(receipt)
     assert _desk("/contracts/confirm", {"operation": operation}) == receipt
     usage_start = datetime.fromisoformat(os.environ["EMOB_TEST_USAGE_START"])
@@ -692,8 +765,8 @@ def test_enrol_a_stocked_card_at_its_agreed_point(station, onboarded):
     Path(os.environ["EMOB_TEST_AGREEMENT"]).write_text(operation)
 
 
-# A partner CPO's point in the private estate (run_estate.py), its meter one the
-# estate's [[meter_keys]] lists, and the charge its CDR reports (spec 043).
+# A partner CPO's point in the private estate (run_estate.py), its meter one the estate's
+# [[meter_keys]] lists, and the charge its CDR reports.
 PARTNER_POINT = "DE*PRT*E00001"
 PARTNER_LOCATION = {
     "id": "PRT-1",
@@ -710,7 +783,7 @@ PARTNER_LOCATION = {
     "connector_power_type": "AC_3_PHASE",
 }
 PARTNER_METER = {"seed": 2026, "index": 2, "stream": "partner"}
-# Spec 043's worked fixture: the partner's 0.357 per kWh, the plan's 0.119 on top.
+# The partner's 0.357 per kWh, the plan's 0.119 on top.
 ROAMED_KWH = Decimal("10")
 PARTNER_GROSS = Decimal("3.57")
 ROAMED_GROSS = Decimal("4.76")
@@ -774,7 +847,7 @@ def _set_point_offer(published):
 def test_native_agreement_survives_restart_and_offer_withdrawal(station):
     """native-driver-enrolment/SR-304. Reopen the same agreement after real replay."""
     operation = Path(os.environ["EMOB_TEST_AGREEMENT"]).read_text()
-    reader = os.environ["EMOB_DESK_READ_TOKEN"]
+    reader = os.environ["EMOB_READER_TOKEN"]
     receipt = _desk("/contracts/lookup", {"agreement": operation}, token=reader)
     assert _desk("/contracts/confirm", {"operation": operation}) == receipt
     assert receipt["reference"] == operation and receipt["account"] == "PAYER-FLEET"
@@ -808,14 +881,11 @@ def test_close_the_fleet_billing_month():
     """driver-monthly-invoice/SR-305. Check reader, writer and payer boundaries."""
     path = Path(os.environ["EMOB_TEST_INVOICE"])
     expected = json.loads(path.read_text())
-    reader = os.environ["EMOB_DESK_READ_TOKEN"]
-    for address in ("/retail-invoices", "/api/accounts"):
-        _refused(
-            401,
-            lambda address=address: urllib.request.urlopen(
-                os.environ["EMOB_DESKD"] + address, timeout=5
-            ),
-        )
+    reader = os.environ["EMOB_READER_TOKEN"]
+    _refused(
+        401,
+        lambda: urllib.request.urlopen(os.environ["EMOB_DESKD"] + "/api/accounts", timeout=5),
+    )
     accounts = {account["id"] for account in _desk("/accounts")["accounts"]}
     assert accounts == {"PAYER-FLEET", "PAYER-PRIVATE", "PAYER-ROAM"}
     asked = {"account": "PAYER-FLEET", "period": expected["period"]}
@@ -862,7 +932,7 @@ def test_close_the_month_with_the_roamed_line():
     finance, and hands the payer's account system the driver's price alone
     (test_handover.py reads what arrived)."""
     roamed = json.loads(Path(os.environ["EMOB_TEST_ROAMED"]).read_text())
-    reader = os.environ["EMOB_DESK_READ_TOKEN"]
+    reader = os.environ["EMOB_READER_TOKEN"]
     asked = {"account": "PAYER-ROAM", "period": roamed["period"]}
     deadline = time.monotonic() + 15
     while not (preview := _desk("/months/review", asked, token=reader))["lines"]:
@@ -930,7 +1000,7 @@ def test_replace_and_end_one_fleet_agreement():
         _refused(
             403,
             lambda asked=asked: _desk(
-                "/contracts/change/preview", asked, token=os.environ["EMOB_DESK_READ_TOKEN"]
+                "/contracts/change/preview", asked, token=os.environ["EMOB_READER_TOKEN"]
             ),
         )
         review = _desk("/contracts/change/preview", asked)

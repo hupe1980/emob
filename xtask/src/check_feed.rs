@@ -1,15 +1,13 @@
-//! `cargo xtask check-feed <file>` — a DATEX II AFIR file, held to what the
-//! Mobilithek takes (spec 016).
+//! `cargo xtask check-feed <file>`: a DATEX II AFIR file, held to what the Mobilithek
+//! takes.
 //!
-//! Any operator's file, not only emob's: XML or JSON is read by `datex2`,
-//! which lists every deviation it tolerated, and each publication is then
-//! written again through the Mobilithek profile's writer — the one `poid`
-//! publishes with — which refuses what the profile's schemas reject and names
-//! the member and the rule. What the reader tolerated here, a consumer may
-//! drop there.
+//! Any operator's file, XML or JSON. `datex2` reads it and lists every deviation it
+//! tolerated; a consumer may drop those. Each publication is then written again through
+//! the Mobilithek profile's writer, the one `poid` publishes with, which refuses what the
+//! profile's schemas reject and names the member and the rule.
 //!
-//! Exit status: `0` the profile takes every publication · `1` it refuses one
-//! · `2` unreadable or usage.
+//! Exit status: `0` the profile takes every publication · `1` it refuses one · `2`
+//! unreadable or usage.
 
 use std::io::Write;
 
@@ -30,12 +28,7 @@ pub fn main(args: &[String], out: &mut impl Write, err: &mut impl Write) -> u8 {
         .iter()
         .find(|b| !b.is_ascii_whitespace())
         .is_some_and(|b| *b == b'{' || *b == b'[');
-    let read = if json {
-        datex2::v3::json::read(&bytes[..])
-    } else {
-        datex2::v3::read(&bytes[..])
-    };
-    let document = match read {
+    let document = match datex2::v3::read(&bytes[..]) {
         Ok(document) => document,
         Err(error) => {
             let _ = writeln!(err, "error: {path} is not DATEX II v3: {error}");

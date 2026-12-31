@@ -1,27 +1,10 @@
-//! Whether a daemon is alive, and whether it is ready — which are not the same
-//! question.
+//! Whether a daemon is alive, and whether it is ready.
 //!
-//! # The probe that lies
+//! Readiness is a set of named dependencies, each reporting for itself; a daemon is ready
+//! when all of them are up. A daemon that declares none is not ready.
 //!
-//! Almost every readiness endpoint in this industry returns `200` unconditionally,
-//! because it was written before there was anything to check and never revisited.
-//! An orchestrator then sends traffic to a `csmsd` whose key registry has not
-//! loaded, and every station that connects in the next thirty seconds has its
-//! session refused for want of a key — which looks like a fleet fault and is a
-//! deployment one.
-//!
-//! So readiness here is a **set of named dependencies**, each of which reports
-//! for itself, and the endpoint is ready when all of them are. A daemon that
-//! registers none is not ready by default: an empty set is a daemon that has not
-//! said what it needs, which is the state to fail in rather than the state to
-//! pass in.
-//!
-//! # Liveness is not readiness, and conflating them restarts the wrong thing
-//!
-//! Liveness answers "is this process wedged" and its only honest answer is that
-//! the runtime is still scheduling — because anything else makes a restart the
-//! cure for a dependency being down, and restarting a CSMS drops every station's
-//! WebSocket for a reason that was never in this process.
+//! Liveness says only that the runtime is still scheduling. It never depends on another
+//! service: restarting a CSMS drops every station's WebSocket.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
@@ -56,8 +39,7 @@ impl Probe {
 
 /// The dependencies a daemon needs before it may take traffic.
 ///
-/// Cheap to clone and safe to share: a handler reads it, a background task that
-/// reconnects something writes it.
+/// Cheap to clone and safe to share.
 #[derive(Debug, Clone, Default)]
 pub struct Readiness {
     probes: Arc<RwLock<BTreeMap<String, Probe>>>,
@@ -72,11 +54,8 @@ impl Readiness {
         Self::default()
     }
 
-    /// Declare a dependency, initially down.
-    ///
-    /// Declared rather than discovered, so the readiness surface lists what a
-    /// daemon is waiting *for* while it waits — which is the one moment an
-    /// operator needs it.
+    /// Declare a dependency, initially down, so that `/readyz` names what a daemon waits
+    /// for.
     #[must_use]
     pub fn expecting(self, name: impl Into<String>) -> Self {
         self.set(name, Probe::down("not started"));
@@ -85,10 +64,8 @@ impl Readiness {
 
     /// Report on a dependency.
     pub fn set(&self, name: impl Into<String>, probe: Probe) {
-        // A poisoned lock guards a map of statuses. Recovering is right for the
-        // same reason `csmsd`'s ledger locks recover: a daemon that answers a
-        // panic elsewhere by reporting itself permanently unready has turned one
-        // fault into an outage.
+        // A poisoned lock guards a map of statuses, so it is recovered: a panic elsewhere
+        // must not leave the daemon unready for good.
         let mut probes = self
             .probes
             .write()
@@ -138,11 +115,8 @@ impl Readiness {
     }
 }
 
-/// A daemon's own name and version, as they appear in its logs and on its
-/// health endpoint.
-///
-/// Taken from the calling crate rather than typed out, because a version string
-/// that has to be remembered is one that is wrong after the first release.
+/// A daemon's own name and version, as they appear in its logs and on its health
+/// endpoint. [`identity!`](crate::identity) takes both from the calling crate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Identity {
     /// The daemon's name.

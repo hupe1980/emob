@@ -1,19 +1,11 @@
-//! A month of charging, closed: rated records → invoice → EN 16931 → SEPA →
-//! balanced books.
+//! A month of charging, closed: rated records → invoice → EN 16931 → balanced books. The
+//! kilowatt-hours a tariff priced are the ones the invoice bills, its subtotals reproduce
+//! its lines, and the books balance.
 //!
-//! The demo the milestone is phrased as, and the property it turns on is not
-//! that the code runs. It is that **one number survives four documents**: the
-//! kilowatt-hours a tariff priced are the kilowatt-hours the invoice bills, the
-//! invoice's own subtotals reproduce its lines, the collection draws the
-//! invoice's total to the cent, and the books balance.
-//!
-//! Every fixture here is signed for real — the OCMF records are produced with a
-//! private key at test time and verified through the same path a station would
-//! go through — so the chain is exercised from the meter, not from a constant.
+//! The OCMF records are signed with a private key at test time and verified through the
+//! same path a station's go through.
 
-use emob_billing::{
-    Counterparty, InvoiceBuilder, TaxStatus, VatCategory, en16931, payment, postings,
-};
+use emob_billing::{Counterparty, InvoiceBuilder, TaxStatus, VatCategory, en16931, postings};
 use emob_cdr::{CdrBuilder, CdrLedger, EvidenceRef};
 use emob_core::{Currency, Direction, Energy, PartyId};
 use emob_eichrecht::registry::{ComponentRef, RegisteredKey};
@@ -214,6 +206,7 @@ fn a_driver_month_closes_from_the_meter_to_the_books() {
         "R-2026-0001",
         date!(2026 - 07 - 01),
         (date!(2026 - 06 - 01), date!(2026 - 06 - 30)),
+        emob_core::TimeZone::new("Europe/Berlin").unwrap(),
         cpo(),
         driver,
     )
@@ -234,9 +227,8 @@ fn a_driver_month_closes_from_the_meter_to_the_books() {
     assert_eq!(billed, dec("63.333"), "the kilowatt-hours the meter signed");
     for line in &invoice.lines {
         assert_eq!(line.unit_code(), "KWH");
-        // BT-146 is the item price **excluding VAT**, so a tariff quoting 0.49
-        // gross at 19 % states 0.49 ÷ 1.19 here — and the line reproduces its
-        // own amount from it, which is what `PEPPOL-EN16931-R120` asks.
+        // BT-146 is the item price **excluding VAT**, so a tariff quoting 0.49 gross at
+        // 19 % states 0.49 ÷ 1.19 here (`PEPPOL-EN16931-R120`).
         assert_eq!(line.unit_price, dec("0.49") / dec("1.19"));
         assert!(line.reconciles());
     }
@@ -284,42 +276,6 @@ fn a_driver_month_closes_from_the_meter_to_the_books() {
         "S"
     );
 
-    // ── The collection draws exactly what the invoice asks ──────────────────
-    let creditor = payment::Creditor {
-        name: "Stadtwerke Musterstadt GmbH".into(),
-        iban: sepa::validate_iban("DE89370400440532013000").unwrap(),
-        bic: None,
-        creditor_id: sepa::validate_creditor_id("DE98ZZZ09999999999").unwrap(),
-    };
-    let mandate = payment::Mandate {
-        reference: "MND-2026-0001".into(),
-        signed_on: sepa::IsoDate::new(2026, 1, 15).unwrap(),
-        debtor_name: "Erika Mustermann".into(),
-        debtor_iban: sepa::validate_iban("DE02120300000000202051").unwrap(),
-    };
-    let collection = payment::instruct(
-        &invoice,
-        &creditor,
-        &mandate,
-        sepa::IsoDate::new(2026, 7, 15).unwrap(),
-        "2026-07-01T09:00:00".parse().unwrap(),
-    )
-    .unwrap();
-    assert_eq!(collection.amount_minor, 3104, "31.04 EUR, to the cent");
-    assert!(collection.xml.contains("MND-2026-0001"));
-    assert!(collection.xml.contains("R-2026-0001"));
-
-    // …and it reads no clock, so two runs of one billing job are one file.
-    let again = payment::instruct(
-        &invoice,
-        &creditor,
-        &mandate,
-        sepa::IsoDate::new(2026, 7, 15).unwrap(),
-        "2026-07-01T09:00:00".parse().unwrap(),
-    )
-    .unwrap();
-    assert_eq!(collection.xml, again.xml, "a replay is the same bytes");
-
     // ── …and the books balance before an account is named ───────────────────
     let books = postings::postings_for(&invoice);
     assert!(books.balances());
@@ -340,10 +296,9 @@ fn a_driver_month_closes_from_the_meter_to_the_books() {
 
 #[test]
 fn a_roaming_settlement_is_a_reverse_charge_and_the_books_show_no_vat() {
-    // The same three sessions, sold to an e-mobility provider in France rather
-    // than to a driver. `[UStG §3g]` moves the place of supply to where the
-    // reseller is established, so German VAT does not arise — and the books must
-    // agree with the document, which is the half every platform gets wrong.
+    // The same three sessions, sold to an e-mobility provider in France rather than to a
+    // driver. `[UStG §3g]` moves the place of supply to where the reseller is
+    // established, so no German VAT arises.
     let ledger = month();
     let emsp = Counterparty::new(
         "Mobilité SAS",
@@ -356,6 +311,7 @@ fn a_roaming_settlement_is_a_reverse_charge_and_the_books_show_no_vat() {
         "R-2026-0002",
         date!(2026 - 07 - 01),
         (date!(2026 - 06 - 01), date!(2026 - 06 - 30)),
+        emob_core::TimeZone::new("Europe/Berlin").unwrap(),
         cpo(),
         emsp,
     )
@@ -379,8 +335,7 @@ fn a_roaming_settlement_is_a_reverse_charge_and_the_books_show_no_vat() {
         "{:?}",
         crossed.value.reasons().collect::<Vec<_>>()
     );
-    // BR-AE-* wants the reason and both identifiers, and they are there because
-    // `TaxTreatment` refused to produce the category without them.
+    // BR-AE-* wants the reason and both identifiers.
     let breakdown = &crossed.value.invoice.vat_breakdown[0];
     assert_eq!(breakdown.category.as_str(), "AE");
     assert!(
@@ -403,10 +358,8 @@ fn a_roaming_settlement_is_a_reverse_charge_and_the_books_show_no_vat() {
 
 #[test]
 fn a_corrected_session_is_billed_once() {
-    // The failure `CdrLedger::live` exists to prevent, met one layer up: a
-    // correction is a *new* record, so a ledger holding a session and its
-    // correction holds both, and an invoice run that sums everything bills that
-    // session twice.
+    // A correction is a *new* record, so a ledger holding a session and its correction
+    // holds both, and summing everything bills that session twice.
     let mut ledger = month();
     let party = PartyId::new("DE", "ABC").unwrap();
     let (session, evidence) = session(0, "s-1", "100.000", "129.500");
@@ -428,6 +381,7 @@ fn a_corrected_session_is_billed_once() {
         "R-2026-0003",
         date!(2026 - 07 - 01),
         (date!(2026 - 06 - 01), date!(2026 - 06 - 30)),
+        emob_core::TimeZone::new("Europe/Berlin").unwrap(),
         cpo(),
         Counterparty::new(
             "Erika Mustermann",
@@ -451,6 +405,7 @@ fn a_corrected_session_is_billed_once() {
         "R-2026-0004",
         date!(2026 - 07 - 01),
         (date!(2026 - 06 - 01), date!(2026 - 06 - 30)),
+        emob_core::TimeZone::new("Europe/Berlin").unwrap(),
         cpo(),
         Counterparty::new(
             "Erika Mustermann",
@@ -485,6 +440,7 @@ fn an_unrated_record_has_no_invoice_line() {
         "R-2026-0005",
         date!(2026 - 07 - 01),
         (date!(2026 - 06 - 01), date!(2026 - 06 - 30)),
+        emob_core::TimeZone::new("Europe/Berlin").unwrap(),
         cpo(),
         Counterparty::new(
             "Erika Mustermann",
@@ -504,10 +460,8 @@ fn an_unrated_record_has_no_invoice_line() {
 
 #[test]
 fn a_net_tariff_needs_no_conversion_and_says_nothing_about_rounding() {
-    // The other basis. A tariff quoted net states the taxable amount directly,
-    // so the line amounts are exact and the document approximates nothing —
-    // which is worth asserting, because a residual that is *always* reported is
-    // a note nobody reads.
+    // A tariff quoted net states the taxable amount directly, so the line amounts are
+    // exact and the document approximates nothing.
     let mut net = tariff();
     net.tax_included = TaxIncluded::No;
     net.elements[0].components[0].price = dec("0.40");
@@ -528,6 +482,7 @@ fn a_net_tariff_needs_no_conversion_and_says_nothing_about_rounding() {
         "R-2026-0006",
         date!(2026 - 07 - 01),
         (date!(2026 - 06 - 01), date!(2026 - 06 - 30)),
+        emob_core::TimeZone::new("Europe/Berlin").unwrap(),
         cpo(),
         Counterparty::new(
             "Erika Mustermann",
@@ -563,6 +518,7 @@ fn an_invoice_that_owes_something_has_to_say_when() {
         "R-2026-0007",
         date!(2026 - 07 - 01),
         (date!(2026 - 06 - 01), date!(2026 - 06 - 30)),
+        emob_core::TimeZone::new("Europe/Berlin").unwrap(),
         cpo(),
         Counterparty::new(
             "Erika Mustermann",
@@ -583,16 +539,15 @@ fn an_invoice_that_owes_something_has_to_say_when() {
 
 #[test]
 fn the_german_public_buyers_document_is_produced_or_refused_with_its_reasons() {
-    // XRechnung 3.0 asks for more than the CEN core does — a buyer reference, a
-    // seller contact, an electronic address on both parties — and a document
-    // that does not carry them is one the German reference validator rejects.
-    // `Validated<XRechnung>` cannot be constructed from it, so the XML is not
-    // produced at all and the findings name the terms.
+    // XRechnung 3.0 asks for more than the CEN core: a buyer reference, a seller contact,
+    // an electronic address on both parties. Without them no XML is produced and the
+    // findings name the terms.
     let ledger = month();
     let bare = InvoiceBuilder::new(
         "R-2026-0008",
         date!(2026 - 07 - 01),
         (date!(2026 - 06 - 01), date!(2026 - 06 - 30)),
+        emob_core::TimeZone::new("Europe/Berlin").unwrap(),
         cpo(),
         Counterparty::new(
             "Erika Mustermann",
@@ -634,6 +589,7 @@ fn the_german_public_buyers_document_is_produced_or_refused_with_its_reasons() {
         "R-2026-0009",
         date!(2026 - 07 - 01),
         (date!(2026 - 06 - 01), date!(2026 - 06 - 30)),
+        emob_core::TimeZone::new("Europe/Berlin").unwrap(),
         cpo(),
         Counterparty::new(
             "Stadt Beispielstadt",
@@ -672,10 +628,8 @@ fn the_german_public_buyers_document_is_produced_or_refused_with_its_reasons() {
         "and how to pay it"
     );
 
-    // …and the same invoice in the other syntax CEN/TS 16931-2 makes
-    // mandatory. One semantic document, two spellings: a recipient's access
-    // point takes one, the other or either, and which is a fact about the
-    // recipient. Every ZUGFeRD payload is one of these.
+    // The same invoice in the other syntax CEN/TS 16931-2 makes mandatory. Every ZUGFeRD
+    // payload is one of these.
     let cii = en16931::write(
         &complete,
         en16931::Specification::XRechnung,
@@ -694,12 +648,8 @@ fn the_german_public_buyers_document_is_produced_or_refused_with_its_reasons() {
         "two syntaxes are two documents, not one"
     );
 
-    // The `[UStG §14]` case the German profile would refuse: an ordinary
-    // business customer with no Leitweg-ID, on the specification the Directive
-    // actually names. `XRechnung`'s `BR-DE-*` are a **public-sector** usage
-    // specification, and writing every invoice against them would refuse lawful
-    // B2B documents for want of a routing identifier the recipient does not
-    // issue.
+    // An ordinary business customer with no Leitweg-ID `[UStG §14]`: the CEN core accepts
+    // what `XRechnung`'s public-sector `BR-DE-*` rules refuse.
     let b2b = en16931::write(&bare, en16931::Specification::Core, en16931::Syntax::Cii).unwrap();
     assert!(b2b.value.contains("CrossIndustryInvoice"));
     assert!(
@@ -716,11 +666,8 @@ fn the_german_public_buyers_document_is_produced_or_refused_with_its_reasons() {
 
 #[test]
 fn a_two_rate_invoice_states_both_taxable_amounts_and_the_standard_accepts_it() {
-    // Electricity and a service fee can sit in different VAT categories, and
-    // EN 16931 wants the taxable amount **per rate** — `BR-S-08` sums the lines
-    // of each rate and `BR-S-09` computes its tax. An invoice that taxed both at
-    // one rate would over-declare on one of them, and the standard's own rules
-    // are what say so.
+    // Electricity and a service fee can sit in different VAT categories, and EN 16931
+    // wants the taxable amount **per rate** (`BR-S-08`, `BR-S-09`).
     let party = PartyId::new("DE", "ABC").unwrap();
     let mixed = Tariff::simple(
         "mixed".parse().unwrap(),
@@ -748,6 +695,7 @@ fn a_two_rate_invoice_states_both_taxable_amounts_and_the_standard_accepts_it() 
         "R-2026-0010",
         date!(2026 - 07 - 01),
         (date!(2026 - 06 - 01), date!(2026 - 06 - 30)),
+        emob_core::TimeZone::new("Europe/Berlin").unwrap(),
         cpo(),
         Counterparty::new(
             "Erika Mustermann",
@@ -804,19 +752,13 @@ fn a_two_rate_invoice_states_both_taxable_amounts_and_the_standard_accepts_it() 
 #[test]
 fn a_settlement_outside_the_union_is_outside_the_scope_and_states_neither_a_rate_nor_an_identifier()
 {
-    // `[UStG §3g]` moves the place of supply to where the reseller is
-    // established, and a Swiss e-mobility provider takes it out of the Union
-    // altogether — so no member state's VAT arises and the category is `O`,
-    // outside scope, rather than the `G` that describes goods leaving the
-    // customs territory zero-rated.
+    // `[UStG §3g]` moves the place of supply to where the reseller is established. For a
+    // Swiss e-mobility provider no member state's VAT arises and the category is `O`,
+    // outside scope, not `G`, goods leaving the customs territory zero-rated.
     //
-    // The document that follows is the point. `O` is the only category in
-    // UNCL 5305 that states **no rate** (`BR-O-05`) and allows **no VAT
-    // identifier** on either party (`BR-O-02`) — and once the seller's is gone,
-    // `BR-CO-26` still wants the buyer to be able to identify its supplier, so
-    // the legal registration BT-30 stops being optional. All three are visible
-    // only by running the standard's own rules over the finished document
-    // (D183).
+    // `O` states **no rate** (`BR-O-05`) and allows **no VAT identifier** on either party
+    // (`BR-O-02`), and `BR-CO-26` still wants the buyer to be able to identify its
+    // supplier, so the legal registration BT-30 is required.
     let ledger = month();
     let swiss = Counterparty::new(
         "Helvetia Mobility AG",
@@ -829,6 +771,7 @@ fn a_settlement_outside_the_union_is_outside_the_scope_and_states_neither_a_rate
         "R-2026-0003",
         date!(2026 - 07 - 01),
         (date!(2026 - 06 - 01), date!(2026 - 06 - 30)),
+        emob_core::TimeZone::new("Europe/Berlin").unwrap(),
         cpo(),
         swiss,
     )
@@ -880,11 +823,8 @@ fn a_settlement_outside_the_union_is_outside_the_scope_and_states_neither_a_rate
     );
 }
 
-/// The same estate's tariff, quoting **no** VAT rate of its own.
-///
-/// The ordinary shape for an operator whose points stand in more than one
-/// country: what a supply is taxed at is decided by where it happens, and a
-/// tariff that states a rate is stating one about its own gross price.
+/// The same estate's tariff, quoting **no** VAT rate of its own: the ordinary shape for
+/// an operator whose points stand in more than one country.
 fn tariff_without_a_stated_rate() -> Tariff {
     Tariff::simple(
         "cross-border".parse().unwrap(),
@@ -897,17 +837,10 @@ fn tariff_without_a_stated_rate() -> Tariff {
 
 #[test]
 fn the_courts_own_facts_are_one_document_with_two_supplies_in_one_place() {
-    // C-60/23 (*Digital Charging Solutions*, 17 October 2024). The provider
-    // bills "first for the quantity of electricity supplied on a monthly basis,
-    // and second for access to the network and adjacent services", and the fixed
-    // fee is charged "regardless of whether the user actually purchased
-    // electricity during the relevant period". The Court held the access to be a
-    // **separate and independent** supply of services.
+    // C-60/23: the fixed fee is a **separate and independent** supply of services.
     //
-    // A German provider, German points and a private driver: two supplies, and
-    // they happen to land in the same country at the same rate — so EN 16931
-    // states one breakdown group, correctly. What makes it worth a test is that
-    // nothing here *assumed* they would agree.
+    // A German provider, German points and a private driver: two supplies in the same
+    // country at the same rate, so EN 16931 states one breakdown group.
     let party = PartyId::new("DE", "ABC").unwrap();
     let mut ledger = CdrLedger::new();
     let (session, evidence) = session(0, "s-1", "100.000", "129.500");
@@ -924,6 +857,7 @@ fn the_courts_own_facts_are_one_document_with_two_supplies_in_one_place() {
         "R-2026-0100",
         date!(2026 - 07 - 01),
         (date!(2026 - 06 - 01), date!(2026 - 06 - 30)),
+        emob_core::TimeZone::new("Europe/Berlin").unwrap(),
         cpo(),
         Counterparty::new("Jan de Vries", "Amsterdam", TaxStatus::consumer("NL")),
     )
@@ -958,16 +892,8 @@ fn the_courts_own_facts_are_one_document_with_two_supplies_in_one_place() {
 
 #[test]
 fn a_subscription_is_a_second_supply_and_the_document_states_two_places_of_supply() {
-    // C-60/23 (*Digital Charging Solutions*, 17 October 2024). The provider
-    // bills "first for the quantity of electricity supplied on a monthly basis,
-    // and second for access to the network and adjacent services", and the fixed
-    // fee is charged "regardless of whether the user actually purchased
-    // electricity during the relevant period". The Court held the access to be a
-    // **separate and independent** supply of services.
-    //
-    // Separate means it does not follow the electricity anywhere. This is the
-    // document `emob-billing` would not build until the VAT category moved onto
-    // the line where EN 16931 has always had it (D269).
+    // C-60/23: the fixed fee is a **separate and independent** supply of services, so it
+    // does not follow the electricity to another country.
     let party = PartyId::new("DE", "ABC").unwrap();
     let mut ledger = CdrLedger::new();
     let (session, evidence) = session(0, "s-1", "100.000", "129.500");
@@ -980,13 +906,12 @@ fn a_subscription_is_a_second_supply_and_the_document_states_two_places_of_suppl
         .unwrap();
     assert!(ledger.accept(cdr).is_stored());
 
-    // The same provider and driver, and a charge point in **France**. The
-    // electricity moves and the subscription does not, which is the whole of
-    // what "separate and independent" means.
+    // The same provider and driver, and a charge point in **France**.
     let invoice = InvoiceBuilder::new(
         "R-2026-0100",
         date!(2026 - 07 - 01),
         (date!(2026 - 06 - 01), date!(2026 - 06 - 30)),
+        emob_core::TimeZone::new("Europe/Berlin").unwrap(),
         cpo(),
         Counterparty::new("Jan de Vries", "Amsterdam", TaxStatus::consumer("NL")),
     )
@@ -1013,8 +938,8 @@ fn a_subscription_is_a_second_supply_and_the_document_states_two_places_of_suppl
     assert_eq!(energy.place_of_supply, "FR");
     assert_eq!(energy.category, VatCategory::Standard);
 
-    // …and the fee where the **supplier** is `[UStG §3a(1)]`, because a service
-    // to a private person does not follow its customer.
+    // The fee where the **supplier** is `[UStG §3a(1)]`, because a service to a private
+    // person does not follow its customer.
     let service = invoice
         .tax
         .iter()
@@ -1033,9 +958,7 @@ fn a_subscription_is_a_second_supply_and_the_document_states_two_places_of_suppl
     );
     assert!(invoice.reconciles());
 
-    // The books owe VAT to **two** tax authorities, and a role keyed on the
-    // rate alone would have collapsed them the moment the two rates matched
-    // (D270).
+    // The books owe VAT to **two** tax authorities.
     let books = postings::postings_for(&invoice);
     assert!(books.balances(), "{books:?}");
     let owed: Vec<String> = books
@@ -1067,12 +990,9 @@ fn a_subscription_is_a_second_supply_and_the_document_states_two_places_of_suppl
 
 #[test]
 fn a_tariff_that_states_its_own_rate_at_a_point_in_another_country_says_so() {
-    // `[UStG §3g]` and Article 39 move where a supply is taxed; they do not move
-    // the gross price a driver was shown. A tariff written for a German estate
-    // and priced at a French point states 19 % inside a supply France taxes at
-    // 20 %, and both readings are wrong to impose in silence: overriding changes
-    // what the driver pays, and ignoring it leaves a document whose stated place
-    // of supply and stated rate belong to two different countries (D271).
+    // A tariff written for a German estate and priced at a French point states 19 %
+    // inside a supply France taxes at 20 %. The gross price stays what the driver was
+    // shown, and the disagreement is reported.
     let party = PartyId::new("DE", "ABC").unwrap();
     let mut ledger = CdrLedger::new();
     let (session, evidence) = session(0, "s-1", "100.000", "129.500");
@@ -1090,6 +1010,7 @@ fn a_tariff_that_states_its_own_rate_at_a_point_in_another_country_says_so() {
         "R-2026-0101",
         date!(2026 - 07 - 01),
         (date!(2026 - 06 - 01), date!(2026 - 06 - 30)),
+        emob_core::TimeZone::new("Europe/Berlin").unwrap(),
         cpo(),
         Counterparty::new(
             "Erika Mustermann",

@@ -15,7 +15,7 @@ import type {
 import { money, percent } from "../format.ts";
 import { hand, useHanded } from "../navigation";
 import { Page } from "../Shell";
-import { useSession } from "../session";
+import { useSession, useWho } from "../session";
 import {
   Button,
   Disclosure,
@@ -28,6 +28,7 @@ import {
   Partial,
   Reference,
   Refusal,
+  Revise,
   Row,
   Said,
   Select,
@@ -176,7 +177,7 @@ function Enrol({
             >
               {t.contracts.confirm}
             </Submit>
-            <Button onClick={review.reset}>{t.common.change}</Button>
+            <Revise review={review} confirm={confirm} />
           </Row>
           <Refusal
             act={confirm}
@@ -244,6 +245,7 @@ function Enrol({
 }
 
 function Changed({ change }: { change: AgreementChange }) {
+  const who = useWho();
   return (
     <Panel title={change.action === "end" ? t.contracts.ended : t.contracts.replaced}>
       <Facts
@@ -251,7 +253,7 @@ function Changed({ change }: { change: AgreementChange }) {
           [t.contracts.retiredCard, change.previous_card],
           change.current_card !== null && [t.contracts.replacement, change.current_card],
           [t.contracts.changedAt, <Time key="at" at={change.at} />],
-          [t.contracts.changedBy, change.actor],
+          [t.contracts.changedBy, who(change.actor)],
         ]}
       />
     </Panel>
@@ -291,7 +293,7 @@ function Manage({ agreement, done }: { agreement: string; done: () => void }) {
           >
             {ends ? t.contracts.confirmEnd : t.contracts.confirmReplace}
           </Submit>
-          <Button onClick={review.reset}>{t.common.change}</Button>
+          <Revise review={review} confirm={confirm} />
         </Row>
         <Refusal act={confirm} check={{ words: t.contracts.check, go: done }} />
       </Panel>
@@ -330,6 +332,7 @@ function Manage({ agreement, done }: { agreement: string; done: () => void }) {
 }
 
 function Opened({ view, again }: { view: Agreement; again: () => void }) {
+  const who = useWho();
   const { write } = useSession();
   return (
     <>
@@ -349,7 +352,7 @@ function Opened({ view, again }: { view: Agreement; again: () => void }) {
             [t.common.account, view.account ?? t.contracts.unassigned],
             [t.contracts.card, view.card],
             [t.contracts.issuedAt, <Time key="at" at={view.at} />],
-            [t.contracts.issuedBy, view.actor],
+            [t.contracts.issuedBy, who(view.actor)],
             [t.common.agreement, <Reference key="ref">{view.reference}</Reference>],
           ]}
         />

@@ -1,8 +1,8 @@
 [package]
 name         = "emobtest-native"
-# Held to the workspace's version by `tests/test_version.py`: the wheel and the
+# Held to the workspace's version by `tests/test_cli_and_version.py`: the wheel and the
 # crates it binds never disagree.
-version      = "0.19.1"
+version      = "0.20.0"
 edition      = "2024"
 rust-version = "1.96"
 license      = "MIT OR Apache-2.0"
@@ -25,7 +25,7 @@ emob-eichrecht = { path = "../../crates/emob-eichrecht" }
 emob-sim       = { path = "../../crates/emob-sim" }
 emob-tariff    = { path = "../../crates/emob-tariff" }
 emob-verify    = { path = "../../crates/emob-verify" }
-datex2         = "0.3"
+datex2         = "0.4"
 getrandom      = "0.4"
 hex            = "0.4"
 jsonschema     = { version = "0.61", default-features = false }
@@ -35,7 +35,7 @@ serde_json     = "1"
 time           = { version = "0.3", features = ["parsing", "formatting"] }
 # The station: `ocpp-kit`'s wallbox and vehicle for the physics and the
 # protocol, its station transport for the wire.
-ocpp-kit       = { version = "0.13", default-features = false, features = ["std", "tokio", "station", "testkit", "rustls", "v1_6", "v2_0_1", "v2_1"] }
+ocpp-kit       = { version = "0.15", default-features = false, features = ["std", "tokio", "station", "testkit", "rustls", "v1_6", "v2_0_1", "v2_1"] }
 tokio          = { version = "1", default-features = false, features = ["rt-multi-thread", "time", "net"] }
 base64         = "0.23"
 

@@ -1,11 +1,9 @@
-//! ISO 15118-20 from 01.01.2027 (spec 010, User Story 1).
+//! ISO 15118-20 contracts, judged beside -2 in one process.
 //!
-//! `[DA-656 Anh. 2.1.2]` makes ISO 15118-20 mandatory on new public points, and
-//! a point offering Plug & Charge supports -2 **and** -20 — so one platform
-//! judges both generations, under three European roots, in one process. The
-//! fixtures are OpenSSL's (`scripts/make-test-pki.sh`), one secp521r1 root per
-//! ecosystem, every contract carrying the same EMAID: what decides is the
-//! root, never the identifier.
+//! A new public point offering Plug & Charge supports both from 01.01.2027
+//! `[DA-656 Anh. 2.1.2]`. The fixtures are OpenSSL's (`scripts/make-test-pki.sh`), one
+//! secp521r1 root per ecosystem and the same EMAID in every contract, so only the root
+//! decides.
 
 use emob_pnc::fixtures::{self, iso20};
 use emob_pnc::{

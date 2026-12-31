@@ -9,6 +9,8 @@ pub(super) struct ConnectorState {
     observed: Option<ConnectorObservation>,
     /// The device's actual word, before applying an operator reservation.
     device_status: Option<String>,
+    /// The error code it named with `Faulted`.
+    fault: Option<String>,
     /// Reports at or below a broken source boundary cannot restore trust.
     fence: Option<OffsetDateTime>,
     changed: Option<OffsetDateTime>,
@@ -24,6 +26,7 @@ impl ConnectorState {
         self.fence_at(at);
         let had_evidence = self.observed.take().is_some();
         self.device_status = None;
+        self.fault = None;
         if had_evidence || source_transition {
             self.changed = self.changed.max(Some(at));
         }
@@ -38,6 +41,7 @@ impl ConnectorState {
     pub(super) fn observe(
         &mut self,
         mut report: ConnectorObservation,
+        fault: Option<String>,
         received_at: Option<OffsetDateTime>,
         reserved_until: Option<OffsetDateTime>,
     ) -> bool {
@@ -64,6 +68,7 @@ impl ConnectorState {
             return false;
         }
         self.device_status = Some(report.status.clone());
+        self.fault = fault;
         if report.status == "Available" && reserved_until.is_some_and(|until| report.at < until) {
             report.status = "Reserved".into();
         }
@@ -93,6 +98,10 @@ impl ConnectorState {
         if self.reserved_as_of(at) {
             self.invalidate(at, true);
         }
+    }
+
+    pub(super) fn fault(&self) -> Option<&str> {
+        self.fault.as_deref()
     }
 
     pub(super) const fn has_report(&self) -> bool {

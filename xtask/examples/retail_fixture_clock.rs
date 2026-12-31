@@ -47,6 +47,9 @@ async fn main() -> Result<()> {
         "billd" => {
             let identity = Identity::new("billd", env!("CARGO_PKG_VERSION"));
             emob_service::telemetry::init(identity, "info");
+            let path = estate::path();
+            let mut estate: billd::daemon::Estate = estate::load(&path)?;
+            estate.dir = path.parent().map(ToOwned::to_owned).unwrap_or_default();
             billd::daemon::run_with_clock(
                 billd::daemon::Options {
                     http: serve::bind_address("billd", "127.0.0.1:9584")?,
@@ -57,7 +60,7 @@ async fn main() -> Result<()> {
                         serve::bind_address("billd", "127.0.0.1:9584")?,
                     )?,
                     journal: journal::dir().join("billd"),
-                    estate: estate::load(&estate::path())?,
+                    estate,
                     env: estate::process_env(),
                     shutdown,
                     identity,

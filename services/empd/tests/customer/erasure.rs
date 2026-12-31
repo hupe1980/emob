@@ -1,42 +1,28 @@
 //! Real provider startup, scoped encryption and a restore from a cut taken before erasure.
 use super::{
     customer_access::{
-        ACCOUNT, OTHER, People, SUBJECT as DRIVER, WRITER, api, fixture, grant, invite, scopes,
+        ACCOUNT, OTHER, People, SUBJECT as DRIVER, api, fixture, grant, invite, scopes, writer,
     },
     journal_path, start_with,
 };
-use emob_service::{
-    estate::{EnvRef, Operator},
-    vault::DataKey,
-};
+use emob_service::vault::DataKey;
 use serde_json::{Value, json};
 use std::net::SocketAddr;
 
-const PRIVACY: &str = "privacy-token";
+fn privacy() -> &'static str {
+    emob_service::idp::bearer("datenschutz", &["read", "privacy"])
+}
 const FLEET: &str = "PAYER-FLEET";
 
 async fn people() -> People {
-    let mut people = fixture().await;
-    for (name, variable) in [
-        ("privacy reviewer", "PRIVACY_TEST"),
-        ("second reviewer", "PRIVACY_SECOND"),
-    ] {
-        people.estate.operators.push(Operator {
-            name: name.into(),
-            token_env: EnvRef::new(variable),
-            finance: false,
-            write: false,
-            privacy: true,
-        });
-    }
-    people
+    fixture().await
 }
 
 async fn review(addr: SocketAddr, subject: &str) -> Value {
     let (status, result) = api(
         addr,
         "erasure/review",
-        Some(PRIVACY),
+        Some(privacy()),
         json!({"subject":subject}),
     )
     .await;
@@ -131,35 +117,40 @@ async fn erasure_survives_a_pre_erasure_journal_and_preserves_the_other_customer
     let open = invite(addr, "account", ACCOUNT).await;
     let elsewhere = invite(addr, "account", FLEET).await;
     let query = json!({"subject":hash});
-    let (_, active) = api(addr, "erasure/status", Some(PRIVACY), query.clone()).await;
+    let (_, active) = api(addr, "erasure/status", Some(privacy()), query.clone()).await;
     assert_eq!(active["state"], "active");
     assert_eq!(active["accounts"], 1);
     // The desk names a person by the hash: issuer and `sub` find nobody.
     for clear in [DRIVER, people.idp.issuer.as_str()] {
         let asked = json!({"subject":clear});
         assert_eq!(
-            api(addr, "erasure/status", Some(PRIVACY), asked).await.0,
+            api(addr, "erasure/status", Some(privacy()), asked).await.0,
             404
         );
     }
     let selection = request(&review(addr, &hash).await);
     let (left, right) = tokio::join!(
-        api(addr, "erasure/confirm", Some(PRIVACY), selection.clone()),
-        api(addr, "erasure/confirm", Some(PRIVACY), selection.clone())
+        api(addr, "erasure/confirm", Some(privacy()), selection.clone()),
+        api(addr, "erasure/confirm", Some(privacy()), selection.clone())
     );
     assert_eq!(left, right);
     assert_eq!(left.0, 200);
     let receipt = left.1;
     assert_eq!(receipt["state"], "erased");
     assert_eq!(receipt["policy"], "portal_access_v1");
-    assert_eq!(receipt["actor"], "operator:privacy reviewer");
+    assert_eq!(
+        receipt["actor"],
+        emob_service::idp::shared()
+            .operator("datenschutz")
+            .to_string()
+    );
     assert_eq!(receipt["accounts"], 1);
     // The erased person still signs in, and sees nothing.
     scopes(addr, &driver, json!([])).await;
     scopes(addr, &people.token(DRIVER), json!([])).await;
     scopes(addr, &other, json!([ACCOUNT])).await;
     assert_eq!(
-        api(addr, "access", Some(WRITER), query.clone()).await.0,
+        api(addr, "access", Some(writer()), query.clone()).await.0,
         404
     );
     // The grant went, and with it the open invitation to the same account; no other.
@@ -194,15 +185,15 @@ async fn erasure_survives_a_pre_erasure_journal_and_preserves_the_other_customer
     let restored = start_with(&path, people.estate.clone()).await;
     let addr = restored.http;
     assert_eq!(
-        api(addr, "erasure/status", Some(PRIVACY), query.clone()).await,
+        api(addr, "erasure/status", Some(privacy()), query.clone()).await,
         (200, receipt.clone())
     );
     assert_eq!(
-        api(addr, "erasure/confirm", Some(PRIVACY), selection.clone()).await,
+        api(addr, "erasure/confirm", Some(privacy()), selection.clone()).await,
         (200, receipt.clone())
     );
     assert_eq!(
-        api(addr, "access", Some(WRITER), query.clone()).await.0,
+        api(addr, "access", Some(writer()), query.clone()).await.0,
         404
     );
     scopes(addr, &driver, json!([])).await;
@@ -211,14 +202,14 @@ async fn erasure_survives_a_pre_erasure_journal_and_preserves_the_other_customer
     // A new invitation shows only the new contract: the journal's older grant stays shut.
     grant(addr, &driver, "account", FLEET).await;
     scopes(addr, &driver, json!([FLEET])).await;
-    let (_, held) = api(addr, "access", Some(WRITER), query.clone()).await;
+    let (_, held) = api(addr, "access", Some(writer()), query.clone()).await;
     assert_eq!(
         (&held["revision"], &held["accounts"]),
         (&json!(1), &json!([FLEET]))
     );
     // The first receipt answers no second erasure: what was granted since is erased on its own.
     assert_eq!(
-        api(addr, "erasure/confirm", Some(PRIVACY), selection)
+        api(addr, "erasure/confirm", Some(privacy()), selection)
             .await
             .0,
         409
@@ -227,7 +218,7 @@ async fn erasure_survives_a_pre_erasure_journal_and_preserves_the_other_customer
     let (status, second) = api(
         addr,
         "erasure/confirm",
-        Some(PRIVACY),
+        Some(privacy()),
         request(&review(addr, &hash).await),
     )
     .await;
@@ -239,7 +230,7 @@ async fn erasure_survives_a_pre_erasure_journal_and_preserves_the_other_customer
     scopes(restored.http, &driver, json!([])).await;
     scopes(restored.http, &other, json!([ACCOUNT])).await;
     assert_eq!(
-        api(restored.http, "erasure/status", Some(PRIVACY), query).await,
+        api(restored.http, "erasure/status", Some(privacy()), query).await,
         (200, second)
     );
     restored.kill().await;
@@ -262,7 +253,7 @@ async fn an_erasure_cut_off_before_the_journal_still_withdraws_the_open_invitati
     let confirmed = api(
         first.http,
         "erasure/confirm",
-        Some(PRIVACY),
+        Some(privacy()),
         selection.clone(),
     )
     .await;
@@ -274,7 +265,7 @@ async fn an_erasure_cut_off_before_the_journal_still_withdraws_the_open_invitati
     // The operator confirms again: the same receipt, and the invitation goes with it.
     let again = start_with(&path, people.estate.clone()).await;
     assert_eq!(
-        api(again.http, "erasure/confirm", Some(PRIVACY), selection).await,
+        api(again.http, "erasure/confirm", Some(privacy()), selection).await,
         confirmed
     );
     let third = people.token("third-test-034");
@@ -297,14 +288,14 @@ async fn a_review_is_private_and_bound_to_one_actor_subject_and_grant_revision()
     let (hash, other_hash) = (people.subject(DRIVER), people.subject(OTHER));
     let query = json!({"subject":hash});
     for route in ["erasure/status", "erasure/review", "erasure/confirm"] {
-        assert_eq!(api(addr, route, Some(WRITER), query.clone()).await.0, 403);
+        assert_eq!(api(addr, route, Some(writer()), query.clone()).await.0, 403);
         assert_eq!(api(addr, route, None, query.clone()).await.0, 401);
         assert_eq!(api(addr, route, Some(&driver), query.clone()).await.0, 401);
     }
     // Nobody to erase before a redemption: signing in alone leaves nothing.
     scopes(addr, &driver, json!([])).await;
     assert_eq!(
-        api(addr, "erasure/review", Some(PRIVACY), query.clone())
+        api(addr, "erasure/review", Some(privacy()), query.clone())
             .await
             .0,
         404
@@ -314,14 +305,14 @@ async fn a_review_is_private_and_bound_to_one_actor_subject_and_grant_revision()
     let first = request(&review(addr, &hash).await);
     let cross = json!({"subject":other_hash,"operation":first["operation"]});
     assert_eq!(
-        api(addr, "erasure/confirm", Some(PRIVACY), cross).await.0,
+        api(addr, "erasure/confirm", Some(privacy()), cross).await.0,
         409
     );
     assert_eq!(
         api(
             addr,
             "erasure/confirm",
-            Some("second-privacy"),
+            Some(emob_service::idp::bearer("datenschutz-zwei", &["privacy"])),
             first.clone()
         )
         .await
@@ -331,17 +322,22 @@ async fn a_review_is_private_and_bound_to_one_actor_subject_and_grant_revision()
     // What was reviewed is no longer what is held.
     grant(addr, &driver, "account", FLEET).await;
     assert_eq!(
-        api(addr, "erasure/confirm", Some(PRIVACY), first).await.0,
+        api(addr, "erasure/confirm", Some(privacy()), first).await.0,
         409
     );
     let second = request(&review(addr, &other_hash).await);
-    let (code, receipt) = api(addr, "erasure/confirm", Some(PRIVACY), second.clone()).await;
+    let (code, receipt) = api(addr, "erasure/confirm", Some(privacy()), second.clone()).await;
     assert_eq!(code, 200);
     assert_eq!(receipt["accounts"], 1);
     assert_eq!(
-        api(addr, "erasure/confirm", Some("second-privacy"), second)
-            .await
-            .0,
+        api(
+            addr,
+            "erasure/confirm",
+            Some(emob_service::idp::bearer("datenschutz-zwei", &["privacy"])),
+            second
+        )
+        .await
+        .0,
         409
     );
     scopes(addr, &driver, json!([FLEET, ACCOUNT])).await;

@@ -10,6 +10,7 @@
     "station": { "type": "string", "minLength": 1 },
     "evse": { "type": "string", "minLength": 1, "examples": ["DE*EMB*E0001"] },
     "status": { "enum": ["available", "charging", "occupied", "reserved", "faulted", "unavailable", "unknown"] },
+    "fault": { "type": "string", "minLength": 1, "description": "The OCPP 1.6 error code while the point is faulted; absent when the station names none.", "examples": ["InternalError"] },
     "at": { "type": "string", "format": "date-time" }
   }
 }

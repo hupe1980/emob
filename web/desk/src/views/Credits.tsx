@@ -20,6 +20,7 @@ import {
   Partial,
   Reference,
   Refusal,
+  Revise,
   Row,
   refusedAt,
   Select,
@@ -104,7 +105,7 @@ function Decide({ month: lines, line, back }: { month: MonthLines; line: BilledL
             >
               {t.credits.confirm}
             </Submit>
-            <Button onClick={review.reset}>{t.common.change}</Button>
+            <Revise review={review} confirm={confirm} />
           </Row>
           <Refusal act={confirm} check={{ words: t.credits.check, go: back }} />
         </>

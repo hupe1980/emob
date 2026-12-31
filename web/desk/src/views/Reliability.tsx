@@ -6,7 +6,7 @@ import type { PointShare, Reliability as View } from "../api/schema.ts";
 import { count, exact, month, percent } from "../format.ts";
 import { Link, navigate, withParams } from "../navigation";
 import { Page } from "../Shell";
-import { useSession } from "../session";
+import { useSession, useWho } from "../session";
 import {
   Button,
   Empty,
@@ -123,6 +123,7 @@ function About({ view }: { view: View }) {
 }
 
 function Publish({ view, again }: { view: View; again: () => void }) {
+  const who = useWho();
   const { write } = useSession();
   const publish = useAct<{ review: string }>(`/reliability/${view.month}/publish`, { confirms: true });
   const { published, public: shown } = view;
@@ -130,7 +131,7 @@ function Publish({ view, again }: { view: View; again: () => void }) {
     return (
       <Panel title={t.reliability.public}>
         <p className="flex flex-wrap items-center gap-2">
-          <Status tone="done">{t.reliability.publishedBy(published.by, "")}</Status>
+          <Status tone="done">{t.reliability.publishedBy(who(published.by))}</Status>
           <Time at={published.at} />
         </p>
         {!published.current && <Notice tone="info">{t.reliability.outdated}</Notice>}

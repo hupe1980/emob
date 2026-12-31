@@ -1,16 +1,6 @@
-//! M3c, for the half that publishes an estate.
-//!
-//! > A `snapshotPush` reaches a Mobilithek sandbox and comes back accepted.
-//!
-//! The sandbox itself is the one leg CI cannot run — it is somebody else's
-//! server, behind credentials — so what is asserted here is everything up to
-//! the socket: the document this service builds, the contradictions it refuses
-//! to publish, and the record of what came back accepted. The daemon does the
-//! push, exactly as `csmsd` does the WebSocket.
-//!
-//! The properties that matter are the ones a publishing service loses quietly:
-//! a feed nobody refreshed that route planners read as current, and a dynamic
-//! update that references a table version no consumer ever received.
+//! A snapshot goes out and comes back accepted, up to the socket: the document this
+//! service builds, the contradictions it refuses to publish, and the record of what the
+//! access point took.
 
 use emob_core::{Currency, EvseId, PartyId, TimeZone};
 use emob_poi::datex::{InformationStatus, PointUpdate, Publisher};
@@ -156,11 +146,8 @@ fn a_feed_nobody_refreshed_is_named_rather_than_read_as_current() {
 
 #[test]
 fn a_status_message_before_a_snapshot_is_refused_rather_than_dropped_in_silence() {
-    // A status message addresses a facility **at the version the table
-    // published it at**, and the profile gives a consumer no way to resolve a
-    // reference to a version it never received. So the message is discarded
-    // without a word: the charger reads `available` here and is missing from
-    // every map, and nothing fails anywhere.
+    // A status message addresses a facility **at the version the table published it at**.
+    // A consumer without that table drops the message in silence `[DATEX-II-Profil]`.
     let (published, _) = rate::publish(&tariff("Europe/Berlin"), "RATE-1");
     let rate_for = move |_: &ChargingPoint| Some(published.clone());
     let mut poid = Poid::new(
@@ -206,10 +193,8 @@ fn a_status_message_before_a_snapshot_is_refused_rather_than_dropped_in_silence(
 
 #[test]
 fn a_price_published_at_a_site_on_another_clock_is_not_published_at_all() {
-    // A well-formed document, a lawful tariff, a real site — and a night price
-    // that starts an hour after the driver standing there thinks it does.
-    // Nothing fails until somebody compares a bill against a map, which is
-    // exactly why the feed refuses before it is sent rather than after.
+    // A night price at a site on a different clock starts an hour after the driver
+    // standing there thinks it does.
     let (published, _) = rate::publish(&tariff("Europe/Berlin"), "RATE-1");
     let rate_for = move |_: &ChargingPoint| Some(published.clone());
     let poid = Poid::new(
@@ -255,13 +240,8 @@ fn a_test_feed_and_a_real_one_are_different_documents() {
 
 #[test]
 fn a_status_for_a_version_the_access_point_never_received_is_refused() {
-    // The sharper half, and the one the service used to answer with a shrug.
-    // "Has a snapshot been accepted" is not the question a status message
-    // asks — *which* snapshot is. Between the last push and this update sits
-    // every change the operator made, and an update built against the estate
-    // resolves against the estate perfectly while naming a version the access
-    // point has never had. `[DATEX-II-Profil]` gives that consumer no way to
-    // ask for it, so it drops the message without a word (D308).
+    // *Which* snapshot was accepted matters: an update built against the changed estate
+    // names a version the access point has never had `[DATEX-II-Profil]`.
     let (published, _) = rate::publish(&tariff("Europe/Berlin"), "RATE-1");
     let rate_for = move |_: &ChargingPoint| Some(published.clone());
     let mut poid = Poid::new(
@@ -327,11 +307,9 @@ fn a_status_for_a_version_the_access_point_never_received_is_refused() {
 
 #[test]
 fn a_price_update_addressed_to_a_rate_no_table_named_is_refused() {
-    // `[AFIR Art. 20(2)(f)]` makes the ad-hoc price dynamic, so a change at noon
-    // is a status message addressed to a rate the table already named by `idG`.
-    // Nothing checked that name, and one that resolves against nothing is
-    // dropped in the same silence as a version — leaving the public price the
-    // old one (D308).
+    // `[AFIR Art. 20(2)(f)]` makes the ad-hoc price dynamic, so a change at noon is a
+    // status message addressed to a rate the table named by `idG`. A name that resolves
+    // against nothing would leave the public price the old one.
     let (published, _) = rate::publish(&tariff("Europe/Berlin"), "RATE-1");
     let rate_for = move |_: &ChargingPoint| Some(published.clone());
     let mut poid = Poid::new(
@@ -393,14 +371,8 @@ fn a_price_update_addressed_to_a_rate_no_table_named_is_refused() {
 
 // ── …and which snapshot the access point holds survives the process ─────────
 //
-// The one fact this service decides. Forgotten on restart it reads as *"no
-// snapshot has ever been accepted"* — which is the **safe** direction, because
-// `status` then refuses rather than addressing a version nobody holds (D308).
-//
-// Safe is not right. A publisher that republishes its whole estate after every
-// restart is one an access point rate-limits, and a fleet restarting through a
-// rollout publishes nothing correct in between. This is the fourth of the four
-// ledgers, and it is journalled last for exactly that reason.
+// Forgotten on restart it would read as *"no snapshot has ever been accepted"*, and the
+// whole estate would be published again.
 
 use emob_service::Actor;
 use emob_service::journal::{Journal as _, Store};
@@ -459,8 +431,7 @@ fn the_snapshot_the_access_point_holds_is_the_one_a_restart_reads_back() {
     assert_eq!(held.published_at, at(0));
     assert_eq!(held.at, at(1));
 
-    // …and the service built around it can address a status message again,
-    // which is the whole reason the version is a fact and not a flag.
+    // The service built around it can address a status message again.
     let mut poid = Poid::new(
         publisher(),
         Facility::new("TABLE-1"),

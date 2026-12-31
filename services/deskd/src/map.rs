@@ -1,11 +1,9 @@
-//! The desk's maps as data (spec 022): the fleet, and one station.
+//! The desk's maps as data: the fleet, and one station.
 //!
-//! The outline is the bundled Natural Earth one ([`crate::europe`]), so a map
-//! costs no tile server and no third party (SR-153). It is projected
-//! equirectangularly with the longitude scaled by the cosine of the view's
-//! middle latitude, which is true enough at the scale of a country and needs no
-//! float: every coordinate is a whole hundredth of a degree, every cosine a
-//! whole thousandth. The desk draws what is sent and projects nothing.
+//! The outline is the bundled Natural Earth one ([`crate::europe`]), so a map needs no tile
+//! server and no third party. It is projected equirectangularly, with the longitude scaled by
+//! the cosine of the view's middle latitude. Coordinates are whole hundredths of a degree and
+//! cosines whole thousandths, so no float is needed. The desk draws what is sent.
 
 use core::fmt::Write as _;
 
@@ -93,10 +91,8 @@ impl View {
         (self.north - lat) * self.height / (self.north - self.south).max(1)
     }
 
-    /// The outline inside this view: rings that miss it are left out, and
-    /// every other ring is clipped to it — so the fill is exact at the edges,
-    /// nothing is drawn past the frame, and Russia's coast costs nothing on a
-    /// map of Bavaria.
+    /// The outline inside this view: rings that miss it are left out, and every other ring is
+    /// clipped to it.
     fn land(&self) -> String {
         let mut path = String::new();
         for (_, ring) in RINGS {
@@ -307,11 +303,9 @@ pub enum Lies {
     Unknown,
 }
 
-/// How far outside its country's simplified outline a point may lie before
-/// the card says so: a degree. The outline leaves out small islands and is
-/// simplified by 0.08°; the defects worth a warning — latitude and longitude
-/// swapped, a sign lost, a decimal point moved — are hundreds of kilometres
-/// off, and a warning that is wrong once is ignored after (spec 022).
+/// How far outside its country's simplified outline a point may lie before the card says so: a
+/// degree. The outline leaves out small islands and is simplified by 0.08°. Swapped
+/// coordinates, a lost sign or a moved decimal point are hundreds of kilometres off.
 pub const TOLERANCE: i64 = 100;
 
 /// Where `(lon, lat)` lies against `country`'s outline.

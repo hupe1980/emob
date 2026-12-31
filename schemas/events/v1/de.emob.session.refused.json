@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://hupe1980.github.io/emob/schemas/events/v1/de.emob.session.refused.json",
+  "title": "de.emob.session.refused data, v1",
+  "description": "A session reached no billable record. Names the point, and neither the card nor the transaction; csmsd's read model says why.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["station", "evse", "at"],
+  "properties": {
+    "station": { "type": "string", "minLength": 1 },
+    "evse": { "type": "string", "minLength": 1, "examples": ["DE*EMB*E0001"] },
+    "at": { "type": "string", "format": "date-time" }
+  }
+}

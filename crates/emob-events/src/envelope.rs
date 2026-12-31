@@ -1,21 +1,16 @@
 //! The `CloudEvents` 1.0 envelope of every event emob sends.
 //!
-//! One shape for every receiver — `billd` and `roamd` inside the estate, an
-//! ERP, a field-service adapter or a data warehouse outside it — so a receiver
-//! implements one reader. Structured mode (`application/cloudevents+json`):
-//! the whole envelope is the body, so the Standard Webhooks signature over the
-//! body covers `type`, `dataschema`, the classification and `time` too, which
-//! binary mode's `ce-*` headers would leave unsigned.
+//! Structured mode (`application/cloudevents+json`): the whole envelope is the body, so
+//! the Standard Webhooks signature covers `type`, `dataschema`, the classification and
+//! `time` too.
 //!
-//! An envelope is built only by an [`Emitter`] from an [`EventType`], a
-//! catalogue entry or a declared role event: it decides `type`, `dataschema` and the least
-//! classification, and the emitter's `source` names who sent it. The aggregate an event
-//! is about (`partitionkey`) and what caused it ([`Cause`]) are arguments, so
-//! neither can be left out.
+//! Only an [`Emitter`] builds an envelope, from an [`EventType`]. The type decides
+//! `type`, `dataschema` and the least classification; the emitter's `source` names who
+//! sent it. The aggregate an event is about (`partitionkey`) and what caused it
+//! ([`Cause`]) are required arguments.
 //!
-//! Sans-I/O: nothing here reads a clock, mints an id or looks at the current
-//! trace. The sender passes all three in; `emob-service`'s emitter fills the
-//! trace from the running span.
+//! Sans-I/O: the sender passes the clock, the id and the trace in; `emob-service`'s
+//! emitter fills the trace from the running span.
 //!
 //! ```
 //! use emob_events::{Actor, cdr};
@@ -140,14 +135,12 @@ impl Emitter {
         &self.source
     }
 
-    /// An event of `entry`'s type, with JSON data and the type's
-    /// classification.
+    /// An event of `entry`'s type, with JSON data and the type's classification.
     ///
-    /// `partition` is the aggregate it is about (`session/<id>`,
-    /// `agreement/<id>`): events with one key are ordered (CE-5). `cause` says
-    /// who or what caused it, which sets `correlationid`, `causationid`,
-    /// `authtype`/`authid` and `traceparent` (CE-7, CE-8, CE-10). `at` is when
-    /// the fact happened, written in UTC. None of them can be left out.
+    /// `partition` is the aggregate it is about (`session/<id>`, `agreement/<id>`):
+    /// events with one key are ordered. `cause` says who or what caused it and sets
+    /// `correlationid`, `causationid`, `authtype`/`authid` and `traceparent`. `at` is
+    /// when the fact happened, written in UTC.
     ///
     /// # Errors
     ///

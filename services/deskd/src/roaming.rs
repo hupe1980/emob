@@ -1,17 +1,17 @@
-//! Roaming partners, both ways (specs 050, 051): each partner's registration
-//! and roles, the cards of an eMSP partner that charge at emob's stations, the
-//! last push to it, what partners read of emob's stations and prices, the card
-//! uids several partners hold (spec 064), and the sessions partner CPOs report.
-//! No token is ever in this view (SR-151), a card shows only its last four
-//! characters (SR-155), and a partner's cards only as a count (SR-396).
+//! Roaming partners, both ways: each partner's registration and roles, the cards of an eMSP
+//! partner that charge at emob's stations, the last push to it, what partners read of emob's
+//! stations and prices, the card uids several partners hold, and the sessions partner CPOs
+//! report.
 //!
-//! The one action, re-opening a registration, hands a partner that left its
-//! Token A again: a writing operator's, from this desk only (SR-398).
+//! No token is ever in this view, a card shows only its last four characters, and a partner's
+//! cards only as a count.
+//!
+//! The one action, re-opening a registration, hands a partner that left its Token A again. It
+//! needs an operator who may write, from this desk only.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -24,6 +24,7 @@ use crate::Page;
 use crate::api::{Answer, Body, Problem, Text, Writer, at};
 use crate::fetch::Why;
 use crate::model::{self, Collision};
+use crate::signin::Desk;
 use crate::station::segment;
 
 pub(crate) fn routes() -> Router<Arc<Page>> {
@@ -182,7 +183,7 @@ pub struct Roaming {
     pub sessions: Option<Vec<PartnerSession>>,
 }
 
-async fn index(State(desk): State<Arc<Page>>) -> Answer<Roaming> {
+async fn index(desk: Desk) -> Answer<Roaming> {
     let url = |path: &str| at(&desk.roamd, &format!("/v1/roamd/{path}"));
     let (registered, today, publishing, reporting) = (
         url("registrations"),
@@ -197,7 +198,7 @@ async fn index(State(desk): State<Arc<Page>>) -> Answer<Roaming> {
         desk.reader.fetch::<Vec<Reported>>(&reporting),
     );
     if let (Err(why), Err(_), Err(_), Err(_)) = (&partners, &today, &published, &reported) {
-        return Err(Problem::read("roamd", *why));
+        return Err(Problem::asked("roamd", *why));
     }
     Ok(Json(Roaming {
         partners: partners.ok().map(|partners| {
@@ -220,18 +221,14 @@ struct Reopen {
     party: String,
 }
 
-async fn reopen(
-    State(desk): State<Arc<Page>>,
-    Writer(operator): Writer,
-    Body(asked): Body<Reopen>,
-) -> Result<StatusCode, Problem> {
+async fn reopen(desk: Desk, _: Writer, Body(asked): Body<Reopen>) -> Result<StatusCode, Problem> {
     let url = at(
         &desk.roamd,
         &format!("/v1/roamd/partners/{}/reopen", segment(&asked.party)),
     );
     let (status, answer) = desk
         .reader
-        .write(reqwest::Method::POST, &url, &operator.token, &Value::Null)
+        .write(reqwest::Method::POST, &url, &Value::Null)
         .await
         .map_err(|why| Problem::asked("roamd", why))?;
     match (status, answer["reason"].as_str()) {

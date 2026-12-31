@@ -1,27 +1,15 @@
 //! A V2G test PKI, minted by OpenSSL, embedded as the bytes it produced.
 //!
-//! # Why these and not a published pool's
+//! Another implementation encoded every certificate, with the Annex F fields, so
+//! path validation is not tested against this workspace's own output.
 //!
-//! `emob-pnc` validates certificate paths, and a path validation checked only
-//! against DER this repository produced is checked against its own opinions —
-//! the same argument `emob-eichrecht` makes about running S.A.F.E.'s records
-//! rather than its own. So every certificate here is encoded by **OpenSSL**,
-//! to the same ASN.1, with the Annex F fields where Annex F says they go.
+//! It does not show interoperability with a live ecosystem. For that,
+//! `tests/a_contract_is_installed.rs` validates Hubject's own test PKI where the
+//! working copy has `concepts/reference/roaming/openplugncharge-master.zip`, which is
+//! not licensed for redistribution.
 //!
-//! What that is *not* is interoperability with a live ecosystem. Hubject's own
-//! open test PKI is in `concepts/reference/roaming/openplugncharge-master.zip` — a real V2G
-//! Root, real OEM sub-CAs and real provisioning certificates — and
-//! `tests/a_contract_is_installed.rs` runs the provisioning chain against it
-//! where the working copy has that archive, saying by name when it does not.
-//! The archive is third-party and unlicensed for redistribution, which is why
-//! it is indexed rather than embedded.
-//!
-//! # Re-minting
-//!
-//! `just pnc-fixtures`, which runs `scripts/make-test-pki.sh` and prints this
-//! file. The validity windows are absolute — 2020 to 2050, and 2060 for the
-//! roots — so nothing here rots and every test names the instant it judges at,
-//! which is the property the whole workspace is built on.
+//! Re-mint with `just pnc-fixtures`, which runs `scripts/make-test-pki.sh` and prints
+//! this file. The certificates are valid from 2020 to 2050, the roots to 2060.
 
 /// Decode one of this module's certificates to DER.
 ///
@@ -121,7 +109,7 @@ pub const PROVISIONING: &str = concat!(
     "2ymxXe9JcZUmW6A4azFkt84zo4l6qz7y+cMJ4xPBEg==",
 );
 
-/// **Another ecosystem's** V2G root. The whole of R10 is that this one is not [`ROOT`].
+/// Another ecosystem's V2G root, not [`ROOT`].
 pub const OTHER_ROOT: &str = concat!(
     "MIIBvjCCAWSgAwIBAgIUBHc9hgLr30nvOhCfiUkTt8rSCbcwCgYIKoZIzj0EAwIwSjEX",
     "MBUGA1UECgwOYW5vdGhlciBzY2hlbWUxEzARBgoJkiaJk/IsZAEZFgNWMkcxGjAYBgNV",
@@ -147,7 +135,7 @@ pub const OTHER_MO_SUB_CA_1: &str = concat!(
     "crJnQc81X/tpTVPc1ceUVHLj713l0A==",
 );
 
-/// A contract minted in the other ecosystem. Impeccable, and not this platform's.
+/// A contract minted in the other ecosystem. Sound, and not this platform's.
 pub const FOREIGN_CONTRACT: &str = concat!(
     "MIIBjDCCATKgAwIBAgIULcVjjc7c18G9SbRygswg2H0cjxEwCgYIKoZIzj0EAwIwNTEX",
     "MBUGA1UECgwOYW5vdGhlciBzY2hlbWUxGjAYBgNVBAMMEU90aGVyIE1PIFN1YiBDQSAx",

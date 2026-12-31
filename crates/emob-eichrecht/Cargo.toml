@@ -29,5 +29,4 @@ serde = ["dep:serde", "emob-core/serde", "ocmf/serde", "rust_decimal/serde", "ti
 [dev-dependencies]
 # The tests sign real records rather than asserting over constants.
 p256       = { workspace = true }
-serde_json = { workspace = true }
 sha2       = { workspace = true }

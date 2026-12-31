@@ -1,46 +1,22 @@
-//! Rated charging records, turned into money.
+//! Rated charging records, turned into an invoice and its postings.
 //!
-//! # Where this sits
-//!
-//! Everything upstream of here answers *what happened*: a meter signed a
-//! register, a chain held up, a split conserved, a tariff priced the periods the
-//! split produced. `emob-cdr` ends with a record that carries its own energy and
-//! its own price and can prove both.
-//!
-//! A record is a **claim**. An invoice is a **demand**, and it is the document a
-//! tax authority reads, a partner pays against and an auditor asks for. Four
-//! things have to happen between the two, and each of them is a decision rather
-//! than a mapping:
-//!
-//! | | |
+//! | Module | What it does |
 //! |---|---|
-//! | [`invoice`] | the exact, unrounded amounts become figures in a currency's minor unit — **once, at the line**, because the standard's own totals are sums of the lines — and the difference is stated rather than absorbed |
-//! | [`tax`] | who owes the VAT, and in which country. For a roaming settlement that is not the country the charge point stands in `[UStG §3g]`, and every platform that assumes it is has charged tax it may not charge |
-//! | [`en16931`] | the document, and the **verdict on it**: 223 syntax-independent rules and a national usage specification, run before anything is sent |
-//! | [`payment`] · [`postings`] | the collection, and the books |
+//! | [`invoice`] | assembles a month of records into one document, rounds once at the line and states the difference |
+//! | [`tax`] | decides who owes the VAT and in which country. For a roaming settlement that is not the country the charge point stands in `[UStG §3g]` |
+//! | [`en16931`] | writes the e-invoice, after validating it against its profile |
+//! | [`postings`] | the balanced bookkeeping entry, by role |
+//! | [`handover`] | a closed retail month as the lines an account system bills |
 //!
-//! # What this crate does not decide
+//! # What this crate does not do
 //!
-//! **It does not price anything.** `emob-tariff` rates a session and
-//! `emob-cdr` carries the result; a second engine here that could produce a
-//! different number for the same session is precisely the drift this workspace
-//! exists to make unrepresentable. `en16931`'s own `billing` adapter is
-//! deliberately not enabled for the same reason.
-//!
-//! **It reads no clock.** Every date and instant — the issue date, the due date,
-//! the collection date, the pain.008 timestamp — is an argument, so a billing
-//! run replayed two years later produces the same bytes. That matters more here
-//! than anywhere else in the workspace: `sepa` defaults several of those fields
-//! off the system clock, and a collection file that differs between two runs of
-//! one job is a file no bank reconciles.
-//!
-//! **It names no accounts, and it links no ledger.** [`postings`] produces
-//! movements addressed by [`postings::Role`], balanced, and a service maps them
-//! onto its own chart. SKR03 and SKR04 disagree about the numbers, and posting
-//! into a journal needs a journal: accounts, a calendar, a policy, a database.
-//! None of those can live in a crate that reads no clock — and a bookkeeping
-//! engine would bring ambient state in through the door, since `doubleentry`
-//! salts its memos from the OS random source. See [`postings`].
+//! - **Price.** `emob-tariff` rates a session and `emob-cdr` carries the result.
+//! - **Read a clock or pick a time zone.** The issue date, the due date and the
+//!   operator's billing zone are arguments, so a replayed run produces the same bytes.
+//! - **Collect.** An invoice names the mandate or the account it is paid by; drawing the
+//!   money, returned debits and reminders are the account system's.
+//! - **Name accounts.** [`postings`] addresses movements by [`postings::Role`]; a service
+//!   maps them onto its own chart.
 //!
 //! # A month, end to end
 //!
@@ -68,6 +44,7 @@
 //!         "R-2026-0007",
 //!         date!(2026 - 07 - 01),
 //!         (date!(2026 - 06 - 01), date!(2026 - 06 - 30)),
+//!         emob_core::TimeZone::new("Europe/Berlin")?,
 //!         cpo,
 //!         emsp,
 //!     )
@@ -111,6 +88,5 @@ pub use invoice::{
     Cancelled, Contact, Counterparty, DocumentAdjustment, DocumentAdjustmentKind, DocumentKind,
     Invoice, InvoiceBuilder, InvoiceLine, PaymentDetails, Subscription, TaxSubtotal, unit_code,
 };
-pub use payment::{Collection, Creditor, Mandate, PaymentError};
 pub use postings::{Posting, Postings, Role, Side};
 pub use tax::{TaxStatus, TaxTreatment, VatCategory, VatRates};

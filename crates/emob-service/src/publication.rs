@@ -63,11 +63,11 @@ pub struct RegistryPage {
     pub next: Option<usize>,
 }
 
-/// The sites one complete CSMS registry revision describes, one per
-/// `location.id`: what the national access point feed and the OCPI Locations
-/// are both built from (spec 051).
+/// The sites one complete CSMS registry revision describes, one per `location.id`: what
+/// the national access point feed and the OCPI Locations are both built from.
 ///
 /// # Errors
+///
 /// Reports an invalid site zone or conflicting definitions of one site.
 pub fn sites(parties: &Parties, points: &[PublicPoint]) -> Result<Vec<Site>, EstateError> {
     let mut sites: BTreeMap<String, Site> = BTreeMap::new();

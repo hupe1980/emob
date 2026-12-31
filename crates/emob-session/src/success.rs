@@ -1,40 +1,17 @@
 //! The charging success rate: sessions that reached a billable record over
 //! sessions attempted, per charge point and for the estate.
 //!
-//! # Why from the ledger, and why here
+//! It is counted from the facts that bill, by folding the journal:
+//! [`Tally::record`] is called once per attempt, in order. [`Daily`] keeps one
+//! [`Tally`] per calendar day; the caller dates each attempt, so this module
+//! reads no clock.
 //!
-//! The industry reports *uptime* (~99 %) and measures *success* (80–86 %), and
-//! the gap between the two is every driver who plugged in and drove away
-//! without a charge. The figure is only worth publishing if nobody can argue
-//! with its numerator, so it is counted from the same facts that bill: an
-//! attempt succeeds when its record **settles**, and a record settles once —
-//! the count of successes is the count of records an invoice is built from.
-//!
-//! It is a fold rather than a query because a daemon's state is the fold of
-//! its journal: [`Tally::record`] is called once per fact, in order, and a
-//! replay of the same journal is the same tally.
-//!
-//! # What a failure was
-//!
-//! Four causes, because each has a different owner:
-//!
-//! | Cause | Whose fix |
+//! | Cause of a failure | Who can fix it |
 //! |---|---|
-//! | [`Cause::Authorisation`] | the provider's, or the driver's card |
-//! | [`Cause::Evidence`] | the meter's or the provisioning's — `[MessEG §33]` refused the energy |
-//! | [`Cause::StationFault`] | the station vendor's |
-//! | [`Cause::Cancelled`] | nobody's — the driver changed their mind |
-//!
-//! [`cause_of_refusal`] decides which, from what the station said when it
-//! ended the session and whether anything was measured.
-//!
-//! # Per day, because a bad morning hides behind a good year
-//!
-//! An all-time rate moves by a hundredth of a percent on the day half the
-//! estate fails. [`Daily`] keeps one [`Tally`] per calendar day and answers any
-//! window of days — "today" and "the last seven" on the operator page. The day
-//! is the caller's: the fold dates each attempt in the estate's zone from the
-//! instant it was decided, so this module reads no clock.
+//! | [`Cause::Authorisation`] | the provider, or the driver's card |
+//! | [`Cause::Evidence`] | whoever runs the meter or its provisioning; `[MessEG §33]` refused the energy |
+//! | [`Cause::StationFault`] | the station vendor |
+//! | [`Cause::Cancelled`] | nobody: the driver changed their mind |
 
 use std::collections::BTreeMap;
 
@@ -70,15 +47,9 @@ impl Cause {
 /// The cause of a session that ended and reached no billable record.
 ///
 /// `stopped` is what the station said when it ended the session;
-/// `nothing_measured` is whether no signed reading moved — the session carried
-/// none, or the chain's only finding was that there was no energy to bill.
-///
-/// The station's own word wins when it names a fault: a meter that lost power
-/// mid-session leaves a chain with a hole in it, and calling that an evidence
-/// failure sends the operator to the provisioning instead of to the vendor. A
-/// driver who stopped before anything flowed cancelled; a driver who stopped
-/// after energy flowed and still got no record is an evidence failure, because
-/// something was measured and could not be billed.
+/// `nothing_measured` is whether no signed reading moved. A fault the station
+/// names wins over the evidence, because a power loss also leaves a hole in the
+/// chain.
 #[must_use]
 pub fn cause_of_refusal(stopped: Option<EndReason>, nothing_measured: bool) -> Cause {
     match stopped {
@@ -102,10 +73,8 @@ pub enum Ending {
     Failed(Cause),
 }
 
-/// Attempts and their outcomes, for one point or for the estate.
-///
-/// `billed + Σ failed = attempted`, by construction: `Rate::add` is the only
-/// way in.
+/// Attempts and their outcomes, for one point or for the estate:
+/// `billed + Σ failed = attempted`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Rate {
@@ -140,12 +109,8 @@ impl Rate {
         self.failed.get(&cause).copied().unwrap_or_default()
     }
 
-    /// The rate in percent, rounded half-even to one decimal — `None` before
-    /// the first attempt, because a point nobody tried is not 100 % reliable.
-    ///
-    /// Exact: two integers into a decimal, never a float. The page shows the
-    /// rounded figure **beside** `billed / attempted`, so the rounding is
-    /// stated rather than discovered.
+    /// The rate in percent, rounded half-even to one decimal; `None` before the
+    /// first attempt. Show it beside `billed / attempted`.
     #[must_use]
     pub fn percent(&self) -> Option<Decimal> {
         if self.attempted == 0 {
@@ -153,7 +118,13 @@ impl Rate {
         }
         let ratio =
             Decimal::from(self.billed) * Decimal::ONE_HUNDRED / Decimal::from(self.attempted);
-        Some(ratio.round_dp_with_strategy(1, RoundingStrategy::MidpointNearestEven))
+        let rounded = ratio.round_dp_with_strategy(1, RoundingStrategy::MidpointNearestEven);
+        // 2 499 of 2 500 is not shown as 100.0 %.
+        Some(if self.billed < self.attempted {
+            rounded.min(Decimal::new(999, 1))
+        } else {
+            rounded
+        })
     }
 }
 
@@ -180,7 +151,7 @@ impl Tally {
         }
     }
 
-    /// Add another tally to this one — two days into a window.
+    /// Add another tally to this one, for example a further day of a window.
     pub fn merge(&mut self, other: &Self) {
         self.estate.merge(&other.estate);
         for (point, rate) in &other.points {
@@ -202,7 +173,7 @@ impl Tally {
             .filter(|(_, rate)| rate.billed < rate.attempted)
             .map(|(point, rate)| (point.as_str(), rate))
             .collect();
-        // billed/attempted ascending, compared exactly as a cross product.
+        // Compared exactly, as a cross product.
         failing.sort_by(|(a_name, a), (b_name, b)| {
             (u128::from(a.billed) * u128::from(b.attempted))
                 .cmp(&(u128::from(b.billed) * u128::from(a.attempted)))
@@ -245,8 +216,8 @@ impl Daily {
         }
     }
 
-    /// The first day the counts still speak for: anything before it was, or
-    /// would have been, dropped. `None` before the first attempt.
+    /// The first day the counts still speak for; `None` before the first
+    /// attempt.
     #[must_use]
     pub fn retained_from(&self) -> Option<time::Date> {
         self.days
@@ -317,7 +288,8 @@ mod tests {
             cause_of_refusal(Some(EndReason::EvDisconnected), true),
             Cause::Cancelled
         );
-        // Energy flowed and was refused: that is the evidence, whoever stopped.
+        // Energy flowed and was refused, so it is the evidence, whoever
+        // stopped.
         assert_eq!(
             cause_of_refusal(Some(EndReason::Local), false),
             Cause::Evidence
@@ -348,6 +320,16 @@ mod tests {
         );
         assert_eq!(tally.estate.percent(), Some(Decimal::new(333, 1)));
         assert_eq!(tally.points["CP-2"].percent(), Some(Decimal::ZERO));
+
+        // One failure in 2 500 is still a failure.
+        let mut many = Rate {
+            attempted: 2_500,
+            billed: 2_499,
+            ..Rate::default()
+        };
+        assert_eq!(many.percent(), Some(Decimal::new(999, 1)));
+        many.billed = 2_500;
+        assert_eq!(many.percent(), Some(Decimal::ONE_HUNDRED));
     }
 
     #[test]
@@ -398,7 +380,6 @@ mod tests {
         assert_eq!((week.estate.attempted, week.estate.billed), (2, 1));
         assert_eq!(week.points["CP-1"].failed_by(Cause::Evidence), 1);
         assert_eq!(week.worst(3)[0].0, "CP-1");
-        // A quiet day is no attempts, not yesterday's figure.
         let quiet = daily.window(date!(2026 - 11 - 19), date!(2026 - 11 - 19));
         assert_eq!(quiet.estate.percent(), None);
     }

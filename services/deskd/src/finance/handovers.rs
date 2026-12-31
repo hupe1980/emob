@@ -1,9 +1,8 @@
 //! What `billd` handed to the account system and how each handover stands
-//! (SR-428). A refused one is sent again from here, by a finance writer.
+//!. A refused one is sent again from here, by a finance writer.
 
 use std::sync::Arc;
 
-use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -13,6 +12,7 @@ use time::OffsetDateTime;
 
 use crate::Page;
 use crate::api::{Answer, Body, Finance, FinanceWriter, Params, Problem, at};
+use crate::signin::Desk;
 use crate::station::segment;
 
 const STATES: [&str; 5] = ["refused", "waiting", "due", "accepted", "superseded"];
@@ -36,7 +36,7 @@ pub struct HandoverRow {
     pub reference: String,
     /// The contract account.
     pub account: String,
-    /// `holder`, `month` or `credit`.
+    /// `holder`, `month`, `credit`, `invoice` or `cancellation`.
     pub kind: String,
     /// `YYYY-MM`, for a month and a credit.
     pub period: Option<String>,
@@ -63,11 +63,7 @@ pub struct HandoverList {
     pub next: Option<u64>,
 }
 
-async fn list(
-    State(desk): State<Arc<Page>>,
-    Finance(operator): Finance,
-    Params(filter): Params<Filter>,
-) -> Answer<HandoverList> {
+async fn list(desk: Desk, _: Finance, Params(filter): Params<Filter>) -> Answer<HandoverList> {
     let mut query = Vec::new();
     if let Some(state) = &filter.state {
         if !STATES.contains(&state.as_str()) {
@@ -82,11 +78,7 @@ async fn list(
         &desk.billd,
         &format!("/v1/billd/handovers?{}", query.join("&")),
     );
-    match desk
-        .reader
-        .operator_read::<HandoverList>(&url, &operator.token)
-        .await
-    {
+    match desk.reader.fetch::<HandoverList>(&url).await {
         Ok(list) if list.items.len() <= 50 => Ok(Json(list)),
         Ok(_) => Err(Problem::unavailable("billd")),
         Err(why) => Err(Problem::asked("billd", why)),
@@ -107,8 +99,8 @@ fn valid(reference: &str) -> bool {
 }
 
 async fn resend(
-    State(desk): State<Arc<Page>>,
-    FinanceWriter(operator): FinanceWriter,
+    desk: Desk,
+    _: FinanceWriter,
     Body(asked): Body<Resend>,
 ) -> Result<StatusCode, Problem> {
     if !valid(&asked.reference) {
@@ -119,7 +111,7 @@ async fn resend(
         &format!("/v1/billd/handovers/{}/resend", segment(&asked.reference)),
     );
     desk.reader
-        .operator_command(&url, &operator.token)
+        .command(&url)
         .await
         .map(|()| StatusCode::NO_CONTENT)
         .map_err(|why| Problem::asked("billd", why))

@@ -381,10 +381,9 @@ pub(crate) async fn person<J: Journal>(
 ) -> Result<String, StatusCode> {
     let token = bearer(headers)?;
     let provider = shared.provider.as_ref().ok_or(StatusCode::UNAUTHORIZED)?;
-    match provider
-        .access(token, (shared.clock)().unix_timestamp())
-        .await
-    {
+    // A token expires by the real time, whatever clock the contracts run on.
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    match provider.access(token, now).await {
         Ok(person) => Ok(person.subject),
         Err(emob_service::oidc::Refused::Token(_)) => Err(StatusCode::UNAUTHORIZED),
         Err(refused) => {

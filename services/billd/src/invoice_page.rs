@@ -1,37 +1,29 @@
-//! `/i/{token}` — the invoice its recipient reads (spec 010).
+//! `/i/{token}`: the invoice as its recipient reads it.
 //!
-//! From 01.01.2027 a business invoice is the structured file `[UStG §14(1)]`
-//! names — EN 16931 in UBL or CII — and nobody reads XML. So each issued
-//! document gets one page, built like a well-designed bill: what is owed, by
-//! when and how it is collected first; then who bills whom; then every session
-//! with the receipt that lets the driver check it; the VAT; the one rounding
-//! amount the document states (BT-114) said in a sentence; and the two files,
-//! which are the invoice in law. German first, `?lang=en`, printable, no script.
+//! The invoice in law is the structured file `[UStG §14(1)]`, EN 16931 in UBL
+//! or CII. The page shows the same document to a person: what is owed and how
+//! it is paid, who bills whom, every session with its receipt, the VAT, the
+//! rounding amount (BT-114), and the two files. German first, `?lang=en`,
+//! printable, no script.
 //!
-//! # The page computes nothing that decides
+//! Every figure is the document's own, and the files are
+//! `emob_billing::en16931::write` in the specification the document was issued
+//! under, byte for byte what the operator system receives ([`crate::deliver`]).
 //!
-//! Every figure is the document's own — `payable_total`, `tax`, `net`,
-//! `payable_rounding` — and the files are `emob_billing::en16931::write` in the
-//! specification the document was issued under, byte for byte what the
-//! operator system receives ([`crate::deliver`]).
+//! # The token
 //!
-//! # The token (SR-116)
+//! `base64url(HMAC-SHA256(invoice.key, "emob-invoice\0" ‖ number)[..16])`: 128
+//! bits, 22 characters. The key is 32 bytes from the OS CSPRNG in `invoice.key`
+//! beside the journal and never in it. A request recomputes the token of each
+//! document and compares digests, so a link can be sent again and nothing about
+//! it is journalled. An unknown or malformed token gets the router's own empty
+//! 404.
 //!
-//! The receipt's rules (spec 003), with billd's own key:
-//! `base64url(HMAC-SHA256(invoice.key, "emob-invoice\0" ‖ number)[..16])` —
-//! 128 bits, 22 characters, the key 32 bytes from the OS CSPRNG in
-//! `invoice.key` beside the journal and never in it. Deterministic, so a link
-//! can be sent again. Nothing about it is journalled: a request recomputes the
-//! token of each document — partners × months, not sessions — and compares
-//! digests. An unknown or malformed token is the router's own empty 404.
+//! # What it does not show
 //!
-//! # What it shows, and what it does not (SR-117)
-//!
-//! Only what the invoice carries, behind its token: the parties, the sessions,
-//! the amounts. A debtor's IBAN is masked to its country and last four. And a
-//! receipt does **not** link here: the invoice is a partner's month, every
-//! driver of that partner on it, and a back-link would widen one driver's
-//! one-session link to all of them.
+//! A debtor's IBAN is masked to its country and last four characters. A receipt
+//! does not link here: the invoice holds every driver of the partner's month,
+//! and one driver's link must not open the others' sessions.
 
 use std::fmt::Write as _;
 use std::path::Path;
@@ -59,7 +51,7 @@ use crate::{Books, Issued};
 /// The invoice key's file, beside the journal.
 pub const KEY_FILE: &str = "invoice.key";
 
-/// How many requests per second `/i/` takes before it answers 429 (SR-118).
+/// How many requests per second `/i/` takes before it answers 429.
 pub const PER_SECOND: u32 = 60;
 
 /// A token is 16 bytes, base64url without padding.
@@ -81,12 +73,12 @@ impl core::fmt::Debug for Invoices {
 
 impl Invoices {
     /// The key in `dir/invoice.key`, created from the OS CSPRNG with mode 0600
-    /// the first time (SR-116).
+    /// the first time.
     ///
     /// # Errors
     ///
-    /// The file cannot be read or created, holds something other than 32
-    /// bytes, or the OS has no randomness to give.
+    /// The file cannot be read or created, holds something other than 32 bytes,
+    /// or the OS has no randomness to give.
     pub fn open(dir: &Path, public_url: Option<&str>) -> std::io::Result<Self> {
         let path = dir.join(KEY_FILE);
         let key = match std::fs::read(&path) {
@@ -106,7 +98,7 @@ impl Invoices {
         Ok(Self::with_key(key, public_url))
     }
 
-    /// A key drawn now and kept nowhere — for links that need not outlive the
+    /// A key drawn now and kept nowhere, for links that need not outlive the
     /// process (tests).
     ///
     /// # Errors
@@ -181,13 +173,13 @@ fn well_formed(token: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-/// The document in one syntax, in the specification it was issued under —
-/// the bytes the page serves and the operator system receives (SR-119).
+/// The document in one syntax, in the specification it was issued under: the
+/// bytes the page serves and the operator system receives.
 ///
 /// # Errors
 ///
-/// What [`emob_billing::en16931::write`] refuses — which a closing already
-/// checked (SR-122), so for a document billd issued this does not happen.
+/// What [`emob_billing::en16931::write`] refuses. A closing already checked
+/// that, so it does not happen for a document billd issued.
 pub fn file(issued: &Issued, syntax: Syntax) -> Result<String, emob_billing::BillingError> {
     emob_billing::en16931::write(&issued.invoice, issued.specification, syntax)
         .map(|crossing| crossing.value)
@@ -195,8 +187,8 @@ pub fn file(issued: &Issued, syntax: Syntax) -> Result<String, emob_billing::Bil
 
 // ── The window ──────────────────────────────────────────────────────────────
 
-/// One global fixed window (SR-118): the 128-bit token stops enumeration; this
-/// bounds what a flood costs a daemon that also receives deliveries.
+/// One global fixed window. The 128-bit token stops enumeration; this bounds
+/// what a flood costs a daemon that also receives deliveries.
 #[derive(Debug)]
 struct Window {
     limit: u32,
@@ -235,7 +227,7 @@ pub fn router<J: Journal>(books: Arc<Mutex<Books<J>>>, invoices: Arc<Invoices>) 
     router_limited(books, invoices, PER_SECOND)
 }
 
-/// [`router`] with another window — for a test that floods it.
+/// [`router`] with another window, for a test that floods it.
 pub fn router_limited<J: Journal>(
     books: Arc<Mutex<Books<J>>>,
     invoices: Arc<Invoices>,
@@ -260,8 +252,8 @@ struct LangQuery {
     lang: Option<String>,
 }
 
-/// The router's own answer for a path it does not serve (SR-116): an empty
-/// body and no header, so not even a `content-length` tells them apart.
+/// The router's own answer for a path it does not serve: an empty body and no
+/// header, so that not even a `content-length` tells them apart.
 fn not_found() -> Response {
     let mut response = Response::new(axum::body::Body::empty());
     *response.status_mut() = StatusCode::NOT_FOUND;
@@ -276,7 +268,7 @@ fn too_many() -> Response {
     response
 }
 
-/// The headers every invoice answer carries beyond [`ui::hardened`] (SR-117).
+/// The headers every invoice answer carries beyond [`ui::hardened`].
 fn private(response: Response) -> Response {
     let mut response = ui::hardened(response, ui::CSP);
     response.headers_mut().insert(
@@ -291,11 +283,32 @@ fn private(response: Response) -> Response {
     response
 }
 
-/// What one token opens: the document, and what cancels it.
+/// What one token opens.
 struct Found {
     token: String,
     issued: Issued,
-    cancelled_by: Option<String>,
+    /// The documents it belongs with: how, their number and their token.
+    beside: Vec<(Beside, String, String)>,
+}
+
+/// How a document stands to another of the same recipient.
+#[derive(Clone, Copy)]
+enum Beside {
+    Cancels,
+    Replaces,
+    CancelledBy,
+    ReplacedBy,
+}
+
+impl Beside {
+    const fn label(self, lang: Lang) -> &'static str {
+        match self {
+            Self::Cancels => lang.pick("Storniert Rechnung", "Cancels invoice"),
+            Self::Replaces => lang.pick("Ersetzt Rechnung", "Replaces invoice"),
+            Self::CancelledBy => lang.pick("Storniert mit", "Cancelled by"),
+            Self::ReplacedBy => lang.pick("Ersetzt durch", "Replaced by"),
+        }
+    }
 }
 
 fn find<J: Journal>(shared: &Shared<J>, token: &str) -> Option<Found> {
@@ -308,12 +321,29 @@ fn find<J: Journal>(shared: &Shared<J>, token: &str) -> Option<Found> {
     let issued = state
         .documents()
         .find(|issued| digest(&shared.invoices.token(&issued.invoice.number)) == wanted)?;
+    let named = |number: &String| (number.clone(), shared.invoices.token(number));
+    let beside = [
+        (
+            Beside::Cancels,
+            issued.invoice.cancels.as_ref().map(|c| &c.number),
+        ),
+        (
+            Beside::Replaces,
+            issued.invoice.replaces.as_ref().map(|c| &c.number),
+        ),
+        (Beside::CancelledBy, issued.cancelled_by.as_ref()),
+        (Beside::ReplacedBy, issued.replaced_by.as_ref()),
+    ]
+    .into_iter()
+    .filter_map(|(how, number)| {
+        let (number, token) = named(number?);
+        Some((how, number, token))
+    })
+    .collect();
     Some(Found {
         token: token.to_owned(),
-        cancelled_by: state
-            .cancelled_by(&issued.invoice.number)
-            .map(str::to_owned),
         issued: issued.clone(),
+        beside,
     })
 }
 
@@ -381,7 +411,7 @@ fn download<J: Journal>(shared: &Shared<J>, token: &str, syntax: Syntax) -> Resp
     response
 }
 
-/// `R-2026-0001-xrechnung-ubl.xml` — only `[A-Za-z0-9._-]` from the number.
+/// `R-2026-0001-xrechnung-ubl.xml`, with only `[A-Za-z0-9._-]` from the number.
 fn file_name(issued: &Issued, syntax: Syntax) -> String {
     let number: String = issued
         .invoice
@@ -434,8 +464,8 @@ fn dimension(d: Dimension, lang: Lang) -> &'static str {
     }
 }
 
-/// How it is paid, in one line — the debtor's IBAN masked (SR-117), the
-/// payee's account in full, because a transfer cannot be made to a mask.
+/// How it is paid, in one line: the debtor's IBAN masked, the payee's account
+/// in full, because a transfer needs it.
 fn payment(payment: Option<&PaymentDetails>, lang: Lang) -> Option<String> {
     Some(match payment? {
         PaymentDetails::DirectDebit {
@@ -507,15 +537,16 @@ fn spec_label(specification: Specification, lang: Lang) -> &'static str {
 fn render(found: &Found, lang: Lang) -> String {
     let invoice: &Invoice = &found.issued.invoice;
     let currency = invoice.currency;
-    let credit = invoice.kind.is_credit_note();
-    let title = if credit {
-        lang.pick("Stornorechnung", "Credit note")
+    // Not "Gutschrift", which is the recipient's own invoice [UStG §14(2)].
+    let cancels = invoice.cancels.is_some();
+    let title = if cancels {
+        lang.pick("Stornorechnung", "Cancellation")
     } else {
         lang.pick("Rechnung", "Invoice")
     };
     let mut b = String::with_capacity(16 * 1024);
 
-    // 1. The verdict: what, how much, by when, how.
+    // 1. What, how much, by when, how.
     let amount = money(invoice.payable_total().amount(), currency, lang);
     let _ = write!(
         b,
@@ -525,46 +556,34 @@ fn render(found: &Found, lang: Lang) -> String {
         escape(&invoice.number),
     );
     let mut said = Vec::new();
-    if credit {
-        if let Some(cancels) = &invoice.cancels {
-            said.push(format!(
-                "{} <span class=\"num\">{}</span> {}",
-                lang.pick("storniert Rechnung", "cancels invoice"),
-                escape(&cancels.number),
-                lang.pick(
-                    "— dieser Betrag wird gutgeschrieben",
-                    "— this amount is credited"
-                ),
-            ));
-        }
-    } else if let Some(due) = invoice.due_on {
+    if let Some(due) = invoice.due_on {
         said.push(format!(
             "{} <time>{}</time>",
             lang.pick("fällig am", "due on"),
             lang.date(due)
         ));
     }
-    if let Some(how) = payment(invoice.payment.as_ref(), lang) {
+    if cancels {
+        // The partner owes it no longer; its mandate or account says nothing here.
+    } else if let Some(how) = payment(invoice.payment.as_ref(), lang) {
         said.push(how);
     }
     if !said.is_empty() {
         let _ = write!(b, "<p>{}</p>", said.join(" · "));
     }
     let _ = write!(b, "</div></section>");
-    if let Some(by) = &found.cancelled_by {
+    for (how, number, token) in &found.beside {
         let _ = write!(
             b,
-            "<p class=\"verdict\">{}\
-             <span><strong>{}</strong> {} <span class=\"num\">{}</span>. {}</span></p>",
-            ui::icon("blocked"),
-            lang.pick("Storniert", "Cancelled"),
-            lang.pick("durch", "by"),
-            escape(by),
-            lang.pick(
-                "Dieser Betrag ist nicht mehr fällig.",
-                "This amount is no longer due."
-            ),
+            "<p>{} <a class=\"num\" href=\"/i/{}\">{}</a></p>",
+            how.label(lang),
+            escape(token),
+            escape(number),
         );
+    }
+    // What the document says of itself: which invoice a supplement follows.
+    for note in invoice.notes.iter().filter(|note| note.cdr.is_none()) {
+        let _ = write!(b, "<p>{}</p>", escape(&note.text));
     }
 
     // 2. Who bills whom, and for when.
@@ -592,7 +611,7 @@ fn render(found: &Found, lang: Lang) -> String {
     }
     let _ = write!(b, "</dl>");
 
-    // 3. Every session, with the receipt the driver checks it on.
+    // 3. Every session, with its receipt.
     let sessions = invoice.records().len();
     let _ = write!(
         b,
@@ -652,7 +671,7 @@ fn render(found: &Found, lang: Lang) -> String {
     }
     let _ = write!(b, "</tbody></table></div>");
 
-    // 4. The VAT, and the totals the standard chains.
+    // 4. The VAT and the totals.
     let _ = write!(
         b,
         "<h2>{}</h2><div class=\"scroll\"><table class=\"totals\"><tbody>",
@@ -705,8 +724,8 @@ fn render(found: &Found, lang: Lang) -> String {
     let _ = write!(
         b,
         "</tbody><tfoot><tr class=\"total\"><th scope=\"row\">{}</th><td class=\"num\">{amount}</td></tr></tfoot></table></div>",
-        if credit {
-            lang.pick("Gutschrift", "Credited")
+        if cancels {
+            lang.pick("Stornierter Betrag", "Amount cancelled")
         } else {
             lang.pick("Zahlbetrag", "Amount due")
         },
@@ -722,7 +741,7 @@ fn render(found: &Found, lang: Lang) -> String {
         );
     }
 
-    // 5. The files — the invoice in law.
+    // 5. The files, which are the invoice in law.
     let spec = spec_label(found.issued.specification, lang);
     let _ = write!(
         b,
@@ -763,8 +782,8 @@ fn render(found: &Found, lang: Lang) -> String {
     )
 }
 
-/// A unit price: BT-146 at full precision is the document's, a bill shows four
-/// places.
+/// A unit price, shown to four places; the document states BT-146 at full
+/// precision.
 fn money_precise(amount: Decimal, currency: emob_core::Currency, lang: Lang) -> String {
     let code = currency.to_string();
     let symbol = if code == "EUR" { "€" } else { code.as_str() };

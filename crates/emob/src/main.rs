@@ -1,24 +1,21 @@
-//! `emob` — check a charging session's signed meter values, offline.
+//! `emob`, the command line: checks a charging session's signed meter values, offline.
 //!
-//! `emob verify <transparency-file>` reads the S.A.F.E. container a receipt
-//! page hands out (`[MessEG §33]`: the driver must be able to check the value)
-//! and checks every value against the key it carries, with
-//! [`emob_verify::check`] — the same function the receipt page runs in the
-//! browser, so the two cannot say different things about one file.
+//! - `emob verify <transparency-file>` checks every value of the S.A.F.E. container a
+//!   receipt page hands out against the key it carries (`[MessEG §33]`: the driver must
+//!   be able to check the value), with [`emob_verify::check`], the same function the
+//!   receipt page runs in the browser.
+//! - `emob mcp` serves the same check to an MCP host over stdio; see [`mcp`].
+//! - `emob security-txt [estate]` drafts the deployment's security.txt from the estate's
+//!   `[security]` section, with a `Canonical` for every public URL its daemons answer on,
+//!   for the operator to read and sign [RFC 9116].
+//! - `emob subject <issuer> <sub>` prints how journals name that person, to find who
+//!   `operator:<id>` is.
+//! - `emob accounts import --id <id> --on <date> --total <amount> items.csv` writes the
+//!   account system's import body for another ledger's open items; see [`accounts`].
 //!
-//! `emob mcp` serves the same check to an MCP host over stdio — see [`mcp`].
-//!
-//! `emob security-txt [estate]` drafts the deployment's security.txt from the
-//! estate's `[security]` section, with a `Canonical` for every public URL its
-//! daemons answer on, for the operator to read and sign [RFC 9116].
-//!
-//! `emob accounts import --id <id> --on <date> --total <amount> items.csv`
-//! writes the account system's import body for another ledger's open items,
-//! see [`accounts`].
-//!
-//! Exit status: `0` every value verified · `1` at least one did not ·
-//! `2` none failed but one could not be checked · `64` usage · `65` an import
-//! that was refused · `66` the file is unreadable or not a transparency file.
+//! Exit status: `0` every value verified · `1` at least one did not · `2` none failed but
+//! one could not be checked · `64` usage · `65` an import that was refused · `66` the
+//! file is unreadable or not a transparency file.
 
 use std::io::Write as _;
 use std::process::ExitCode;
@@ -28,7 +25,7 @@ use emob_verify::Verdict;
 mod accounts;
 mod mcp;
 
-const USAGE: &str = "usage: emob verify <transparency-file>\n       emob mcp\n       emob security-txt [estate]\n       \
+const USAGE: &str = "usage: emob verify <transparency-file>\n       emob mcp\n       emob security-txt [estate]\n       emob subject <issuer> <sub>\n       \
     emob accounts import --id <id> --on <date> --total <amount> <items.csv>\n\n\
     verify  Checks every signed meter value in a S.A.F.E. transparency file against\n\
             the key it carries, offline. Exit 0 = all verified, 1 = one did not\n\
@@ -36,6 +33,8 @@ const USAGE: &str = "usage: emob verify <transparency-file>\n       emob mcp\n  
     mcp     Serves the same check to an MCP host over stdio.\n\
     security-txt  Drafts security.txt from the estate's [security] section (default:\n\
             $EMOB_ESTATE or ./estate.toml), to sign with gpg --clearsign.\n\
+    subject  Prints the id journals and the desk hold for a person: a digest of\n\
+            the provider's issuer and the person's `sub` there.\n\
     accounts import  Writes the account system's import body for open items\n\
             (account,key,contract,due,amount,text) to stdout. Items that do not\n\
             sum to --total write nothing.\n";
@@ -61,6 +60,10 @@ fn main() -> ExitCode {
         }
         [command, path] if command == "security-txt" => {
             security_txt(std::path::Path::new(path), &mut out, &mut err)
+        }
+        [command, issuer, sub] if command == "subject" => {
+            let _ = writeln!(out, "{}", emob_service::oidc::subject(issuer, sub));
+            0
         }
         [command, action, rest @ ..] if command == "accounts" && action == "import" => {
             accounts_import(rest, &mut out, &mut err)

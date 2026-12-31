@@ -1,10 +1,10 @@
-//! `cargo xtask account-system`: the account system `billd` hands its closed
-//! months to, as a receiver for the demo and the Python tests.
+//! `cargo xtask account-system`: the account system `billd` hands its closed months and
+//! the partners' invoices to, as a receiver for the demo and the Python tests.
 //!
-//! It issues no bill. It checks what konto checks on the way in (the
-//! signature, the vendored contracts, a holder before its lines, a section
-//! before its charges, a correction inside its original) and keeps what it
-//! took in memory, so a run can say what arrived and in which order.
+//! It issues no bill. It checks what konto checks on the way in (the signature, the
+//! vendored contracts, a holder before its lines, a section before its charges, a
+//! correction inside its original, a cancellation that takes its whole invoice back) and
+//! keeps what it took in memory, so a run can say what arrived and in which order.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
@@ -38,13 +38,14 @@ const USAGE: &str = "usage: cargo xtask account-system [--listen ADDR] [--source
 pub struct Entry {
     /// The contract account.
     pub account: String,
-    /// `holder`, `section`, `charge` or `correction`.
+    /// `holder`, `section`, `charge`, `correction`, `invoice` or `cancellation`.
     pub kind: &'static str,
-    /// The holder's or line's `client_reference`, a section's key.
+    /// The holder's or line's `client_reference`, a section's key, an
+    /// invoice's number.
     pub reference: String,
-    /// A line's signed gross.
+    /// A line's or an invoice's signed gross.
     pub amount: Option<String>,
-    /// The line a correction corrects.
+    /// The line a correction corrects, the invoice a cancellation cancels.
     pub corrects: Option<String>,
 }
 
@@ -64,6 +65,8 @@ struct Taken {
     bodies: BTreeMap<String, Value>,
     sections: BTreeSet<(String, String)>,
     lines: BTreeMap<String, Line>,
+    /// Per number: the invoice, and whether it was cancelled.
+    invoices: BTreeMap<String, (Value, bool)>,
     log: Vec<Entry>,
 }
 
@@ -193,6 +196,85 @@ impl Taken {
     }
 }
 
+/// What a document moves, per contract, section, category and rate.
+fn moves(invoice: &Value, sign: Decimal) -> Result<Vec<(String, Decimal, Decimal)>, String> {
+    let amount = |value: &Value| {
+        value
+            .as_str()
+            .and_then(|text| text.parse::<Decimal>().ok())
+            .map(|amount| amount * sign)
+            .ok_or_else(|| format!("{value} is no amount"))
+    };
+    let mut moves = Vec::new();
+    for item in invoice["items"].as_array().into_iter().flatten() {
+        let contract = text(item, "contract");
+        if !contract.starts_with("emob:") {
+            return Err(format!("the contract {contract} is not the producer's"));
+        }
+        let leg = [
+            contract,
+            text(item, "section"),
+            text(item, "category"),
+            text(item, "rate"),
+        ];
+        moves.push((leg.join("|"), amount(&item["net"])?, amount(&item["tax"])?));
+    }
+    moves.sort();
+    Ok(moves)
+}
+
+impl Taken {
+    /// Books an invoice another system numbered; `Ok(false)` for a repeat.
+    fn invoice(&mut self, invoice: &Value) -> Result<bool, String> {
+        let number = text(invoice, "number").to_owned();
+        if number.is_empty() || !text(invoice, "digest").starts_with("sha256:") {
+            return Err("an invoice has a number and a digest".to_owned());
+        }
+        if let Some((held, _)) = self.invoices.get(&number) {
+            return if held == invoice {
+                Ok(false)
+            } else {
+                Err(format!("{number} came before with another content"))
+            };
+        }
+        let own = moves(invoice, Decimal::ONE)?;
+        let sum: Decimal = own.iter().map(|(_, net, tax)| net + tax).sum();
+        let gross = text(invoice, "gross");
+        if gross.parse() != Ok(sum) || sum.is_zero() {
+            return Err(format!(
+                "{number}: the items add up to {sum}, not to {gross}"
+            ));
+        }
+        let cancels = invoice["cancels"].as_str().map(str::to_owned);
+        if let Some(original) = &cancels {
+            let (held, cancelled) = self
+                .invoices
+                .get_mut(original)
+                .ok_or_else(|| format!("{number}: cancels the unknown {original}"))?;
+            if *cancelled
+                || !held["cancels"].is_null()
+                || moves(held, Decimal::NEGATIVE_ONE)? != own
+            {
+                return Err(format!("{number}: does not take back {original}"));
+            }
+            *cancelled = true;
+        }
+        self.log.push(Entry {
+            account: text(invoice, "account").to_owned(),
+            kind: if cancels.is_some() {
+                "cancellation"
+            } else {
+                "invoice"
+            },
+            reference: number.clone(),
+            amount: Some(gross.to_owned()),
+            corrects: cancels,
+        });
+        self.invoices.insert(number, (invoice.clone(), false));
+        Ok(true)
+    }
+}
+
 impl Receiver {
     /// A receiver that takes what is signed with `secret` and borne by `token`.
     ///
@@ -231,6 +313,7 @@ impl Receiver {
             .route("/", get(front))
             .route("/taken", get(taken))
             .route("/v1/accounts/{account}/holder", post(holder))
+            .route("/v1/receivables", post(receivables))
             .route("/v1/events", post(events))
             .route("/v1/feed", get(feed))
             .with_state(self.clone())
@@ -307,6 +390,21 @@ async fn holder(
         corrects: None,
     });
     Json(json!({"use": "now"})).into_response()
+}
+
+async fn receivables(
+    State(receiver): State<Receiver>,
+    headers: HeaderMap,
+    Json(invoice): Json<Value>,
+) -> Response {
+    if !receiver.borne(&headers) {
+        return problem(StatusCode::UNAUTHORIZED, "not the producer's token");
+    }
+    match receiver.lock().invoice(&invoice) {
+        Ok(true) => StatusCode::CREATED.into_response(),
+        Ok(false) => StatusCode::OK.into_response(),
+        Err(why) => problem(StatusCode::UNPROCESSABLE_ENTITY, why),
+    }
 }
 
 async fn events(State(receiver): State<Receiver>, headers: HeaderMap, body: Bytes) -> Response {
@@ -549,6 +647,45 @@ mod tests {
             line["corrects"] = json!(original);
         }
         line
+    }
+
+    #[test]
+    fn an_invoice_is_booked_once_and_taken_back_whole() {
+        let invoice = |number: &str, net: &str, tax: &str, gross: &str, cancels: Option<&str>| {
+            let mut invoice = json!({"number":number,"digest":"sha256:00","account":"MSP",
+                "items":[{"contract":"emob:partner/MSP","section":"roaming","category":"S",
+                    "rate":"19","net":net,"tax":tax}],"gross":gross});
+            if let Some(original) = cancels {
+                invoice["cancels"] = json!(original);
+            }
+            invoice
+        };
+        let mut taken = Taken::default();
+        let first = invoice("R-1", "100.00", "19.00", "119.00", None);
+        let wrong = invoice("R-1", "100.00", "19.00", "120.00", None);
+        assert!(taken.invoice(&wrong).unwrap_err().contains("add up to 119"));
+        assert_eq!(taken.invoice(&first), Ok(true));
+        assert_eq!(taken.invoice(&first), Ok(false));
+        let other = invoice("R-1", "10.00", "1.90", "11.90", None);
+        assert!(
+            taken
+                .invoice(&other)
+                .unwrap_err()
+                .contains("another content")
+        );
+        let back =
+            |number, original| invoice(number, "-100.00", "-19.00", "-119.00", Some(original));
+        assert!(
+            taken
+                .invoice(&back("R-2", "R-9"))
+                .unwrap_err()
+                .contains("unknown")
+        );
+        let part = invoice("R-2", "-10.00", "-1.90", "-11.90", Some("R-1"));
+        assert!(taken.invoice(&part).unwrap_err().contains("not take back"));
+        assert_eq!(taken.invoice(&back("R-2", "R-1")), Ok(true));
+        assert!(taken.invoice(&back("R-3", "R-1")).is_err());
+        assert!(taken.invoice(&back("R-3", "R-2")).is_err());
     }
 
     #[test]

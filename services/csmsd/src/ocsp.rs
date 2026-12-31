@@ -1,21 +1,17 @@
-//! OCPP's `GetCertificateStatus`, relayed to an OCSP responder the estate
-//! names (spec 054).
+//! OCPP's `GetCertificateStatus`, relayed to an OCSP responder the estate names.
 //!
-//! A station that staples OCSP responses to its ISO 15118 handshake asks the
-//! CSMS for them `[OCPP 2.0.1 Part 2 §M06]`. `csmsd` builds the RFC 6960
-//! request from the station's `OCSPRequestData` with
-//! `iso15118::pnc::pki::CertId`, POSTs it, and returns the DER base64-encoded.
-//! It does not judge the answer: the vehicle checks who signed it and how long
-//! it is good for `[V2G2-875]`, under -20 alike. `csmsd` checks only that the
-//! bytes are an OCSP response.
+//! A station that staples OCSP responses to its ISO 15118 handshake asks the CSMS for them
+//! `[OCPP 2.0.1 Part 2 §M06]`. `csmsd` builds the RFC 6960 request from the station's
+//! `OCSPRequestData` with `iso15118::pnc::pki::CertId`, POSTs it, and returns the DER
+//! base64-encoded. It checks only that the bytes are an OCSP response: the vehicle checks who
+//! signed it and how long it is good for `[V2G2-875]`, under -20 alike.
 //!
 //! # Only to responders the estate names
 //!
-//! The station chooses `responderURL`. Relayed anywhere, it would let a station
-//! make `csmsd` send requests to hosts inside its network. So `csmsd` sends only
-//! to a URL that a `[[csms.plug_and_charge]]` pool lists under `ocsp`. It
-//! follows no redirect, waits at most five seconds, and reads no more than the
-//! station's `ocspResult` can carry.
+//! The station chooses `responderURL`. Relayed anywhere, it would let a station make `csmsd`
+//! send requests to hosts inside its network. So `csmsd` sends only to a URL that a
+//! `[[csms.plug_and_charge]]` pool lists under `ocsp`. It follows no redirect, waits at most
+//! five seconds, and reads no more than the station's `ocspResult` can carry.
 
 use base64::Engine as _;
 use iso15118::pnc::pki::{CertId, HashAlgorithm, OcspResponse};

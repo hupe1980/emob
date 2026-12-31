@@ -1,15 +1,5 @@
-//! M3c, for the half that publishes a price.
-//!
-//! > A tariff version takes effect on a schedule, the feed says so within the
-//! > hour, and every 2.1 station in the estate is holding the new version — the
-//! > payload is `emob_ocpp::to_ocpp`, so the service decides *when* and never
-//! > *what*.
-//!
-//! The last clause is the one worth testing, because it is the one a service
-//! quietly stops honouring: a display string typed into a configuration file, a
-//! rounded figure in an export job. So these assert that the three payloads the
-//! service hands out read **one decimal** — and that the number is the tariff's
-//! own, not one this service composed.
+//! A tariff version takes effect on a schedule, and the three payloads the service hands
+//! out read **one decimal**: the tariff's own.
 
 use emob_core::{Currency, PartyId, TimeZone};
 use emob_tariff::{
@@ -17,7 +7,7 @@ use emob_tariff::{
 };
 use rust_decimal::Decimal;
 use std::str::FromStr;
-use tariffd::{Audience, PublishError, Tariffd};
+use tariffd::{PublishError, Tariffd};
 use time::macros::datetime;
 
 fn dec(s: &str) -> Decimal {
@@ -67,10 +57,7 @@ fn service() -> Tariffd {
 
 #[test]
 fn one_version_reaches_three_audiences_at_one_decimal() {
-    // The claim the whole service exists to keep. Every payload is built by the
-    // crate that owns the crossing, from the one `Tariff` that rates the CDR —
-    // so there is no second computation for the three to drift from, and this
-    // asserts the consequence rather than the intention.
+    // Every payload is built from the one `Tariff` that rates the CDR.
     let tariffd = service();
     let publication = tariffd
         .prepare(&successor(), &party(), at(540))
@@ -103,100 +90,29 @@ fn one_version_reaches_three_audiences_at_one_decimal() {
 }
 
 #[test]
-fn a_version_is_due_before_it_takes_effect_and_late_after_it() {
+fn a_version_is_due_before_it_takes_effect() {
     // `[AFIR Art. 5(4)]` requires the price to be known to the driver **before**
-    // they initiate a session. A publication that goes out when the version
-    // takes effect is already late for everybody standing at a point at that
-    // instant — so the service looks forward, and "late" is a different and
-    // sharper question from "due".
-    let mut tariffd = service();
+    // they initiate a session, so the service looks forward by its lead.
+    let tariffd = service();
     let lead = time::Duration::hours(1);
-
-    // At 08:00 the successor takes effect in two hours: not due yet.
-    let due = tariffd.due(at(480), lead);
-    assert!(
-        !due.iter().any(|t| t.valid_from == Some(at(600))),
-        "two hours out is beyond a one-hour lead"
-    );
-
-    // At 09:30 it is inside the lead, and nobody has been told.
-    let due = tariffd.due(at(570), lead);
-    assert!(due.iter().any(|t| t.valid_from == Some(at(600))));
-
-    // Nothing is late yet: the version in force is the first one… which nobody
-    // has been told about either. That is the point of the distinction.
-    let late = tariffd.late(at(570));
-    assert_eq!(late.len(), 3, "three audiences, one version in force");
-    assert!(late.iter().all(|l| l.effective_at.is_none()));
-
-    // Tell all three about the version in force, and nothing is late.
-    let first = tariffd
-        .prepare(&version(None, Some(at(600))), &party(), at(570))
-        .unwrap();
-    for audience in Audience::ALL {
-        tariffd.confirm(&first, audience, at(570));
-    }
-    assert!(tariffd.late(at(570)).is_empty());
-
-    // …and at 10:00 the successor is in force and was never published, which is
-    // a breach with a name rather than a backlog item.
-    let late = tariffd.late(at(600));
-    assert_eq!(late.len(), 3);
-    let said = late[0].to_string();
-    assert!(said.contains("took effect"), "{said}");
-    assert!(
-        said.contains("shown one price and billed another"),
-        "{said}"
-    );
-    assert!(
-        late.iter()
-            .any(|l| l.to_string().contains("[AFIR Art. 5(4)]")),
-        "the station's duty names its article"
-    );
-}
-
-#[test]
-fn a_push_that_failed_stays_late_rather_than_being_forgotten() {
-    // Recording a delivery is a separate act from attempting one, and this is
-    // why: an estate that did not receive a version is charging a price its
-    // stations do not display, and the service has to be able to say so.
-    let mut tariffd = service();
-    let publication = tariffd.prepare(&successor(), &party(), at(570)).unwrap();
-
-    // The national access point accepted it; the stations did not answer.
-    tariffd.confirm(&publication, Audience::NationalAccessPoint, at(575));
-    tariffd.confirm(&publication, Audience::Partner, at(575));
-
-    let late = tariffd.late(at(600));
-    assert_eq!(late.len(), 1, "{late:?}");
-    assert_eq!(late[0].audience, Audience::Station);
-    assert_eq!(late[0].fingerprint, successor().fingerprint());
-
-    // …and it stays due, so the next run tries again.
-    assert!(
+    let due = |minutes| {
         tariffd
-            .due(at(600), time::Duration::hours(1))
+            .due(at(minutes), lead)
             .iter()
-            .any(|t| t.fingerprint() == successor().fingerprint())
-    );
-
-    // Once the stations confirm, both questions go quiet.
-    tariffd.confirm(&publication, Audience::Station, at(605));
-    assert!(tariffd.late(at(610)).is_empty());
-    assert!(tariffd.due(at(610), time::Duration::hours(1)).is_empty());
+            .map(|t| t.valid_from)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(due(480), [None], "two hours out is beyond a one-hour lead");
+    assert_eq!(due(570), [None, Some(at(600))]);
+    // Once it is over, a version is owed to nobody.
+    assert_eq!(due(600), [Some(at(600))]);
 }
 
 #[test]
 fn a_version_the_stations_cannot_be_given_is_published_to_nobody() {
-    // The one design decision here worth arguing about. OCPP 2.1's time price
-    // is `priceMinute`, and an hourly rate with no exact per-minute spelling
-    // has no representation at all — 2.50 an hour is 0.041666… a minute, and a
-    // rounded figure is a price the station charges and the tariff does not.
-    //
-    // Publishing the other two anyway would leave the national access point and
-    // every roaming partner quoting a price the estate's own stations do not
-    // charge. A driver comparing on a map would be misled by a document this
-    // operator signed off, which is worse than publishing nothing.
+    // OCPP 2.1's time price is `priceMinute`, and an hourly rate with no exact per-minute
+    // spelling has no representation: 2.50 an hour is 0.041666… a minute. Publishing the
+    // other two would quote a price the estate's own stations do not charge.
     let unshowable = Tariff::simple(
         "occupancy".parse().unwrap(),
         Currency::EUR,
@@ -218,40 +134,6 @@ fn a_version_the_stations_cannot_be_given_is_published_to_nobody() {
         err.to_string().contains("no audience is"),
         "the refusal has to say it is total: {err}"
     );
-
-    // …and nothing was recorded, so it is late the moment it is in force.
-    assert_eq!(tariffd.late(at(1)).len(), 3);
-}
-
-#[test]
-fn a_version_republished_unchanged_is_already_published() {
-    // Keyed by content, so a redeployment of the same numbers is the same
-    // publication — and an edit under the same id is a different one. The same
-    // argument `Cdr::was_priced_with` makes one layer down: a tariff id is a
-    // name, and names get reused.
-    let mut tariffd = service();
-    let publication = tariffd.prepare(&successor(), &party(), at(570)).unwrap();
-    for audience in Audience::ALL {
-        tariffd.confirm(&publication, audience, at(570));
-    }
-    assert!(tariffd.due(at(600), time::Duration::hours(1)).is_empty());
-
-    // The same numbers, built again: nothing to do.
-    assert_eq!(successor().fingerprint(), publication.fingerprint);
-    assert_eq!(tariffd.confirmed(&successor()).len(), 3);
-
-    // A different price under the same id is a version nobody has been told
-    // about, and the service says so rather than treating the id as the
-    // identity.
-    let edited = Tariff {
-        elements: vec![TariffElement::unrestricted(vec![
-            PriceComponent::new(Dimension::Energy, dec("0.69")).with_vat(dec("19")),
-        ])],
-        tax_included: TaxIncluded::Yes,
-        ..successor()
-    };
-    assert_ne!(edited.fingerprint(), publication.fingerprint);
-    assert!(tariffd.confirmed(&edited).is_empty());
 }
 
 #[test]
@@ -280,6 +162,7 @@ fn the_account_of_what_every_crossing_cost_is_one_document() {
         max_price: None,
         valid_from: None,
         valid_until: None,
+        feed_back: None,
     };
     let mut tariffd = Tariffd::new();
     tariffd.publish(TariffHistory::single(tiered.clone()).unwrap());
@@ -304,15 +187,8 @@ fn a_tariff_this_service_does_not_publish_is_refused() {
     assert!(matches!(err, PublishError::UnknownTariff { .. }), "{err}");
 }
 
-/// A tariff id is a **name**, and this service publishes **content**.
-///
-/// The whole record of what priced a session is a fingerprint rather than an id,
-/// because ids get reused (`emob_cdr::Cost::tariff_fingerprint`). `prepare`
-/// checked the id and built all three payloads from the object it was handed, so
-/// an edited tariff that never entered the history reached the driver at the
-/// point, the national access point and every roaming partner — quoting a price
-/// no session is rated at, because `TariffHistory::in_force_at` had never heard
-/// of it (D255).
+/// A tariff id is a **name**, and this service publishes **content**: an edited tariff
+/// that never entered the history is a price no session is rated at.
 #[test]
 fn a_version_the_history_does_not_hold_is_not_published_under_its_id() {
     let tariffd = service();

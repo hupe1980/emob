@@ -9,6 +9,12 @@ export const setZone = (named: string) => {
   made.clear();
 };
 
+/** The zone billing counts its months in; the desk may tell the time in another. */
+let billing = zone;
+export const setBillingZone = (named: string) => {
+  billing = named;
+};
+
 const locale = () => (lang === "de" ? "de-DE" : "en-GB");
 /** A narrow no-break space keeps a unit beside its value. */
 const thin = "\u202f";
@@ -102,9 +108,36 @@ export function years(since: string, now: string): number {
     Number(iso.slice(0, 4)) * 372 + Number(iso.slice(5, 7)) * 31 + Number(iso.slice(8, 10));
   return Math.max(0, Math.floor((months(now) - months(since)) / 372));
 }
-/** The month before the one `now` lies in, by UTC, as a bill counts it. */
+/** The day `back` days before `now` in the desk's zone, as a date field takes it. */
+export function daysAgo(back: number, now = new Date()): string {
+  const parts = new Intl.DateTimeFormat("en", {
+    timeZone: zone,
+    year: "numeric",
+    month: "numeric",
+    day: "numeric",
+  });
+  const of = (type: string) => Number(parts.formatToParts(now).find((part) => part.type === type)?.value);
+  return new Date(Date.UTC(of("year"), of("month") - 1, of("day") - back)).toISOString().slice(0, 10);
+}
+/** The month before the one `now` lies in, in the billing zone, as a bill counts it. */
 export function lastMonth(now = new Date()): string {
-  return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 1, 1)).toISOString().slice(0, 7);
+  const parts = new Intl.DateTimeFormat("en", { timeZone: billing, year: "numeric", month: "numeric" });
+  const of = (type: string) => Number(parts.formatToParts(now).find((part) => part.type === type)?.value);
+  return new Date(Date.UTC(of("year"), of("month") - 2, 1)).toISOString().slice(0, 7);
+}
+/** An instant as a `datetime-local` field takes it, in the desk's zone. */
+export const localOf = (at: string) =>
+  new Intl.DateTimeFormat("sv-SE", { timeZone: zone, dateStyle: "short", timeStyle: "short" })
+    .format(new Date(at))
+    .replace(" ", "T");
+/** The instant of a `datetime-local` value in the desk's zone; the later try is across a clock change. */
+export function instantOf(local: string): string {
+  const wanted = Date.parse(`${local}Z`);
+  if (Number.isNaN(wanted)) return local;
+  let at = wanted;
+  for (let turn = 0; turn < 2; turn += 1)
+    at += wanted - Date.parse(`${localOf(new Date(at).toISOString())}Z`);
+  return new Date(at).toISOString();
 }
 /** A `datetime-local` value, read as UTC. */
 export const utc = (local: string) => (local ? `${local.length === 16 ? `${local}:00` : local}Z` : "");

@@ -1,12 +1,17 @@
-//! Closed retail months, handed to the account system that issues their bills.
+//! Closed retail months, handed to the account system that issues their bills,
+//! and partner invoices, handed to it to be collected.
 //!
 //! A handover is a holder (`account-holder@1`, over REST), a month (its
 //! sections, then its lines, as one signed batch) or a credit (one negative
 //! line). Per account they go strictly in the order they became due, and a
-//! close makes the holder due before its month: the account system bills
-//! nobody it does not know. Everything sent is
-//! derived from journalled facts at send time, so a retry sends the same bytes
-//! under the same key.
+//! close makes the holder due before its month, because the account system
+//! bills nobody it does not know. Everything sent is derived from journalled
+//! facts at send time, so a retry sends the same bytes under the same key.
+//!
+//! An invoice billd numbered goes there as a receivable (`receivable`): billd
+//! keeps the document, the account system collects it by its mandate, handles
+//! returns and reminds. An invoice and its cancellation go one after the other;
+//! no invoice waits for another one.
 //!
 //! The two event types follow contracts of the Open Utility Stack. They are
 //! declared here, by their sender, and not in the published catalogue.
@@ -14,9 +19,12 @@
 pub mod feed;
 pub(crate) mod holder;
 pub(crate) mod http;
+mod receivable;
 pub(crate) mod receiver;
 
 pub use http::Item;
+pub use receivable::Receivable;
+pub(crate) use receivable::invoice_reference;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, PoisonError};
@@ -62,8 +70,12 @@ pub const ACCOUNT_HOLDER: &str = "urn:open-utility-stack:account-holder:1";
 /// The URN of the `payment-outcome@1` role contract.
 pub const PAYMENT_OUTCOME: &str = "urn:open-utility-stack:payment-outcome:1";
 
+/// Why a line of energy fed back carries no VAT (BT-120).
+const NOT_SUBJECT: &str =
+    "Rückspeisung einer Privatperson: nicht steuerbar, § 1 Abs. 1 Nr. 1, § 2 Abs. 1 UStG";
+
 /// The contracts of the handover, vendored unchanged, as `(id, text)` for
-/// [`emob_service::dataschema::validator_among`].
+/// `emob_service::dataschema::validator_among`.
 pub const CONTRACTS: &[(&str, &str)] = &[
     (
         RATED_CHARGE,
@@ -114,6 +126,10 @@ pub enum Kind {
     Month,
     /// A credit on one handed-over line.
     Credit,
+    /// A partner invoice, to be collected.
+    Invoice,
+    /// The cancellation of one.
+    Cancellation,
 }
 
 /// A handover became due. It names no line, section, agreement or person.
@@ -137,9 +153,39 @@ pub struct Due {
     /// For a holder: the keyed digest of what was to be sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub holder_digest: Option<String>,
+    /// For a partner invoice and its cancellation: what is owed under which contract.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receivable: Option<Receivable>,
     /// When it became due.
     #[serde(with = "time::serde::rfc3339")]
     pub at: OffsetDateTime,
+}
+
+/// What goes strictly in order: an account's months, or an invoice and its
+/// cancellation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Lane<'a> {
+    Account(&'a str),
+    Invoice(&'a str),
+}
+
+impl Lane<'_> {
+    fn owned(self) -> (bool, String) {
+        match self {
+            Self::Account(name) => (false, name.to_owned()),
+            Self::Invoice(number) => (true, number.to_owned()),
+        }
+    }
+}
+
+impl Due {
+    fn lane(&self) -> Lane<'_> {
+        self.receivable
+            .as_ref()
+            .map_or(Lane::Account(&self.account), |r| {
+                Lane::Invoice(r.cancels.as_ref().unwrap_or(&r.number))
+            })
+    }
 }
 
 /// Where a handover has got to.
@@ -154,7 +200,8 @@ pub enum State {
     Accepted,
     /// The account system refused it: a clerk reads why and sends it again.
     Refused,
-    /// A holder that changed before it was sent; another one is due.
+    /// It does not go any more: a holder that changed before it was sent, or an
+    /// invoice cancelled after the account system had refused it.
     Superseded,
 }
 
@@ -300,13 +347,13 @@ impl Queue {
         })
     }
 
-    /// Per account the handover that goes next: its first open one. An
-    /// account whose next one is refused has none, whatever came due after.
+    /// Per account, or invoice, the handover that goes next: its first open
+    /// one. Where that one is refused none goes, whatever came due after.
     fn heads(&self) -> Vec<&Handover> {
-        let mut heads: BTreeMap<&str, &Handover> = BTreeMap::new();
+        let mut heads: BTreeMap<Lane<'_>, &Handover> = BTreeMap::new();
         let open = |h: &&Handover| !matches!(h.state, State::Accepted | State::Superseded);
         for handover in self.list.iter().filter(open) {
-            let head = heads.entry(&handover.due.account).or_insert(handover);
+            let head = heads.entry(handover.due.lane()).or_insert(handover);
             if handover.turn < head.turn {
                 *head = handover;
             }
@@ -402,6 +449,7 @@ pub enum Passed {
 
 enum Prepared {
     Holder(Value),
+    Receivable(Value),
     /// Batches, each with its `webhook-id`.
     Events(Vec<(String, String)>),
     Answer(Box<Answered>, Option<Due>),
@@ -450,7 +498,7 @@ impl System {
         })
     }
 
-    fn charge(&self, line: &lines::Line, at: OffsetDateTime) -> Option<Value> {
+    fn charge(&self, line: &lines::Line, zone: &str, at: OffsetDateTime) -> Option<Value> {
         let (from, to) = line.service;
         let mut data = json!({
             "profile": "rated-charge@1",
@@ -459,13 +507,19 @@ impl System {
             "account": line.account,
             "product": line.product.as_str(),
             "section": line.section,
-            "service_period": { "from": from.to_string(), "to": to.to_string(), "zone": "UTC" },
+            "service_period": { "from": from.to_string(), "to": to.to_string(), "zone": zone },
             "gross_amount": amount(line.gross),
-            "tax_category": "S",
-            "tax_rate": line.tax_rate.to_string(),
             "description": line.description,
             "rating_evidence_digest": line.evidence,
         });
+        if line.product == lines::Product::FeedBack {
+            // `[billing] feed_back_vat = "not_subject"`, the only word there is.
+            data["tax_category"] = json!("O");
+            data["tax_exemption"] = json!({ "code": "VATEX-EU-O", "text": NOT_SUBJECT });
+        } else {
+            data["tax_category"] = json!("S");
+            data["tax_rate"] = json!(line.tax_rate.to_string());
+        }
         if let Some(original) = &line.corrects {
             data["corrects"] = json!(original);
         }
@@ -540,13 +594,16 @@ impl System {
             all = lines::reversal(&ledger.standing(previous));
         }
         all.extend(new);
+        all.extend(month.carried());
         let sections: Option<Vec<Value>> = month
             .sections()
             .iter()
             .map(|section| self.section(month, &due.reference, section))
             .collect();
-        let charges: Option<Vec<Value>> =
-            all.iter().map(|line| self.charge(line, month.at)).collect();
+        let charges: Option<Vec<Value>> = all
+            .iter()
+            .map(|line| self.charge(line, state.zone().name(), month.at))
+            .collect();
         let (Some(sections), Some(charges)) = (sections, charges) else {
             return refused(handover, "an event could not be built", now);
         };
@@ -594,7 +651,10 @@ impl System {
         };
         // What was confirmed is what is sent: the amount was held to what was left then.
         let line = lines::credit(&original, credit.amount(), credit.amount(), credit.review());
-        match line.ok().and_then(|line| self.charge(&line, credit.at)) {
+        match line
+            .ok()
+            .and_then(|line| self.charge(&line, state.zone().name(), credit.at))
+        {
             Some(event) => Prepared::Events(vec![(
                 due.reference.clone(),
                 Value::Array(vec![event]).to_string(),
@@ -627,7 +687,7 @@ impl System {
         };
         if Some(&composed.digest) != due.holder_digest.as_ref() {
             // What became due is no longer who the holder is: never under the old key.
-            let today = now.to_offset(time::UtcOffset::UTC).date().to_string();
+            let today = state.zone().local(now).date.to_string();
             let next = self
                 .holders
                 .compose(
@@ -657,6 +717,7 @@ impl System {
             Kind::Holder => self.holder(state, handover, now),
             Kind::Month => self.month(state, handover, now),
             Kind::Credit => self.credit(state, handover, now),
+            Kind::Invoice | Kind::Cancellation => receivable::prepare(state, handover, now),
         }
     }
 
@@ -684,6 +745,7 @@ impl System {
                     .holder(&due.account, &due.reference, &body)
                     .await
             }
+            Prepared::Receivable(body) => self.receiver.receivable(&body).await,
             Prepared::Events(batches) => {
                 // Accepted when the last batch is; the first other answer decides.
                 let mut reply = None;
@@ -700,22 +762,27 @@ impl System {
             }
         };
         let status = reply.as_ref().map(|r| r.status);
-        let (state, stop) = match &reply {
-            None => (State::Waiting, true),
-            Some(r) => match r.status {
-                200..=299 => (State::Accepted, false),
-                401 | 403 | 429 | 502..=504 => (State::Waiting, true),
-                408 | 425 | 500..=599 => (State::Waiting, false),
-                409 if r.retry_after => (State::Waiting, false),
-                _ => (State::Refused, false),
-            },
-        };
         let body: Option<Value> = reply
             .as_ref()
             .and_then(|r| serde_json::from_str(&r.text).ok());
         let field = |name: &str| {
             body.as_ref()
                 .and_then(|b| b.get(name)?.as_str().map(str::to_owned))
+        };
+        // A contract the account system does not count as emob's is a mistake
+        // in the estate, not a token being changed: it is said, and only this
+        // handover stops.
+        let foreign = field("type").is_some_and(|t| t.ends_with(":foreign_contract"));
+        let (state, stop) = match &reply {
+            None => (State::Waiting, true),
+            Some(r) => match r.status {
+                200..=299 => (State::Accepted, false),
+                403 if foreign => (State::Refused, false),
+                401 | 403 | 429 | 502..=504 => (State::Waiting, true),
+                408 | 425 | 500..=599 => (State::Waiting, false),
+                409 if r.retry_after => (State::Waiting, false),
+                _ => (State::Refused, false),
+            },
         };
         let reason = match (&reply, state) {
             (_, State::Accepted) => None,
@@ -763,7 +830,7 @@ pub async fn pass<J: Journal>(
     system: &System,
     now: OffsetDateTime,
 ) -> Passed {
-    // Accounts whose next handover stays open for this pass.
+    // Accounts and invoices whose next handover stays open for this pass.
     let mut held = BTreeSet::new();
     let mut waiting = false;
     loop {
@@ -778,7 +845,7 @@ pub async fn pass<J: Journal>(
                 .handovers
                 .heads()
                 .into_iter()
-                .find(|h| !held.contains(&h.due.account))
+                .find(|h| !held.contains(&h.due.lane().owned()))
                 .cloned()
             else {
                 return if waiting {
@@ -792,7 +859,7 @@ pub async fn pass<J: Journal>(
         };
         let Sent { answer, next, stop } = system.send(&handover, prepared, now).await;
         if !matches!(answer.state, State::Accepted | State::Superseded) {
-            held.insert(handover.due.account.clone());
+            held.insert(handover.due.lane().owned());
             waiting |= answer.state == State::Waiting;
         }
         let reference = answer.reference.clone();
@@ -805,11 +872,11 @@ pub async fn pass<J: Journal>(
                     "the account system refused a handover: a clerk reads why and sends it again"
                 ),
                 State::Superseded => {
-                    tracing::info!(%reference, "a holder changed before it was sent");
+                    tracing::info!(%reference, "a handover does not go any more");
                 }
                 _ => tracing::warn!(%reference, status = answer.status, "a handover is waiting"),
             }
-            let recorded = lock(books).retail(
+            let recorded = lock(books).record(
                 &Actor::Timer,
                 Event::HandoverAnswered { answer, next },
                 &reference,
@@ -871,9 +938,14 @@ mod tests {
             revision: Some(1),
             valid_from: None,
             holder_digest: None,
+            receivable: None,
             at: month.at,
         };
-        let mut state = Billd::new("emob", crate::Numbering::series("RE", 2026));
+        let mut state = Billd::new(
+            "emob",
+            emob_core::TimeZone::new("Europe/Berlin").unwrap(),
+            crate::Numbering::series("RE"),
+        );
         state.retail.apply(Some(month), Vec::new());
         state.retail.due(due.clone());
         let handover = state.retail.handovers.get(&due.reference).unwrap().clone();
@@ -990,6 +1062,7 @@ mod tests {
             revision: None,
             valid_from: None,
             holder_digest: None,
+            receivable: None,
             at: OffsetDateTime::UNIX_EPOCH,
         };
         let answer = |reference: &str, state| Answered {

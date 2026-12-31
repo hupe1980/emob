@@ -1,14 +1,18 @@
 //! Customers named by the identity provider's access token, and their sealed,
 //! revocable grants, through the actual HTTP owner.
 use super::{demo, journal_path, post_to, raw_call, start_with};
-use portald::idp::{self, Idp};
+use emob_service::idp::{self, Idp};
 use serde_json::{Value, json};
 use std::net::SocketAddr;
 
 pub(super) const SUBJECT: &str = "driver-test-034";
 pub(super) const OTHER: &str = "other-test-034";
-pub(super) const WRITER: &str = "operator-token";
-const READER: &str = "reader-token";
+pub(super) fn writer() -> &'static str {
+    emob_service::idp::bearer("leitstelle", &["read", "write"])
+}
+fn reader() -> &'static str {
+    emob_service::idp::bearer("leser", &["read"])
+}
 pub(super) const ACCOUNT: &str = "PAYER-PRIVATE";
 
 pub(super) async fn api(
@@ -57,8 +61,11 @@ impl People {
     }
 }
 
-pub(super) async fn fixture_on(clock: emob_service::Clock) -> People {
-    let idp = idp::start(idp::Options::local(clock)).await.unwrap();
+pub(super) async fn fixture() -> People {
+    // Real time: a sign-in is never judged by the clock a test moves.
+    let idp = idp::start(idp::Options::local(emob_service::system_clock()))
+        .await
+        .unwrap();
     let mut estate = demo();
     let portal = format!(
         "public_url = \"http://localhost:9589\"\n{}",
@@ -68,16 +75,12 @@ pub(super) async fn fixture_on(clock: emob_service::Clock) -> People {
     People { idp, estate }
 }
 
-pub(super) async fn fixture() -> People {
-    fixture_on(emob_service::system_clock()).await
-}
-
 /// The desk invites, the person redeems: the only way to a grant.
 pub(super) async fn invite(addr: SocketAddr, kind: &str, reference: &str) -> String {
     let (status, invited) = api(
         addr,
         "invitations",
-        Some(WRITER),
+        Some(writer()),
         json!({"kind":kind,"reference":reference}),
     )
     .await;
@@ -119,7 +122,7 @@ async fn a_revoked_grant_is_effective_at_once_and_after_owner_restart() {
     scopes(addr, &token, json!([])).await;
     let subject = json!({"subject":hash});
     let revoke = |revision: u64| json!({"subject":hash,"kind":"account","reference":ACCOUNT,"revision":revision});
-    for denied in [None, Some(READER), Some(token.as_str())] {
+    for denied in [None, Some(reader()), Some(token.as_str())] {
         assert!(matches!(
             api(addr, "access", denied, subject.clone()).await.0,
             401 | 403
@@ -142,30 +145,30 @@ async fn a_revoked_grant_is_effective_at_once_and_after_owner_restart() {
     }
     // Nobody the desk can name before a redemption, and nothing the desk can grant by hand.
     assert_eq!(
-        api(addr, "access", Some(WRITER), subject.clone()).await.0,
+        api(addr, "access", Some(writer()), subject.clone()).await.0,
         404
     );
-    assert_eq!(api(addr, "grants", Some(WRITER), revoke(0)).await.0, 404);
+    assert_eq!(api(addr, "grants", Some(writer()), revoke(0)).await.0, 404);
     let by_hand =
         json!({"subject":hash,"kind":"account","reference":ACCOUNT,"revision":0,"granted":true});
-    assert_eq!(api(addr, "grants", Some(WRITER), by_hand).await.0, 400);
+    assert_eq!(api(addr, "grants", Some(writer()), by_hand).await.0, 400);
 
     grant(addr, &token, "account", ACCOUNT).await;
     scopes(addr, &token, json!([ACCOUNT])).await;
     scopes(addr, &other, json!([])).await;
-    let (status, held) = api(addr, "access", Some(WRITER), subject.clone()).await;
+    let (status, held) = api(addr, "access", Some(writer()), subject.clone()).await;
     assert_eq!(
         (status, &held["revision"], &held["accounts"]),
         (200, &json!(1), &json!([ACCOUNT]))
     );
-    assert_eq!(api(addr, "grants", Some(WRITER), revoke(2)).await.0, 409);
+    assert_eq!(api(addr, "grants", Some(writer()), revoke(2)).await.0, 409);
     assert_eq!(
-        api(addr, "grants", Some(WRITER), revoke(1)).await.1["revision"],
+        api(addr, "grants", Some(writer()), revoke(1)).await.1["revision"],
         2
     );
     // Revoking what is not held changes nothing.
     assert_eq!(
-        api(addr, "grants", Some(WRITER), revoke(2)).await.1["revision"],
+        api(addr, "grants", Some(writer()), revoke(2)).await.1["revision"],
         2
     );
     scopes(addr, &token, json!([])).await;
@@ -184,7 +187,7 @@ async fn a_revoked_grant_is_effective_at_once_and_after_owner_restart() {
     assert!(raw.contains("customer_grant") && raw.contains("invitation_redeemed"));
 
     let restarted = start_with(&path, people.estate.clone()).await;
-    let (status, readback) = api(restarted.http, "access", Some(WRITER), subject).await;
+    let (status, readback) = api(restarted.http, "access", Some(writer()), subject).await;
     assert_eq!((status, &readback["revision"]), (200, &json!(2)));
     scopes(restarted.http, &token, json!([])).await;
     restarted.kill().await;

@@ -1,21 +1,11 @@
-//! What can go wrong between a signed meter value and an invoice.
+//! Errors of finding the key for a signed record and checking against it.
 //!
-//! # Two layers, and only one of them is here
-//!
-//! Reading an OCMF record and checking its ECDSA signature are the [`ocmf`]
-//! crate's questions, and it answers them with [`ocmf::ParseError`] and
-//! [`ocmf::VerifyError`].
-//!
-//! What is here is the half `ocmf` does not have: **which key is this charge
-//! point's key**. That is a registry question, answered out of band from a type
-//! approval or a provisioning run, and getting it wrong is how a valid signature
-//! over a valid payload comes from a meter that is not the one on the invoice.
+//! Reading a record and checking its ECDSA signature fail with [`ocmf::ParseError`] and
+//! [`ocmf::VerifyError`]. The errors here are about which key belongs to this charge
+//! point.
 
-/// A record whose signing component could not be resolved to a key.
-///
-/// The signature arithmetic is [`ocmf::VerifyError`]; this is everything before
-/// it — finding out **whose** key to check against, and whether the registry
-/// holds one that was valid when the record was signed.
+/// A record whose signing component could not be resolved to a key that was valid when
+/// the record was signed.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum KeyLookupError {
@@ -26,15 +16,11 @@ pub enum KeyLookupError {
         component: String,
     },
 
-    /// A key is registered for the component, and none of its windows covers
-    /// the instant the record was signed at.
+    /// A key is registered for the component, and none of its windows covers the instant
+    /// the record was signed at.
     ///
-    /// Distinct from [`Self::NoKeyForComponent`], and the distinction is what
-    /// an operator acts on: nothing registered is a provisioning gap, while a
-    /// key whose window has closed is a key that was replaced without the
-    /// replacement being registered — or a record from before the component
-    /// was commissioned. Both are answers; "no key" for the second is a
-    /// misdirection.
+    /// Usually a meter exchange whose new key was not registered.
+    /// [`Self::NoKeyForComponent`] means nothing is registered at all.
     #[error(
         "a public key is registered for signing component {component} but none of its validity \
          windows covers {at}: {windows}"
@@ -50,10 +36,8 @@ pub enum KeyLookupError {
 
     /// The record names no signing component at all, so no key can be found.
     ///
-    /// `[OCMF §Relation of Serial Numbers]` gives four ways a record can
-    /// identify what signed it — a gateway-and-meter pair, a meter serial, a
-    /// gateway serial, or the charge point's own id — and a record carrying
-    /// none of them is one no registry can answer for.
+    /// `[OCMF §Relation of Serial Numbers]` gives four: a gateway-and-meter pair, a meter
+    /// serial, a gateway serial, or the charge point's own id.
     #[error(
         "the record names no signing component: none of a meter serial, a gateway serial or a \
          charge point id is present"
@@ -65,11 +49,7 @@ pub enum KeyLookupError {
     Unreadable(#[from] ocmf::ParseError),
 }
 
-/// A record that was found a key and did not verify against it.
-///
-/// A thin wrapper so a caller can hold one error for the whole path from
-/// "which key" to "does it check out" without flattening two very different
-/// diagnostics into one string.
+/// Any failure on the path from finding the key to checking the signature.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum EichrechtError {

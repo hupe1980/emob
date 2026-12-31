@@ -3,12 +3,11 @@
 //! One root per European Plug & Charge ecosystem — Hubject, GIREVE with
 //! Thales, CharIN with Irdeto — on secp521r1 with `ecdsa-with-SHA512`, each
 //! with a Mobility Operator sub-CA and a contract (`CN=DE8AACA2B3C4D5L` in all
-//! three, so a test can show the **root**, not the identifier, deciding). None
-//! of the three publishes a -20 root (research R3), so these are this
-//! workspace's own and say so in their `O`.
+//! three, so only the root decides). None of the three publishes a -20 root, so
+//! these are this workspace's own and say so in their `O`.
 //!
-//! And one Ed448 ecosystem, whose only use is to be refused by name: this
-//! build has no Ed448 verifier on its `RustCrypto` generation (D304).
+//! And one Ed448 ecosystem, which has to be refused by name: this build has no
+//! verifier for Ed448.
 
 /// The `hubject-test` ecosystem's -20 V2G root (secp521r1).
 pub const HUBJECT_ROOT: &str = concat!(

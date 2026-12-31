@@ -173,7 +173,8 @@ pub(super) fn create(root: &Path) -> Result<()> {
         let (j, _) = writer.sealed("billd", "billd/journal")?;
         let books = billd::Books::open(
             "emob",
-            billd::Numbering::series(&bill.billing.series, at.year()),
+            bill.billing.time_zone.clone(),
+            billd::Numbering::series(&bill.billing.series),
             billd::ChartOfAccounts::new(),
             j,
         )?;
@@ -215,7 +216,6 @@ pub(super) fn create(root: &Path) -> Result<()> {
             ended_at: cdr.ended_at,
             delivery: roamd::Delivery::Pending,
             supersedes: None,
-            credits: None,
         };
         append(
             &j,
@@ -287,6 +287,7 @@ pub(super) fn create(root: &Path) -> Result<()> {
         publication,
         rate_ids,
         owed: BTreeMap::from([
+            ("agentd".into(), 0),
             ("billd".into(), 1),
             ("roamd".into(), 0),
             ("subscriber".into(), 0),

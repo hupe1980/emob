@@ -1,62 +1,42 @@
 //! The state a service holds, and how it outlives the process.
 //!
-//! A daemon does not persist its aggregate. It appends the facts it decided, in
-//! order, and rebuilds the aggregate by folding them on the way up.
+//! A daemon appends the facts it decided, in order, and rebuilds its state by folding
+//! them at start. An entry says what was decided, not what was asked: a replay never
+//! decides again, so a corrected tariff changes no invoice that was issued.
 //!
-//! # Why a fold is sound here
+//! # Format
 //!
-//! The domain crates take every instant and every key as an argument — the rule
-//! `just purity` and `cargo xtask check-graph` enforce, so that a dispute about
-//! a session from two years ago is answered by replaying the verification
-//! exactly as it ran. A fold over functions whose inputs are all stated gives
-//! the same answer the second time, for the same reason.
+//! The records are [factlog](https://hupe1980.github.io/factlog/docs/format/)'s: JSON
+//! lines, each carrying the SHA-256 of the line before it, so `sha256sum`, `jq` and
+//! `factlog verify` check a journal without the daemon. Every append is signed by the
+//! daemon's Ed25519 key and an open trusts only that key.
 //!
-//! # Facts, not commands
-//!
-//! An entry says what was **decided**, not what was asked. A command log
-//! re-runs the decision at replay, which means re-reading everything it read —
-//! the tariff, the clock, the partner registry — and a platform that rebuilt
-//! its invoice numbers by re-deciding them is one whose books change when a
-//! tariff is corrected.
-//!
-//! # The stack's journal: factlog
-//!
-//! The records are [factlog](https://hupe1980.github.io/factlog/docs/format/)'s
-//! format: JSON lines, each carrying the SHA-256 of the line before it, so
-//! `sha256sum`, `jq` and `factlog verify` check a journal without trusting the
-//! daemon that wrote it. Every append is signed by the daemon's Ed25519 key and
-//! an open trusts only that key, so a record written without it is never read.
-//! A record's body is `{"actor": …, "body": …}`: who caused it, readable without
-//! the data key, and the fact — sealed under the data key where the daemon
-//! seals ([`Opening::sealed`]).
+//! A record's body is `{"actor": …, "body": …}`: who caused it, readable without the data
+//! key, and the fact, sealed under the data key where the daemon seals
+//! ([`Opening::sealed`]).
 //!
 //! # What the chain does not prove
 //!
-//! It proves nothing was rewritten and nothing was removed from the **middle**.
-//! It cannot prove nothing was removed from the **end**: a journal with its
-//! last records cut off is byte-for-byte one that was never written. So after
-//! every append the daemon signs its head as a C2SP note ([`crate::head`]),
-//! keeps it beside the journal and serves it for a [`crate::witness`], and an
-//! open refuses a journal that no longer holds the head it last signed.
+//! It shows a change or a removal in the middle, not one at the end. For that the daemon
+//! signs its head after every append ([`crate::head`]), keeps it beside the journal and
+//! serves it for a [`crate::witness`]; an open refuses a journal without the head it last
+//! signed.
 //!
-//! # A person can be erased from it
+//! # Personal data can be erased
 //!
-//! A field that names a person is a [`Personal`]. Its bytes go to the
-//! journal's spool, sealed, under a salted reference and the person's blinded
-//! tag; the record keeps only the reference. [`Journal::erase`] and
-//! [`Journal::sweep`] delete the entries of a person, or those past their
-//! retention date, and the journal still verifies: the chain covers the
-//! reference, never the bytes.
+//! A field that names a person is a [`Personal`]. Its bytes go to the journal's spool,
+//! sealed, under a salted reference and the person's blinded tag; the record keeps only
+//! the reference. [`Journal::erase`] and [`Journal::sweep`] delete the entries of a
+//! person, or those past their retention date. The journal still verifies, because the
+//! chain covers the reference and not the bytes.
 //!
 //! # Who decided it
 //!
-//! Every record names its [`Actor`]. `[NIS2 Art. 21(2)]` asks for incident
-//! handling, and a disputed block or a cancelled invoice that cannot be
-//! attributed is an incident nobody can write up. The actor is set by the
-//! daemon from whoever **authenticated** — never from what a request says about
-//! itself.
+//! Every record names its [`Actor`], so an incident can be attributed
+//! `[NIS2 Art. 21(2)]`. The daemon sets it from whoever authenticated, never from what a
+//! request says about itself.
 //!
-//! # Wiring one
+//! # Example
 //!
 //! ```
 //! use emob_service::journal::{Folded, Journal as _, Kinded, Memory};
@@ -168,12 +148,11 @@ pub enum JournalError {
         source: serde_json::Error,
     },
 
-    /// A record does not follow from the one before it, or carries a signature
-    /// by another key.
+    /// A record does not follow from the one before it, or carries a signature by another
+    /// key.
     ///
-    /// The journal was edited, spliced or written by somebody else. Refusing to
-    /// start is the only safe answer: a service that replayed past this would
-    /// rebuild a state nobody can account for.
+    /// The journal was edited, spliced or written by somebody else. The service does not
+    /// start on it.
     #[error(
         "journal record {seq} is broken ({reason}): the file was edited, spliced or written \
          without this daemon's key, and a fold over it is not a reconstruction of what this \
@@ -315,6 +294,20 @@ pub trait Journal: Send + Sync + 'static {
     /// decision not having been made.
     fn append(&self, kind: &str, actor: &Actor, body: &str) -> Result<Record, JournalError>;
 
+    /// Append facts of one actor in order, `(kind, body)` each, made durable
+    /// once: [`Store`] writes all of them or none. The default writes them one
+    /// by one, which is enough for a test's journal.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::append`].
+    fn append_all(&self, actor: &Actor, facts: &[(&str, String)]) -> Result<(), JournalError> {
+        for (kind, body) in facts {
+            self.append(kind, actor, body)?;
+        }
+        Ok(())
+    }
+
     /// Every fact, in order, with the chain and the signatures checked.
     ///
     /// # Errors
@@ -359,7 +352,7 @@ pub trait Journal: Send + Sync + 'static {
 
 /// The store a journal is kept in, for the operations [`Store`] needs.
 trait Backing: Send {
-    fn append(&mut self, fact: factlog::Fact) -> Result<factlog::Head, factlog::Error>;
+    fn append(&mut self, facts: Vec<factlog::Fact>) -> Result<factlog::Head, factlog::Error>;
     fn records(&mut self) -> Result<Vec<factlog::Record>, factlog::Error>;
     fn head(&mut self) -> factlog::Head;
     fn check(&mut self, head: &factlog::Head) -> Result<(), factlog::Error>;
@@ -379,8 +372,8 @@ struct Directory {
 }
 
 impl Backing for Directory {
-    fn append(&mut self, fact: factlog::Fact) -> Result<factlog::Head, factlog::Error> {
-        self.journal.append(fact)
+    fn append(&mut self, facts: Vec<factlog::Fact>) -> Result<factlog::Head, factlog::Error> {
+        self.journal.append_all(facts)
     }
 
     fn records(&mut self) -> Result<Vec<factlog::Record>, factlog::Error> {
@@ -678,11 +671,9 @@ impl Opening {
                 }
             }
         }
-        // The copy is disposable: what is appended to it is signed by a key
-        // made for it and thrown away, never by the daemon's. Who signed the
-        // original is the caller's check (the drill compares the signed head
-        // and the witness); the copy trusts the keys it carries, which factlog
-        // reads off the verified bytes (`signers`).
+        // The copy is disposable: what is appended to it is signed by a key made for it
+        // and thrown away, never by the daemon's. The copy trusts the keys it carries
+        // (`signers`); who signed the original is the caller's check.
         let carried = factlog::Journal::options()
             .open_bytes(bytes.to_vec())
             .map_err(|error| JournalError::from_factlog("the cold cut", error))?;
@@ -980,8 +971,13 @@ impl Store {
         })
     }
 
-    fn append_raw(&self, kind: &str, actor: &Actor, body: &str) -> Result<Record, JournalError> {
-        let started = std::time::Instant::now();
+    /// One fact as it is written: sealed when the journal seals.
+    fn fact(
+        &self,
+        kind: &str,
+        actor: &Actor,
+        body: &str,
+    ) -> Result<(factlog::Fact, Box<RawValue>), JournalError> {
         // An erasure names only tags, a count and a reason: kept readable, so an
         // auditor sees what went without the key that could open the rest.
         let body = match self.sealing.as_ref().filter(|_| kind != PERSONAL_ERASED) {
@@ -1004,7 +1000,12 @@ impl Store {
                 reason: error.to_string(),
             }
         })?;
-        let head = lock(&self.backing).append(fact).map_err(|error| {
+        Ok((fact, raw))
+    }
+
+    fn write(&self, facts: Vec<factlog::Fact>) -> Result<factlog::Head, JournalError> {
+        let started = std::time::Instant::now();
+        let head = lock(&self.backing).append(facts).map_err(|error| {
             if matches!(error, factlog::Error::Deposed { .. })
                 && let Some(deposed) = &self.deposed
             {
@@ -1014,6 +1015,12 @@ impl Store {
         })?;
         self.sign_head()?;
         crate::metrics::appended(self.daemon, started.elapsed());
+        Ok(head)
+    }
+
+    fn append_raw(&self, kind: &str, actor: &Actor, body: &str) -> Result<Record, JournalError> {
+        let (fact, raw) = self.fact(kind, actor, body)?;
+        let head = self.write(vec![fact])?;
         let signed = u64::from(self.signing.is_some());
         Ok(Record {
             seq: head.seq.saturating_sub(signed),
@@ -1051,6 +1058,17 @@ impl Journal for Store {
     fn append(&self, kind: &str, actor: &Actor, body: &str) -> Result<Record, JournalError> {
         let body = self.spool(body)?;
         self.append_raw(kind, actor, &body)
+    }
+
+    fn append_all(&self, actor: &Actor, facts: &[(&str, String)]) -> Result<(), JournalError> {
+        if facts.is_empty() {
+            return Ok(());
+        }
+        let facts = facts
+            .iter()
+            .map(|(kind, body)| Ok(self.fact(kind, actor, &self.spool(body)?)?.0))
+            .collect::<Result<Vec<_>, JournalError>>()?;
+        self.write(facts).map(|_| ())
     }
 
     fn records(&self) -> Result<Vec<Record>, JournalError> {
@@ -1117,10 +1135,9 @@ impl Journal for Store {
 
 /// A service's state, folded from its journal and extended by appending to it.
 ///
-/// `S` is the aggregate, `E` the events it folds. The one rule this type
-/// exists to enforce is the order: **the fact reaches the journal before it
-/// reaches the state**, so a process killed between the two loses a decision
-/// nobody was told about rather than keeping one nothing recorded.
+/// `S` is the aggregate, `E` the events it folds. A fact reaches the journal before it
+/// reaches the state, so a process killed between the two loses a decision nobody was
+/// told about.
 pub struct Folded<S, E, J> {
     state: S,
     journal: J,
@@ -1146,15 +1163,13 @@ where
     E: Serialize + DeserializeOwned + Kinded,
     J: Journal,
 {
-    /// Rebuild the state by folding every record in the journal over `apply`,
-    /// after erasing every [`Personal`] value whose retention has ended.
+    /// Rebuild the state by folding every record in the journal over `apply`, after
+    /// erasing every [`Personal`] value whose retention has ended.
     ///
     /// # Errors
     ///
-    /// When the journal does not verify — a journal that was edited is not a
-    /// record of what this service decided — and [`JournalError::Encoding`]
-    /// when a record's body is not an event this build understands, which is a
-    /// downgrade rather than a corruption and is refused for the same reason.
+    /// When the journal does not verify, and [`JournalError::Encoding`] when a record's
+    /// body is not an event this build understands, such as one a later version wrote.
     pub fn open(empty: S, journal: J, apply: fn(&mut S, E)) -> Result<Self, JournalError> {
         let mut state = empty;
         let mut records = journal.records()?;
@@ -1208,13 +1223,36 @@ where
         Ok(record)
     }
 
+    /// Record facts `by` one actor with one durability barrier, and fold them
+    /// in: seeding ten thousand stations is one write, not ten thousand.
+    ///
+    /// # Errors
+    ///
+    /// Whatever the journal could not do. The state is **not** advanced.
+    pub fn record_all(&mut self, by: &Actor, events: Vec<E>) -> Result<(), JournalError> {
+        let facts = events
+            .iter()
+            .map(|event| {
+                serde_json::to_string(event)
+                    .map(|body| (event.kind(), body))
+                    .map_err(|source| JournalError::Encoding {
+                        doing: "written",
+                        source,
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        self.sweep_daily()?;
+        self.journal.append_all(by, &facts)?;
+        for event in events {
+            (self.apply)(&mut self.state, event);
+        }
+        Ok(())
+    }
+
     /// Record a fact the caller has **already** applied.
     ///
-    /// The other order, for a service whose decision and mutation are one call
-    /// — which is most of them, because the checks a decision makes read the
-    /// state it is about to change. When this fails the state has advanced and
-    /// the journal has not, so the caller's answer is to **stop**, not to
-    /// retry.
+    /// For a service whose decision and mutation are one call. When this fails the state
+    /// has advanced and the journal has not, so the caller must stop, not retry.
     ///
     /// # Errors
     ///
@@ -1245,20 +1283,15 @@ where
     }
 }
 
-/// An event that can say what kind of fact it is.
-///
-/// One short word, so somebody reading the file with `jq` can tell an issue
-/// from a booking without a schema.
+/// An event that can say what kind of fact it is, in one short word.
 pub trait Kinded {
     /// The kind, as it is written into the record.
     fn kind(&self) -> &'static str;
 }
 
-/// Where a daemon's journal lives, from the environment: `EMOB_JOURNAL_DIR`.
+/// Where a daemon's journal lives: `EMOB_JOURNAL_DIR`, else `./var`.
 ///
-/// The default is deliberately **not** a temporary directory: a service that
-/// silently journalled to `/tmp` would come back from a reboot with an empty
-/// ledger and no error. `./var` is a path an operator notices.
+/// The default is not a temporary directory, because a reboot would empty it.
 #[must_use]
 pub fn dir() -> PathBuf {
     std::env::var_os("EMOB_JOURNAL_DIR").map_or_else(|| PathBuf::from("var"), PathBuf::from)

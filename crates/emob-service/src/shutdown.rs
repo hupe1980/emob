@@ -1,20 +1,11 @@
 //! Stopping without dropping what is in flight.
 //!
-//! # Why a CSMS cannot just exit
+//! A daemon stops in two steps: it stops being ready, so the orchestrator routes nothing
+//! new to it, and then stops serving, once what is in flight has finished or a deadline
+//! has passed. Killing a CSMS mid-session loses the `StopTransaction` with the signed
+//! meter record, and the energy cannot be billed.
 //!
-//! A charging station holds a WebSocket for the length of a session. Killing the
-//! process mid-transaction does not lose a request — it loses the
-//! `StopTransaction` that carries the signed meter record, and the session is
-//! then a kilowatt-hour nobody can bill and a driver who was charged nothing.
-//!
-//! So a daemon stops in two steps: it stops being **ready** — so the
-//! orchestrator takes it out of rotation and no new station is routed to it —
-//! and only then stops **serving**, after what is in flight has finished or a
-//! deadline has passed.
-//!
-//! The deadline is the caller's, because the right one is a property of what the
-//! daemon does: a CSMS holding a two-hour session cannot drain it, and a tariff
-//! publisher can drain in a second.
+//! The deadline is the caller's: it depends on what the daemon does.
 
 use std::time::Duration;
 
@@ -45,17 +36,12 @@ impl Shutdown {
     }
 
     /// Wait for it.
-    ///
-    /// What a background task selects on, and what the server's graceful
-    /// shutdown is handed.
     pub async fn wait(&self) {
         self.token.cancelled().await;
     }
 
-    /// A child signal that stops when this one does, and can stop on its own
-    /// without stopping this one.
-    ///
-    /// What a subsystem that can be restarted independently holds.
+    /// A child signal that stops when this one does, and can stop on its own without
+    /// stopping this one.
     #[must_use]
     pub fn child(&self) -> Self {
         Self {
@@ -63,15 +49,10 @@ impl Shutdown {
         }
     }
 
-    /// Raise it when the orchestrator says so.
+    /// Raise it on `SIGTERM` (an orchestrator or container runtime) or `Ctrl-C` (a
+    /// terminal).
     ///
-    /// `SIGTERM` is what Kubernetes sends and what a container runtime sends;
-    /// `Ctrl-C` is what a developer sends. Both mean the same thing and both
-    /// are watched, because a daemon that handles only one of them is a daemon
-    /// that drains in development and is killed in production.
-    ///
-    /// Returns immediately on a platform without Unix signals, having installed
-    /// only the `Ctrl-C` handler.
+    /// On a platform without Unix signals only `Ctrl-C` is watched.
     pub async fn on_signal(&self) {
         let ctrl_c = async {
             let _ = tokio::signal::ctrl_c().await;
@@ -104,8 +85,8 @@ impl Shutdown {
 
     /// Wait for the signal, then for a drain window, then return.
     ///
-    /// The two-step stop: a caller marks itself unready before calling this, so
-    /// the window is time the orchestrator has already stopped routing into.
+    /// Mark the daemon unready before calling this, so that the orchestrator stops
+    /// routing to it within the window.
     pub async fn drain(&self, window: Duration) {
         self.wait().await;
         tokio::time::sleep(window).await;

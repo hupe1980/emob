@@ -19,12 +19,14 @@ pub struct Fees {
     pub vat: Decimal,
 }
 
-/// Combine retail rates before rating and rounding. Only simple unconditional,
-/// single-step gross tariffs at the provider's tax rate are supported in v1.
+/// Add the provider's fees to a base tariff, before rating and rounding.
+///
+/// Only unconditional gross tariffs with a step size of 1, at the provider's tax rate, are
+/// supported.
 ///
 /// # Errors
 ///
-/// Returns the reason a public offer cannot represent the base tariff or fees.
+/// The reason a public offer cannot represent the base tariff or the fees.
 pub fn public_retail_tariff(base: &Tariff, fees: Fees) -> Result<Tariff, &'static str> {
     if base.kind != crate::TariffKind::AdHoc {
         return Err("the operator base must be a public ad-hoc tariff");
@@ -125,7 +127,7 @@ mod tests {
         base.kind = TariffKind::Contract;
         assert!(public_retail_tariff(&base, fees).is_err());
         base.kind = TariffKind::AdHoc;
-        // SR-206. A VAT assumption or hidden billing step could change the driver's total.
+        // A VAT assumption or a hidden billing step could change the driver's total.
         base.elements[0].components[0].step_size = 1000;
         assert!(public_retail_tariff(&base, fees).is_err());
         base.elements[0].components[0].step_size = 1;

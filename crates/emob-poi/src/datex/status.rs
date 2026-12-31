@@ -1,19 +1,9 @@
-//! `EnergyInfrastructureStatusPublication` — the dynamic half of the feed.
+//! `EnergyInfrastructureStatusPublication` — the dynamic half of the feed: operational
+//! status, availability, and the ad-hoc price `[AFIR Art. 20(2)(f)]`.
 //!
-//! `[AFIR Art. 20(2)(f)]` calls it dynamic data: operational status,
-//! availability, and the ad-hoc price. It carries no infrastructure of its own.
-//! Every object it speaks about is a **reference** into the table publication —
-//! `targetClass`, `idG` and `versionG` — which has two consequences worth
-//! stating plainly:
-//!
-//! 1. A status for an object the table never published cannot be delivered, and
-//!    a consumer's only sane response is to drop it. Silently.
-//! 2. The same is true of a status for a *version* the table never published.
-//!    So bumping a point's version in the table and forgetting to bump it here
-//!    takes that point's availability off the map without any error anywhere.
-//!
-//! Neither failure appears in a schema validation, in an HTTP status code or in
-//! a log. [`crate::feed`] is where they are made to appear.
+//! Every object in it is a reference (`targetClass`, `idG`, `versionG`) into the table
+//! publication. A consumer silently drops a status for an object, or a version, the table
+//! never published; [`crate::feed`] checks for that.
 
 use datex2::v3::afir_energy_infrastructure::{
     self as aegi, AnyRefillPointStatus, EnergyInfrastructureSiteStatus,
@@ -42,11 +32,8 @@ pub struct PointUpdate {
     pub report: Report,
     /// When the source last changed the reported facts.
     pub changed_at: time::OffsetDateTime,
-    /// A price change, when there is one.
-    ///
-    /// `[AFIR Art. 20(2)(f)]` makes the ad-hoc price dynamic, so a tariff that
-    /// changes at noon is a status message and not a republished table. The
-    /// rate is addressed by the `idG` the table gave it.
+    /// A price change, when there is one. It addresses the rate by the `idG` the table
+    /// gave it, so the table need not be published again.
     pub price: Option<PriceUpdate>,
 }
 
@@ -93,10 +80,9 @@ fn id_of(reference: Option<&VersionedReference>) -> Option<&str> {
 
 /// Build the dynamic publication for a set of point updates.
 ///
-/// The updates are grouped back into the site → station → point nesting the
-/// profile requires, in the order they arrive. `table` is the table publication
-/// these references point into; getting it wrong is the failure this module's
-/// documentation opens with, and [`crate::feed::check`] is what catches it.
+/// The updates are grouped into the site → station → point nesting the profile requires,
+/// in the order they arrive. `table` is the table publication the references point into;
+/// [`crate::feed::check`] checks them.
 #[must_use]
 pub fn publication(
     delivery: Delivery,

@@ -87,7 +87,7 @@ def test_a_driver_withdraws_and_finance_credits_each_reviewed_line(station):
     assert filed["request_ref"] == DECLARATION and case("intake", **filing) == filed
     _refused(
         403,
-        lambda: case("lookup", agreement=agreement, token=os.environ["EMOB_DESK_READ_TOKEN"]),
+        lambda: case("lookup", agreement=agreement, token=os.environ["EMOB_READER_TOKEN"]),
     )
     proposal = {
         "agreement": agreement,

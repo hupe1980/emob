@@ -1,0 +1,35 @@
+# Brings a faulted station back: it asks for the state, resets or unlocks, and
+# checks that the point is free again. csmsd refuses a command while a session
+# runs, for a hardware fault and past the hourly limits, whatever this file grants.
+apiVersion: agentplane.hupe1980.github.io/v1alpha1
+kind: Agent
+metadata:
+  name: station_recovery
+  version: "1.0.0"
+  annotations:
+    emob.de/title-de: "Stationen wiederherstellen"
+    emob.de/title-en: "Station recovery"
+    emob.de/purpose-de: "Startet eine gestörte Station neu oder entriegelt sie, solange niemand lädt, und prüft, dass sie wieder frei ist."
+    emob.de/purpose-en: "Resets or unlocks a faulted station while nobody charges, and checks that it is available again."
+    emob.de/events: "de.emob.point.changed"
+spec:
+  capabilities: { provides: [emob.agent.station_recovery] }
+  budgets: { max_effects: 200 }
+  tools:
+    - ref: "tool://csmsd/stations"
+      mutates: false
+    - ref: "tool://csmsd/reset"
+      mutates: true
+      protected_fields:
+        - path: ""
+          allowed_sources: ["peer:agent:station_recovery"]
+    - ref: "tool://csmsd/unlock_connector"
+      mutates: true
+      protected_fields:
+        - path: ""
+          allowed_sources: ["peer:agent:station_recovery"]
+    - ref: "tool://csmsd/trigger_message"
+      mutates: true
+      protected_fields:
+        - path: /message
+          one_of: [StatusNotification, Heartbeat, MeterValues, BootNotification]

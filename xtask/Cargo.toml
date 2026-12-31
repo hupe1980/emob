@@ -17,6 +17,7 @@ qrcode         = { version = "0.14", default-features = false }
 datex2         = { workspace = true }
 
 # `demo`: the estate's daemons, started in-process.
+agentd         = { path = "../services/agentd" }
 billd          = { path = "../services/billd" }
 csmsd          = { path = "../services/csmsd" }
 portald        = { path = "../services/portald" }
@@ -29,7 +30,7 @@ emob-core      = { workspace = true }
 emob-roam      = { workspace = true }
 emob-ocpp      = { workspace = true }
 emob-events = { workspace = true, features = ["envelope"] }
-emob-service   = { workspace = true, features = ["schema", "webhook-client", "dataschema"] }
+emob-service   = { workspace = true, features = ["schema", "dataschema"] }
 emob-sim       = { workspace = true }
 ocpp-kit       = { workspace = true, features = ["std", "tokio", "station", "rustls", "v1_6", "v2_0_1", "v2_1"] }
 ocpi-kit       = { workspace = true, features = ["client", "server", "testkit"] }
@@ -42,7 +43,6 @@ base64         = { workspace = true }
 getrandom      = "0.4"
 hex            = { workspace = true }
 rust_decimal   = { workspace = true }
-schemars       = { workspace = true }
 serde          = { workspace = true }
 serde_json     = { workspace = true }
 time           = { workspace = true }
@@ -52,12 +52,10 @@ tower          = { version = "0.5", features = ["util"] }
 sha2           = { workspace = true }
 
 [features]
-# `cargo xtask idp` and the demo's sign-in: `portald`'s local identity provider.
-local-idp = ["portald/local-idp", "emob-service/oidc"]
+# `cargo xtask idp` and the demo's sign-in: `emob-service`'s local identity provider.
+local-idp = ["emob-service/local-idp"]
 
 [dev-dependencies]
 emob-eichrecht = { workspace = true }
 emob-poi       = { workspace = true }
-emob-service = { workspace = true, features = ["dataschema"] }
 http-cache-semantics = { version = "3", default-features = false }
-jsonschema     = { workspace = true }

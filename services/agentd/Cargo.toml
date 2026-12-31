@@ -1,6 +1,6 @@
 [package]
 name        = "agentd"
-description = "Read-only advisory specialists for evidence, tariffs and compliance; journalled, and unable to move money"
+description = "emob's agents: recovers stations, triages evidence, reviews tariffs and duties, prepares corrections"
 publish     = false
 version.workspace      = true
 authors.workspace      = true
@@ -10,22 +10,30 @@ repository.workspace   = true
 rust-version.workspace = true
 
 [dependencies]
-emob-core    = { workspace = true }
-emob-service = { workspace = true }
-emob-tariff  = { workspace = true }
+emob-core      = { workspace = true }
+emob-eichrecht = { workspace = true, features = ["serde"] }
+emob-events    = { workspace = true, features = ["serde"] }
+emob-service   = { workspace = true, features = ["agents"] }
+emob-tariff    = { workspace = true }
 
-# `redb` is the single-instance store; `manifest` makes a specialist a reviewable file.
-agentplane   = { workspace = true }
+# `redb` keeps the runs over a restart; `manifest` makes an agent a reviewable file.
+agentplane     = { workspace = true }
 
-anyhow       = { workspace = true }
-axum         = { workspace = true }
-rust_decimal = { workspace = true }
-serde        = { workspace = true }
-serde_json   = { workspace = true }
-
-time         = { workspace = true }
-tokio        = { workspace = true, features = ["rt-multi-thread", "macros", "signal", "time"] }
-tracing      = { workspace = true }
+anyhow         = { workspace = true }
+axum           = { workspace = true }
+hex            = { workspace = true }
+reqwest        = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+rust_decimal   = { workspace = true }
+serde          = { workspace = true }
+serde_json     = { workspace = true }
+sha2           = { workspace = true }
+time           = { workspace = true }
+tokio          = { workspace = true, features = ["rt-multi-thread", "macros", "signal", "time", "sync"] }
+tracing        = { workspace = true }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
+# The agents meet the real gate and a kit station.
+csmsd         = { path = "../csmsd" }
+emob-service  = { workspace = true, features = ["local-idp"] }
+ocpp-kit      = { workspace = true, features = ["std", "tokio", "csms", "station", "testkit", "v1_6"] }
+tempfile      = "3"

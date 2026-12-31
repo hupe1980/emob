@@ -1,10 +1,10 @@
-//! Spec 050 from the outside: the running `roamd`, its sealed journal on disk,
-//! its read models and its logs — the eMSP side of a partner flow holds where
-//! a partner, an operator or a log reader would look.
+//! The eMSP side of a partner flow, from the outside: the running `roamd`, its sealed
+//! journal on disk, its read models and its logs, as a partner, an operator or a log
+//! reader sees them.
 //!
-//! `roamd` is started by its own `daemon::run` over the demo estate, pointed at
-//! a stand-in `empd` that counts what it is asked; the partners are `ocpi-kit`
-//! clients over loopback.
+//! `roamd` is started by its own `daemon::run` over the demo estate, pointed at a
+//! stand-in `empd` that counts what it is asked; the partners are `ocpi-kit` clients over
+//! loopback.
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -21,8 +21,12 @@ use ocpi_kit::transport::{CredentialsToken, OcpiError};
 use ocpi_kit::types::Url as KitUrl;
 use serde_json::{Value, json};
 
-const DEMO: &str = include_str!("../../../deploy/estate.example.toml");
-const OPERATOR: &str = "operator-token";
+static DEMO: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    emob_service::idp::shared().in_estate(include_str!("../../../deploy/estate.example.toml"))
+});
+fn operator() -> &'static str {
+    emob_service::idp::bearer("leitstelle", &["read", "write"])
+}
 const CARD: &str = "04A1B2C3D4E5F6";
 /// Token A of each partner that registers with emob, handed over out of band.
 const TOKEN_A_CPO: &str = "token-a-for-de-msp";
@@ -44,8 +48,6 @@ fn env() -> Env {
             "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw",
         ),
         ("EMOB_SERVICE_TOKEN", "service-token"),
-        ("EMOB_DESK_READ_TOKEN", "reader-token"),
-        ("EMOB_OPERATOR_TOKEN", OPERATOR),
         (
             "ROAMD_DATA_KEY",
             "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=",
@@ -528,7 +530,7 @@ billing = {{ name = \"REG GmbH\", street = \"Weg 3\", post_code = \"10115\", cit
     for _ in 0..100 {
         desk = read
             .get(format!("http://{}/v1/roamd/registrations", node.http))
-            .bearer_auth(OPERATOR)
+            .bearer_auth(operator())
             .send()
             .await
             .unwrap()
@@ -783,7 +785,7 @@ async fn sr_155_a_received_sessions_card_is_sealed_in_the_journal_and_masked_on_
 
     let desk = reqwest::Client::new()
         .get(format!("http://{}/v1/roamd/sessions", node.http))
-        .bearer_auth(OPERATOR)
+        .bearer_auth(operator())
         .send()
         .await
         .unwrap()

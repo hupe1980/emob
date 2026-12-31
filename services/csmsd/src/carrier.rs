@@ -1,8 +1,7 @@
-//! Who runs a mobile network, by its MCC-MNC (spec 022).
+//! Who runs a mobile network, by its MCC-MNC.
 //!
-//! Europe's large networks only, which is where an estate's modems are. A code
-//! the table does not know is shown as the code — a short table is easier to
-//! keep right than a long one, and a rebrand is a one-line change.
+//! Europe's large networks only, where an estate's modems are. A code the table does not know
+//! is shown as the code.
 
 const CARRIERS: &[(&str, &str)] = &[
     ("20201", "Cosmote"),

@@ -1,26 +1,13 @@
-//! The things that go wrong, and how often.
+//! The things that go wrong between a meter and an invoice, and how often.
 //!
-//! # Why a simulator that only succeeds is not a simulator
-//!
-//! A fleet run in which every session bills proves that the happy path
-//! compiles. What a platform is actually judged on is the other days: the
-//! meter that substituted a value, the record that never arrived, the clock
-//! nobody synchronised, the cabinet wired to the wrong register. Each of those
-//! has a rule somewhere in this workspace that is supposed to catch it, and a
-//! rule nothing exercises is a rule that quietly stops holding.
-//!
-//! So a reference day carries **seeded faults**, and the run asserts not that
-//! everything billed but that **everything either billed or was refused with a
-//! reason** — which is the property that actually matters, and the one a
-//! silent failure breaks.
+//! A reference day carries seeded faults, so that each rule meant to catch one
+//! is exercised. The run asserts that everything was either billed or refused
+//! with a reason.
 
 use crate::rng::Rng;
 
-/// Something that goes wrong between a meter and an invoice.
-///
-/// Each variant names a rule this workspace enforces somewhere, so a reference
-/// day that injects it is exercising that rule against a genuinely signed
-/// session rather than a hand-built fixture.
+/// Something that goes wrong between a meter and an invoice. Each variant
+/// exercises one rule of this workspace against a genuinely signed session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[non_exhaustive]
 pub enum Fault {
@@ -35,25 +22,20 @@ pub enum Fault {
     /// The station's clock is unsynchronised `[OCMF Tab. 19]`, so the energy
     /// bills and the duration does not.
     UnsynchronisedClock,
-    /// The register the station signs is an **export** one `[OCMF Tab. 25]`
+    /// The register the station signs is an export one `[OCMF Tab. 25]`
     /// while the session claims a draw.
     WrongDirectionRegister,
     /// A reading marks `TX=X`: time and energy are unusable from there on
     /// `[OCMF Tab. 7, TX]`.
     ExceptionDuringCharging,
-    /// The station is not in the key registry — a provisioning gap, which is
-    /// the most common cause of an unbillable session in the field.
+    /// The station is not in the key registry: a gap in provisioning.
     UnregisteredStation,
     /// The post is offered a tariff `[AFIR Art. 5(4)]` does not permit at its
     /// power: an occupancy fee per minute and no price per kWh, on a charger of
     /// 50 kW or more.
     ///
-    /// The one fault in the catalogue that is nothing to do with the meter. The
-    /// energy is measured perfectly, every signature holds, and the session must
-    /// still not be priced — because the tariff is one the operator may not
-    /// offer. A fleet that only ever injects metering faults never runs the
-    /// shape gate, and a gate nothing exercises is a gate that quietly stops
-    /// holding.
+    /// The only fault that is not the meter's: every signature holds, and the
+    /// session must still not be priced.
     UnlawfulTariff,
 }
 
@@ -70,11 +52,8 @@ impl Fault {
         Self::UnlawfulTariff,
     ];
 
-    /// Whether this fault stops the session's **energy** from billing.
-    ///
-    /// The distinction the whole Eichrecht chain is built on: an
-    /// unsynchronised clock leaves a register an invoice may use, and a
-    /// substitute value does not.
+    /// Whether this fault stops the session's energy from billing. An
+    /// unsynchronised clock does not; a substitute value does.
     #[must_use]
     pub const fn blocks_energy(self) -> bool {
         !matches!(self, Self::UnsynchronisedClock)
@@ -102,10 +81,7 @@ impl core::fmt::Display for Fault {
     }
 }
 
-/// How often a fault is injected: one session in `n`.
-///
-/// `n == 0` never fires, which is how a day is built fault-free without a
-/// second code path.
+/// How often a fault is injected: one session in `n`; `0` never fires.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Rate(pub u64);
 
@@ -140,11 +116,8 @@ impl FaultPlan {
         Self::default()
     }
 
-    /// A day carrying the whole catalogue at one rate each.
-    ///
-    /// The default a fleet run should use: it is the only setting under which
-    /// *every* rule in the chain is exercised, and a run that exercises only
-    /// the rules somebody remembered to list is a run that drifts.
+    /// The whole catalogue at one rate each, so that a fault added later is
+    /// part of the run.
     #[must_use]
     pub fn everything(rate: Rate) -> Self {
         Self {
@@ -161,10 +134,7 @@ impl FaultPlan {
         self
     }
 
-    /// The faults this session draws.
-    ///
-    /// Drawn in a fixed order so that adding a fault to the catalogue does not
-    /// reshuffle the ones already there.
+    /// The faults this session draws, in the order they were added.
     #[must_use]
     pub fn draw(&self, rng: &mut Rng) -> Vec<Fault> {
         self.rates
@@ -215,8 +185,7 @@ mod tests {
 
     #[test]
     fn only_the_clock_fault_leaves_the_energy_billable() {
-        // The distinction the whole chain is built on, asserted over the
-        // catalogue so a new fault has to declare which side it is on.
+        // Over the whole catalogue, so a new fault has to declare its side.
         for fault in Fault::ALL {
             assert_eq!(
                 fault.blocks_energy(),

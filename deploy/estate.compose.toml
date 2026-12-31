@@ -1,6 +1,5 @@
-# The demonstration estate for `docker compose` — deploy/estate.example.toml
-# with the daemons reached by their service names instead of loopback. Keep the
-# two in step; `emob-service`'s estate tests parse both.
+# The estate `just up` runs: deploy/estate.example.toml, which explains every key, with the daemons
+# under their Compose names. Every key ending in _env names an environment variable.
 #
 # Path: EMOB_ESTATE (default ./estate.toml). A daemon reads only the sections it
 # uses and refuses to start, naming the key, on one it cannot parse. Secrets are
@@ -9,8 +8,8 @@
 # No reach-back allowlist: a partner registering with this node has to be
 # reachable over https at a public address.
 
-# Where this estate runs. Every event's source is
-# <origin>/tenants/<tenant>/emob/<daemon>, unique across estates.
+# Your public origin and a short name for this estate. Events name their source by them:
+# <origin>/tenants/<tenant>/emob/<daemon>.
 [deployment]
 origin = "http://localhost"
 tenant = "musterstadt"
@@ -19,10 +18,8 @@ tenant = "musterstadt"
 operator = "DE*ABC"   # the CPO: stations, CDRs and invoices are issued under it
 provider = "DE*MSP"   # the e-mobility provider empd runs
 
-# The deployment's security.txt (RFC 9116). It names whoever runs the deployment,
-# so the operator writes and signs it: `emob security-txt` drafts it from the
-# fields below, `gpg --clearsign` signs it, and `file` names the signed result,
-# which csmsd, billd and portald serve as written. Without `file` they answer 404.
+# Your security.txt [RFC 9116]: `emob security-txt` drafts it from these fields, you sign it with
+# `gpg --clearsign` and name the result in `file`. Without `file` its address answers 404.
 [security]
 contact = ["mailto:security@example.org"]
 expires = "2027-06-30T00:00:00Z"   # the operator's date: under a year ahead
@@ -34,9 +31,7 @@ preferred_languages = ["de", "en"]
 publicly_accessible = true
 identity = "CP-1"
 ocpp = "1.6"
-# Security profile 2: HTTP Basic over TLS. The hash is of the demo station's
-# AuthorizationKey 6d6f636b2d73746174696f6e2d736563726574 (hex of
-# "mock-station-secret"); `csmsd hash-password 1.6` prints one for yours.
+# 2 is a password over TLS. Make your hash with `csmsd hash-password 1.6`.
 security_profile = 2
 password_hash = "$argon2id$v=19$m=19456,t=2,p=1$q1iothavEHNDTeGVTzaU5A$FPoYufVFH6pj8V/ENPoPB3jm497gMXbSv9Y82oKyfYA"
 evse = "DE*ABC*E00001"
@@ -45,8 +40,7 @@ tariff = "ad-hoc"
 connector = "iec62196_t2_combo"
 location = { id = "LOC-1", name = "Depot Mitte", street = "Invalidenstrasse", house_number = "1", postal_code = "10115", city = "Berlin", country = "DE", latitude = "52.531800", longitude = "13.384900", time_zone = "Europe/Berlin" }
 
-# The public key of emob-sim's first virtual meter (Rng::stream(2026, "estate")),
-# out of band — never the key a station sends on its own socket.
+# A meter's public key, from its label, type approval or manufacturer. Never take the one a station sends.
 [[meter_keys]]
 meter = "SIM-METER-00001"
 curve = "secp256r1"
@@ -73,18 +67,16 @@ vat_rate = "19"
 seller = { name = "ABC Charging GmbH", street = "Invalidenstrasse 1", post_code = "10115", city = "Berlin", country = "DE", vat_id = "DE987654321" }
 retail_seller = { name = "MSP Mobility GmbH", street = "Ring 9", post_code = "10115", city = "Berlin", country = "DE", vat_id = "DE111222333" }
 
-# The account system that issues the customers' bills (konto). `billd` hands
-# closed retail months to it; both secrets are named, never written here.
+# The account system that issues your customers' bills and collects. billd hands it every closed month.
 [account_system]
 url = "https://konto.example/v1"
 signing_secret_env = "EMOB_KONTO_SIGNING_SECRET"   # whsec_<base64>, konto's alone
 producer_token_env = "EMOB_KONTO_PRODUCER_TOKEN"
 portal_url = "https://konto.example/"
 
-# Payers for private and fleet agreements. The account system addresses their
-# bills: in `language` (default "de"), by `delivery` = "post" (default), "email",
-# "portal" or "peppol" (with `peppol_id`); `consented_on` is the day the payer
-# agreed to e-mail or the portal [UStG §14(1)].
+# Who pays for private and fleet agreements. `delivery` is "post" (default), "email", "portal" or
+# "peppol" (with `peppol_id`); `consented_on` is the day the payer agreed to e-mail or the portal
+# [UStG §14(1)].
 [[retail_accounts]]
 id = "PAYER-PRIVATE"
 kind = "private"
@@ -128,31 +120,27 @@ tokens = [
   { uid = "04DEADBEEF0001", visual_number = "MOB-1003", type = "RFID", whitelist = "ALLOWED", blocked = true },
 ]
 
-# A dedicated privacy reviewer can erase portal bindings and inspect the receipt.
-# [[operators]]
-# name = "privacy reviewer"
-# token_env = "EMOB_PRIVACY_TOKEN"
-# privacy = true
+# The OpenID Connect provider your staff sign in at. Ask it for access tokens of five minutes: one
+# already issued stays good until it expires.
+[staff]
+# roles_claim = "realm_access.roles"             # where the token lists roles; "roles" by default
+agent_audience = "https://emob.example/agents"   # whom an agent's token is for, never the staff's
 
-# Enable after provisioning a distinct finance credential.
-# [[operators]]
-# name = "finance clerk"
-# token_env = "EMOB_FINANCE_TOKEN"
-# finance = true
-# Add write = true for a reviewer authorized to issue withdrawal credits.
+[staff.sign_in]
+issuer            = "https://id.example/realms/betreiber"
+client_id         = "emob-desk"
+client_secret_env = "EMOB_DESK_CLIENT_SECRET"
+audience          = "https://emob.example/staff"   # never the customers' audience
+scopes            = ["openid", "profile"]          # `profile` gives the desk the person's name
 
-[[operators]]
-name = "demo operator"
-token_env = "EMOB_OPERATOR_TOKEN"
-write = true
+# Your provider's names for the roles. Every one of them may read; a person with none is refused.
+[staff.roles]
+read    = "emob-read"
+write   = "emob-write"
+finance = "emob-finance"
+privacy = "emob-privacy"   # may erase a customer's access
 
-[[operators]]
-name = "desk reader"
-token_env = "EMOB_DESK_READ_TOKEN"
-
-# How csmsd's OCPP listener is exposed. Throwaway certificates: `just up` mints
-# them with `just dev-ca` and mounts target/dev-tls at /tls. A production
-# estate names its own.
+# csmsd's OCPP listener. `just up` mints these throwaway certificates; name your own.
 [csms]
 tls_cert = "/tls/server.pem"
 tls_key = "/tls/server.key"
@@ -161,21 +149,19 @@ max_connections = 1024
 messages_per_minute = 120
 idle_timeout_secs = 900
 
-# What the operator page (deskd) reads with, and which operator token. The
-# daemons are read at their [services] addresses.
+# The operator desk (deskd).
 [desk]
-poid = "http://poid:9582"
-token_env = "EMOB_DESK_READ_TOKEN"
+public_url = "http://localhost:8088"   # where the provider sends staff back to
+poid = "http://poid:8080"
 time_zone = "Europe/Berlin"   # the page's "today" and its clock
 
 [portal]
 public_url = "http://localhost:8089"
-# The operator\'s own pages, linked from every portal page (DDG § 5):
+# Your imprint and privacy notice, linked from every portal page [DDG §5]:
 # imprint_url = "https://operator.example/impressum"
 # privacy_url = "https://operator.example/datenschutz"
 
-# The OpenID Connect provider customers sign in at. Name yours: until it
-# answers, the portal says the sign-in service is unreachable.
+# The OpenID Connect provider your customers sign in at.
 [portal.sign_in]
 issuer            = "https://id.example/realms/kunden"
 client_id         = "emob-portal"
@@ -186,9 +172,8 @@ audience          = "https://emob.example/customer"   # an absolute URI, not the
 # absolute_hours = 8
 
 [receipts]
-# Where a driver's phone reaches csmsd's shell: every receipt link
-# (`<public_url>/r/<token>`) starts here, on invoice lines too. The
-# token is minted under `receipt.key`, created beside the journal on first start.
+# The public address of csmsd's pages: every receipt link starts with it. `receipt.key`, beside the
+# journal, protects the links: back it up with the journal.
 public_url = "http://localhost:8080"
 
 [services]
@@ -196,6 +181,7 @@ billd = "http://billd:8080"
 roamd = "http://roamd:8080"
 empd = "http://empd:8080"
 csmsd = "http://csmsd:8080"
+agentd = "http://agentd:8080"   # csmsd tells it of a faulted point and a refused session
 webhook_secret_env = "EMOB_WEBHOOK_SECRET"   # whsec_<base64>
 service_token_env = "EMOB_SERVICE_TOKEN"
 authorize_timeout_ms = 2000
@@ -205,11 +191,54 @@ retry_secs = 5
 public_url = "http://roamd:8080/ocpi"
 reach_back_allow = []
 
-# What the witness trusts. deskd reads every journalled daemon's
-# signed head (GET /v1/<name>/head) every 30 s and alarms on Heute when one goes
-# backwards, forks or comes under another key. A daemon named here is checked
-# against this verifier key (what the head's Emob-Verifier-Key header says);
-# one not named is pinned the first time it is seen — trust on first use, and
-# Heute says which.
+# The keys the desk expects the journals to be signed with (the Emob-Verifier-Key header of
+# /v1/<name>/head). A daemon not named here is trusted the first time it is seen.
 [witness]
 keys = {}   # e.g. { csmsd = "emob/csmsd+1a2b3c4d+AXJ…" }
+
+# The agents emob brings; agentd runs each one that has a client secret here. What
+# an agent may do is in its manifest (services/agentd/agents/<name>.yaml), and the
+# service that owns the effect holds every call to it: csmsd sends no command
+# while somebody charges, for a hardware fault, past [csms]
+# agent_actions_per_hour (4 for one station) or agent_interventions_per_hour (20
+# resets and unlocks in all), and billd keeps a proposal that a person confirms.
+# `manifest = "…"` names a file of your own. Take a block out and that agent is gone.
+[[agents]]
+name = "evidence_triage"
+party = "DE*ABC"
+client_id = "evidence_triage"
+client_secret_env = "EVIDENCE_TRIAGE_CLIENT_SECRET"
+
+[[agents]]
+name = "tariff_review"
+party = "DE*ABC"
+client_id = "tariff_review"
+client_secret_env = "TARIFF_REVIEW_CLIENT_SECRET"
+
+[[agents]]
+name = "compliance_sweep"
+party = "DE*ABC"
+client_id = "compliance_sweep"
+client_secret_env = "COMPLIANCE_SWEEP_CLIENT_SECRET"
+
+# The two that act sign each command with a key of their own. Give each one 32
+# random bytes, base64, as <AGENT>_SIGNING_KEY, let `agentd keys` print the
+# `public_key`, name it here and take the comments out.
+# [[agents]]
+# name = "station_recovery"
+# party = "DE*ABC"
+# client_id = "station_recovery"
+# client_secret_env = "STATION_RECOVERY_CLIENT_SECRET"
+# signing_key_env = "STATION_RECOVERY_SIGNING_KEY"
+# public_key = "…"
+#
+# [[agents]]
+# name = "invoice_correction"
+# party = "DE*ABC"
+# client_id = "invoice_correction"
+# client_secret_env = "INVOICE_CORRECTION_CLIENT_SECRET"
+# signing_key_env = "INVOICE_CORRECTION_SIGNING_KEY"
+# public_key = "…"
+
+[agentd]
+review_minutes = 15   # how often the agents read the services themselves, in case an event was lost

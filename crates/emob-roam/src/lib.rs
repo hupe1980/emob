@@ -1,78 +1,36 @@
-//! The roaming edge: one canonical record, every wire native, and the cost of
-//! the crossing written down.
-//!
-//! A charge detail record is a claim sent to somebody who was not there and
-//! who will pay against it. When that somebody is another company, on another
-//! protocol version, the claim has to survive a translation — and translation
-//! is where roaming money goes missing, because the losses are decided once,
-//! silently, by a `From` impl, and surface six weeks later as two companies
-//! holding two different numbers for one session.
+//! The roaming edge: one canonical record on every wire, with a note on everything a wire
+//! cannot carry.
 //!
 //! # What is here
 //!
-//! - [`partner`] — who this node peers with, and **routing read out of the
-//!   contract identifier itself** rather than out of a hand-maintained map.
-//! - [`token`] — the token OCPI requires on every CDR and a canonical session
-//!   deliberately does not hold, with the check digit that routes the money
-//!   verified at the last moment anybody looks at it.
-//! - [`crossing`] — the account: every quantity that had to be rounded, every
-//!   distinction the wire cannot carry, by JSON Pointer into the document the
-//!   partner will be reading.
-//! - [`ocpi`] — the wire itself: CDRs, tariffs and the location the national
-//!   access point publishes, onto OCPI 2.3.0 and back.
-//!   [`ocpi::preflight`] asks OCPI's own questions of the document that
-//!   arrived — before [`ocpi::inbound`] converts it, because every conversion
-//!   repairs something and the pre-flight exists to find what would be
-//!   repaired.
+//! - [`partner`]: the partners of this node, and which of them receives a record.
+//! - [`token`]: the token OCPI requires on every CDR and a canonical session does not hold,
+//!   with its check digit verified.
+//! - [`crossing`]: the account of a crossing. Every rounded quantity and every fact the wire
+//!   has no field for, by JSON Pointer into the partner's document.
+//! - [`ocpi`]: CDRs, tariffs and locations on OCPI 2.3.0, and CDRs back. Run
+//!   [`ocpi::preflight`] on a partner's document before [`ocpi::inbound`] converts it.
+//! - [`oicp`]: CDRs and pricing products on OICP 2.3, for Hubject.
 //!
-//! # Three things OCPI cannot say, and one it must not be allowed to
+//! # What OCPI cannot say
 //!
-//! **A duration in hours is usually not a decimal.** OCPI carries `total_time`
-//! and every period's `TIME` in hours. An hour is 3600 seconds and 3600 has
-//! two factors of three, so a twenty-minute session is a third of an hour and
-//! has no exact decimal spelling. The money on the record was computed from
-//! whole seconds; a partner re-deriving it from the rounded figure gets
-//! something else, and [`ocpi::cdr::to_ocpi`] says so by how much. It is the
-//! same arithmetic that makes an occupancy fee of €2.50 an hour unlawful under
-//! `[AFIR Art. 5(4)]`, met again one layer out.
+//! - A duration in hours often has no exact decimal: twenty minutes are a third of an hour.
+//!   [`ocpi::cdr::to_ocpi`] rounds and notes the difference.
+//! - A charging period has a start and no end. Time the record did not measure is noted.
+//! - `AUTH_REQUEST` covers both Plug & Charge, a verified certificate, and `AutoCharge`, a MAC
+//!   address that is easy to forge. The note points to the identification strength in the
+//!   signed meter record.
+//! - Energy has no direction: `ENERGY_EXPORT` is *Session Only*
+//!   `[OCPI 2.3.0 §mod_cdrs_cdrdimensiontype_enum]`. Energy the car fed back would settle as a
+//!   draw, so it is refused with [`RoamError::ExportNotExpressible`].
 //!
-//! **A charging period has a start and no end.** A reader takes each period as
-//! running to the next one's start. A canonical period has both ends, because
-//! a station that authorises at 10:00 and first meters at 10:20 must not
-//! produce a record claiming twenty minutes of measurement that never
-//! happened. Nothing is invented to fill the hole — a zero-energy period would
-//! assert that no energy moved, which is exactly what nobody measured — and
-//! the uncovered span is reported.
+//! # Self-roaming
 //!
-//! **Plug & Charge and `AutoCharge` are one value.** `AUTH_REQUEST` covers both:
-//! a contract certificate the vehicle presented, and a MAC address, which is
-//! not a standard, not authenticated and trivially spoofable. This workspace
-//! keeps them apart precisely because the market conflates them, and the
-//! crossing points at the one place the distinction survives — the
-//! identification strength read off the signed meter record.
-//!
-//! **And energy has no direction.** `ENERGY_EXPORT` is *Session Only*
-//! `[OCPI 2.3.0 §mod_cdrs_cdrdimensiontype_enum]`, so a CDR has only `ENERGY`
-//! and `total_energy` carries no sign. A V2G discharge would arrive at the
-//! provider as an ordinary draw and settle backwards — the operator paid for
-//! energy the driver supplied. Import and export never net, enforced one layer
-//! down against the OBIS code the meter signed, and a translation that quietly
-//! re-signed it as import would be that invariant broken at the last possible
-//! moment, by us. So it is [`RoamError::ExportNotExpressible`], not a note.
-//!
-//! # Self-roaming is the same path
-//!
-//! A session between this operator's own EMP and its own CPO — the German
-//! normal case, where one company wears both hats — goes through this module
-//! exactly as a partner's does. That is the point: going multi-party later
-//! changes the transport and nothing about the arithmetic, and a bug in the
-//! crossing is found on your own records rather than on a partner's.
+//! A session between an operator's own EMP and its own CPO takes the same path as a partner's.
 //!
 //! # No I/O, no clock
 //!
-//! Nothing here opens a socket or reads a clock. `last_updated` is an
-//! argument, so an export replayed two years into a dispute produces the same
-//! bytes it did the first time.
+//! Every instant is an argument, `last_updated` too, so a repeated export gives the same bytes.
 //!
 //! # An example
 //!

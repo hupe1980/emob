@@ -1,13 +1,12 @@
-//! `cargo xtask witness <url>...` — a witness on the operator's own machine.
+//! `cargo xtask witness <url>...`: a witness on the operator's own machine.
 //!
 //! Reads each daemon's signed journal head (`GET /v1/<name>/head`, with
-//! `EMOB_OPERATOR_TOKEN`), checks it against the key pinned at first sight,
-//! and records it in a chained file of its own — so a journal cut short, or
-//! restored from an older backup, is caught by a copy no daemon's volume holds
-//! ([`emob_service::witness`]).
+//! `EMOB_SERVICE_TOKEN`), checks it against the key pinned at first sight, and records it
+//! in a chained file of its own, so a journal cut short or restored from an older backup
+//! is caught by a copy no daemon's volume holds ([`emob_service::witness`]).
 //!
-//! Exit status: `0` every head witnessed · `1` an alarm, now or recorded
-//! earlier · `2` a daemon could not be read · `64` usage.
+//! Exit status: `0` every head witnessed · `1` an alarm, now or recorded earlier · `2` a
+//! daemon could not be read · `64` usage.
 
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -16,7 +15,7 @@ use std::process::ExitCode;
 use emob_service::witness::{Verdict, Witness};
 
 const USAGE: &str = "usage: cargo xtask witness [--file PATH] <url>...\n\n\
-    Reads each daemon's signed journal head with EMOB_OPERATOR_TOKEN and records\n\
+    Reads each daemon's signed journal head with EMOB_SERVICE_TOKEN and records\n\
     it in PATH (default ./witness). Exit 0 = all witnessed, 1 = a head went\n\
     backwards, forked or changed key (now or earlier), 2 = a daemon could not be read.\n";
 
@@ -41,11 +40,13 @@ pub fn main(args: &[String]) -> ExitCode {
     if urls.is_empty() {
         return usage();
     }
-    let Some(token) = std::env::var("EMOB_OPERATOR_TOKEN")
+    let Some(token) = std::env::var("EMOB_SERVICE_TOKEN")
         .ok()
         .filter(|token| !token.is_empty())
     else {
-        eprintln!("xtask witness: EMOB_OPERATOR_TOKEN is not set — a head is an operator's read");
+        eprintln!(
+            "xtask witness: EMOB_SERVICE_TOKEN is not set — a head is read with the credential of [services]"
+        );
         return ExitCode::from(64);
     };
     let runtime = match tokio::runtime::Builder::new_current_thread()

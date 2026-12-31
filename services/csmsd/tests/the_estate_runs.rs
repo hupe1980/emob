@@ -1,13 +1,11 @@
-//! Spec 001: the estate runs — one session, from a station's socket to the
-//! month's invoice and the partner's platform, through the real daemons.
+//! The estate runs: one session, from a station's socket to the month's invoice and the
+//! partner's platform, through the real daemons.
 //!
-//! `empd`, `billd`, `roamd` and `csmsd` are started in-process on loopback by
-//! their own `daemon::run`, each with a journal file in a scratch directory and
-//! the demo estate (`deploy/estate.example.toml`) pointed at the ports they got.
-//! The station is `ocpp-kit`'s `MockStation`; the partner is `ocpi-kit`'s
-//! `MockPeer`; the meter is `emob-sim`'s first virtual meter, whose public key
-//! the demo estate lists. Nothing here signs its own fixture: the record is the
-//! simulator's and the verifier is `ocmf`'s.
+//! `empd`, `billd`, `roamd` and `csmsd` are started in-process on loopback by their own
+//! `daemon::run`, each with a journal file in a scratch directory and the demo estate
+//! (`deploy/estate.example.toml`) pointed at the ports they got. The station is `ocpp-kit`'s
+//! `MockStation`, the partner `ocpi-kit`'s `MockPeer`, the meter `emob-sim`'s first virtual
+//! meter, whose public key the demo estate lists.
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -31,13 +29,19 @@ use ocpp_kit::types::DateTime;
 use ocpp_kit::v1_6;
 use rust_decimal::Decimal;
 
-const DEMO: &str = include_str!("../../../deploy/estate.example.toml");
+static DEMO: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    emob_service::idp::shared().in_estate(include_str!("../../../deploy/estate.example.toml"))
+});
 const GOOD_CARD: &str = "04A1B2C3D4E5F6";
 const BLOCKED_CARD: &str = "04DEADBEEF0001";
 /// A second driver on the same contract.
 const OTHER_CARD: &str = "04C0FFEE000002";
-const OPERATOR: &str = "operator-token";
-const READER: &str = "reader-token";
+fn operator() -> &'static str {
+    emob_service::idp::bearer("leitstelle", &["read", "write"])
+}
+fn reader() -> &'static str {
+    emob_service::idp::bearer("leser", &["read"])
+}
 const SUBSCRIBER_KEY: &str = "whsec_c3Vic2NyaWJlci1rZXktZm9yLXRoZS10ZXN0";
 const SECRET: &str = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw";
 /// The bootstrap token the demo estate hands the partner out of band.
@@ -52,8 +56,7 @@ fn env() -> Env {
         ("EMOB_WEBHOOK_SECRET", SECRET),
         ("WAREHOUSE_SIGNING_KEY", SUBSCRIBER_KEY),
         ("EMOB_SERVICE_TOKEN", "service-token"),
-        ("EMOB_DESK_READ_TOKEN", READER),
-        ("EMOB_OPERATOR_TOKEN", OPERATOR),
+        ("SITED_BETRIEBSHOF_TOKEN", "the-betriebshof-token"),
         (
             "EMPD_DATA_KEY",
             "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
@@ -80,7 +83,7 @@ fn env() -> Env {
     .into_iter()
     .map(|(name, value)| (name, value.to_owned()))
     .collect();
-    // Each daemon signs its journal's head (SR-096), under one key for the
+    // Each daemon signs its journal's head, under one key for the
     // whole test binary, so a daemon restarted over its journal opens it.
     static SIGNING: std::sync::OnceLock<[(&str, String); 4]> = std::sync::OnceLock::new();
     let signing = SIGNING.get_or_init(|| {
@@ -280,7 +283,10 @@ fn sampled(record: &str, context: v1_6::ReadingContext) -> v1_6::SampledValue {
 
 /// A station that has booted, against `csmsd`'s OCPP socket.
 async fn station(ocpp: SocketAddr) -> MockStation {
-    let station = MockStation::connect(&format!("ws://{ocpp}/ocpp"), "CP-1").expect("a station");
+    let station = MockStation::builder("CP-1")
+        .versions([ocpp_kit::Version::V1_6])
+        .connect(&format!("ws://{ocpp}/ocpp"))
+        .expect("a station");
     station
         .boot(ocpp_kit::Version::V1_6)
         .await
@@ -451,7 +457,7 @@ fn consignments(roamd: &roamd::daemon::Running) -> Vec<roamd::Consignment> {
         .collect()
 }
 
-/// The records owed: the outbox without the live updates (spec 051).
+/// The records owed: the outbox without the live updates.
 fn outbox(csmsd: &csmsd::daemon::Running) -> Vec<(Target, DeliveryState)> {
     csmsd.csmsd.with_state(|state| {
         state
@@ -489,7 +495,7 @@ async fn get(url: &str, token: Option<&str>) -> (u16, String) {
 // OCA TC_004_1_CSMS
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_session_becomes_an_invoice_line_and_a_consignment_with_the_same_energy() {
-    // SC-001: the whole story, in well under thirty seconds.
+    // The whole story, in well under thirty seconds.
     tokio::time::timeout(Duration::from_secs(30), async {
         let estate = Estate::new("story");
         let (peer, peer_addr) = partner().await;
@@ -593,7 +599,7 @@ async fn a_session_becomes_an_invoice_line_and_a_consignment_with_the_same_energ
             "the same decimal in the invoice and the consignment"
         );
 
-        // Spec 003: the invoice line carries the driver's receipt, and the
+        // The invoice line carries the driver's receipt, and the
         // receipt opens on csmsd's shell with the CDR's own figures.
         let path = csmsd
             .csmsd
@@ -628,9 +634,9 @@ async fn a_session_becomes_an_invoice_line_and_a_consignment_with_the_same_energ
             .to_string()
             .replace('.', ",");
         assert!(page.contains(&format!("{gross}\u{a0}€")), "{gross}");
-        // Spec 015, SC-002: the receipt names the version that rated it by the
-        // same Preisstand the point's price page shows — public, always fresh,
-        // not indexed — and an EVSE nobody runs is an empty 404.
+        // The receipt names the version that rated it by the Preisstand the point's price page
+        // shows. The page is public, always fresh and not indexed, and an EVSE nobody runs is an
+        // empty 404.
         let code = cdr.cost.as_ref().unwrap().tariff_fingerprint.code();
         assert!(page.contains(&format!("<strong>{code}</strong>")), "{page}");
         let evse = cdr.evse_id.to_string();
@@ -647,7 +653,7 @@ async fn a_session_becomes_an_invoice_line_and_a_consignment_with_the_same_energ
             "{price}"
         );
         assert!(price.contains("pro kWh"), "{price}");
-        // SR-158: a price and where it is, nothing about anyone's session.
+        // A price and where it is, nothing about anyone's session.
         assert!(!price.contains(GOOD_CARD), "no card on a public page");
         assert!(
             !price.contains(&cdr.key.to_string()),
@@ -674,7 +680,7 @@ async fn a_session_becomes_an_invoice_line_and_a_consignment_with_the_same_energ
                 .unwrap()
                 .contains(&format!("Preisstand {code}"))
         );
-        // SR-160: a burst past the window is answered 429, not served.
+        // A burst past the window is answered 429, not served.
         let client = reqwest::Client::new();
         let mut limited = false;
         for _ in 0..(csmsd::price::PER_SECOND * 2) {
@@ -698,7 +704,7 @@ async fn a_session_becomes_an_invoice_line_and_a_consignment_with_the_same_energ
             "SR-060: csmsd's journal never holds the token"
         );
 
-        // The bounded views, behind the operator token (SR-034, SR-094); the
+        // The bounded views, behind the operator token; the
         // whole-history ones are gone.
         for (daemon, name) in [
             (estate.csmsd_http, "csmsd"),
@@ -707,14 +713,13 @@ async fn a_session_becomes_an_invoice_line_and_a_consignment_with_the_same_energ
         ] {
             let (status, _) = get(&format!("http://{daemon}/v1/{name}/today"), None).await;
             assert_eq!(status, 401, "{name}");
-            let (status, _) = get(&format!("http://{daemon}/v1/{name}"), Some(OPERATOR)).await;
+            let (status, _) = get(&format!("http://{daemon}/v1/{name}"), Some(operator())).await;
             assert_eq!(status, 404, "{name}: the unbounded view is removed");
-            // SR-088 / SR-089: a limit past the bound and an unknown parameter
-            // are refused, not clamped.
+            // A limit past the bound and an unknown parameter are refused, not clamped.
             for query in ["limit=201", "limit=0", "page=2"] {
                 let (status, body) = get(
                     &format!("http://{daemon}/v1/{name}/today?{query}"),
-                    Some(OPERATOR),
+                    Some(operator()),
                 )
                 .await;
                 assert_eq!(status, 400, "{name}?{query}: {body}");
@@ -723,7 +728,7 @@ async fn a_session_becomes_an_invoice_line_and_a_consignment_with_the_same_energ
         // The invoice is issued and not yet accepted: it is waiting.
         let (status, view) = get(
             &format!("http://{}/v1/billd/today", estate.billd),
-            Some(OPERATOR),
+            Some(operator()),
         )
         .await;
         assert_eq!(status, 200);
@@ -731,15 +736,15 @@ async fn a_session_becomes_an_invoice_line_and_a_consignment_with_the_same_energ
         assert!(view.contains(r#""received":1"#), "{view}");
         let (status, view) = get(
             &format!("http://{}/v1/csmsd/today", estate.csmsd_http),
-            Some(OPERATOR),
+            Some(operator()),
         )
         .await;
         assert_eq!(status, 200);
         assert!(!view.contains(GOOD_CARD), "no uid in a read model: {view}");
         assert!(view.contains(r#""billed":1"#), "today's success: {view}");
-        // Spec 012: the station page — behind the operators, an unknown
-        // station an empty 404 that does not echo it (SR-139), and a known
-        // one with what its meter signed (SR-136).
+        // The station page — behind the operators, an unknown
+        // station an empty 404 that does not echo it, and a known
+        // one with what its meter signed.
         let (status, _) = get(
             &format!("http://{}/v1/csmsd/stations/CP-1", estate.csmsd_http),
             None,
@@ -751,13 +756,13 @@ async fn a_session_becomes_an_invoice_line_and_a_consignment_with_the_same_energ
                 "http://{}/v1/csmsd/stations/CP-%3Cscript%3E",
                 estate.csmsd_http
             ),
-            Some(OPERATOR),
+            Some(operator()),
         )
         .await;
         assert_eq!((status, body.as_str()), (404, ""));
         let (status, view) = get(
             &format!("http://{}/v1/csmsd/stations/CP-1", estate.csmsd_http),
-            Some(OPERATOR),
+            Some(operator()),
         )
         .await;
         assert_eq!(status, 200, "{view}");
@@ -791,7 +796,7 @@ async fn a_session_becomes_an_invoice_line_and_a_consignment_with_the_same_energ
         let client = reqwest::Client::new();
         let read = client
             .get(&station_url)
-            .bearer_auth(OPERATOR)
+            .bearer_auth(operator())
             .send()
             .await
             .unwrap();
@@ -804,7 +809,10 @@ async fn a_session_becomes_an_invoice_line_and_a_consignment_with_the_same_energ
         record["location"]["name"] = "Depot Mitte, Halle 2".into();
         let change = serde_json::json!({"station": record, "reason": "the hall was renamed"});
         let put = |if_match: Option<&str>| {
-            let mut request = client.put(&station_url).bearer_auth(OPERATOR).json(&change);
+            let mut request = client
+                .put(&station_url)
+                .bearer_auth(operator())
+                .json(&change);
             if let Some(tag) = if_match {
                 request = request.header("if-match", tag);
             }
@@ -843,7 +851,7 @@ async fn a_session_becomes_an_invoice_line_and_a_consignment_with_the_same_energ
         let position = station_card["recent"][0]["position"].as_u64().unwrap();
         let (status, body) = get(
             &format!("http://{}/v1/csmsd/sessions/{position}", estate.csmsd_http),
-            Some(OPERATOR),
+            Some(operator()),
         )
         .await;
         assert_eq!(status, 200);
@@ -853,14 +861,13 @@ async fn a_session_becomes_an_invoice_line_and_a_consignment_with_the_same_energ
         assert_eq!(detail["station_registered"], true);
         let (status, view) = get(
             &format!("http://{}/v1/roamd/today", estate.roamd),
-            Some(OPERATOR),
+            Some(operator()),
         )
         .await;
         assert_eq!(status, 200);
         assert!(view.contains(r#""registered":true"#), "{view}");
 
-        // SR-048 / SR-046 / SR-044 / SR-087: the card reached billd and
-        // roamd, and no journal holds it — nor the partner's tokens — in the
+        // The card reached billd and roamd, and no journal holds it or the partner's tokens in the
         // clear.
         for journal in ["csmsd", "empd", "roamd", "billd"] {
             let text = std::fs::read_to_string(
@@ -888,7 +895,7 @@ async fn a_session_becomes_an_invoice_line_and_a_consignment_with_the_same_energ
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sr_031_a_receiver_that_was_down_gets_the_record_once_it_is_up() {
-    // US1.2: billd is down when the session closes.
+    // Billd is down when the session closes.
     let estate = Estate::new("billd-down");
     let empd = estate.empd().await;
     let roamd = estate.roamd().await;
@@ -914,9 +921,42 @@ async fn sr_031_a_receiver_that_was_down_gets_the_record_once_it_is_up() {
     empd.kill().await;
 }
 
+/// 068-audit-fixes/FR-017: `billd` takes the connection and never answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_receiver_that_hangs_delays_no_other() {
+    let estate = Estate::new("billd-hangs");
+    let silent = tokio::net::TcpListener::bind(estate.billd).await.unwrap();
+    let held = tokio::spawn(async move {
+        let mut open = Vec::new();
+        while let Ok((stream, _)) = silent.accept().await {
+            open.push(stream);
+        }
+    });
+    let empd = estate.empd().await;
+    let roamd = estate.roamd().await;
+    let csmsd = estate.csmsd().await;
+    let station = station(csmsd.ocpp).await;
+    charge(&station, GOOD_CARD, &[]).await;
+
+    let asked = std::time::Instant::now();
+    until("roamd's delivery", || delivered(&csmsd, Target::Roamd)).await;
+    assert!(
+        asked.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        asked.elapsed()
+    );
+    assert!(!delivered(&csmsd, Target::Billd));
+
+    held.abort();
+    station.shutdown(Duration::from_secs(1)).await;
+    csmsd.kill().await;
+    roamd.kill().await;
+    empd.kill().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sr_031_a_csmsd_killed_with_a_delivery_owed_delivers_it_after_the_restart() {
-    // SC-002: kill csmsd after the session settled and before billd answered.
+    // Kill csmsd after the session settled and before billd answered.
     let estate = Estate::new("csmsd-restart");
     let empd = estate.empd().await;
     let roamd = estate.roamd().await;
@@ -1050,7 +1090,11 @@ async fn sr_029_a_delivery_signed_with_another_secret_is_refused_and_counted() {
         } else {
             "roamd"
         };
-        let (_, view) = get(&format!("http://{daemon}/v1/{name}/today"), Some(OPERATOR)).await;
+        let (_, view) = get(
+            &format!("http://{daemon}/v1/{name}/today"),
+            Some(operator()),
+        )
+        .await;
         assert!(view.contains(r#""refused_deliveries":1"#), "{view}");
     }
     billd.kill().await;
@@ -1146,7 +1190,7 @@ async fn a_subscriber_outside_the_estate_receives_the_issued_record_as_a_cloudev
         assert_eq!(recovered.as_ref(), body);
         assert_eq!(emob_service::webhook::receive(&headers, &recovered, &[key], now, time::Duration::minutes(5)).unwrap(), *id);
         assert!(delivered(&csmsd, Target::Subscriber("warehouse".into())));
-        // Spec 012, 045: the published schemas describe what was sent.
+        // The published schemas describe what was sent.
         let sent: serde_json::Value = serde_json::from_slice(body).unwrap();
         let errors = emob_service::dataschema::errors(
             "https://hupe1980.github.io/emob/schemas/events/v1/envelope.json",
@@ -1193,7 +1237,7 @@ async fn sr_038_an_oversized_delivery_is_refused_before_it_is_read() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_session_whose_evidence_fails_never_leaves_csmsd_and_says_why() {
-    // US1.3: a digit changed after signing.
+    // A digit changed after signing.
     let estate = Estate::new("tampered");
     let empd = estate.empd().await;
     let csmsd = estate.csmsd().await;
@@ -1219,7 +1263,6 @@ async fn a_session_whose_evidence_fails_never_leaves_csmsd_and_says_why() {
 // OCA TC_023_3_CSMS
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_token_the_provider_blocked_is_answered_blocked_and_opens_no_transaction() {
-    // US2.1, SR-006.
     let estate = Estate::new("blocked");
     let empd = estate.empd().await;
     let csmsd = estate.csmsd().await;
@@ -1246,7 +1289,7 @@ async fn a_token_the_provider_blocked_is_answered_blocked_and_opens_no_transacti
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sr_032_an_empd_that_does_not_answer_is_an_invalid_with_the_reason_journalled() {
-    // US2.2: fail closed. Nobody listens on the estate's empd port.
+    // Fail closed. Nobody listens on the estate's empd port.
     let estate = Estate::new("empd-down");
     let csmsd = estate.csmsd().await;
     let station = station(csmsd.ocpp).await;
@@ -1281,7 +1324,6 @@ async fn sr_032_an_empd_that_does_not_answer_is_an_invalid_with_the_reason_journ
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sr_036_an_estate_with_no_meter_keys_is_not_ready_and_says_why() {
-    // US3.2, SR-005.
     let estate = Estate::new("no-keys");
     let mut sections: csmsd::estate::Estate = estate.sections();
     sections.meter_keys.clear();
@@ -1296,10 +1338,8 @@ async fn sr_036_an_estate_with_no_meter_keys_is_not_ready_and_says_why() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_second_connection_under_an_identity_already_connected_supersedes_the_first() {
-    // Spec edge case, as corrected: `ocpp-kit` closes the older session, so a
-    // station reconnecting after a partition is not locked out by its own
-    // zombie. Telling an impostor from that reconnect is SR-002's credential
-    // check (spec 005), not this.
+    // `ocpp-kit` closes the older session, so a station that reconnects after a partition is not
+    // locked out by its own old connection. The credential check, not this, keeps an impostor out.
     let estate = Estate::new("twins");
     let empd = estate.empd().await;
     let csmsd = estate.csmsd().await;
@@ -1330,7 +1370,7 @@ async fn a_second_connection_under_an_identity_already_connected_supersedes_the_
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_roamd_restarted_before_the_partner_registered_pushes_the_record_once_after() {
-    // SC-002 for roamd: the consignment is a fact, so a restart between the
+    // The consignment is a fact, so a restart between the
     // receipt and the push loses nothing and sends nothing twice.
     let estate = Estate::new("roamd-restart");
     let (peer, peer_addr) = partner().await;
@@ -1446,16 +1486,15 @@ fn new_station(identity: &str, evse: &str) -> serde_json::Value {
     })
 }
 
-/// Spec 021: a station registered over the API connects at once, without a
-/// restart, with the password minted for it and shown once; retired, it is
-/// refused at once. SR-144 … SR-147.
+/// A station registered over the API connects at once, without a restart, with the password
+/// minted for it and shown once; retired, it is refused at once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sr_144_sr_147_a_station_is_onboarded_and_retired_without_a_restart() {
     let estate = Estate::new("onboard");
     let csmsd = estate.csmsd().await;
     let base = format!("http://{}/v1/csmsd/stations", csmsd.http);
 
-    // SR-147: no token, no station.
+    // No token, no station.
     let (status, _) = send(
         reqwest::Method::POST,
         &base,
@@ -1465,20 +1504,20 @@ async fn sr_144_sr_147_a_station_is_onboarded_and_retired_without_a_restart() {
     .await;
     assert_eq!(status, 401);
 
-    assert_eq!(get(&base, Some(READER)).await.0, 200);
+    assert_eq!(get(&base, Some(reader())).await.0, 200);
     let (status, _) = send(
         reqwest::Method::POST,
         &base,
-        Some(READER),
+        Some(reader()),
         new_station("CP-NEW", "DE*ABC*E00099"),
     )
     .await;
     assert_eq!(status, 403, "a background read cannot register a station");
 
-    // SR-145: a station a tariff nobody defines is refused, naming the field.
+    // A station with a tariff nobody defines is refused, naming the field.
     let mut wrong = new_station("CP-NEW", "DE*ABC*E00099");
     wrong["tariff"] = "nope".into();
-    let (status, body) = send(reqwest::Method::POST, &base, Some(OPERATOR), wrong).await;
+    let (status, body) = send(reqwest::Method::POST, &base, Some(operator()), wrong).await;
     assert_eq!(
         (status, body["field"].as_str()),
         (422, Some("tariff")),
@@ -1488,7 +1527,7 @@ async fn sr_144_sr_147_a_station_is_onboarded_and_retired_without_a_restart() {
     let (status, body) = send(
         reqwest::Method::POST,
         &base,
-        Some(OPERATOR),
+        Some(operator()),
         new_station("CP-NEW", "DE*ABC*E00099"),
     )
     .await;
@@ -1499,11 +1538,11 @@ async fn sr_144_sr_147_a_station_is_onboarded_and_retired_without_a_restart() {
         .to_owned();
     assert_eq!(password.len(), 40);
 
-    // SR-145: the same identity again is refused.
+    // The same identity again is refused.
     let (status, body) = send(
         reqwest::Method::POST,
         &base,
-        Some(OPERATOR),
+        Some(operator()),
         new_station("CP-NEW", "DE*ABC*E00098"),
     )
     .await;
@@ -1513,7 +1552,7 @@ async fn sr_144_sr_147_a_station_is_onboarded_and_retired_without_a_restart() {
         "{body}"
     );
 
-    // SR-146: it connects with that password, now, without a restart.
+    // It connects with that password, now, without a restart.
     assert!(
         boots_as(csmsd.ocpp, "CP-NEW", &password).await,
         "the new station is admitted"
@@ -1523,8 +1562,7 @@ async fn sr_144_sr_147_a_station_is_onboarded_and_retired_without_a_restart() {
         "and only with its password"
     );
 
-    // SR-144: the journal holds the hash and never the password; the facts
-    // name the operator.
+    // The journal holds the hash and never the password; the facts name the operator.
     let journal = std::fs::read_to_string(estate.dir.join("journals/csmsd/journal.jsonl")).unwrap();
     assert!(
         !journal.contains(&password),
@@ -1532,28 +1570,27 @@ async fn sr_144_sr_147_a_station_is_onboarded_and_retired_without_a_restart() {
     );
     assert!(journal.contains("operator:"), "the operator is the actor");
 
-    // Spec 022, SR-149: the boot's IMSI is kept as its network and nowhere
-    // whole; the search finds the station by its carrier.
-    // (The journal is sealed, so what it holds is read through the view.)
+    // Only the network of the boot's IMSI is kept, and the search finds the station by its
+    // carrier. The journal is sealed, so what it holds is read through the view.
     assert!(!journal.contains(IMSI), "the IMSI is not journalled");
-    let (status, view) = get(&format!("{base}/CP-NEW"), Some(OPERATOR)).await;
+    let (status, view) = get(&format!("{base}/CP-NEW"), Some(operator())).await;
     assert_eq!(status, 200);
     assert!(!view.contains(IMSI), "{view}");
     assert!(view.contains("26201"), "{view}");
-    let (status, found) = get(&format!("{base}?q=telekom"), Some(OPERATOR)).await;
+    let (status, found) = get(&format!("{base}?q=telekom"), Some(operator())).await;
     assert_eq!(status, 200);
     assert!(found.contains("CP-NEW"), "{found}");
 
-    // SR-152, SR-151: the map is behind the operators and refuses a bad area.
+    // The map is behind the operators and refuses a bad area.
     let map = format!("http://{}/v1/csmsd/map", csmsd.http);
     assert_eq!(get(&map, None).await.0, 401);
-    let (status, body) = get(&format!("{map}?area=a,b"), Some(OPERATOR)).await;
+    let (status, body) = get(&format!("{map}?area=a,b"), Some(operator())).await;
     assert_eq!(status, 400, "{body}");
-    let (status, body) = get(&map, Some(OPERATOR)).await;
+    let (status, body) = get(&map, Some(operator())).await;
     assert_eq!(status, 200);
     assert!(body.contains(r#""identity":"CP-NEW""#), "{body}");
 
-    // Spec 023: a note, under the operator, bounded, found, removed.
+    // A note, under the operator, bounded, found, removed.
     let notes = format!("{base}/CP-NEW/notes");
     let tor = serde_json::json!({"text": "Zugang über Tor 3, <b>Schlüssel</b> beim Pförtner"});
     let (status, _) = send(reqwest::Method::POST, &notes, None, tor.clone()).await;
@@ -1561,7 +1598,7 @@ async fn sr_144_sr_147_a_station_is_onboarded_and_retired_without_a_restart() {
     let (status, body) = send(
         reqwest::Method::POST,
         &notes,
-        Some(OPERATOR),
+        Some(operator()),
         serde_json::json!({"text": "x".repeat(501)}),
     )
     .await;
@@ -1570,9 +1607,9 @@ async fn sr_144_sr_147_a_station_is_onboarded_and_retired_without_a_restart() {
         (422, Some("text")),
         "SR-154"
     );
-    let (status, body) = send(reqwest::Method::POST, &notes, Some(OPERATOR), tor).await;
+    let (status, body) = send(reqwest::Method::POST, &notes, Some(operator()), tor).await;
     assert_eq!((status, body["number"].as_u64()), (201, Some(1)), "{body}");
-    let (_, view) = get(&format!("{base}/CP-NEW"), Some(OPERATOR)).await;
+    let (_, view) = get(&format!("{base}/CP-NEW"), Some(operator())).await;
     let view: serde_json::Value = serde_json::from_str(&view).unwrap();
     assert_eq!(view["notes"][0]["number"], 1);
     assert!(
@@ -1582,13 +1619,13 @@ async fn sr_144_sr_147_a_station_is_onboarded_and_retired_without_a_restart() {
             .starts_with("operator:"),
         "SR-156: the note names its author: {view}"
     );
-    let (_, found) = get(&format!("{base}?q=tor+3"), Some(OPERATOR)).await;
+    let (_, found) = get(&format!("{base}?q=tor+3"), Some(operator())).await;
     assert!(found.contains("CP-NEW"), "a note is searchable: {found}");
     let remove = format!("{notes}/1/remove");
     let (status, _) = send(
         reqwest::Method::POST,
         &remove,
-        Some(OPERATOR),
+        Some(operator()),
         serde_json::Value::Null,
     )
     .await;
@@ -1596,12 +1633,12 @@ async fn sr_144_sr_147_a_station_is_onboarded_and_retired_without_a_restart() {
     let (status, _) = send(
         reqwest::Method::POST,
         &remove,
-        Some(OPERATOR),
+        Some(operator()),
         serde_json::Value::Null,
     )
     .await;
     assert_eq!(status, 404, "a note is removed once");
-    let (_, view) = get(&format!("{base}/CP-NEW"), Some(OPERATOR)).await;
+    let (_, view) = get(&format!("{base}/CP-NEW"), Some(operator())).await;
     assert!(
         !view.contains("Tor 3"),
         "a removed note leaves the view: {view}"
@@ -1612,7 +1649,7 @@ async fn sr_144_sr_147_a_station_is_onboarded_and_retired_without_a_restart() {
     let (status, body) = send(
         reqwest::Method::POST,
         &retire,
-        Some(OPERATOR),
+        Some(operator()),
         serde_json::json!({"reason": "x"}),
     )
     .await;
@@ -1624,7 +1661,7 @@ async fn sr_144_sr_147_a_station_is_onboarded_and_retired_without_a_restart() {
     let (status, _) = send(
         reqwest::Method::POST,
         &retire,
-        Some(OPERATOR),
+        Some(operator()),
         serde_json::json!({"reason": "dismantled after the lease ended"}),
     )
     .await;
@@ -1636,7 +1673,7 @@ async fn sr_144_sr_147_a_station_is_onboarded_and_retired_without_a_restart() {
     csmsd.kill().await;
 }
 
-// ── spec 025: a point is held ───────────────────────────────────────────────
+// ── a point is held ───────────────────────────────────────────────
 
 /// What a station that keeps reservations answers: `ReserveNow` with
 /// `status`, `CancelReservation` `Accepted`; every request it saw, by action.
@@ -1687,7 +1724,7 @@ async fn reserve(
     send(
         reqwest::Method::POST,
         &format!("http://{}/v1/csmsd/stations/CP-1/reservations", csmsd.http),
-        Some(OPERATOR),
+        Some(operator()),
         serde_json::json!({ "uid": card, "minutes": minutes, "reason": "fleet car due at nine" }),
     )
     .await
@@ -1707,10 +1744,10 @@ async fn sr_178_a_held_point_charges_only_its_card_and_ends_honoured() {
     let (status, again) = reserve(&csmsd, OTHER_CARD, 30).await;
     assert_eq!(status, 422, "one reservation per point: {again}");
 
-    // SR-176: the view names the card by its tail, never its UID.
+    // The view names the card by its tail, never its UID.
     let (_, page) = get(
         &format!("http://{}/v1/csmsd/stations/CP-1", csmsd.http),
-        Some(OPERATOR),
+        Some(operator()),
     )
     .await;
     assert!(
@@ -1805,7 +1842,7 @@ async fn a_held_point_is_cancelled_on_the_station_and_expires_on_time() {
             "http://{}/v1/csmsd/stations/CP-1/reservations/{number}/cancel",
             csmsd.http
         ),
-        Some(OPERATOR),
+        Some(operator()),
         serde_json::json!({}),
     )
     .await;
@@ -1876,7 +1913,7 @@ async fn native_billing_attribution_survives_restart_and_excludes_stop_credentia
         station.shutdown(Duration::from_secs(1)).await;
         start.kill().await;
 
-        // The new process no longer publishes the accepted plan.
+        // The new process does not publish the withdrawn plan.
         let mut withdrawn: csmsd::estate::Estate = estate.sections();
         withdrawn.public_plans.clear();
         let restarted = estate.csmsd_clocked(withdrawn, clock).await;
@@ -1975,7 +2012,7 @@ async fn enrol_fleet_card(empd: SocketAddr) -> (serde_json::Value, serde_json::V
     let (status, review) = send(
         reqwest::Method::POST,
         &format!("{owner}/preview"),
-        Some(OPERATOR),
+        Some(operator()),
         request,
     )
     .await;
@@ -1983,7 +2020,7 @@ async fn enrol_fleet_card(empd: SocketAddr) -> (serde_json::Value, serde_json::V
     let (status, agreement) = send(
         reqwest::Method::POST,
         &format!("{owner}/confirm"),
-        Some(OPERATOR),
+        Some(operator()),
         json!({"operation":review["operation"]}),
     )
     .await;
@@ -2061,10 +2098,9 @@ fn signed_events_2x(transaction: &str, card: &str) -> Vec<serde_json::Value> {
     events
 }
 
-/// SR-120, SR-121, SR-126: on a shared journal store a second instance stands
-/// by while the writer renews its lease, takes over once the writer is gone
-/// with everything it acknowledged, and an instance another one took the
-/// journal from stops at its next decision.
+/// On a shared journal store a second instance stands by while the writer renews its lease. It
+/// takes over once the writer is gone, with everything the writer acknowledged. An instance
+/// whose journal another one took stops at its next decision.
 // 047-journal-on-factlog/SR-120
 // 047-journal-on-factlog/SR-121
 // 047-journal-on-factlog/SR-126
@@ -2145,9 +2181,8 @@ async fn sr_120_sr_121_a_standby_takes_over_a_dead_writer_and_loses_nothing() {
     second.kill().await;
 }
 
-/// SR-130, SR-131, SR-132: the operations listener counts every request under
-/// its route template — never the path, which can carry an identifier — and
-/// the public port serves no probe and no metric.
+/// The operations listener counts every request under its route template, never the path, which
+/// can carry an identifier. The public port serves no probe and no metric.
 // 048-stack-conformance/SR-130
 // 048-stack-conformance/SR-131
 // 048-stack-conformance/SR-132
@@ -2187,9 +2222,8 @@ async fn listening(addr: SocketAddr) -> bool {
     tokio::net::TcpStream::connect(addr).await.is_ok()
 }
 
-/// SR-121: a standby waiting for the writer's lease binds none of its OCPP,
-/// public or operations ports — a station cannot connect and no probe
-/// answers — until it has taken the journal over; then all three answer.
+/// A standby waiting for the writer's lease binds none of its OCPP, public or operations ports
+/// until it has taken the journal over; then all three answer.
 // 047-journal-on-factlog/SR-121
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sr_121_a_standby_binds_no_port_until_it_writes() {
@@ -2232,8 +2266,10 @@ async fn sr_121_a_standby_binds_no_port_until_it_writes() {
             "the standby's {name} port {addr} is bound"
         );
     }
-    let station =
-        MockStation::connect(&format!("ws://{}/ocpp", ports.0), "CP-1").expect("a client");
+    let station = MockStation::builder("CP-1")
+        .versions([ocpp_kit::Version::V1_6])
+        .connect(&format!("ws://{}/ocpp", ports.0))
+        .expect("a client");
     let booted = tokio::time::timeout(
         Duration::from_secs(2),
         station.boot(ocpp_kit::Version::V1_6),
@@ -2265,10 +2301,19 @@ async fn sr_121_a_standby_binds_no_port_until_it_writes() {
     standby.kill().await;
 }
 
-/// SR-120: the real `csmsd` binary, writing to a shared store, is deposed by
-/// another instance claiming the journal: the station's next Authorize is not
-/// accepted, an operator's HTTP decision is not taken, and the process exits
-/// 75 so an orchestrator restarts it as a standby.
+/// A daemon a failed test does not leave running.
+struct Killed(std::process::Child);
+
+impl Drop for Killed {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// The real `csmsd` binary, writing to a shared store, loses the journal to another instance:
+/// the station's next Authorize is not accepted, an operator's HTTP decision is not taken, and
+/// the process exits 75, so that an orchestrator restarts it as a standby.
 // 047-journal-on-factlog/SR-120
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sr_120_a_deposed_csmsd_refuses_ocpp_and_http_and_exits_non_zero() {
@@ -2288,7 +2333,7 @@ async fn sr_120_a_deposed_csmsd_refuses_ocpp_and_http_and_exits_non_zero() {
     let (ocpp, http, ops) = (free_port(), estate.csmsd_http, free_port());
     let values = env();
     let log = std::fs::File::create(estate.dir.join("csmsd.log")).unwrap();
-    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_csmsd"))
+    let child = std::process::Command::new(env!("CARGO_BIN_EXE_csmsd"))
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .envs(
@@ -2296,8 +2341,7 @@ async fn sr_120_a_deposed_csmsd_refuses_ocpp_and_http_and_exits_non_zero() {
                 "EMOB_WEBHOOK_SECRET",
                 "WAREHOUSE_SIGNING_KEY",
                 "EMOB_SERVICE_TOKEN",
-                "EMOB_DESK_READ_TOKEN",
-                "EMOB_OPERATOR_TOKEN",
+                "SITED_BETRIEBSHOF_TOKEN",
                 "EMPD_DATA_KEY",
                 "ROAMD_DATA_KEY",
                 "CSMSD_DATA_KEY",
@@ -2319,6 +2363,7 @@ async fn sr_120_a_deposed_csmsd_refuses_ocpp_and_http_and_exits_non_zero() {
         .stderr(log)
         .spawn()
         .expect("the csmsd binary runs");
+    let mut child = Killed(child);
     let mut ready = false;
     for _ in 0..200 {
         if reqwest::get(format!("http://{ops}/readyz"))
@@ -2328,7 +2373,7 @@ async fn sr_120_a_deposed_csmsd_refuses_ocpp_and_http_and_exits_non_zero() {
             ready = true;
             break;
         }
-        assert!(child.try_wait().unwrap().is_none(), "csmsd exited early");
+        assert!(child.0.try_wait().unwrap().is_none(), "csmsd exited early");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(ready, "csmsd became ready");
@@ -2364,7 +2409,7 @@ async fn sr_120_a_deposed_csmsd_refuses_ocpp_and_http_and_exits_non_zero() {
     );
     let noted = reqwest::Client::new()
         .post(format!("http://{http}/v1/csmsd/stations/CP-1/notes"))
-        .bearer_auth(OPERATOR)
+        .bearer_auth(operator())
         .json(&serde_json::json!({ "text": "nach der Übernahme" }))
         .send()
         .await;
@@ -2377,14 +2422,13 @@ async fn sr_120_a_deposed_csmsd_refuses_ocpp_and_http_and_exits_non_zero() {
     // It stops at once and exits after the drain window, while the station
     // is still connected.
     for _ in 0..1200 {
-        if let Some(status) = child.try_wait().unwrap() {
+        if let Some(status) = child.0.try_wait().unwrap() {
             exit = Some(status);
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let Some(exit) = exit else {
-        let _ = child.kill();
         panic!(
             "a deposed csmsd kept running: {}",
             std::fs::read_to_string(estate.dir.join("csmsd.log")).unwrap_or_default()
@@ -2400,11 +2444,10 @@ async fn sr_120_a_deposed_csmsd_refuses_ocpp_and_http_and_exits_non_zero() {
     empd.kill().await;
 }
 
-/// Spec 053 `[AFIR Art. 5(1)]`: a 2.1 station's own terminal takes the card.
-/// The session starts without a provider, settles ad hoc, and the settlement
-/// is journalled once. Its answer carries the receipt link, and the receipt
-/// shows what the card paid. The two certificate calls get a defined
-/// `Failed` instead of a protocol error.
+/// A 2.1 station's own terminal takes the card `[AFIR Art. 5(1)]`. The session starts without a
+/// provider and settles ad hoc, and the settlement is journalled once. Its answer carries the
+/// receipt link, and the receipt shows what the card paid. The two certificate calls get a
+/// defined `Failed`, not a protocol error.
 // 053-afir-2027-at-the-station/SR-404
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_card_paid_at_the_station_settles_and_its_receipt_shows_the_payment() {
@@ -2483,7 +2526,7 @@ async fn call_2x(
     serde_json::from_str(answer.payload().expect("a response").get()).unwrap()
 }
 
-// ── spec 060: a start on a feeder ───────────────────────────────────────────
+// ── a start on a feeder ───────────────────────────────────────────
 
 /// A 2.0.1 station that answers `RequestStartTransaction` with `status` when the
 /// request carries a charging profile and `Accepted` when it does not; every start

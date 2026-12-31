@@ -1,7 +1,6 @@
 """Time the station search/detail/return journey against a loopback cargo xtask demo."""
 
 import argparse
-import base64
 import json
 from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPConnection
@@ -45,8 +44,7 @@ def main():
     estate = urlsplit(values["heute"])
     if estate.scheme != "http" or estate.hostname != "127.0.0.1" or not estate.port:
         parser.error("expected the local demo desk")
-    token = base64.b64encode(f"demo:{values['token']}".encode()).decode()
-    headers = {"Authorization": f"Basic {token}"}
+    headers = {"Cookie": values["cookie"]}
     measure(estate, headers)
     for workers in (1, 16):
         with ThreadPoolExecutor(workers) as pool:

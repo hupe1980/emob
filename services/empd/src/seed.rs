@@ -1,10 +1,9 @@
 //! The estate's `[[contracts]]`, journalled once.
 //!
-//! The contracts and initial card standing for a first deployment come from
-//! the estate. A restart preserves the standing last recorded by the provider. Each is applied through
-//! the book's journalled facts. A repeated seed leaves the journal unchanged.
-//! Changing or removing a configured printed number updates the keyed search
-//! index while preserving the card's standing.
+//! The contracts and initial card standing of a first deployment come from the estate. A
+//! repeated seed leaves the journal unchanged, and a restart keeps the standing last
+//! recorded. Changing or removing a configured printed number updates the keyed search
+//! index and keeps the card's standing.
 
 use emob_roam::TokenType;
 use emob_service::Actor;

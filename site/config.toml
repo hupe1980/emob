@@ -1,11 +1,10 @@
 base_url = "https://hupe1980.github.io/emob"
 title = "emob"
-description = "Open-source EV charging software for Europe: CSMS and eMSP back office in Rust — OCPP 2.1, OCPI 2.3.0, Eichrecht-verified billing, AFIR compliance as code."
+description = "Open-source EV charging software in Rust: a CSMS for OCPP 1.6 to 2.1, OCPI roaming, Eichrecht-verified billing and AFIR rules. Try it in one command."
 default_language = "en"
 compile_sass = false
 build_search_index = false
-generate_feeds = true
-feed_filenames = ["atom.xml"]
+generate_feeds = false
 
 [markdown]
 smart_punctuation = true
@@ -13,59 +12,62 @@ insert_anchor_links = "heading"
 
 [extra]
 repository = "https://github.com/hupe1980/emob"
-tagline    = "open-source charging operations for the European market"
+tagline    = "open-source EV charging software: CSMS and billing"
 msrv       = "1.96"
 # check-concepts verifies the calendar, workspace test and crate counts.
-stat_obligations = "51"
-stat_tests = "1830"
+stat_obligations = "52"
+stat_tests = "1928"
 stat_crates      = "18"
-stat_floats      = "0"
-stat_curves      = "5"
 
-keywords = "EV charging, CPO, EMP, eMSP, CSMS, OCPP 2.1, OCPI 2.3.0, OICP, ISO 15118, OCMF, Eichrecht, Eichfrist, AFIR, NIS2, Cyber Resilience Act, DATEX II, Plug and Charge, roaming, CDR, Rust, charging station management"
+keywords = "EV charging software, CSMS, CPO, eMSP, OCPP 2.1, OCPI 2.3.0, OCMF, Eichrecht, AFIR, ISO 15118, Plug and Charge, § 14a EnWG, EEBUS, THG-Quote, DATEX II, EN 16931, XRechnung, Rust"
 
+# The order of the documentation: cards, footer, page navigation and pager.
+[[extra.nav]]
+title = "Run emob"
+pages = ["getting-started", "run-the-estate", "desk", "operate", "sign-in", "agents"]
+[[extra.nav]]
+title = "Stations and grid"
+pages = ["ocpp", "ocpp-conformance", "plug-and-charge", "smart-charging", "bidirectional", "locations"]
+[[extra.nav]]
+title = "Prices, bills and roaming"
+pages = ["pricing", "eichrecht", "settlement", "roaming", "compliance"]
+[[extra.nav]]
+title = "Build with emob"
+pages = ["architecture", "interfaces", "service-sdk", "emobtest", "glossary"]
+
+[[extra.faq]]
+q = "What is emob?"
+a = "emob is open-source software for running EV charging stations and driver contracts. It is a charging station management system (CSMS) for OCPP, with roaming over OCPI, verified billing and the data feed that AFIR requires. You run it on your own servers."
 [[extra.faq]]
 q = "How do I try emob?"
-a = "Run just demo in the checkout. It starts six services, three simulated charging stations and two local OCPI partners. The printed links open Heute, a driver receipt and the customer portal."
+a = "Clone the repository and run just demo. It starts simulated stations, seven services and two test partners on your machine, and prints links to the operator desk, a driver's receipt and an invoice. Ctrl-C removes everything."
 [[extra.faq]]
-q = "How can a driver check a charge?"
-a = "The receipt shows energy, price lines and the meter key. Drivers can verify signed OCMF readings in the browser or download the transparency file for S.A.F.E. Transparenzsoftware. A charge at a roaming partner's point appears in the portal history with the partner's verified signed values."
+q = "Which OCPP and OCPI versions does emob support?"
+a = "Stations connect over OCPP 1.6J, 2.0.1 or 2.1. Roaming partners connect over OCPI 2.3.0, 2.2.1 or 2.1.1, both as operator and as provider. OICP for Hubject exists as a Rust library only."
 [[extra.faq]]
-q = "What can an operator do in Heute?"
-a = "Investigate refused sessions, manage stations and reservations, issue or replace driver cards, invite customers to the portal and close billing months. Finance staff follow each month handed to the account system and credit single lines."
+q = "How does emob meet German Eichrecht?"
+a = "It bills only meter values whose OCMF signature holds under the meter's registered key and whose session has no gap. The driver can check the same values on the receipt page or in the S.A.F.E. Transparenzsoftware. A session that fails is not billed, and the receipt says why."
 [[extra.faq]]
-q = "Which interfaces are available?"
-a = "The CSMS accepts OCPP 1.6J, 2.0.1 and 2.1. The estate speaks OCPI 2.3.0, 2.2.1 and 2.1.1 with roaming partners in both directions, publishes DATEX II charging data and produces EN 16931 invoices for partners. Rust libraries also provide OICP conversion, SEPA files and ISO 15118 certificate validation."
-[[extra.faq]]
-q = "Does emob read EVSE IDs and contract IDs like OCPI and OICP do?"
-a = "Yes. EVSE IDs and eMAIDs follow the ISO 15118-2 patterns as written, and a test holds emob, ocpi-kit and oicp-kit to one verdict on each id. A refusal names the rule and the character position, never the id, so it is safe to log."
-[[extra.faq]]
-q = "Does emob support Plug & Charge?"
-a = "Yes. The CSMS verifies the contract certificate chain a station forwards in OCPP Authorize against configured PKI pools, under ISO 15118-20 and ISO 15118-2 rules, and checks that the eMAID on the certificate is the token sent. It relays a station's OCSP status request only to responders the pools name."
-[[extra.faq]]
-q = "Does emob track when a charger's meter must be re-verified?"
-a = "Yes. The compliance calendar computes each meter's Eichfrist under MessEV § 34: eight years from the placing on the market, to the end of that year. It also takes into account a late re-verification, an authority's extension, an early end and a timely application. The compliance sweep names the day each meter lapses and the § 38 deadline, ten weeks earlier, to apply for verification."
-[[extra.faq]]
-q = "Can a driver pay by card at the station?"
-a = "Yes, on OCPP 2.x stations with their own payment terminal. The session is billed at the ad-hoc price, the terminal's OCPP 2.1 settlement is recorded once, and the receipt shows what the card paid."
-[[extra.faq]]
-q = "How does an operator show AFIR 2027 compliance per charge point?"
-a = "The compliance calendar judges each point's profile against every AFIR duty. The station page adds what the point did: when it last settled a card payment and verified an ISO 15118-20 Plug & Charge contract, or that it never did. Erasing a driver keeps this record."
-[[extra.faq]]
-q = "Can an operator publish a charging success rate?"
-a = "Yes. The desk computes each month's share of recorded sessions that settled, with its fraction, causes and method. A closed month is published once as JSON and a script-free page, with groups of fewer than five sessions withheld."
-[[extra.faq]]
-q = "Who bills the driver, and where are payments kept?"
-a = "emob rates each charge and closes the customer's month. An account system such as konto issues the bill, takes the payment and keeps the balance; it receives each closed month as signed CloudEvents. emob itself invoices roaming partners and records ad-hoc card payments at the station."
-[[extra.faq]]
-q = "How do drivers sign in to the customer portal?"
-a = "At the operator's own OpenID Connect provider, with authorization code and PKCE. emob keeps no customer password, and tokens never reach the browser."
+q = "Is emob ready for production?"
+a = "emob is experimental: APIs can change between releases before 1.0. It is tested with simulated stations and partners, so test your own stations, partners and grid connection before you go live."
 [[extra.faq]]
 q = "Is emob OCPP certified?"
-a = "No. emob has no OCA certification. Its CSMS tests exercise a set of the Open Charge Alliance's OCPP 1.6 and 2.0.1 test cases, and the OCPP conformance page lists each one with the test that covers it."
+a = "No. emob has no certification from the Open Charge Alliance. The OCPP conformance page lists the alliance's test cases that emob's own tests cover."
 [[extra.faq]]
-q = "How is emob tested against misbehaving stations?"
-a = "Seeded hostile stations send OCPP 1.6, 2.0.1 and 2.1 traffic to the running CSMS: sessions broken in their order, and every station action generated and broken one field at a time by ocpp-kit, whose strict decoder names the error the CSMS must answer. Hostile OCPI partners do the same to the roaming service. CI runs a fixed and a fresh seed on every push."
+q = "Who bills the driver?"
+a = "Your account system, such as konto. emob prices each session, closes the month and hands over the lines; the account system sends the bill and collects the money. emob itself issues the invoices to roaming partners."
 [[extra.faq]]
-q = "What deployment has been tested?"
-a = "Acceptance runs use a single-host estate, simulated stations and local recipients. External connections and physical charging equipment require installation-specific checks."
+q = "Can a driver pay by card at the station?"
+a = "Yes, at OCPP 2.x stations with their own payment terminal. The session is billed at the ad-hoc price, and the receipt shows what the card paid."
+[[extra.faq]]
+q = "Does emob carry out § 14a EnWG limits?"
+a = "Yes, for charge points that are not public. A controller at the site takes the grid operator's limit from the control box over EEBUS, shares it among the stations and keeps the evidence."
+[[extra.faq]]
+q = "Can emob file the THG-Quote?"
+a = "It prepares the filing. The desk collects a year of verified energy, says what each charge point misses and makes the file for the Umweltbundesamt, which you send yourself."
+[[extra.faq]]
+q = "Do AI agents act on their own in emob?"
+a = "emob's five agents are fixed programs without a language model. They may restart a stuck station within limits you set. Anything that moves money waits for a person."
+[[extra.faq]]
+q = "What does emob cost?"
+a = "Nothing. It is licensed under MIT or Apache-2.0."

@@ -41,6 +41,7 @@ impl Composed {
             revision: None,
             valid_from: Some(valid_from),
             holder_digest: Some(self.digest.clone()),
+            receivable: None,
             at,
         }
     }

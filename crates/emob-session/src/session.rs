@@ -1,10 +1,7 @@
-//! The session itself, and the states it may legally be in.
+//! The session and the states it may be in.
 //!
-//! A session is not a row that gets updated. It is a sequence of events with an
-//! order the protocol guarantees — authorised, plugged, charging, suspended,
-//! ended — and a state machine that refuses the transitions the protocol
-//! forbids. Modelling it as mutable fields is how a session ends twice, or
-//! delivers energy after it stopped, and both of those reach an invoice.
+//! Transitions the protocol forbids are refused, so a session cannot end twice
+//! or deliver energy after its end.
 
 use emob_core::{Activity, Direction, Energy, EvseId, SessionId};
 
@@ -17,29 +14,19 @@ use crate::split::{SessionSplit, SplitError, into_periods};
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
 pub enum SessionState {
-    /// Authorised, but no energy has moved. A reservation, or a cable not yet
+    /// Authorised, but no energy has moved: a reservation, or a cable not yet
     /// plugged in.
     Pending,
     /// Energy is moving.
     Charging,
-    /// Plugged in and authorised, and **the vehicle** has stopped asking for
-    /// power — the battery is full, or the car paused its own charge.
-    ///
-    /// This is the occupancy `[AFIR Art. 5(4)]` lets a fast charger price per
-    /// minute, and the only state that is.
+    /// Plugged in and authorised, but the vehicle has stopped asking for power.
+    /// A fast charger may price this time per minute `[AFIR Art. 5(4)]`.
     SuspendedByVehicle,
-    /// Plugged in and authorised, and **the operator** has stopped offering
-    /// power while the vehicle is still asking for it — a charging profile
-    /// holding the point at zero, a `[EnWG §14a]` dimming, a grid limit, a
-    /// fault.
+    /// Plugged in and authorised, but the operator offers no power: a charging
+    /// profile at zero, a `[EnWG §14a]` limit, a grid limit or a fault.
     ///
-    /// Kept apart from [`Self::SuspendedByVehicle`] because the two are priced
-    /// differently and one boolean cannot say which. OCPP has said which since
-    /// 2.0.1 — `SuspendedEV` against `SuspendedEVSE` — and
-    /// `[OCPI 2.3.0 §mod_cdrs_chargingperiod_class]` corrected its own
-    /// definition of `PARKING_TIME` to the vehicle's demand precisely so that a
-    /// driver is not billed a loitering fee for the operator's own curtailment.
-    /// Collapsing them here is what puts that fee on the invoice.
+    /// Kept apart from [`Self::SuspendedByVehicle`] because the driver pays no
+    /// occupancy fee for it `[OCPI 2.3.0 §mod_cdrs_chargingperiod_class]`.
     SuspendedByOperator,
     /// Over. Nothing further may be added.
     Ended,
@@ -52,12 +39,8 @@ impl SessionState {
         matches!(self, Self::Ended)
     }
 
-    /// Whether a transition to `next` is one the protocol allows.
-    ///
-    /// Written as one arm per rule rather than as the shortest expression that
-    /// computes the same booleans. The table *is* the specification of a
-    /// session's life, and a reader checking it against OCPP needs to find each
-    /// rule where it lives.
+    /// Whether the protocol allows a transition to `next`. One arm per rule, so
+    /// that each can be checked against OCPP.
     #[must_use]
     #[allow(
         clippy::match_same_arms,
@@ -66,22 +49,19 @@ impl SessionState {
     )]
     pub const fn can_transition_to(self, next: Self) -> bool {
         match (self, next) {
-            // Nothing follows the end.
             (Self::Ended, _) => false,
             // A session may start charging, be held at zero, or be abandoned.
             (
                 Self::Pending,
                 Self::Charging | Self::SuspendedByVehicle | Self::SuspendedByOperator | Self::Ended,
             ) => true,
-            // Charging may pause — for either reason — or finish; it may not go
-            // back to pending, because energy has already moved.
+            // Charging may pause or finish; it may not go back to pending.
             (
                 Self::Charging,
                 Self::SuspendedByVehicle | Self::SuspendedByOperator | Self::Ended,
             ) => true,
-            // A suspended session may resume, finish, or change *why* it is
-            // suspended: a car that fills while the point is curtailed has
-            // moved from one to the other, and both intervals are priced.
+            // A suspended session may resume, finish, or change why it is
+            // suspended: a car may fill up while the point is curtailed.
             (
                 Self::SuspendedByVehicle | Self::SuspendedByOperator,
                 Self::Charging | Self::SuspendedByVehicle | Self::SuspendedByOperator | Self::Ended,
@@ -92,10 +72,6 @@ impl SessionState {
 }
 
 /// Why a session ended.
-///
-/// Worth recording separately from the state because a dispute usually turns on
-/// it: a session the operator cut off is a different conversation from one the
-/// driver ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
@@ -119,14 +95,8 @@ pub enum EndReason {
     Other,
 }
 
-/// One state the session was in, and when it entered it.
-///
-/// The history exists because "suspended" is not a status light, it is an
-/// interval that gets priced: `[AFIR Art. 5(4)]` lets a fast charger add an
-/// occupancy fee per minute for the time the vehicle is connected and not
-/// charging. A state field with no timestamp can say the session *is*
-/// suspended and never say for how long, which is precisely the number the
-/// article turns on.
+/// One state the session was in, and when it entered it. The time is needed to
+/// price an occupancy fee per minute `[AFIR Art. 5(4)]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct StateChange {
@@ -158,26 +128,13 @@ pub struct Session {
     /// Every state the session has been in, in order, starting with
     /// [`SessionState::Pending`] at [`Self::started_at`].
     history: Vec<StateChange>,
-    /// The energy it moved, by direction.
-    ///
-    /// A vector rather than one series because a bidirectional session has two
-    /// registers counting two quantities, and they never net.
+    /// The energy it moved, one series per direction. Directions never net.
     pub series: Vec<MeterSeries>,
-    /// The vehicle-communication generation this session actually negotiated.
+    /// The vehicle-communication protocol this session negotiated.
     ///
-    /// # A different fact from the one the compliance calendar reads
-    ///
-    /// `emob_core::V2gCommunication` says what a **charger implements**, which
-    /// is what every `[DA-656 Anh. 2.1.x]` duty is judged on. This says what
-    /// two parties agreed on the wire, once, at an instant. A point that
-    /// implements -2 and -20 and negotiates -2 with a 2018 car is compliant and
-    /// had a -2 session, and until there was a Plug & Charge crate there was
-    /// nothing to put the second fact on.
-    ///
-    /// `None` for a session that negotiated nothing high-level — an RFID card
-    /// on a PWM point — which is not the same as *"nobody recorded it"* and is
-    /// why [`Self::contradicts_its_own_protocol`] asks about the pair rather
-    /// than about this field alone.
+    /// `emob_core::V2gCommunication` says what a charger implements, which the
+    /// `[DA-656 Anh. 2.1.1]` duty is judged on; this is what one session used.
+    /// `None` when nothing was negotiated or recorded.
     pub negotiated: Option<emob_core::V2gProtocol>,
 }
 
@@ -213,19 +170,12 @@ impl Session {
         self
     }
 
-    /// Whether the session's authorisation and its negotiated protocol are two
-    /// stories about one event.
+    /// Whether the authorisation and the negotiated protocol contradict each
+    /// other.
     ///
-    /// Plug & Charge is ISO 15118's. DIN SPEC 70121 is external identification
-    /// only — a card or an app — so a session recorded as `din70121` and
-    /// authorised by a contract certificate is a claim no charger can have
-    /// made, and the pair is the only place it becomes checkable: each half on
-    /// its own is a perfectly ordinary value.
-    ///
-    /// The same shape as the cross-check between an authorisation path and a
-    /// signed record's identification level, one field along — and it answers
-    /// `false` where the protocol was not recorded, because a fact nobody
-    /// stated contradicts nothing.
+    /// DIN SPEC 70121 supports external identification only, so it cannot have
+    /// carried a contract certificate. `false` when the protocol was not
+    /// recorded.
     #[must_use]
     pub fn contradicts_its_own_protocol(&self) -> bool {
         self.authorization.path == crate::AuthPath::PlugAndCharge
@@ -259,20 +209,12 @@ impl Session {
             .map(|change| change.state)
     }
 
-    /// What the session says it was doing across the whole of `[from, to)`.
+    /// What the session was doing across the whole of `[from, to)`.
     ///
-    /// `None` for an interval the record does not answer with one word: one
-    /// that spans a transition, one before the session started, one after it
-    /// ended, an empty one — and one in [`SessionState::Pending`], which is
-    /// authorised with no vehicle demand yet and no operator refusal either.
-    ///
-    /// This is the question `emob-cdr` asks of every period it prices, and it
-    /// is deliberately **one** question rather than two booleans. Asking
-    /// "was it charging" and "was it suspended" separately leaves the third
-    /// answer — the operator withholding power from a vehicle that is asking —
-    /// indistinguishable from the second, which is exactly the conflation
-    /// `[OCPI 2.3.0 §mod_cdrs_chargingperiod_class]` corrected its own
-    /// definition of `PARKING_TIME` to remove. See [`Activity`].
+    /// `None` when the interval spans a transition, lies before the start or
+    /// after the end, is empty, or is in [`SessionState::Pending`]. Withheld
+    /// power is its own answer, because it is not priced as parking
+    /// `[OCPI 2.3.0 §mod_cdrs_chargingperiod_class]`. See [`Activity`].
     #[must_use]
     pub fn activity_throughout(
         &self,
@@ -282,7 +224,6 @@ impl Session {
         if to <= from {
             return None;
         }
-        // No transition may land strictly inside the interval.
         if self
             .history
             .iter()
@@ -299,10 +240,7 @@ impl Session {
     }
 
     /// Whether the session was suspended for the whole of `[from, to)`, for
-    /// either reason.
-    ///
-    /// The protocol's question. **Which** reason is the one money turns on, and
-    /// that is [`Self::activity_throughout`].
+    /// either reason. [`Self::activity_throughout`] says which.
     #[must_use]
     pub fn suspended_throughout(
         &self,
@@ -317,19 +255,8 @@ impl Session {
 
     /// Whether the session was charging for the whole of `[from, to)`.
     ///
-    /// # Not the negation of [`Self::suspended_throughout`]
-    ///
-    /// There are four states and two of them are neither: a [`Pending`] session
-    /// is authorised with no energy moving, and an [`Ended`] one is over. Both
-    /// are "connected and not charging" — which is what `[AFIR Art. 5(4)]`'s
-    /// occupancy fee prices — and neither is suspended.
-    ///
-    /// This is the question `emob-cdr` asks of every period it prices, metered
-    /// or not: a period is charging when the operator's own record says it was,
-    /// and occupancy otherwise. Asking `!suspended_throughout` instead reads
-    /// "the session never said suspended" as "the vehicle was charging", which
-    /// is an absence standing in for a claim — and bills the minute a car sat
-    /// `EVConnected` before its charge began as charging time.
+    /// Not the negation of [`Self::suspended_throughout`]: [`Pending`] and
+    /// [`Ended`] are neither.
     ///
     /// [`Pending`]: SessionState::Pending
     /// [`Ended`]: SessionState::Ended
@@ -346,11 +273,9 @@ impl Session {
     ///
     /// # Errors
     ///
-    /// [`SessionError::IllegalTransition`] when the protocol forbids it —
-    /// above all, anything at all after the session ended.
+    /// [`SessionError::IllegalTransition`] when the protocol forbids it;
     /// [`SessionError::TimeWentBackwards`] when the instant precedes the last
-    /// transition, because a history that is not ordered cannot be read as
-    /// intervals.
+    /// transition.
     pub fn transition_to(
         &mut self,
         next: SessionState,
@@ -396,9 +321,8 @@ impl Session {
     ///
     /// # Errors
     ///
-    /// [`SessionError::AlreadyEnded`] once the session is final — a series
-    /// arriving after the end is either a late duplicate or a different
-    /// session, and guessing which is how energy gets double-billed.
+    /// [`SessionError::AlreadyEnded`] once the session is final: a late series
+    /// is a duplicate or another session's.
     /// [`SessionError::DuplicateDirection`] when a direction already has one.
     pub fn attach_series(&mut self, series: MeterSeries) -> Result<(), SessionError> {
         if self.state().is_final() {
@@ -423,11 +347,8 @@ impl Session {
         self.series.iter().find(|s| s.direction() == direction)
     }
 
-    /// Total energy in a direction.
-    ///
-    /// `None` when the session recorded nothing in that direction — which is
-    /// not the same as zero, and a caller that treats it as zero will invoice a
-    /// session it has no readings for.
+    /// Total energy in a direction. `None` when the session has no readings for
+    /// it, which is not zero.
     #[must_use]
     pub fn total(&self, direction: Direction) -> Option<Energy> {
         self.series_for(direction).and_then(|s| s.total().ok())
@@ -439,20 +360,12 @@ impl Session {
         self.ended_at.map(|end| end - self.started_at)
     }
 
-    /// The intervals in which this session says no energy flowed — every
-    /// stretch of its history in a state other than [`SessionState::Charging`],
-    /// as `[from, to)` pairs in time order.
+    /// The intervals in which the session says no energy flowed: every state
+    /// other than [`SessionState::Charging`], as `[from, to)` pairs in time
+    /// order. The last one is open-ended.
     ///
-    /// A `Pending` session is authorised with nothing flowing, a `Suspended`
-    /// one is held at zero, and an `Ended` one is over; none of them moves the
-    /// register. The last interval — the time after the end, or the current
-    /// state of a session still running — is open-ended.
-    ///
-    /// This is what [`Self::split`] hands the interpolation, so a gap between
-    /// two readings spreads its energy over the seconds the session was
-    /// charging rather than in a straight line across a suspension. A meter
-    /// cannot tell a taper from a pause; the state machine can, and it is the
-    /// operator's own record of which was which.
+    /// [`Self::split`] uses them to spread a gap's energy over the charging
+    /// time only.
     #[must_use]
     pub fn idle_intervals(&self) -> Vec<(time::OffsetDateTime, time::OffsetDateTime)> {
         let mut idle = Vec::new();
@@ -460,8 +373,7 @@ impl Session {
             if change.state == SessionState::Charging {
                 continue;
             }
-            // The last entry — `Ended`, or whatever state a running session
-            // is in now — has no successor and is open-ended.
+            // The last state has no successor and is open-ended.
             let to = self.history.get(index + 1).map_or(
                 time::OffsetDateTime::new_utc(time::Date::MAX, time::Time::MIDNIGHT),
                 |next| next.at,
@@ -473,37 +385,14 @@ impl Session {
         idle
     }
 
-    /// Split a direction's energy across the quarter hours it touched, cut also
-    /// wherever the session changed state, with the energy of every gap between
-    /// two readings spread over the time the session was **charging** in it.
+    /// Split a direction's energy across the quarter hours it touched
+    /// `[A6 §IV.1]`, cut also at every state change, with a gap's energy spread
+    /// over its charging time.
     ///
-    /// The input `mako-emob` needs to assign each quarter hour to the balance
-    /// group of the supplier the driver chose `[A6 §IV.1]` —
-    /// [`SessionSplit::market_series`] sums the slices of a quarter hour back
-    /// together for exactly that.
-    ///
-    /// # Why the state changes cut it
-    ///
-    /// A quarter hour is where the energy settles. It is not where the price
-    /// changes: `[AFIR Art. 5(4)]` prices time connected and **not** charging
-    /// separately from the energy, and a vehicle stops charging when it stops
-    /// charging rather than at `:15:00`. Split on the grid alone, the quarter
-    /// hour a charge finishes in carries one `charging` flag for fifteen
-    /// minutes that were not all the same — so up to a quarter hour of
-    /// occupancy is billed as charging, or the reverse, at every transition.
-    /// The session's own history says where the line falls, so it is drawn
-    /// there.
-    ///
-    /// # …and why the state changes shape the interpolation too
-    ///
-    /// The same history says where the register *could* have moved. A
-    /// transaction that opens `EVConnected`, starts charging thirty seconds
-    /// later and sends its next meter value at the quarter hour — the ordinary
-    /// OCPP 2.0.1 shape — has a register that did not move for those thirty
-    /// seconds, and a straight line from the opening reading attributes energy
-    /// to an interval the operator's own record calls suspended. So the split
-    /// is handed [`Self::idle_intervals`] and holds the register flat across
-    /// them; see [`crate::split::into_periods`].
+    /// The state changes are cuts because time connected and not charging has a
+    /// price of its own `[AFIR Art. 5(4)]`. [`SessionSplit::market_series`]
+    /// sums the slices of a quarter hour again; see
+    /// [`crate::split::into_periods`].
     ///
     /// # Errors
     ///
@@ -646,9 +535,7 @@ mod tests {
 
     #[test]
     fn the_history_answers_when_rather_than_only_what() {
-        // "Suspended" with no timestamp cannot say for how long, and the
-        // occupancy fee of AFIR Art. 5(4) is a price per minute of exactly
-        // that interval.
+        // The occupancy fee is a price per minute of exactly this interval.
         let mut s = session();
         s.transition_to(SessionState::Charging, at(0)).unwrap();
         s.transition_to(SessionState::SuspendedByVehicle, at(40))
@@ -675,19 +562,14 @@ mod tests {
 
     #[test]
     fn charging_throughout_is_not_the_negation_of_suspended_throughout() {
-        // Four states, two of which are neither — and the gap between the two
-        // questions is where an occupancy fee gets charged for time nobody
-        // measured. `emob-cdr` fills the unmetered part of a session's window
-        // from this, and it has to ask "did the record say charging" rather
-        // than "did it fail to say suspended".
+        // Pending and ended are neither charging nor suspended.
         let mut s = session();
         s.transition_to(SessionState::Charging, at(20)).unwrap();
         s.transition_to(SessionState::SuspendedByVehicle, at(40))
             .unwrap();
         s.end(at(70), EndReason::Local).unwrap();
 
-        // Pending: neither. Connected, authorised, no energy moving — which is
-        // exactly what the fee is for.
+        // Pending: authorised, no energy moving.
         assert!(!s.charging_throughout(at(0), at(20)));
         assert!(!s.suspended_throughout(at(0), at(20)));
 
@@ -697,16 +579,15 @@ mod tests {
         assert!(!s.charging_throughout(at(45), at(60)));
         assert!(s.suspended_throughout(at(45), at(60)));
 
-        // Ended: neither, again, and the car may still be in the bay.
+        // Ended: the car may still be in the bay.
         assert!(!s.charging_throughout(at(75), at(90)));
         assert!(!s.suspended_throughout(at(75), at(90)));
 
-        // A transition strictly inside disqualifies either answer: the interval
-        // held two states, so neither is true *throughout* it.
+        // A transition strictly inside: neither is true throughout.
         assert!(!s.charging_throughout(at(30), at(50)));
         assert!(!s.suspended_throughout(at(30), at(50)));
 
-        // …and an empty or reversed interval is nothing at all.
+        // An empty or reversed interval is neither.
         assert!(!s.charging_throughout(at(30), at(30)));
         assert!(!s.charging_throughout(at(30), at(20)));
     }
@@ -728,17 +609,15 @@ mod tests {
         s.transition_to(SessionState::Charging, at(0)).unwrap();
         s.end(at(30), EndReason::Local).unwrap();
 
-        // Not a second end…
         assert!(matches!(
             s.end(at(40), EndReason::Remote),
             Err(SessionError::IllegalTransition { .. })
         ));
-        // …not a resumption…
         assert!(matches!(
             s.transition_to(SessionState::Charging, at(40)),
             Err(SessionError::IllegalTransition { .. })
         ));
-        // …and not a late series, which is a duplicate or a different session.
+        // A late series is a duplicate or another session's.
         assert!(matches!(
             s.attach_series(import_series()),
             Err(SessionError::AlreadyEnded)
@@ -807,7 +686,7 @@ mod tests {
 
         assert_eq!(s.total(Direction::Import).unwrap(), kwh("18.000"));
         assert_eq!(s.total(Direction::Export).unwrap(), kwh("5"));
-        // 18 and 5, never 13.
+        // 18 and 5, not 13.
     }
 
     #[test]
@@ -839,7 +718,6 @@ mod tests {
             "…and the time after the end, which no reading can fall in"
         );
 
-        // A session that ends without ever charging is idle from start to end.
         let mut never = session();
         never.end(at(10), EndReason::Local).unwrap();
         assert_eq!(never.idle_intervals()[0], (at(0), at(10)));
@@ -847,10 +725,9 @@ mod tests {
 
     #[test]
     fn the_split_holds_the_register_flat_while_the_session_says_nothing_flowed() {
-        // The ordinary OCPP 2.0.1 shape: `EVConnected` at the opening reading,
+        // The usual OCPP 2.0.1 shape: `EVConnected` at the opening reading,
         // charging thirty seconds later, the next meter value at the quarter
-        // hour. The thirty seconds carry no energy, whatever a straight line
-        // between the readings would have said.
+        // hour.
         let mut s = session();
         s.transition_to(SessionState::SuspendedByVehicle, at(0))
             .unwrap();
@@ -916,8 +793,7 @@ mod tests {
         assert!(!Charging.can_transition_to(Pending));
         assert!(SuspendedByVehicle.can_transition_to(Charging));
         assert!(SuspendedByOperator.can_transition_to(Charging));
-        // A car that fills while the point is curtailed moves from one
-        // suspension to the other, and both intervals are priced differently.
+        // A car that fills up while the point is curtailed.
         assert!(SuspendedByOperator.can_transition_to(SuspendedByVehicle));
         assert!(SuspendedByVehicle.can_transition_to(SuspendedByOperator));
         assert!(!SuspendedByVehicle.can_transition_to(Pending));
@@ -948,11 +824,9 @@ mod tests {
             Some(Activity::Parked),
             "the vehicle stopped asking: this is what [AFIR Art. 5(4)] prices"
         );
-        // Both are "suspended" to the protocol and only one of them is an
-        // occupancy fee.
+        // Only one of the two is an occupancy fee.
         assert!(s.suspended_throughout(at(20), at(30)));
         assert!(s.suspended_throughout(at(30), at(40)));
-        // An interval spanning a transition has no single answer.
         assert_eq!(s.activity_throughout(at(15), at(35)), None);
     }
 }

@@ -1,36 +1,13 @@
 //! Accepting CDRs exactly once.
 //!
-//! # The failure this prevents
+//! A partner that does not get a `200` in time sends the CDR again. [`CdrLedger::accept`] tells
+//! a retransmission, the same content under the same id, from a conflict, a different record
+//! under the same id. The comparison is by content because OCPI has no version on a CDR: a CDR
+//! is immutable, and a correction is a *new* one that supersedes it.
 //!
-//! Roaming transports retry. A partner that does not get a `200` in time sends
-//! the CDR again, and the same charging session arrives twice. The usual
-//! handling is an upsert keyed on the CDR id, which is wrong in both
-//! directions:
-//!
-//! - a **retransmission** of an identical record is fine and must not produce a
-//!   second invoice line;
-//! - a **different** record under the same id is not a retry, it is a partner
-//!   silently changing a settled number — and an upsert accepts it without a
-//!   sound.
-//!
-//! [`CdrLedger::accept`] tells the two apart, and says which happened.
-//!
-//! # Why content equality rather than a version field
-//!
-//! OCPI has no version on a CDR. What it has is the rule that a CDR is
-//! immutable and a correction is a *new* CDR that supersedes the old one. So
-//! the only honest test for "is this the same record" is whether it says the
-//! same thing, and that is what this does.
-//!
-//! # A correction chain has to have one end
-//!
-//! The immutability rule moves the ambiguity rather than removing it. Two
-//! records that both supersede one key are two corrections of one session, and
-//! the ledger holding both cannot say which is current — an upsert's problem,
-//! arriving through the door that was built to avoid it. [`CdrLedger::accept`]
-//! refuses the second, and [`CdrLedger::live`] is the set a billing run reads:
-//! everything not superseded by something the ledger also holds. Summing
-//! [`CdrLedger::iter`] instead bills a corrected session twice.
+//! A correction chain has one end: a second record superseding the same key is refused. Billing
+//! reads [`CdrLedger::live`], everything not superseded; summing [`CdrLedger::iter`] would bill
+//! a corrected session twice.
 
 use std::collections::BTreeMap;
 
@@ -42,10 +19,9 @@ use crate::cdr::{Cdr, CdrKey};
 pub enum Acceptance {
     /// The CDR is new; the ledger now holds it.
     Stored,
-    /// An identical CDR was already held. Nothing changed, and nothing should
-    /// be billed twice.
+    /// An identical CDR was already held. Nothing changed.
     Duplicate,
-    /// A **different** CDR is already held under this key.
+    /// A different CDR is already held under this key.
     ///
     /// Not accepted. A partner restating a settled number needs a human, not an
     /// upsert.
@@ -53,18 +29,10 @@ pub enum Acceptance {
         /// How the two differ, in words.
         difference: String,
     },
-    /// Two records would correct the same one, and nothing says which is
-    /// current.
+    /// Two records would correct the same one, and nothing says which is current.
     ///
-    /// A correction is a new CDR that supersedes the old one, which makes the
-    /// chain the only statement of what is owed. A second correction of the
-    /// same record forks it: both are stored, neither is superseded, and a
-    /// billing run reading the live set bills the session twice — the exact
-    /// failure content equality is checked to prevent, arriving one link along.
-    ///
-    /// Not accepted, for the reason a [`Self::Conflict`] is not: whichever of
-    /// the two is right, choosing needs somebody who knows why the first
-    /// correction was wrong.
+    /// The second is not accepted: with both stored, the live set would bill the session twice.
+    /// Somebody who knows why the first correction was wrong has to choose.
     Forked {
         /// The record both corrections claim to replace.
         supersedes: CdrKey,
@@ -105,12 +73,9 @@ impl CdrLedger {
 
     /// Offer a CDR to the ledger.
     ///
-    /// Idempotent: offering the same CDR any number of times stores it once and
-    /// reports [`Acceptance::Duplicate`] thereafter.
-    ///
-    /// A correction is checked as well as a record: one that supersedes itself,
-    /// or that forks a chain another correction already owns, is refused rather
-    /// than stored beside it. See [`Acceptance::Forked`].
+    /// Idempotent: the same CDR is stored once and then reported as [`Acceptance::Duplicate`]. A
+    /// correction that supersedes itself, or a record another correction already superseded, is
+    /// refused. See [`Acceptance::Forked`].
     pub fn accept(&mut self, cdr: Cdr) -> Acceptance {
         let decision = self.classify(&cdr);
         if decision.is_stored() {
@@ -123,18 +88,16 @@ impl CdrLedger {
     #[must_use]
     pub fn classify(&self, cdr: &Cdr) -> Acceptance {
         if let Some(previous) = &cdr.supersedes {
-            // A record cannot correct itself. Stored, it would be superseded by
-            // its own presence and vanish from every live set — a CDR that
-            // exists and is billed by nothing.
+            // A record cannot correct itself. Stored, it would be superseded by itself and never
+            // billed.
             if *previous == cdr.key {
                 return Acceptance::Forked {
                     supersedes: previous.clone(),
                     held: cdr.key.clone(),
                 };
             }
-            // …and a chain has one end. The check runs before the identity
-            // check below so that re-offering the *same* correction still
-            // reports `Duplicate`: a retransmission is not a fork.
+            // A chain has one end. This check runs before the identity check below, and re-offering
+            // the *same* correction still reports `Duplicate`.
             if let Some(held) = self.corrector_of(previous)
                 && *held != cdr.key
             {
@@ -202,17 +165,8 @@ impl CdrLedger {
             .map(|cdr| &cdr.key)
     }
 
-    /// The records a billing run may act on: everything this ledger holds that
-    /// nothing else in it supersedes.
-    ///
-    /// **The set to sum**, and the reason it exists rather than being left to
-    /// each caller: a correction is a *new* record, so a ledger holding a
-    /// session and its correction holds both, and
-    /// `iter().map(total_energy).sum()` bills that session twice. Filtering
-    /// with [`Self::is_superseded`] per record is the same answer at quadratic
-    /// cost, which is what a caller writes when the ledger does not offer it.
-    ///
-    /// Order is the ledger's own — by party, then by record id.
+    /// The records a billing run may act on: everything this ledger holds that nothing else in it
+    /// supersedes, by party and then by record id.
     pub fn live(&self) -> impl Iterator<Item = &Cdr> {
         let superseded: std::collections::BTreeSet<&CdrKey> = self
             .entries
@@ -225,10 +179,8 @@ impl CdrLedger {
     }
 }
 
-/// Say what changed, in the terms a settlement dispute is conducted in.
-///
-/// The energy and the period count first, because those are what money is
-/// computed from and what a partner is most likely to have quietly restated.
+/// Say what changed, the energy and the period count first, because money is computed from
+/// them.
 fn describe_difference(existing: &Cdr, incoming: &Cdr) -> String {
     let mut differences = Vec::new();
 
@@ -293,8 +245,7 @@ fn describe_difference(existing: &Cdr, incoming: &Cdr) -> String {
     }
 
     if differences.is_empty() {
-        // Equality already failed, so something differs; saying "identical"
-        // here would be worse than admitting the comparison is incomplete.
+        // Equality already failed, so something differs that this summary does not name.
         "the records differ in a field this summary does not name".to_owned()
     } else {
         differences.join("; ")
@@ -476,9 +427,8 @@ mod tests {
 
     #[test]
     fn the_live_set_is_what_a_billing_run_sums() {
-        // A correction is a *new* record, so a ledger holding a session and its
-        // correction holds both. Summing `iter()` bills that session twice —
-        // the failure content equality is checked to prevent, one link along.
+        // A ledger holding a session and its correction holds both, and summing `iter()` would bill
+        // it twice.
         let mut ledger = CdrLedger::new();
         let first = cdr("1", "118.000");
         ledger.accept(first.clone());
@@ -497,9 +447,7 @@ mod tests {
 
     #[test]
     fn a_second_correction_of_one_record_is_a_fork_and_is_refused() {
-        // Both would be live, neither superseded, and the session billed twice.
-        // Whichever is right, choosing needs somebody who knows why the first
-        // correction was wrong.
+        // Both would be live and the session billed twice, so somebody has to choose.
         let mut ledger = CdrLedger::new();
         let first = cdr("1", "118.000");
         ledger.accept(first.clone());
@@ -524,15 +472,13 @@ mod tests {
         );
         assert_eq!(ledger.len(), 2, "the fork was not stored");
 
-        // …and re-offering the correction the ledger already holds is still a
-        // retransmission rather than a fork.
+        // Re-offering a correction the ledger holds is a retransmission.
         assert_eq!(ledger.accept(correction), Acceptance::Duplicate);
     }
 
     #[test]
     fn a_record_that_supersedes_itself_is_refused() {
-        // Stored, it would be superseded by its own presence and vanish from
-        // every live set: a CDR that exists and is billed by nothing.
+        // Stored, it would be superseded by itself and never billed.
         let mut ledger = CdrLedger::new();
         let mut ouroboros = cdr("1", "118.000");
         ouroboros.supersedes = Some(ouroboros.key.clone());

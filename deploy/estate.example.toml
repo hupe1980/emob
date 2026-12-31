@@ -1,12 +1,11 @@
 #:schema ../schemas/estate.schema.json
 
-# Shared configuration for the local demo. Set EMOB_ESTATE to use another file.
-# Credential fields ending in _env name environment variables. The example card
-# identifiers and station password are fixtures. Validate with cargo xtask check.
-# The roaming peer on loopback uses HTTP only in this example.
+# The example estate: copy it, put in your own values and check it with
+# `cargo xtask check estate.toml`. EMOB_ESTATE names the file. Every key ending in _env names an
+# environment variable: no secret is written here. Stations, cards, keys and names are invented.
 
-# Where this estate runs. Every event's source is
-# <origin>/tenants/<tenant>/emob/<daemon>, unique across estates.
+# Your public origin and a short name for this estate. Events name their source by them:
+# <origin>/tenants/<tenant>/emob/<daemon>.
 [deployment]
 origin = "http://127.0.0.1"
 tenant = "musterstadt"
@@ -15,10 +14,8 @@ tenant = "musterstadt"
 operator = "DE*ABC"   # the CPO: stations, CDRs and invoices are issued under it
 provider = "DE*MSP"   # the e-mobility provider empd runs
 
-# The deployment's security.txt (RFC 9116). It names whoever runs the deployment,
-# so the operator writes and signs it: `emob security-txt` drafts it from the
-# fields below, `gpg --clearsign` signs it, and `file` names the signed result,
-# which csmsd, billd and portald serve as written. Without `file` they answer 404.
+# Your security.txt [RFC 9116]: `emob security-txt` drafts it from these fields, you sign it with
+# `gpg --clearsign` and name the result in `file`. Without `file` its address answers 404.
 [security]
 contact = ["mailto:security@example.org"]
 expires = "2027-06-30T00:00:00Z"   # the operator's date: under a year ahead
@@ -32,41 +29,94 @@ publicly_accessible = true
 # fully_renewable = true
 identity = "CP-1"
 ocpp = "1.6"
-# Security profile 2: HTTP Basic over TLS. The hash is of the demo station's
-# AuthorizationKey 6d6f636b2d73746174696f6e2d736563726574 (hex of
-# "mock-station-secret"); `csmsd hash-password 1.6` prints one for yours.
+# 2 is a password over TLS. This hash is of the simulated station's password; make yours with
+# `csmsd hash-password 1.6`.
 security_profile = 2
 password_hash = "$argon2id$v=19$m=19456,t=2,p=1$q1iothavEHNDTeGVTzaU5A$FPoYufVFH6pj8V/ENPoPB3jm497gMXbSv9Y82oKyfYA"
 evse = "DE*ABC*E00001"
 rated_power_kw = "150"
 tariff = "ad-hoc"
 connector = "iec62196_t2_combo"
-# Show the receipt link on the station's own display for 1–15
-# minutes after a session (`SetDisplayMessage`, OCPP 2.0.1 and 2.1 only — a 1.6
-# station like this one is named at start-up and skipped). Off when absent: a
-# screen is public, and the next person at it can read the link.
+# Show the receipt link on an OCPP 2.x display for 1 to 15 minutes after a session. The next person
+# at the station can read it.
 # receipt_display_minutes = 5
-# Keep the price and its Preisstand on an OCPP 2.x display — on 2.1 with the
-# price page's own QR code, the one drivers should scan instead of a sticker.
+# Keep the price and its Preisstand on an OCPP 2.x display, on 2.1 with the price page's QR code.
 # show_price = true
 location = { id = "LOC-1", name = "Depot Mitte", street = "Invalidenstrasse", house_number = "1", postal_code = "10115", city = "Berlin", country = "DE", latitude = "52.531800", longitude = "13.384900", time_zone = "Europe/Berlin" }
+# The entry in the Bundesnetzagentur's register, for the THG quota: number, day of the notice, and
+# whether you agreed to its publication.
+register = { id = "1000001", notified = "2025-05-05", published = true }
 
-# The public key of emob-sim's first virtual meter (Rng::stream(2026, "estate")),
-# out of band — never the key a station sends on its own socket.
+# Two private 11 kW points that a grid operator may limit under § 14a EnWG: see [[sites]].
+[[stations]]
+identity = "DEPOT-1"
+ocpp = "1.6"
+security_profile = 2
+password_hash = "$argon2id$v=19$m=19456,t=2,p=1$q1iothavEHNDTeGVTzaU5A$FPoYufVFH6pj8V/ENPoPB3jm497gMXbSv9Y82oKyfYA"
+evse = "DE*ABC*E00101"
+rated_power_kw = "11"
+tariff = "ad-hoc"
+connector = "iec62196_t2"
+location = { id = "LOC-2", name = "Betriebshof", street = "Beusselstrasse", house_number = "44", postal_code = "10553", city = "Berlin", country = "DE", latitude = "52.537700", longitude = "13.327900", time_zone = "Europe/Berlin" }
+
+[[stations]]
+identity = "DEPOT-2"
+ocpp = "2.0.1"
+security_profile = 2
+password_hash = "$argon2id$v=19$m=19456,t=2,p=1$q1iothavEHNDTeGVTzaU5A$FPoYufVFH6pj8V/ENPoPB3jm497gMXbSv9Y82oKyfYA"
+evse = "DE*ABC*E00102"
+rated_power_kw = "11"
+tariff = "ad-hoc"
+connector = "iec62196_t2"
+location = { id = "LOC-2", name = "Betriebshof", street = "Beusselstrasse", house_number = "44", postal_code = "10553", city = "Berlin", country = "DE", latitude = "52.537700", longitude = "13.327900", time_zone = "Europe/Berlin" }
+
+# A meter's public key, from its label, type approval or manufacturer. Never take the one a station sends.
 [[meter_keys]]
 meter = "SIM-METER-00001"
 curve = "secp256r1"
 key = "042d356388ae4082b9d5d77278f29947f9893b272cd58ba98151272cf5b3861f48dbfd493d2686037dcc7ecd64312b498ed13b44734010be5e6526480d6a906808"
 provenance = "emob-sim virtual meter 1 — demonstration only"
 
-# A partner CPO's meter (Rng::stream(2026, "partner")), which emobtest's fake
-# CPO signs its CDRs with: a partner's signed values count only against a key
-# emob holds, never against the one its CDR carries.
+# A partner's meter: its signed values bill your drivers only with the key named here.
 [[meter_keys]]
 meter = "SIM-METER-00002"
 curve = "secp256r1"
 key = "0451af3f272107a73e26c1f7012cbe43e5078549e5f6b8d929cb414965350ad8f62ea06bc4b3cc3fe43e2dce474df99c6447b8353353bdbe10cffff64858e1b472"
 provenance = "emob-sim virtual meter 2 of a partner CPO — demonstration only"
+
+# A site that one `sited` steers: the grid operator's limit is shared among its stations in this order
+# [BK6-22-300 Ziff. 4.5.2]. With more than one site, SITED_SITE names the one a process steers.
+[[sites]]
+id = "betriebshof"
+name = "Betriebshof"
+connection_kw = "22"
+# failsafe_kw = "7.56"   # held while the control box is silent; the site's Mindestleistung by default
+# failsafe_hours = 2     # 2 to 24 [LPC-022]
+stations = [
+  { identity = "DEPOT-1" },
+  { identity = "DEPOT-2", switches_to_one_phase = true },   # `control = "direct"` for a point with its own setpoint
+]
+url = "http://127.0.0.1:9586"
+token_env = "SITED_BETRIEBSHOF_TOKEN"   # opens this site's stations at csmsd, and nothing else
+
+# `sited identity` writes certificate and key and prints the SKI the control box has to trust.
+# control_box_ski is printed on the control box; `just dev` fills in its simulated one.
+[sites.eebus]
+listen = "127.0.0.1:4712"
+certificate = "../target/dev-tls/sited.pem"
+key = "../target/dev-tls/sited.key"
+control_box_ski = "0000 0000 0000 0000 0000 0000 0000 0000 0000 0000"
+announce = false   # true (the default) to be found on the site's network by mDNS
+
+# Stations whose cars may feed energy back; each speaks OCPP 2.1. The desk sets
+# the plan. The driver is paid once a tariff states `feed_back`, the site has an
+# approved metering concept, and [billing] feed_back_vat is stated.
+# [[feed_back]]
+# id = "hof"
+# name = "Betriebshof"
+# stations = ["CP-3"]
+# plan_token_env = "EMOB_FEED_BACK_HOF"   # optional: the site's own energy management sets the plan too
+# metering_concept = { reference = "MK-1", approved_on = "2026-11-02", formelsatz = "A2", assigned_from = "2026-12-01", operator_consent = true }
 
 [[tariffs]]
 id = "ad-hoc"
@@ -74,25 +124,23 @@ currency = "EUR"
 time_zone = "Europe/Berlin"
 energy = "0.49"   # gross, per kWh: the price a driver is shown, VAT included [PAngV §3(1)]
 vat = "19"        # the rate inside it; the invoice strips it, and asks for what the receipts said
-# per_minute = "0.10"   # optional: gross, per minute of charging
+# per_minute = "0.10"   # optional: gross, per minute of charging; only below 50 kW [AFIR Art. 5(4)]
 # occupancy_per_minute = "0.10"  # optional: gross, while connected and not requesting energy
-# session_fee = "0.50"  # optional: gross, per session
+# session_fee = "0.50"  # optional: gross, per session; only below 50 kW
+# feed_back = "0.18"    # optional: paid to the driver per kWh their car feeds back
 #
-# A price change is a second [[tariffs]] entry with the same id and a
-# valid_from on a quarter hour. The price page announces it, the 2.x displays
-# switch at that minute, and a session is rated with the version in force
-# when it started. Each version has a Preisstand — four characters on the
-# price page, the display and the receipt.
+# A price change is a second [[tariffs]] entry with the same id and a valid_from on a quarter hour.
+# A session keeps the version it started with.
 # [[tariffs]]
 # id = "ad-hoc"
 # currency = "EUR"
 # time_zone = "Europe/Berlin"
 # energy = "0.45"
-# session_fee = "0.50"
+# occupancy_per_minute = "0.10"
 # vat = "19"
 # valid_from = "2027-01-01T00:00:00+01:00"
 
-# The 2.1 station example carries exactly 1.00 EUR/kWh net in SetDefaultTariff.
+# 1.00 EUR net per kWh, which an OCPP 2.1 display carries exactly.
 [[tariffs]]
 id = "station-display"
 currency = "EUR"
@@ -100,7 +148,8 @@ time_zone = "Europe/Berlin"
 energy = "1.19"
 vat = "19"
 
-# Configure both Mobilithek offer URLs and the client certificate to enable delivery.
+# The national access point: the addresses of your two Mobilithek offers and the client certificate.
+# Without this section nothing is sent.
 # [mobilithek]
 # url = "https://mobilithek.info:8443/mobilithek/api/v1.0/publication/<static-id>"
 # dynamic_url = "https://mobilithek.info:8443/mobilithek/api/v1.0/publication/<dynamic-id>"
@@ -126,72 +175,63 @@ monthly = "0"
 
 [[partners]]
 party = "DE*MSP"
-# What the party is: ["emsp"] (the default), ["cpo"] or both. A platform that
-# sends records of further CPOs lists them in `cdr_owners`.
+# ["emsp"] (the default), ["cpo"] or both. A platform that sends records of further CPOs lists them
+# in `cdr_owners`.
 roles = ["emsp"]
 token_a_env = "EMOB_PARTNER_DE_MSP_TOKEN_A"
 signed_data = true
 settles_within_days = 30
 billing = { name = "MSP Mobility GmbH", street = "Am Markt 2", post_code = "50667", city = "Köln", country = "DE", vat_id = "DE123456789" }
-# The EN 16931 specification its invoices are written in (BT-24): "en16931"
-# (the default) or "xrechnung" for a public buyer or a partner that asks for it.
-# XRechnung also needs `electronic_address` in `billing` above and in the
-# seller's, and a `[billing] contact`.
+# The specification of its invoices (BT-24): "en16931" (the default) or "xrechnung", which also needs
+# `electronic_address` in both `billing` and `seller`, and a `[billing] contact`.
 # specification = "xrechnung"
-# Its reference for our invoices (BT-10) — a Leitweg-ID for a public buyer.
+# Its reference for your invoices (BT-10), for a public buyer the Leitweg-ID.
 # buyer_reference = "04011000-12345-67"
-# Its SEPA direct-debit mandate; without one, it pays by transfer.
+# Its SEPA direct-debit mandate, named on the invoice. Without one it pays by transfer.
 # mandate = { reference = "MANDATE-0001", iban = "DE02120300000000202051" }
+# Its contract account at the account system, which collects. Without it, invoices are not handed over.
+account_system = { account = "PARTNER-DE-MSP", contract = "emob:partner/DE-MSP" }
 
 [billing]
 series = "R"
+time_zone = "Europe/Berlin"   # of months, invoice dates and the year in a number (the default)
 vat_rate = "19"
 seller = { name = "ABC Charging GmbH", street = "Invalidenstrasse 1", post_code = "10115", city = "Berlin", country = "DE", vat_id = "DE987654321" }
 retail_seller = { name = "MSP Mobility GmbH", street = "Ring 9", post_code = "10115", city = "Berlin", country = "DE", vat_id = "DE111222333" }
-# Optional. The account a partner paying by transfer pays into (BT-84), and the
-# SEPA creditor identifier a mandate is collected under (BT-90).
+# Your account for transfers (BT-84), and your SEPA creditor identifier for a mandate (BT-90).
 # iban = "DE89370400440532013000"
 # creditor_id = "DE98ZZZ09999999999"
 # The seller's contact (BG-6), which XRechnung requires.
 # contact = { name = "Abrechnung", phone = "+49 30 1234567", email = "abrechnung@example.org" }
-# Where an invoice page is linked from: every issued invoice is readable at
-# `<public_url>/i/<token>` with its UBL and CII files. The token is minted under
-# `invoice.key`, created beside billd's journal on first start.
+# The public address of billd's invoice pages. `invoice.key`, beside its journal, protects the links:
+# back it up with the journal.
 # public_url = "http://127.0.0.1:9584"
 
-# Optional. Hand every issued invoice to the operator's ERP or Peppol provider:
-# a de.emob.invoice.issued CloudEvent whose data is the UBL or CII file, signed
-# under Standard Webhooks with the secret `secret_env` names (whsec_<base64>),
-# `webhook-id` = the invoice number, posted until it answers. A 2xx
-# accepts it (then it is booked), 401/408/429/5xx or no answer is retried, any
-# other 4xx rejects it. https only, or http on loopback.
+# Optional: send every issued invoice, UBL or CII, as a signed event to your ERP or Peppol provider.
+# 2xx accepts it; 401, 408, 429, 5xx or no answer is tried again; any other 4xx rejects it.
 # [billing.delivery]
 # url = "https://erp.example.org/einvoices"
 # secret_env = "EMOB_INVOICE_DELIVERY_SECRET"
 # syntax = "ubl"   # or "cii"
 
-# Optional, any number. A system outside the estate that receives emob's
-# de.emob.* events as signed CloudEvents, filtered by `types`. Its own secret;
-# https, or http on loopback. A pattern that admits no emitted type refuses
-# the start.
+# Optional, any number: a system that receives emob's events, filtered by `types`. https, or http on
+# loopback.
 # [[subscribers]]
 # name = "warehouse"
 # url = "https://dwh.example.org/emob/events"
 # secret_env = "EMOB_WAREHOUSE_SECRET"   # unique per recipient; also authenticates event recovery
 # types = ["de.emob.*"]
 
-# The account system that issues the customers' bills (konto). `billd` hands
-# closed retail months to it; both secrets are named, never written here.
+# The account system that issues your customers' bills and collects. billd hands it every closed month.
 [account_system]
 url = "http://127.0.0.1:9591/v1"
 signing_secret_env = "EMOB_KONTO_SIGNING_SECRET"   # whsec_<base64>, konto's alone
 producer_token_env = "EMOB_KONTO_PRODUCER_TOKEN"
 portal_url = "http://127.0.0.1:9591/"
 
-# Payers for private and fleet agreements. The account system addresses their
-# bills: in `language` (default "de"), by `delivery` = "post" (default), "email",
-# "portal" or "peppol" (with `peppol_id`); `consented_on` is the day the payer
-# agreed to e-mail or the portal [UStG §14(1)].
+# Who pays for private and fleet agreements. `delivery` is "post" (default), "email", "portal" or
+# "peppol" (with `peppol_id`); `consented_on` is the day the payer agreed to e-mail or the portal
+# [UStG §14(1)].
 [[retail_accounts]]
 id = "PAYER-PRIVATE"
 kind = "private"
@@ -236,32 +276,27 @@ tokens = [
   { uid = "04DEADBEEF0001", visual_number = "MOB-1003", type = "RFID", whitelist = "ALLOWED", blocked = true },
 ]
 
-# `name` is who this operator is on every journal record and log line it causes
-# (`operator:<name>`): 1–64 of [A-Za-z0-9*._:=+|@ -], refused at start otherwise.
-# A dedicated privacy reviewer can erase portal bindings and inspect the receipt.
-# [[operators]]
-# name = "privacy reviewer"
-# token_env = "EMOB_PRIVACY_TOKEN"
-# privacy = true
+# The OpenID Connect provider your staff sign in at. Ask it for access tokens of five minutes: one
+# already issued stays good until it expires.
+[staff]
+# roles_claim = "realm_access.roles"             # where the token lists roles; "roles" by default
+agent_audience = "https://emob.example/agents"   # whom an agent's token is for, never the staff's
 
-# Enable after provisioning a distinct finance credential.
-# [[operators]]
-# name = "finance clerk"
-# token_env = "EMOB_FINANCE_TOKEN"
-# finance = true
-# Add write = true for a reviewer authorized to issue withdrawal credits.
+[staff.sign_in]
+issuer            = "https://id.example/realms/betreiber"
+client_id         = "emob-desk"
+client_secret_env = "EMOB_DESK_CLIENT_SECRET"
+audience          = "https://emob.example/staff"   # never the customers' audience
+scopes            = ["openid", "profile"]          # `profile` gives the desk the person's name
 
-[[operators]]
-name = "demo operator"
-token_env = "EMOB_OPERATOR_TOKEN"
-write = true
+# Your provider's names for the roles. Every one of them may read; a person with none is refused.
+[staff.roles]
+read    = "emob-read"
+write   = "emob-write"
+finance = "emob-finance"
+privacy = "emob-privacy"   # may erase a customer's access
 
-[[operators]]
-name = "desk reader"
-token_env = "EMOB_DESK_READ_TOKEN"
-
-# How csmsd's OCPP listener is exposed. Throwaway loopback certificates —
-# `just dev-ca` writes these. A production estate names its own.
+# csmsd's OCPP listener. `just dev-ca` writes these throwaway certificates; name your own.
 [csms]
 tls_cert = "../target/dev-tls/server.pem"
 tls_key = "../target/dev-tls/server.key"
@@ -269,23 +304,27 @@ client_ca = "../target/dev-tls/ca.pem"
 max_connections = 1024
 messages_per_minute = 120
 idle_timeout_secs = 900
+# p384_only = true   # once no station uses P-256 any more; needs a P-384 server key
 
-# What the operator page (deskd) reads with, and which operator token. The
-# daemons are read at their [services] addresses.
+# The CA csmsd signs stations' certificate requests with, below client_ca:
+# [csms.station_ca]
+# cert = "../target/dev-tls/station-ca.pem"
+# key = "../target/dev-tls/station-ca.key"
+# days = 365         # how long a station's certificate is valid; more than 30
+
+# The operator desk (deskd).
 [desk]
 poid = "http://127.0.0.1:9582"
-token_env = "EMOB_DESK_READ_TOKEN"
 time_zone = "Europe/Berlin"   # the page's "today" and its clock
 ocpp_url = "wss://127.0.0.1:9000/ocpp"   # printed on the installer sheet a new station gets
 
 [portal]
 public_url = "http://127.0.0.1:9589"
-# The operator\'s own pages, linked from every portal page (DDG § 5):
+# Your imprint and privacy notice, linked from every portal page [DDG §5]:
 # imprint_url = "https://operator.example/impressum"
 # privacy_url = "https://operator.example/datenschutz"
 
-# The OpenID Connect provider customers sign in at. Name yours: until it
-# answers, the portal says the sign-in service is unreachable.
+# The OpenID Connect provider your customers sign in at.
 [portal.sign_in]
 issuer            = "https://id.example/realms/kunden"
 client_id         = "emob-portal"
@@ -296,9 +335,8 @@ audience          = "https://emob.example/customer"   # an absolute URI, not the
 # absolute_hours = 8
 
 [receipts]
-# Where a driver's phone reaches csmsd's shell: every receipt link
-# (`<public_url>/r/<token>`) starts here, on invoice lines too. The
-# token is minted under `receipt.key`, created beside the journal on first start.
+# The public address of csmsd's pages: every receipt link starts with it. `receipt.key`, beside the
+# journal, protects the links: back it up with the journal.
 public_url = "http://127.0.0.1:9001"
 
 [services]
@@ -306,6 +344,7 @@ billd = "http://127.0.0.1:9584"
 roamd = "http://127.0.0.1:9583"
 empd = "http://127.0.0.1:9585"
 csmsd = "http://127.0.0.1:9001"
+agentd = "http://127.0.0.1:9580"   # csmsd tells it of a faulted point and a refused session
 webhook_secret_env = "EMOB_WEBHOOK_SECRET"   # whsec_<base64>
 service_token_env = "EMOB_SERVICE_TOKEN"
 authorize_timeout_ms = 2000
@@ -313,20 +352,15 @@ retry_secs = 5
 
 [roaming]
 public_url = "http://127.0.0.1:9583/ocpi"
-reach_back_allow = ["127.0.0.1", "localhost"]
+reach_back_allow = ["127.0.0.1", "localhost"]   # test partners on this machine; leave it empty in production
 
-# What the witness trusts. deskd reads every journalled daemon's
-# signed head (GET /v1/<name>/head) every 30 s and alarms on Heute when one goes
-# backwards, forks or comes under another key. A daemon named here is checked
-# against this verifier key (what the head's Emob-Verifier-Key header says);
-# one not named is pinned the first time it is seen — trust on first use, and
-# Heute says which.
+# The keys the desk expects the journals to be signed with (the Emob-Verifier-Key header of
+# /v1/<name>/head). A daemon not named here is trusted the first time it is seen.
 [witness]
 keys = {}   # e.g. { csmsd = "emob/csmsd+1a2b3c4d+AXJ…" }
 
-# Platforms that sent emob personal data and tell it when they erase a person
-# (erasure@1). Each signs with its own key; its answers go only to
-# the [[subscribers]] entry of the same name, never to the event's confirm_to.
+# Systems that may ask emob to erase a person (erasure@1), each with its own key. The answer goes to
+# the [[subscribers]] entry of the same name.
 # [[senders]]
 # name = "konto"
 # secret_env = "KONTO_ERASURE_SECRET"   # whsec_<base64>, its own key
@@ -338,16 +372,68 @@ keys = {}   # e.g. { csmsd = "emob/csmsd+1a2b3c4d+AXJ…" }
 # secret_env = "KONTO_EVENTS_SECRET"
 # types = ["de.emob.erasure.answered", "de.emob.customer.erased"]
 
-# An agent that may ask a station for a reset, an unlock or a message, through
-# csmsd's gate and nowhere else. Its manifest grants the tools; csmsd signs each
-# call with the agent's Ed25519 key (key_file: a 32-byte seed in hex, for csmsd alone)
-# and keeps the signed records in [csms] agent_store, which is then required
-# (agent_store = "agents.redb"). At most [csms] agent_actions_per_hour (4) of their
-# commands reach one station in an hour.
+# The agents emob brings; agentd runs each one that has a client secret here. What
+# an agent may do is in its manifest (services/agentd/agents/<name>.yaml), and the
+# service that owns the effect holds every call to it: csmsd sends no command
+# while somebody charges, for a hardware fault, past [csms]
+# agent_actions_per_hour (4 for one station) or agent_interventions_per_hour (20
+# resets and unlocks in all), and billd keeps a proposal that a person confirms.
+# `manifest = "…"` names a file of your own. Take a block out and that agent is gone.
+# One that acts signs each command with its own key, 32 random bytes in
+# `signing_key_env`; the services know `public_key` alone, which `agentd keys` prints.
+[[agents]]
+name = "station_recovery"
+party = "DE*ABC"
+client_id = "station_recovery"
+client_secret_env = "STATION_RECOVERY_CLIENT_SECRET"
+signing_key_env = "STATION_RECOVERY_SIGNING_KEY"
+public_key = "79hINgioDMFJLkFjN5VFEOnOLlb47vLxV582AKegoTo="
+
+[[agents]]
+name = "evidence_triage"
+party = "DE*ABC"
+client_id = "evidence_triage"
+client_secret_env = "EVIDENCE_TRIAGE_CLIENT_SECRET"
+
+[[agents]]
+name = "tariff_review"
+party = "DE*ABC"
+client_id = "tariff_review"
+client_secret_env = "TARIFF_REVIEW_CLIENT_SECRET"
+
+[[agents]]
+name = "compliance_sweep"
+party = "DE*ABC"
+client_id = "compliance_sweep"
+client_secret_env = "COMPLIANCE_SWEEP_CLIENT_SECRET"
+
+[[agents]]
+name = "invoice_correction"
+party = "DE*ABC"
+client_id = "invoice_correction"
+client_secret_env = "INVOICE_CORRECTION_CLIENT_SECRET"
+signing_key_env = "INVOICE_CORRECTION_SIGNING_KEY"
+public_key = "SUwhQ0MYiWb9//Ms9nTd7prwqUF90qXx4UtyKCiu680="
+
+[agentd]
+review_minutes = 15   # how often the agents read the services themselves, in case an event was lost
+
+# An outside agent, run by somebody else under its own client: the same gate, and
+# a manifest of its own that csmsd reads. It keeps its secret itself.
 # [[agents]]
 # name = "support"
 # party = "DE*ABC"
-# token_env = "EMOB_AGENT_SUPPORT_TOKEN"
-# key_file = "support.key"
-# public_key = "<the key's public half, in hex>"
+# client_id = "support"         # its client at the staff provider
 # manifest = "agents/support.yaml"
+# public_key = "…"              # of the key it signs its commands with, base64
+
+# The THG quota (`csmsd`): an emission value from the Bundesanzeiger that is newer
+# than this version of emob, in kg CO2e per GJ. emob knows 2026
+# (without photovoltaics) and 2027.
+# [[quota.emissions]]
+# year = 2028
+# grid = "105"
+# photovoltaics = "15.7"
+# wind_onshore = "4.9"
+# wind_offshore = "2.7"
+# notice = "BAnz AT DD.MM.YYYY B0"

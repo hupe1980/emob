@@ -7,7 +7,7 @@ use axum::http::{StatusCode, header};
 use portald::Estate;
 use support::{Browser, Fixture, RECEIPT};
 
-// customer-invoice-access/SR-344. Only what the owners gave crosses the browser boundary.
+// Only what the owners gave crosses the browser boundary.
 #[tokio::test]
 async fn the_overview_shows_what_each_owner_gave() {
     let f = Fixture::new().await;
@@ -45,6 +45,10 @@ async fn the_overview_shows_what_each_owner_gave() {
     // In German the same numbers, written the German way.
     let german = f.get("/customer/?lang=de", &mut browser).await;
     assert!(german.body.contains("4,21 kWh") && german.body.contains("Meine Übersicht"));
+
+    // What the car fed back stands on its own, with what it earned.
+    assert!(page.body.contains("6.5 kWh fed back") && page.body.contains("1.95 EUR"));
+    assert!(german.body.contains("6,5 kWh zurückgespeist") && german.body.contains("1,95 EUR"));
 
     // The grant goes: the next page shows no contract and no charge.
     f.owner.granted.store(false, Ordering::SeqCst);

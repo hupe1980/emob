@@ -1,63 +1,24 @@
-//! Whether a certificate on a validated path has been withdrawn — the question
-//! the path validation leaves to its caller, and this crate's reason to exist
-//! beside it.
+//! Whether a certificate on a validated path has been withdrawn.
 //!
-//! # Why the kit does not answer it, and why this does
-//!
-//! `iso15118::pnc::pki::validate` establishes that the leaf's key is certified
-//! by an unbroken chain to a trusted anchor, and that nothing on the path is
-//! revoked only *"as far as `evidence` shows"* — the OCSP responses and CRLs
-//! its caller already holds. It fetches none: there is no OCSP client and no
-//! CRL fetcher in a `no_std` crate that opens no sockets, and there should not
-//! be. For contract and OEM provisioning chains it requires no status shown
-//! good, so this crate passes `Evidence::none()` and keeps the answer here,
-//! in a [`RevocationList`].
-//!
-//! `[OPCP §Provisioning Certificate Pool]` makes it a control step all the
-//! same, and makes it the **third** of four:
+//! `iso15118::pnc::pki::validate` fetches no OCSP response and no CRL, and requires none
+//! for contract and OEM provisioning chains. `[OPCP §Provisioning Certificate Pool]`
+//! does:
 //!
 //! > 3. Verifies the certificate status of each delivered certificate (leaf and
 //! >    chain) from it's OCSP responder or CRL.
 //!
-//! Note *"leaf and chain"*. A check that asks only about the contract
-//! certificate passes a contract issued under a sub-CA the ecosystem withdrew
-//! this morning, which is the one revocation that matters most: a leaf is one
-//! driver and a sub-CA is every driver under it.
+//! So this crate checks the whole path against a [`RevocationList`] the caller fills. A
+//! withdrawn sub-CA withdraws every driver under it.
 //!
-//! # Three answers, not two
+//! [`Standing`] has four answers, and only the first authorises:
 //!
-//! The shape this crate refuses is a `bool`. *Revoked* and *not revoked* leaves
-//! nowhere to put the case that actually happens — **nobody could say** — and a
-//! platform whose type has two states puts that third case in whichever of them
-//! the code was written by. It ends up in *not revoked*, every time, because
-//! that is the answer that lets the session start.
-//!
-//! So [`Standing`] has four, and only one of them authorises anything:
-//!
-//! * [`Standing::Good`] — a responder said so, recently enough to mean it;
+//! * [`Standing::Good`] — a responder said so, recently enough;
 //! * [`Standing::Revoked`] — a responder said so;
-//! * [`Standing::Unknown`] — this side holds no status for the certificate at
-//!   all, which is not the same as good and must not read as it;
-//! * [`Standing::Stale`] — this side holds one and it is older than the
-//!   operator will vouch for, which is not the same as either.
+//! * [`Standing::Unknown`] — this side holds no status for the issuer;
+//! * [`Standing::Stale`] — this side holds one that is older than the operator accepts.
 //!
-//! That is the same sentence `emob_tariff` says about an element carrying a
-//! restriction it cannot judge, and `emob_service::policy` says about a Cedar
-//! policy that errors: **what cannot be evaluated is not assumed open.**
-//!
-//! # A status is a claim about an instant
-//!
-//! A [`RevocationList`] carries the instant it was compiled, and a freshness
-//! bound is an argument. Both are the same discipline as `poid::stale` and
-//! `emob_eichrecht::KeyRegistry`: published data fails by going quietly out of
-//! date, nothing errors, and the map is simply wrong. A list from March,
-//! consulted in September, is not evidence that a contract cancelled in June is
-//! still good — and a platform that reads it as one has an OCSP client that is
-//! decorative.
-//!
-//! A withdrawn **root** deletes nothing: a finding here refuses *this*
-//! validation and names the certificate it was about. See [`crate::contract`]
-//! for which direction the one cascade `[OPCP]` describes actually runs in.
+//! A withdrawn root refuses the validation and deletes no contract; see
+//! [`crate::contract`].
 
 use std::collections::BTreeMap;
 
@@ -85,16 +46,10 @@ pub enum Standing {
         /// What the responder gave as the reason, where it gave one.
         reason: Option<String>,
     },
-    /// This side holds no status for the issuer at all.
-    ///
-    /// Not *"good"*. An issuer nobody has a responder for is an issuer this
-    /// platform cannot say anything about, and saying nothing is the honest
-    /// answer.
+    /// This side holds no status for the issuer at all. Not good.
     Unknown,
-    /// This side holds a status and it is older than the caller will vouch for.
-    ///
-    /// The failure mode of published data, one PKI along: nothing errors, the
-    /// file parses, and the answer is about a world that has moved.
+    /// This side holds a status that is older than the caller accepts, so it may miss a
+    /// later withdrawal.
     Stale {
         /// When the status was compiled.
         #[cfg_attr(feature = "serde", serde(with = "time::serde::rfc3339"))]
@@ -144,12 +99,8 @@ impl core::fmt::Display for Standing {
 
 /// The withdrawals one issuer has published, and when it published them.
 ///
-/// Per **issuer**, because that is how a CRL is scoped and how an OCSP
-/// responder is addressed: a serial number is unique inside one issuer's
-/// namespace and means nothing outside it. Keyed on the issuer's distinguished
-/// name **as the certificate encodes it** — the DER, not a rendering of it —
-/// because two encodings of one name are one issuer and a rendering is a place
-/// for them to stop being.
+/// Per issuer, because a serial number is unique only inside one issuer. Keyed on the
+/// issuer's distinguished name as the certificate's DER, not on a rendering of it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Withdrawals {
@@ -181,11 +132,8 @@ impl Withdrawals {
 
 /// Every issuer this side holds a status for, and how fresh a status has to be.
 ///
-/// The default holds nothing, which makes every answer [`Standing::Unknown`]
-/// and every validation fail. That is the correct default and it is a loud one:
-/// a platform is not doing Plug & Charge until somebody has connected it to a
-/// responder, and a type whose default silently authorised everything would let
-/// that never happen.
+/// The default holds nothing, so every answer is [`Standing::Unknown`] and every
+/// validation fails until a responder is connected.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct RevocationList {
@@ -195,13 +143,9 @@ pub struct RevocationList {
     fresh_for: time::Duration,
 }
 
-/// How old a status may be by default before it stops being evidence.
-///
-/// Twenty-four hours, and it is a **default rather than a rule**: how often an
-/// ecosystem's responder is polled is an operating decision, `[OPCP]` states no
-/// number, and a constant here presented as a requirement would be a citation
-/// this crate cannot support. [`RevocationList::fresh_for`] is where an operator
-/// says what it actually holds itself to.
+/// How old a status may be by default before it stops being evidence: 24 hours. A choice
+/// of this crate, since `[OPCP]` states no number; set another with
+/// [`RevocationList::fresh_for`].
 pub const DEFAULT_FRESHNESS: time::Duration = time::Duration::hours(24);
 
 impl Default for RevocationList {
@@ -240,10 +184,8 @@ impl RevocationList {
 
     /// What this side can say about one certificate at an instant.
     ///
-    /// Self-issued certificates are asked the same question as any other. A
-    /// root that has been withdrawn is the case `[OPCP §Root Certificate Pool]`
-    /// spends a paragraph on, and skipping it because *"a root vouches for
-    /// itself"* is how it goes unnoticed.
+    /// A self-issued certificate is asked too: a root can be withdrawn
+    /// `[OPCP §Root Certificate Pool]`.
     #[must_use]
     pub fn standing_of(&self, certificate: &Certificate<'_>, at: time::OffsetDateTime) -> Standing {
         let Some(status) = self.by_issuer.get(certificate.issuer.encoded) else {
@@ -282,10 +224,8 @@ mod tests {
         datetime!(2026-06-01 00:00 UTC) + time::Duration::hours(hours)
     }
 
-    // `standing_of` takes a parsed `Certificate`, so it is exercised where a
-    // real one exists: `tests/a_contract_is_installed.rs`, against Hubject's
-    // own published test PKI. What is asserted here is the part that is a
-    // value — which standings authorise, and what each one says.
+    // Which standings authorise, and what each one says. `standing_of` needs a parsed
+    // `Certificate` and is tested in `tests/a_contract_is_installed.rs`.
 
     #[test]
     fn only_good_authorises() {
@@ -348,9 +288,7 @@ mod tests {
 
     #[test]
     fn a_list_holding_nothing_is_the_default_and_it_authorises_nobody() {
-        // Loud rather than convenient: a platform is not doing Plug & Charge
-        // until somebody has connected it to a responder, and a default that
-        // quietly said `Good` would let that never happen.
+        // The default knows no issuer, so nothing is authorised.
         assert_eq!(RevocationList::new().issuers().count(), 0);
     }
 

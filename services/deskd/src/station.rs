@@ -1,28 +1,37 @@
-//! One station as the platform knows it (spec 012).
+//! One station as the platform knows it.
 //!
-//! What the estate says it is, what the station said at its last boot, what its
-//! meter signs about itself, and every firmware change, which is the
-//! intervention record `[MessEG §31(2) Nr. 4]` makes the operator keep; then
-//! how it is doing and what it did. What the station supplied is text, and the
-//! view computes nothing that decides.
+//! What the estate says it is, what the station said at its last boot, what its meter signs
+//! about itself, every firmware change (the intervention record the operator must keep
+//! `[MessEG §31(2) Nr. 4]`), how it is doing and what it did. What the station supplied is
+//! text.
 
 use core::fmt::Write as _;
-use std::sync::Arc;
 
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::Path;
 use emob_service::ui::Lang;
 use emob_session::success::Rate;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::Page;
 use crate::api::{Answer, Problem, Text, receipt_url};
 use crate::heute::RateView;
 use crate::map::{Lies, Map, hundredths, lies, locator};
+use crate::signin::Desk;
 
-/// The tools an agent has at the gate (spec 064); nothing else is a path.
+/// The tools an agent has at the gate; nothing else is a path.
 pub const TOOLS: [&str; 3] = ["reset", "unlock_connector", "trigger_message"];
+
+/// A point's entry in the Bundesnetzagentur's register.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
+pub struct Register {
+    /// The id the register gave it.
+    pub id: String,
+    /// The day its commissioning was notified.
+    pub notified: String,
+    /// Published there, or consented to.
+    pub published: bool,
+}
 
 /// `csmsd`'s station view, as this page reads it.
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
@@ -41,6 +50,9 @@ pub struct StationPage {
     pub rated_power_kw: String,
     /// In service since.
     pub commissioned: Option<String>,
+    /// Its entry in the Bundesnetzagentur's register.
+    #[serde(default)]
+    pub register: Option<Register>,
     /// The registry makes the point publicly accessible.
     #[serde(default)]
     pub publicly_accessible: bool,
@@ -63,19 +75,22 @@ pub struct StationPage {
     /// Operators' notes, newest first.
     #[serde(default)]
     pub notes: Vec<Note>,
-    /// Agents' commands it has not answered (spec 064).
+    /// Agents' commands it has not answered.
     #[serde(default)]
     pub agent_holds: Vec<crate::model::AgentHold>,
-    /// The reservation holding it (spec 025).
+    /// The reservation holding it.
     #[serde(default)]
     pub reservation: Option<Held>,
-    /// The price in force (spec 015).
+    /// The price in force.
     #[serde(default)]
     pub price: Option<Price>,
     /// Where it stands.
     pub location: Option<Place>,
     /// Online or offline.
     pub presence: Option<Presence>,
+    /// Its certificate, for a station that proves itself with one.
+    #[serde(default)]
+    pub certificate: Option<Certificate>,
     /// What it said at boot.
     pub reported_identity: Option<Reported>,
     /// Firmware changes, newest first.
@@ -97,13 +112,30 @@ pub struct StationPage {
     /// Last sessions, newest first.
     #[serde(default)]
     pub recent: Vec<Recent>,
-    /// What it has shown of the 2027 duties (spec 058).
+    /// What it has shown of the 2027 duties.
     #[serde(default)]
     pub afir: Afir,
 }
 
+/// A station's certificate.
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+pub struct Certificate {
+    /// The key's curve.
+    pub key: String,
+    /// When it expires.
+    #[serde(with = "time::serde::rfc3339")]
+    #[schemars(with = "String")]
+    pub expires: time::OffsetDateTime,
+    /// When a newer one was signed that the station does not use yet.
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    #[schemars(with = "Option<String>")]
+    pub signed_unused: Option<time::OffsetDateTime>,
+    /// Whether csmsd can sign a new one.
+    pub renewable: bool,
+}
+
 /// What a point has shown in operation of the duties binding from
-/// 1 January 2027 (spec 058).
+/// 1 January 2027.
 #[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
 pub struct Afir {
     /// Settled card payments `[AFIR Art. 5(1)]`.
@@ -350,6 +382,8 @@ pub struct Recent {
     pub billed: bool,
     /// The receipt: a path from `csmsd`, an address for the desk.
     pub receipt: Option<String>,
+    /// What the car fed back, in kWh.
+    pub fed_back_kwh: Option<String>,
 }
 
 /// `GET /api/stations/{identity}`.
@@ -369,7 +403,7 @@ pub struct StationView {
     pub price_page: Option<String>,
 }
 
-/// Coordinates outside the station's country (spec 022): a warning and never a
+/// Coordinates outside the station's country: a warning and never a
 /// refusal, because the outline is simplified.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct Misplaced {
@@ -416,15 +450,12 @@ fn view(mut station: StationPage, public: &str) -> StationView {
 }
 
 /// An identity the estate does not list is not found, and nothing the browser
-/// sent is echoed (SR-139).
-pub(crate) async fn show(
-    State(desk): State<Arc<Page>>,
-    Path(identity): Path<String>,
-) -> Answer<StationView> {
+/// sent is echoed.
+pub(crate) async fn show(desk: Desk, Path(identity): Path<String>) -> Answer<StationView> {
     desk.reader
         .station(&desk.csmsd, &identity)
         .await
-        .map_err(|why| Problem::read("csmsd", why))?
+        .map_err(|why| Problem::asked("csmsd", why))?
         .map(|station| Json(view(station, &desk.receipts)))
         .ok_or(Problem::not_found())
 }
@@ -453,6 +484,11 @@ pub fn refusal_text(reason: &str, lang: Lang) -> String {
             "answered Rejected",
             "Die Station nimmt keine Reservierungen an.",
             "The station does not take reservations.",
+        ),
+        (
+            "requests no certificate",
+            "Die Station kann kein neues Zertifikat anfordern.",
+            "The station cannot request a new certificate.",
         ),
         (
             "not connected",
@@ -503,10 +539,14 @@ pub fn refusal_text(reason: &str, lang: Lang) -> String {
     reason.to_owned()
 }
 
-/// An identity as one segment of a path: every byte outside `[A-Za-z0-9._~-]`
-/// is percent-encoded, so it cannot change the path (SR-095).
+/// An identity as one segment of a path: every byte outside `[A-Za-z0-9._~-]` is
+/// percent-encoded, so it cannot change the path. `.` and `..` are encoded twice, because a URL
+/// takes them as steps even when encoded, and are then found nowhere.
 #[must_use]
 pub fn segment(identity: &str) -> String {
+    if matches!(identity, "." | "..") {
+        return identity.replace('.', "%252E");
+    }
     let mut out = String::with_capacity(identity.len());
     for byte in identity.bytes() {
         if byte.is_ascii_alphanumeric() || b"._~-".contains(&byte) {

@@ -1,13 +1,8 @@
 //! One identifier, one verdict, on every wire.
 //!
-//! emob-core, ocpi-kit and oicp-kit meet in the roaming layer: an EVSE id one
-//! of them accepts and another refuses routes a session to nobody. Agreeing is
-//! a test rather than a hope (D339), so this runs the same cases through all
-//! three and compares the verdict, the position of a misplaced separator, and
-//! an empty outlet (SR-414).
-//!
-//! The cases are the ones both kits took from emob's probe as their own tests,
-//! plus the ones the grammar implies.
+//! emob-core, ocpi-kit and oicp-kit meet in the roaming layer. An EVSE id that one accepts and
+//! another refuses could not be routed, so all three get the same cases, and the verdict, the
+//! position of a misplaced separator and an empty outlet are compared.
 
 use emob_core::{Emaid, EvseId, IdError};
 use ocpi_kit::types::{ContractIdParts, EvseIdParts, InvalidIdFormat};

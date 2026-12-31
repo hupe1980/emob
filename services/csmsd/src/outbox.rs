@@ -1,24 +1,24 @@
-//! Handing each `de.emob.cdr.issued` event to `billd`, `roamd` and every
-//! subscriber that takes it, until each has it.
+//! Handing each `de.emob.cdr.issued` event to `billd`, `roamd` and every subscriber that takes
+//! it, until each has it.
 //!
-//! The outbox is part of `csmsd`'s journal: a record settles and the
-//! deliveries it owes are one fact, so no restart can leave a session billed
-//! here and owed nowhere. This module only **dispatches**: a signed `POST` of
-//! the `CloudEvent` per pending delivery — with the estate's secret inside it,
-//! a subscriber's own outside it — and a fact for each answer that ends one
-//! (SR-031).
+//! The outbox is part of `csmsd`'s journal: a record and the deliveries it owes are one fact.
+//! This module dispatches: a signed `POST` of the `CloudEvent` per pending delivery, with the
+//! estate's secret inside it and a subscriber's own outside it, and a fact for each answer that
+//! ends one.
 //!
 //! # What an answer means
 //!
 //! | Answer | Recorded | Why |
 //! |---|---|---|
 //! | `2xx` | delivered | the receiver journalled it before it answered |
-//! | `401`, `408`, `429`, `5xx`, no answer | nothing — retried | a secret being rotated, a receiver starting, a receiver down |
-//! | any other `4xx` | refused, with the body | the receiver read it and said no; a retry would say no again, and a person has to read why |
+//! | `401`, `408`, `429`, `5xx`, no answer | nothing, retried | a secret being rotated, a receiver starting, a receiver down |
+//! | any other `4xx` | refused, with the body | the receiver read it and refused; a person has to read why |
 //!
-//! Each attempt is signed at the instant it is sent: receivers refuse a
-//! signature older than their tolerance, so replaying an hour-old attempt
-//! byte for byte would be refused as the replay it looks like.
+//! Each attempt is signed at the instant it is sent, because receivers refuse a signature older
+//! than their tolerance.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use emob_service::Actor;
 use emob_service::estate::Subscription;
@@ -35,6 +35,7 @@ pub struct Dispatcher {
     secret: webhook::Secret,
     billd: String,
     roamd: String,
+    agentd: Option<String>,
     subscribers: Vec<Subscription>,
 }
 
@@ -56,6 +57,8 @@ pub enum Attempt {
     Refused(String),
     /// Try again later; why not now.
     Again(String),
+    /// The receiver gave no answer at all: nothing else will reach it now.
+    Unreachable(String),
 }
 
 impl Dispatcher {
@@ -75,8 +78,16 @@ impl Dispatcher {
             secret,
             billd: billd.trim_end_matches('/').to_owned(),
             roamd: roamd.trim_end_matches('/').to_owned(),
+            agentd: None,
             subscribers: Vec::new(),
         })
+    }
+
+    /// Deliver to `agentd` as well.
+    #[must_use]
+    pub fn with_agentd(mut self, agentd: Option<&str>) -> Self {
+        self.agentd = agentd.map(|url| url.trim_end_matches('/').to_owned());
+        self
     }
 
     /// Deliver to these subscribers as well.
@@ -86,13 +97,16 @@ impl Dispatcher {
         self
     }
 
-    /// Where a delivery goes and what it is signed with; `None` for a
-    /// subscriber the estate no longer names — it stays owed, and is sent if
-    /// the subscriber comes back.
+    /// Where a delivery goes and what it is signed with. `None` for a receiver the estate does not
+    /// name: the delivery stays owed, and is sent if the receiver comes back.
     fn route(&self, delivery: &Delivery) -> Option<(String, &webhook::Secret)> {
         match &delivery.to {
             Target::Billd => Some((format!("{}/v1/deliveries", self.billd), &self.secret)),
             Target::Roamd => Some((format!("{}/v1/deliveries", self.roamd), &self.secret)),
+            Target::Agentd => self
+                .agentd
+                .as_ref()
+                .map(|url| (format!("{url}/webhook"), &self.secret)),
             Target::Subscriber(name) => self
                 .subscribers
                 .iter()
@@ -104,10 +118,7 @@ impl Dispatcher {
     /// Send one delivery once.
     pub async fn attempt(&self, delivery: &Delivery, at: time::OffsetDateTime) -> Attempt {
         let Some((url, secret)) = self.route(delivery) else {
-            return Attempt::Again(format!(
-                "the estate names no subscriber {}",
-                delivery.to.name()
-            ));
+            return Attempt::Again(format!("the estate no longer names {}", delivery.to.name()));
         };
         let reply = match self
             .client
@@ -115,7 +126,7 @@ impl Dispatcher {
             .await
         {
             Ok(reply) => reply,
-            Err(error) => return Attempt::Again(error.to_string()),
+            Err(error) => return Attempt::Unreachable(error.to_string()),
         };
         match reply.disposition() {
             Disposition::Accepted => Attempt::Delivered,
@@ -125,10 +136,36 @@ impl Dispatcher {
     }
 
     /// Send every pending delivery once, and record each answer that ends one.
-    pub async fn drain<J: Journal>(&self, csmsd: &Csmsd<J>) {
-        let pending: Vec<Delivery> = csmsd.with_state(|state| state.pending().cloned().collect());
-        emob_service::metrics::owed("csmsd", pending.len());
-        for delivery in pending {
+    ///
+    /// Each receiver has its own queue, so one that is down or slow holds up
+    /// nobody else.
+    pub async fn drain<J: Journal>(self: &Arc<Self>, csmsd: &Arc<Csmsd<J>>) {
+        let mut queues: BTreeMap<Target, Vec<Delivery>> = BTreeMap::new();
+        let owed = csmsd.with_state(|state| {
+            for delivery in state.pending() {
+                queues
+                    .entry(delivery.to.clone())
+                    .or_default()
+                    .push(delivery.clone());
+            }
+            state.owed()
+        });
+        emob_service::metrics::owed("csmsd", owed);
+        let mut sending = tokio::task::JoinSet::new();
+        for queue in queues.into_values() {
+            let (dispatcher, csmsd) = (Arc::clone(self), Arc::clone(csmsd));
+            sending.spawn(async move { dispatcher.send(&csmsd, queue).await });
+        }
+        while let Some(sent) = sending.join_next().await {
+            if let Err(error) = sent {
+                tracing::error!(%error, "a delivery queue stopped");
+            }
+        }
+    }
+
+    /// Send one receiver's deliveries, in order, until it stops answering.
+    async fn send<J: Journal>(&self, csmsd: &Csmsd<J>, queue: Vec<Delivery>) {
+        for delivery in queue {
             let at = time::OffsetDateTime::now_utc();
             let sent = with_receipt(csmsd, &delivery);
             let fact = match self.attempt(&sent, at).await {
@@ -155,11 +192,16 @@ impl Dispatcher {
                     tracing::warn!(id = %delivery.id, to = delivery.to.name(), %why, "not delivered yet");
                     continue;
                 }
+                Attempt::Unreachable(why) => {
+                    tracing::warn!(to = delivery.to.name(), %why, "the receiver does not answer");
+                    return;
+                }
             };
             // The receiver whose answer decided it is who caused the fact.
             let by = match &delivery.to {
                 Target::Billd => Actor::service("billd"),
                 Target::Roamd => Actor::service("roamd"),
+                Target::Agentd => Actor::service("agentd"),
                 Target::Subscriber(name) => match Actor::subscriber(name) {
                     Ok(actor) => actor,
                     Err(error) => {
@@ -175,16 +217,14 @@ impl Dispatcher {
     }
 }
 
-/// The delivery as it is **sent**: every delivery but `roamd`'s gains `data.receipt`, the
-/// absolute link to the driver's receipt, which the invoice line carries
-/// (spec 003).
+/// The delivery as it is sent: every delivery but `roamd`'s gains `data.receipt`, the absolute
+/// link to the driver's receipt, for the invoice line.
 ///
-/// Added here and not when the delivery was journalled, so `csmsd`'s journal
-/// never holds a receipt token (SR-062). The link is a function of the record's
-/// key, so every attempt still sends the same bytes.
+/// It is added here so that `csmsd`'s journal never holds a receipt token. The link is a
+/// function of the record's key, so every attempt sends the same bytes.
 #[must_use]
 pub fn with_receipt<J: Journal>(csmsd: &Csmsd<J>, delivery: &Delivery) -> Delivery {
-    if delivery.to == Target::Roamd {
+    if matches!(delivery.to, Target::Roamd | Target::Agentd) {
         return delivery.clone();
     }
     let Some(url) = csmsd.receipt_url_for_record(&delivery.id) else {

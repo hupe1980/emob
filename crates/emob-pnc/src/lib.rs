@@ -1,57 +1,37 @@
-//! ISO 15118 **Plug & Charge**: the contract lifecycle, and the questions the
-//! protocol libraries leave to whoever runs a platform.
+//! ISO 15118 **Plug & Charge** for a platform: which ecosystem a contract belongs to,
+//! whether it is withdrawn, and which vehicle it was installed for.
 //!
-//! # What this crate is, by what it is not
+//! It speaks to no vehicle. The EXI codec, the message sets, the session engines and the
+//! TLS are `iso15118`'s. This crate adds what a backend has to decide:
 //!
-//! It speaks to no vehicle. The EXI codec, the message sets, the session
-//! engines and the TLS are `iso15118`'s; they run on a charging station and on
-//! an ECU, and re-stating any of them here would be a second implementation of
-//! something that already round-trips against the reference encoder.
+//! * which **ecosystem** a contract belongs to, when there is more than one ([`pool`]);
+//! * whether anything on its path has been **withdrawn** ([`revocation`]);
+//! * which **vehicle** a contract was installed against, and which contracts go when that
+//!   vehicle does ([`contract`]);
+//! * the two identifiers: [`emob_core::Emaid`] and [`Pcid`].
 //!
-//! What is left is everything the protocol assumes somebody else did:
+//! # There is no global trust store
 //!
-//! * **which ecosystem** a contract belongs to, when there is more than one
-//!   (R10, [`pool`]);
-//! * whether anything on its path has been **withdrawn**, which
-//!   `iso15118::pnc::pki::validate` answers only from evidence its caller
-//!   already holds, and for these profiles does not require ([`revocation`]);
-//! * which **vehicle** a contract was installed against, and which contracts go
-//!   when that vehicle does ([`contract`]);
-//! * and the two identifiers the relationship is keyed on —
-//!   [`emob_core::Emaid`] and [`Pcid`].
-//!
-//! # The rule everything here is arranged around
-//!
-//! `[V2G2-925]`, which is easy to read as a formality:
+//! `[V2G2-925]`:
 //!
 //! > \[a leaf\] shall be treated as invalid, if the trust anchor at the end of
 //! > the chain does not match the specific root certificate required for a
 //! > certain use.
 //!
-//! With one Plug & Charge pool it is unobservable. With two it is the whole
-//! security property, because a contract from another ecosystem **validates**:
-//! the mathematics is sound, every signature checks, every Annex F profile
-//! holds — and the driver has no relationship with this platform. Nothing
-//! fails. A session starts, a CDR is written, and an invoice goes to a provider
-//! that never heard of them.
-//!
-//! So there is no global trust store here. Anchors live inside a [`Pool`], the
-//! pool is named at the call, and [`PoolRegistry::validate_in`] cannot reach
-//! another one's.
+//! A contract from another ecosystem has a sound chain, but its driver has no
+//! relationship with this platform. So anchors live inside a [`Pool`], the caller names
+//! the pool, and [`PoolRegistry::validate_in`] reads only that pool's anchors.
 //!
 //! # The output
 //!
-//! An authorisation `emob-session` already models — `AuthPath::PlugAndCharge`,
-//! whose `strongest_plausible_level` is `Secure` because `[OCMF Tab. 15]`'s
-//! `ISO15118_PNC` is Table 11's own example of it. That ceiling is what a signed
-//! meter record is cross-checked against, so a contract this crate refused
-//! cannot become a session that claims one.
+//! A [`VerifiedContract`] authorises a session as `emob-session`'s
+//! `AuthPath::PlugAndCharge`, whose strongest plausible level is `Secure`
+//! (`[OCMF Tab. 15]`'s `ISO15118_PNC`). The signed meter record is checked against it.
 //!
 //! # No I/O, no clock
 //!
-//! The four `[OPCP]` services are all on the far side of a socket. A revocation
-//! status is a value a caller supplies with the instant it was compiled at; a
-//! validation takes the instant to judge against.
+//! The caller supplies the revocation status with the instant it was compiled at, and the
+//! instant to judge against.
 //!
 //! ```
 //! use emob_pnc::{Pcid, Pool, PoolId, PoolRegistry, RevocationList, TrustAnchor};
@@ -95,22 +75,17 @@ pub use verify::{
     Curves, VerifiedContract, VerifiedProvisioning, verify_contract, verify_provisioning,
 };
 
-/// Which manufacturers an account may publish provisioning certificates for.
-///
-/// `[OPCP §Provisioning Certificate Pool]`'s **first** control step, and it is
-/// first for a reason: *"Verifies the PCIDs world manufacturer identifier (WMI)
-/// against the OEM accounts authorized WMI list"*. Everything after it is
-/// arithmetic over a certificate that may belong to somebody else's production
-/// line.
+/// Which manufacturers an account may publish provisioning certificates for:
 ///
 /// > To achieve this, the client credentials of each OEM get white-listed for a
 /// > list of World manufacturer identifier (WMI) codes (see ISO 3780).
 ///
+/// The first control step of `[OPCP §Provisioning Certificate Pool]`.
+///
 /// # Errors
 ///
-/// [`PncError::NotThisManufacturer`] where the vehicle's WMI is not one the
-/// account is enrolled for. An empty list authorises nothing, which is the
-/// same default [`RevocationList`] takes and for the same reason.
+/// [`PncError::NotThisManufacturer`] where the vehicle's WMI is not one the account is
+/// enrolled for. An empty list authorises nothing.
 pub fn may_publish_for(pcid: &Pcid, authorized: &[&str]) -> Result<(), PncError> {
     if authorized
         .iter()
@@ -147,9 +122,7 @@ mod tests {
 
     #[test]
     fn an_empty_enrolment_authorises_nobody() {
-        // The same default `RevocationList` takes: a platform is not doing this
-        // until somebody has configured it, and a default that quietly said yes
-        // would let that never happen.
+        // An empty list authorises nothing until an operator configures it.
         let pcid: Pcid = "hubjectopenpnc0008".parse().expect("a valid PCID");
         assert!(may_publish_for(&pcid, &[]).is_err());
     }

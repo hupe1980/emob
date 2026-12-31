@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 
-use axum::extract::State;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 pub(crate) use emob_service::estate::valid_account_id as valid_account;
@@ -11,8 +10,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::Page;
-use crate::api::{Answer, Body, Operator, Problem, Reader, Writer, at, valid_reference};
+use crate::api::{Answer, Body, Problem, Writer, at, valid_reference};
 use crate::fetch::Why;
+use crate::signin::Desk;
 
 pub(crate) fn routes() -> Router<Arc<Page>> {
     Router::new()
@@ -48,12 +48,12 @@ pub struct AccountList {
     pub accounts: Vec<AccountChoice>,
 }
 
-async fn accounts(State(desk): State<Arc<Page>>) -> Answer<AccountList> {
+async fn accounts(desk: Desk) -> Answer<AccountList> {
     let mut list: AccountList = desk
         .reader
         .fetch(&at(&desk.empd, "/v1/empd/contracts/options"))
         .await
-        .map_err(|why| Problem::read("empd", why))?;
+        .map_err(|why| Problem::asked("empd", why))?;
     list.accounts.retain(|account| valid_account(&account.id));
     Ok(Json(list))
 }
@@ -89,7 +89,7 @@ pub enum MonthState {
 pub struct MonthView {
     /// Who pays.
     pub account: String,
-    /// `YYYY-MM`, in UTC.
+    /// `YYYY-MM`, in the billing zone.
     pub period: String,
     /// Where it stands.
     pub state: MonthState,
@@ -109,11 +109,14 @@ pub struct MonthView {
     pub rounding: String,
     /// What is to be paid.
     pub payable: String,
+    /// What the account's cars fed back earned, positive.
+    #[serde(default)]
+    pub fed_back: Option<String>,
     /// What is billed.
     pub lines: Vec<MonthLine>,
     /// What holds the month.
     pub withheld: Vec<Unbilled>,
-    /// Partner records not billed this month (spec 043).
+    /// Partner records not billed this month.
     #[serde(default)]
     pub set_aside: Vec<Unbilled>,
 }
@@ -126,6 +129,9 @@ pub enum LineKind {
     Monthly,
     /// A session.
     Session,
+    /// What a car fed back; its amounts are negative.
+    #[serde(rename = "feed_back")]
+    FeedBack,
 }
 
 /// One line of the month.
@@ -165,17 +171,9 @@ pub struct Unbilled {
     pub reason: String,
 }
 
-async fn month(
-    desk: &Page,
-    operator: &Operator,
-    action: &str,
-    asked: &Asked,
-) -> Result<MonthView, Why> {
+async fn month(desk: &Desk, action: &str, asked: &Asked) -> Result<MonthView, Why> {
     let url = at(&desk.billd, &format!("/v1/billd/retail/{action}"));
-    let month: MonthView = desk
-        .reader
-        .operator_action(&url, &operator.token, &json!(asked))
-        .await?;
+    let month: MonthView = desk.reader.act(&url, &json!(asked)).await?;
     let answers = month.account == asked.account
         && month.period == asked.period
         && (month.state != MonthState::Ready
@@ -199,37 +197,25 @@ fn valid(asked: &Asked, close: bool) -> Result<(), Problem> {
     }
 }
 
-async fn review(
-    State(desk): State<Arc<Page>>,
-    Reader(operator): Reader,
-    Body(asked): Body<Asked>,
-) -> Answer<MonthView> {
+async fn review(desk: Desk, Body(asked): Body<Asked>) -> Answer<MonthView> {
     valid(&asked, false)?;
-    month(&desk, &operator, "review", &asked)
+    month(&desk, "review", &asked)
         .await
         .map(Json)
         .map_err(|why| Problem::asked("billd", why))
 }
 
-async fn lookup(
-    State(desk): State<Arc<Page>>,
-    Reader(operator): Reader,
-    Body(asked): Body<Asked>,
-) -> Answer<MonthView> {
+async fn lookup(desk: Desk, Body(asked): Body<Asked>) -> Answer<MonthView> {
     valid(&asked, false)?;
-    month(&desk, &operator, "lookup", &asked)
+    month(&desk, "lookup", &asked)
         .await
         .map(Json)
         .map_err(|why| Problem::asked("billd", why))
 }
 
-async fn close(
-    State(desk): State<Arc<Page>>,
-    Writer(operator): Writer,
-    Body(asked): Body<Asked>,
-) -> Answer<MonthView> {
+async fn close(desk: Desk, _: Writer, Body(asked): Body<Asked>) -> Answer<MonthView> {
     valid(&asked, true)?;
-    month(&desk, &operator, "close", &asked)
+    month(&desk, "close", &asked)
         .await
         .map(Json)
         .map_err(|why| Problem::confirmed("billd", why))

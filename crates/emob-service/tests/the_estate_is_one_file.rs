@@ -1,5 +1,5 @@
-//! The whole estate (spec 012): every section any daemon reads, the published
-//! JSON Schema that describes it, and the example that has to satisfy both.
+//! The whole estate: every section any daemon reads, the published JSON Schema that
+//! describes it, and the example that has to satisfy both.
 #![cfg(feature = "schema")]
 
 use std::path::PathBuf;

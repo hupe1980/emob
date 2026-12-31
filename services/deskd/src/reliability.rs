@@ -1,14 +1,13 @@
-//! One month's charging success rate, for staff, and its publication (spec 018).
+//! One month's charging success rate, for staff, and its publication.
 //!
-//! `csmsd` computes and publishes; the desk shows and asks. It shows the figure
-//! beside its fraction, the causes, every point, what the counts do and do not
-//! speak for, and the exact public projection a publication would show. A
-//! publication carries the digest of that projection, so what the operator saw
-//! is what is published, or `csmsd` answers that the month changed.
+//! `csmsd` computes and publishes; the desk shows and asks. It shows the figure beside its
+//! fraction, the causes, every point, what the counts do and do not cover, and the exact public
+//! projection. A publication carries the digest of that projection, so `csmsd` refuses it when
+//! the month changed since the operator looked.
 
 use std::sync::Arc;
 
-use axum::extract::{Path, State};
+use axum::extract::Path;
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -21,6 +20,7 @@ use crate::Page;
 use crate::api::{Answer, Body, Params, Problem, Text, Writer, at};
 use crate::fetch::Why;
 use crate::heute::{Failed, RateView, cause_name};
+use crate::signin::Desk;
 
 pub(crate) fn routes() -> Router<Arc<Page>> {
     Router::new()
@@ -258,7 +258,7 @@ struct Asked {
 }
 
 /// The month asked for, else the last closed one.
-async fn index(State(desk): State<Arc<Page>>, Params(asked): Params<Asked>) -> Answer<Reliability> {
+async fn index(desk: Desk, Params(asked): Params<Asked>) -> Answer<Reliability> {
     let month = match asked.month {
         Some(month) => month.parse::<Month>().map_err(|_| Problem::invalid())?,
         None => Month::of(desk.zone.local((desk.clock)()).date).previous(),
@@ -268,7 +268,7 @@ async fn index(State(desk): State<Arc<Page>>, Params(asked): Params<Asked>) -> A
         .reader
         .fetch::<Computed>(&url)
         .await
-        .map_err(|why| Problem::read("csmsd", why))?;
+        .map_err(|why| Problem::asked("csmsd", why))?;
     Ok(Json(view(computed, month, &desk.receipts)))
 }
 
@@ -280,8 +280,8 @@ struct Seen {
 }
 
 async fn publish(
-    State(desk): State<Arc<Page>>,
-    Writer(operator): Writer,
+    desk: Desk,
+    _: Writer,
     Path(month): Path<String>,
     Body(seen): Body<Seen>,
 ) -> Result<StatusCode, Problem> {
@@ -292,12 +292,7 @@ async fn publish(
     );
     let (status, answer) = desk
         .reader
-        .write(
-            reqwest::Method::POST,
-            &url,
-            &operator.token,
-            &serde_json::json!(seen),
-        )
+        .write(reqwest::Method::POST, &url, &serde_json::json!(seen))
         .await
         .map_err(|why| Problem::confirmed("csmsd", why))?;
     match (status, answer["refused"].as_str()) {

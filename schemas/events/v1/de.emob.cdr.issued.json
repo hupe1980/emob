@@ -146,6 +146,18 @@
       "format": "uri",
       "description": "The driver's receipt page, for every receiver except the roaming node."
     },
+    "feed_back": {
+      "type": "object",
+      "description": "What the driver is paid, on a record whose direction is export: energy a car fed back. Such a record is a credit and never a charge.",
+      "additionalProperties": false,
+      "required": ["tariff_id", "tariff_fingerprint", "per_kwh", "amount"],
+      "properties": {
+        "tariff_id": { "type": "string", "minLength": 1 },
+        "tariff_fingerprint": { "description": "The tariff the driver was shown before the start, by content." },
+        "per_kwh": { "type": "string", "description": "The price per kWh." },
+        "amount": { "description": "Energy times price, rounded to the minor unit; positive, owed to the driver." }
+      }
+    },
     "point": {
       "type": "object",
       "required": [

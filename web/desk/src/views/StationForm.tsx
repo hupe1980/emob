@@ -52,6 +52,9 @@ const NEW: Fields = {
   time_zone: "Europe/Berlin",
   commissioned: "",
   receipt_display_minutes: "",
+  register_id: "",
+  register_notified: "",
+  register_published: false,
   reason: "",
 };
 
@@ -204,6 +207,20 @@ function Inputs({
           />
         </div>
       </Panel>
+      <Panel title={t.form.register} note={t.form.registerHint}>
+        <div className="grid gap-3 sm:grid-cols-2">
+          <Field label={t.form.registerId} maxLength={40} {...input("register_id")} />
+          <Field label={t.form.registerNotified} type="date" {...input("register_notified")} />
+          <Select
+            label={t.form.registerPublished}
+            {...input("register_published")}
+            options={[
+              [yes(false), t.form.no],
+              [yes(true), t.form.yes],
+            ]}
+          />
+        </div>
+      </Panel>
     </>
   );
 }
@@ -218,6 +235,7 @@ function read(fields: Record<string, string>, form: Fields): Fields {
     country: (fields.country ?? "").toUpperCase(),
     publicly_accessible: fields.publicly_accessible === yes(true),
     show_price: fields.show_price === yes(true),
+    register_published: fields.register_published === yes(true),
     fully_renewable: fields.fully_renewable ? fields.fully_renewable === yes(true) : null,
   };
 }

@@ -7,6 +7,94 @@ breaking one. Every publishable crate carries the one workspace version.
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-31
+
+**Before you update:** start on empty journals; they are not migrated. Then change the estate file: name your identity provider in `[staff]`, remove `[[operators]]`, and give each `[[agents]]` entry a client. `cargo xtask check estate.toml` names every key that is wrong.
+
+### Added
+
+- **Agents do the work.** `agentd` runs five: they recover faulted stations, group refused sessions by cause, check tariffs and duties, and prepare the cancellation of a corrected invoice. Heute shows what they did and what they leave to a person, and a writer can pause one. [Agents](https://hupe1980.github.io/emob/docs/agents/)
+- **`sited` steers a site under § 14a EnWG.** It takes the limit from the control box over EEBUS, shares it among the stations on OCPP 1.6, 2.0.1 and 2.1, and keeps the evidence, which the desk exports as CSV `[BK6-22-300 Ziff. 7]`. New: `[[sites]]`, `sited identity` and **Netzsteuerung** in the desk. [Smart charging](https://hupe1980.github.io/emob/docs/smart-charging/)
+- **Staff and agents sign in at your identity provider**, as customers do: PKCE `[RFC 7636]`, Back-Channel Logout, and short-lived access tokens `[RFC 9068]` that every daemon checks itself. [Sign-in](https://hupe1980.github.io/emob/docs/sign-in/)
+- **The THG quota.** The desk shows an obligation year per charge point and vehicle, records the declaration, makes the file for the Umweltbundesamt's form, keeps what was filed `[38k §6, §7]` and reminds before each deadline. `register` on a station names its entry at the Bundesnetzagentur; `[quota]` takes newer emission values.
+- **Cars feed energy back** at a `[[feed_back]]` site on OCPP 2.1, on a plan from the desk or the site's own system. The discharge is a signed record of its own, and the driver is paid per kWh where the site has an approved metering concept and `[billing] feed_back_vat` is stated. The desk nets each month under MiSpeL `[MiSpeL A1]`. [Bidirectional charging](https://hupe1980.github.io/emob/docs/bidirectional/)
+- **Cancel a partner invoice** at the desk, with or without a new one: reason, preview, confirm `[UStDV §31(5)]`. A record that corrects an invoiced one appears in Heute as a proposal.
+- **Station certificates.** `csmsd` signs what a station asks for with `SignCertificate` `[OCPP 2.0.1 Part 2 §A02]`, with the CA in `[csms.station_ca]`. Heute lists certificates that expire within 30 days or use P-256; `[csms] p384_only` refuses P-256.
+- `billd` closes every ended partner month that is still open, and bills late records on one supplementary invoice per calendar month.
+- `billd` hands partner invoices and cancellations to the account system; `[[partners]] account_system` names the account and contract.
+- `emob_tariff::check_at` checks a tariff for the country it is offered in: `[PAngV §14(2)]` applies in Germany alone.
+- The obligation calendar has EN IEC 61851-1 for private Mode 2 points from 2027 `[DA-656 Anh. 2.1.3]`.
+- The event `de.emob.session.refused`, and the fault code in `de.emob.point.changed`.
+- `cargo xtask idp` runs a local identity provider; `just dev` starts it for the example estate. `emob subject <issuer> <sub>` prints the name a person has in the journals.
+- The desk's `/mcp` says where a client gets its token `[RFC 9728]`, and its single-key shortcuts can be switched off `[WCAG 2.2 SC 2.1.4]`.
+
+### Changed
+
+Breaking, for operators:
+
+- **Staff:** `[[operators]]`, `EMOB_OPERATOR_TOKEN`, `EMOB_DESK_READ_TOKEN` and HTTP Basic at the desk are gone. Fill in `[staff]`, `[staff.sign_in]`, `[staff.roles]` and `[desk] public_url`, and set `EMOB_DESK_CLIENT_SECRET`. Journals and events name a person by a digest of `iss` and `sub`.
+- **Agents:** in `[[agents]]`, `client_id` replaces `token_env` and `signing_key_env` replaces `key_file`; `public_key` is base64, not hex. Every command and proposal needs an `Idempotency-Key` and the agent's own signature `[RFC 9421]`; `agentd keys` prints the public keys. Remove `[csms] agent_store`; `[csms] agent_interventions_per_hour` (20) is new.
+- **`agentd`:** it calls the services, so set `[services] agentd` and a `client_secret_env` for each agent it runs. `[agentd] review_minutes` is new.
+- **`sited`:** it needs a `[[sites]]` entry, that site's token and `SITED_SIGNING_KEY`. Remove `SITED_FAILSAFE_KW`; the entry's `failsafe_kw` replaces it. In Compose it starts with `--profile site`.
+- **Time zone:** billing months, invoice dates and number years follow `[billing] time_zone` (default Europe/Berlin), not UTC.
+- **Tariffs:** `csmsd` refuses an ad-hoc tariff a point may not offer: a session or minute fee at 50 kW and above `[AFIR Art. 5(4)]`, or no price per kWh `[PAngV §14(2)]`.
+- **Payments:** `billd` collects nothing. The account system does.
+- **Cards:** `empd` refuses `resume` on an agreement that is not suspended, and any change to an ended one. The credit limit, the price quote and monthly fees per contract are gone.
+- **Closing again:** a retail month closed again keeps its credits. A credit without its line holds the close with `credit_not_carried`.
+- **Roaming:** `roamd` refuses a replacement of a CDR the partner accepted, and `reach_back_allow` opens only the hosts it names.
+- **Witness:** `cargo xtask witness` reads with `EMOB_SERVICE_TOKEN`.
+
+Breaking, for users of the crates:
+
+- `emob-billing`: functions that date something take the time zone; `payment::instruct`, `Collection`, `Creditor` and `Mandate` are gone.
+- `emob-eebus`, `emob-ocpp`: use `StationLimit` for `Watchdog`, `Setpoint` and `to_charging_profiles`. `emob-eebus` has no feature `serde`.
+- `emob-ocpp`: `kit::activity_from` takes ocpp-kit's `ChargingState` and answers an `Option`, as `TransactionEvent::activity` does.
+- `emob-roam`: `ocpi::reconciliation` and `NoInvoicedRecords` are gone.
+- `emob-session`: `mispel` has no Pauschaloption: `pauschal_year`, `Choice` and `Refusal::NoStateAid` are gone, and `governed` takes no option.
+- `emob-service`: the features `serde`, `oidc` and `webhook-client` are always on; Cedar policies with the feature `policy` and `ui::operator_page` are gone. `Journal` has `append_all`.
+- `emob-thg`: new API around `Point`, `Withdrawals`, `EmissionValues` and `VehicleClaimBuilder`, in place of `estimate` and `factors`' emission bases. `RenewableSource` tells onshore from offshore wind.
+
+Other changes:
+
+- A § 14a limit goes to the station as `ChargingStationMaxProfile`; a CSMS may not send `ChargingStationExternalConstraints` `[OCPP 2.1 Part 2 K01.FR.22]`.
+- A station counts as offline after two missed heartbeats, not one.
+- An OCPP 2.x session that starts with the cable only plugged in counts as parked from its first event.
+- Ten thousand stations are seeded in one second, not ninety.
+- `just dev-ca` mints P-384 certificates and a station CA.
+- Dependencies: ocpp-kit 0.15, ocmf 0.3, oicp-kit 0.3, datex2 0.4, eebus 0.22, en16931 0.16, metering 0.42, factlog 0.9.
+
+### Fixed
+
+- **An OCPP 2.x message without `chargingState` was read as charging**, so a meter value during a pause billed the rest of the pause by the minute. The session goes on doing what it did.
+- **A CDR a partner answered with `5xx`, `408`, `429` or an OCPI `3xxx` was taken for refused.** It stays owed and is sent again.
+- **An invoice the recipient accepted stayed out of the books after a crash.** It is booked at the next start or delivery round.
+- Metering: energy no longer moves into idle time when a station reports two states within a second, a tariff boundary within the first second is met, and milliseconds in OCMF times are kept.
+- Metering: a reading in another unit in the middle of a session is refused.
+- Stations: an OCPP 1.6 charge that starts in the second the last one ended is a new transaction, and a message repeated after a restart is counted once.
+- Stations: an OCPP 1.6 status without a timestamp counts, once the station was asked on a quiet connection.
+- Stations: changing one cannot take another's EVSE. Retiring one ends its connection and closes its open charge, and a new password ends the old connection.
+- Stations: a point that a grid limit holds at zero is told so.
+- Roaming: one partner that hangs no longer delays the others, no status goes back to an older state, and a session still owed survives a restart.
+- Roaming: `roamd` answers `503` when its journal does not take a delivery, so `csmsd` sends it again.
+- National access point: coordinates keep six decimals, and a price with a fraction of a cent leaves out that price alone.
+- `emob-thg` counted the obligation year in UTC. It is German time.
+- The success rate never rounds a failure up to 100 %.
+- Portal: sign-out no longer clears the cookies of every site under the operator's domain.
+- Desk: the erasure review could show the wrong person, and an old confirmation could be sent again.
+- Desk: Escape no longer discards a one-time password or a filled form, a colleague's note no longer empties the one being written, and links to a section and the station search follow the address.
+- Compose: `poid` is read on its own port, and the desk accepts changes from its published address.
+
+### Removed
+
+- `billd`: `Books::rebill`, `trial_balance` and `balance_of`. `roamd`: `Roamd::receive`, `prepare_for_broker`, `settle`, `credit` and `requiring_signed_data`. `csmsd`: the `Provisioning` type. `tariffd`: the confirmation of a published version.
+
+### Security
+
+- Every address a partner names passes the reach-back guard, not only at registration. The partner is told which step failed, never what was fetched.
+- The estate file holds no staff or agent token. Staff, agents and customers have different audiences, and a token for one opens nothing of another.
+- The driver behind a received record is personal data in `billd` and is erased when its retention ends.
+- A station gets no certificate in another station's name, and at most ten a day.
+
 ## [0.19.1] - 2026-12-25
 
 ### Changed
@@ -804,7 +892,8 @@ could not.
 First release: fifteen crates from the signed meter value to the ledger posting,
 and eight daemons.
 
-[Unreleased]: https://github.com/hupe1980/emob/compare/v0.19.1...HEAD
+[Unreleased]: https://github.com/hupe1980/emob/compare/v0.20.0...HEAD
+[0.20.0]: https://github.com/hupe1980/emob/compare/v0.19.1...v0.20.0
 [0.19.1]: https://github.com/hupe1980/emob/compare/v0.19.0...v0.19.1
 [0.19.0]: https://github.com/hupe1980/emob/compare/v0.18.0...v0.19.0
 [0.18.0]: https://github.com/hupe1980/emob/compare/v0.17.0...v0.18.0

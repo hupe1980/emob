@@ -17,13 +17,9 @@ pub enum CdrError {
 
     /// The meter series covers time the session does not.
     ///
-    /// A period runs over the part of its settlement slot the readings actually
-    /// covered, so readings outside the session window produce periods outside
-    /// it — which `validate` blocks on an inbound record, and which the builder
-    /// therefore refuses to emit. OCPP delivers `MeterValues` asynchronously,
-    /// so a `StopTransaction` timestamp preceding the last reading is ordinary
-    /// rather than exotic; the difference is time nobody can say whether the
-    /// driver was there for, and clamping the window would invent it.
+    /// OCPP delivers `MeterValues` asynchronously, so a `StopTransaction` can carry a time before
+    /// the last reading. `validate` blocks periods outside the session, so the builder refuses to
+    /// make them.
     #[error(
         "the meter series runs {} to {} but the session ran {} to {}: a CDR cannot claim measurement outside its own window, and clamping it would invent one",
         .metered.0, .metered.1, .session.0, .session.1
@@ -58,12 +54,10 @@ pub enum CdrError {
         signed: IdentificationStrength,
     },
 
-    /// The meter says energy moved in a period the session says it was not
-    /// charging in.
+    /// The meter says energy moved in a period the session says it was not charging in.
     ///
-    /// Not raised over a straight line drawn across a pause: the split holds
-    /// the register flat over the session's idle intervals, so this fires only
-    /// where the meter itself moved with no charging time to attribute it to.
+    /// The split keeps the register flat over idle intervals, so this means that the meter itself
+    /// moved without any charging time.
     #[error(
         "{energy} moved in the period beginning {at}, which the session records as {} rather than charging: the meter and the state machine disagree",
         state.map_or_else(|| "not yet started".to_owned(), |s| format!("{s:?}").to_lowercase())
@@ -89,6 +83,16 @@ pub enum CdrError {
         signed: Direction,
     },
 
+    /// A record of energy fed back was to be priced as a draw.
+    #[error(
+        "the record is energy fed back, and a price per session, kWh drawn or minute does not apply to it: it is paid at the tariff's feed-back price"
+    )]
+    FedBackNotPriced,
+
+    /// A draw was to be credited as energy fed back.
+    #[error("the record is a draw, and only energy fed back is credited")]
+    NotFedBack,
+
     /// The tariff charges for time and the signed records do not support
     /// billing a duration.
     #[error(
@@ -105,12 +109,10 @@ pub enum CdrError {
     )]
     EnergyNotBillable,
 
-    /// The signed records mark a tariff change inside the session.
+    /// The signed records mark a tariff change inside the session `[OCMF Tab. 7, TX]`.
     ///
-    /// `[OCMF Tab. 7, TX]`'s `T` marker is the station's own record of where
-    /// its price changed, and a CDR is priced by the single version in force
-    /// when the session started `[AFIR Art. 5(4)]`. The two cannot both be
-    /// right about one session.
+    /// A CDR is priced by the one version in force when the session started `[AFIR Art. 5(4)]`, so
+    /// the meter contradicts the price.
     #[error(
         "the signed records mark a tariff change at {at} [OCMF Tab. 7, TX=T], inside this \
          session, and a record is priced by the one version in force when it started          [AFIR Art. 5(4)]: the station says two prices applied and this record states one.          Split the session at the change, or price it with the version history{}",

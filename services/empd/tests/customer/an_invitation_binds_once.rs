@@ -4,9 +4,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 
 use serde_json::json;
 
-use super::customer_access::{
-    ACCOUNT, OTHER, SUBJECT, WRITER, api, fixture, fixture_on, invite, scopes,
-};
+use super::customer_access::{ACCOUNT, OTHER, SUBJECT, api, fixture, invite, scopes, writer};
 use super::{journal_path, start_with, start_with_clock};
 
 async fn redeem(addr: std::net::SocketAddr, token: &str, code: &str) -> u16 {
@@ -36,7 +34,7 @@ async fn a_code_is_redeemed_once_by_one_person() {
     ] {
         let asked = json!({"kind":kind,"reference":reference});
         assert_eq!(
-            api(addr, "invitations", Some(WRITER), asked).await.0,
+            api(addr, "invitations", Some(writer()), asked).await.0,
             status,
             "{kind}"
         );
@@ -44,7 +42,7 @@ async fn a_code_is_redeemed_once_by_one_person() {
     let (status, invited) = api(
         addr,
         "invitations",
-        Some(WRITER),
+        Some(writer()),
         json!({"kind":"account","reference":ACCOUNT}),
     )
     .await;
@@ -130,8 +128,7 @@ async fn a_code_expires_after_fourteen_days() {
     let clock: emob_service::Clock = Arc::new(move || {
         time::OffsetDateTime::from_unix_timestamp(read.load(Ordering::SeqCst)).unwrap()
     });
-    let people = fixture_on(clock.clone()).await;
-    people.idp.behave(|b| b.access_seconds = 30 * 86_400);
+    let people = fixture().await;
     let owner = start_with_clock(&path, people.estate.clone(), clock).await;
     let token = people.token(SUBJECT);
     let (late, in_time) = (

@@ -1,32 +1,15 @@
 //! The two check-digit algorithms a contract identifier can carry.
 //!
-//! # Why a check digit is worth computing rather than storing
+//! A contract id with a wrong digit still parses and would bill a session to another
+//! contract, so the digit is verified.
 //!
-//! An eMAID is read off a card, typed into a support form, copied out of a
-//! partner's spreadsheet and pasted into an `Authorize`. Its last character
-//! exists to catch exactly those journeys: it is a **transcription guard**, and
-//! a transcription guard nobody evaluates is a character that makes an
-//! identifier one longer.
+//! - **ISO 15118-1 / EMI3** ([`iso`]) decodes each character to a 2×2 matrix, combines
+//!   the sequence against the powers of two fixed generators, and encodes the residues
+//!   mod 2 and mod 3. It detects transpositions.
+//! - **DIN SPEC 91286** ([`din`]) is a weighted sum in base 11. A letter contributes two
+//!   terms, and `X` stands for the eleventh residue.
 //!
-//! Getting it wrong is not cosmetic. A contract id that has lost a digit still
-//! *parses*, still routes, and bills a session to somebody else's contract —
-//! or to nobody, which surfaces weeks later as an unallocated CDR.
-//!
-//! # Two algorithms, because there are two grammars
-//!
-//! They are not variants of one idea and they do not agree:
-//!
-//! - **ISO 15118-1 / EMI3** ([`iso`]) works over a 2×2 matrix group. Each
-//!   character decodes to a matrix; the sequence is combined against the powers
-//!   of two fixed generators, and the residues mod 2 and mod 3 encode the
-//!   digit. It detects transpositions, which a weighted sum does not.
-//! - **DIN SPEC 91286** ([`din`]) is a weighted sum in base 11, with letters
-//!   contributing two terms because their numeric values are two digits, and an
-//!   `X` for the eleventh residue — the Roman numeral trick ISBN-10 uses.
-//!
-//! Both are implemented from the published grammars and pinned by the test
-//! vectors the reference implementations publish, because an algorithm of this
-//! shape is either exactly right or silently wrong.
+//! Both are pinned by the published test vectors.
 
 /// The 36 characters a contract identifier is built from, in the order their
 /// matrix encodings are defined.
@@ -122,14 +105,12 @@ impl Vector {
 
 /// The ISO 15118-1 and EMI3 check digit.
 ///
-/// `body` is the identifier **without** its check digit — country, provider and
-/// instance, uppercase, separators removed, 14 characters.
+/// `body` is the identifier without its check digit: country, provider and instance,
+/// uppercase, separators removed, 14 characters.
 ///
 /// # Errors
 ///
-/// `None` when the body is not 14 characters of `[0-9A-Z]`, which is the only
-/// way the algorithm can fail: every reachable result decodes to a character,
-/// because the residues mod 2 and mod 3 span exactly the 36 encodings.
+/// `None` when the body is not 14 characters of `[0-9A-Z]`.
 pub(crate) fn iso(body: &str) -> Option<char> {
     const LENGTH: usize = 14;
     if body.len() != LENGTH {

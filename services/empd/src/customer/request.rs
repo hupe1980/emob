@@ -1,9 +1,9 @@
-//! Another platform's `erasure@1`: matched, answered at once, and answered
-//! for good when a privacy operator has confirmed.
+//! Another platform's `erasure@1`: matched, answered at once, and answered for good when
+//! a privacy operator has confirmed.
 //!
-//! A sender in `[[senders]]` posts the event signed with its own key. `empd`
-//! looks the person up by every reference it can hold: the `sub` at this
-//! estate's identity provider (`party` with scheme `oidc`), an agreement by id or eMAID (`contract`), a bill-to
+//! A sender in `[[senders]]` posts the event signed with its own key. `empd` looks the
+//! person up by every reference it can hold: the `sub` at this estate's identity provider
+//! (`party` with scheme `oidc`), an agreement by id or eMAID (`contract`), a bill-to
 //! account (`account`). It answers in the same request:
 //!
 //! | Found | First answer | Then |
@@ -13,11 +13,10 @@
 //! | only subjects already erased | `erased` | — |
 //! | portal access | `pending`, due one month later `[DSGVO Art. 12(3)]` | the review list in the desk; the final answer when the last matched subject is erased |
 //!
-//! A person confirms every erasure of portal access: an automated erasure on a
-//! peer's word would let any sender lock a driver out (SR-106). The answer goes
-//! only to the subscriber of the sender's own name, never to `confirm_to`
-//! (SR-107). The request is journalled sealed and its subjects blinded, so the
-//! journal never holds a sign-in subject in clear (SR-109).
+//! A person confirms every erasure of portal access: an automated erasure on a peer's
+//! word would let any sender lock a driver out. The answer goes only to the subscriber of
+//! the sender's own name, never to `confirm_to`. The request is journalled sealed and its
+//! subjects blinded, so the journal never holds a sign-in subject in clear.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
@@ -48,13 +47,13 @@ const PURPOSE: &str = "empd/erasure-request/v1";
 
 time::serde::format_description!(iso_date, Date, "[year]-[month]-[day]");
 
-/// The largest request body (SR-110).
+/// The largest request body.
 pub(crate) const BODY_LIMIT: usize = 64 * 1024;
 
-/// The most references one request may name (SR-110).
+/// The most references one request may name.
 const MAX_REFERENCES: usize = 64;
 
-/// The most unanswered requests one sender may have open (SR-110).
+/// The most unanswered requests one sender may have open.
 const MAX_OPEN: usize = 1_000;
 
 /// How old a signature may be.
@@ -362,9 +361,9 @@ fn encode(
 }
 
 impl crate::Empd {
-    /// The `erasure@1` that announces `subject`'s erasure: the references
-    /// consumers hold, never the sign-in subject (SR-109). A customer with
-    /// nothing bound is held by nobody else and announces nothing.
+    /// The `erasure@1` that announces `subject`'s erasure: the references consumers hold,
+    /// never the sign-in subject. A customer with nothing bound is held by nobody else
+    /// and announces nothing.
     fn announcement(
         &self,
         subject: &str,

@@ -1,11 +1,7 @@
 //! The public-key registry: which key belongs to which signing component.
 //!
-//! # Why this is a separate thing
-//!
-//! A signature proves that *some* holder of *some* private key produced the
-//! payload. Turning that into "this charge point produced it" needs a binding
-//! between the key and the component, and OCMF is explicit that the binding
-//! travels **out of band**:
+//! A signature proves that the holder of some private key produced the payload. That it
+//! was this charge point needs a binding from outside the record:
 //!
 //! > The public keys to the charging point must be transmitted to the
 //! > verification component by means other than this protocol (out-of-band) in
@@ -14,23 +10,15 @@
 //! >
 //! > `[OCMF §Relation of Serial Numbers, Charge Point and Public Key]`
 //!
-//! A verifier that takes the key from the record it is checking has verified
-//! nothing at all. This registry is therefore populated from somewhere else —
-//! a station's type approval documents, the operator's provisioning system —
-//! and never from a record.
+//! Fill the registry from a type approval or the provisioning system, never from the
+//! record being checked.
 //!
-//! # Identification rules
-//!
-//! The specification defines which serial identifies the signing component:
+//! [`ComponentRef`] models the serials the specification allows:
 //!
 //! - the meter's serial, when the meter itself signs;
 //! - the gateway's serial, when a gateway signs for a single charge point;
-//! - **both**, when one gateway serves more than one charge point — because
-//!   then neither alone is unique;
-//! - or the charge point's own id, as an alternative.
-//!
-//! [`ComponentRef`] models exactly those cases, so a fleet with shared gateways
-//! cannot silently collapse two charge points into one key.
+//! - both, when one gateway serves more than one charge point;
+//! - or the charge point's own id.
 
 use std::collections::BTreeMap;
 
@@ -120,38 +108,24 @@ impl core::fmt::Display for ComponentRef {
 
 /// A key, and the window in which it is the component's key.
 ///
-/// A station whose signing key is replaced — a repair, a firmware change with a
-/// new key pair — has two keys over its life, and a record from before the swap
-/// must still verify years later. Without windows the registry can hold only
-/// the current key, and every historical session becomes unverifiable the day
-/// a meter is exchanged. That is the same failure that makes an invoice
-/// undefendable under `[MessEG §33]`, arriving by a different route.
+/// A replaced meter has two keys over its life, and a record from before the swap must
+/// still verify years later `[MessEG §33]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct RegisteredKey {
-    /// The key material.
-    ///
-    /// Travels as its curve and its SEC1 point in hex — the shape a type
-    /// approval publishes and the shape the transparency container carries —
-    /// rather than as a derived structure, so a registry exported today is one
-    /// a different build can read.
+    /// The key material. Serialised as its curve and its SEC1 point in hex, the form of a
+    /// type approval and of the transparency container.
     #[cfg_attr(feature = "serde", serde(with = "key_wire"))]
     pub key: PublicKey,
     /// First instant this key is valid for, **inclusive**, if bounded.
     #[cfg_attr(feature = "serde", serde(with = "time::serde::rfc3339::option"))]
     pub valid_from: Option<time::OffsetDateTime>,
-    /// The instant this key stops being valid, **exclusive**, if bounded.
-    ///
-    /// Half-open on purpose. With two inclusive bounds, a meter exchanged at
-    /// midnight has two keys covering that instant and the registry answers
-    /// with whichever was inserted first — so the same session verifies or does
-    /// not depending on insertion order. `[from, until)` makes consecutive
-    /// windows partition the timeline exactly, which is what a key history is.
+    /// The instant this key stops being valid, **exclusive**, if bounded, so that
+    /// consecutive windows never share an instant.
     #[cfg_attr(feature = "serde", serde(with = "time::serde::rfc3339::option"))]
     pub valid_until: Option<time::OffsetDateTime>,
-    /// Where this binding came from — a type approval, a provisioning run.
-    /// Free text, and part of the evidence: a key nobody can say the origin of
-    /// is a key nobody should verify against.
+    /// Where this binding came from: a type approval, a provisioning run. Free text, and
+    /// part of the evidence.
     pub provenance: String,
 }
 
@@ -174,10 +148,8 @@ impl RegisteredKey {
             && self.valid_until.is_none_or(|until| at < until)
     }
 
-    /// Whether this key's window shares an instant with another's.
-    ///
-    /// Two half-open intervals overlap when each starts before the other ends,
-    /// with an absent bound reading as infinity in its own direction.
+    /// Whether this key's window shares an instant with another's. An absent bound is
+    /// unbounded.
     #[must_use]
     pub fn overlaps(&self, other: &Self) -> bool {
         let starts_before_other_ends = match (self.valid_from, other.valid_until) {
@@ -192,11 +164,8 @@ impl RegisteredKey {
     }
 }
 
-/// An in-memory registry of signing components and their keys.
-///
-/// Pure data: loading it from a database or a provisioning API is a service's
-/// job, so this crate stays free of I/O and a whole fleet's verification runs
-/// as a unit test.
+/// An in-memory registry of signing components and their keys. Loading it is a service's
+/// job; this crate does no I/O.
 #[derive(Debug, Clone, Default)]
 pub struct KeyRegistry {
     keys: BTreeMap<ComponentRef, Vec<RegisteredKey>>,
@@ -211,30 +180,15 @@ impl KeyRegistry {
 
     /// Register a key for a component.
     ///
-    /// Several keys may be registered for one component; they are distinguished
-    /// by their validity windows, and the windows must not overlap.
-    ///
-    /// # Why an overlap is refused rather than resolved
-    ///
-    /// [`RegisteredKey::valid_until`] is exclusive so that consecutive windows
-    /// **partition** the timeline — that is the whole reason the bound is
-    /// half-open. Two windows covering one instant put that guarantee back
-    /// where it started: [`Self::key_at`] would answer with whichever key was
-    /// inserted first, so the same session verifies or does not depending on
-    /// the order a provisioning run happened to load the registry in. A
-    /// verification that depends on load order is not a verification, and
-    /// `[MessEG §33]` gives a customer years to ask for it again.
-    ///
-    /// A key that is genuinely being replaced has the old one's window closed
-    /// at the swap, which is a fact the operator has and the registry cannot
-    /// invent.
+    /// A component may have several keys, told apart by validity windows that must not
+    /// overlap: otherwise the insertion order would decide which key verifies a record.
+    /// When a key is replaced, close the old window at the swap.
     ///
     /// # Errors
     ///
-    /// [`RegistryError::OverlappingWindows`] when the component already holds a
-    /// key whose window shares an instant with this one, and
-    /// [`RegistryError::EmptyWindow`] when the offered window covers no instant
-    /// at all.
+    /// [`RegistryError::OverlappingWindows`] when the component already holds a key whose
+    /// window shares an instant with this one, and [`RegistryError::EmptyWindow`] when
+    /// the offered window covers no instant at all.
     pub fn insert(
         &mut self,
         component: ComponentRef,
@@ -242,13 +196,8 @@ impl KeyRegistry {
     ) -> Result<(), RegistryError> {
         let name = component.to_string();
 
-        // A window that ends before it begins covers nothing — `covers` is
-        // `from <= at < until`, which no instant satisfies when `until <= from`.
-        // The overlap sweep below cannot see it either: an empty interval
-        // overlaps nothing by construction, so it registers cleanly and then
-        // verifies nothing, and an operator reading the registry believes the
-        // component is provisioned. The same shape `TariffHistory` refuses in a
-        // price history, for the same reason and with the same answer.
+        // A window that ends before it begins covers nothing, and the overlap check below
+        // would not see it.
         if let (Some(from), Some(until)) = (key.valid_from, key.valid_until)
             && until <= from
         {
@@ -272,10 +221,8 @@ impl KeyRegistry {
         Ok(())
     }
 
-    /// The key that was valid for a component at an instant.
-    ///
-    /// At most one can be: [`Self::insert`] refuses an overlap, so the windows
-    /// partition the timeline.
+    /// The key that was valid for a component at an instant. At most one can be, because
+    /// [`Self::insert`] refuses an overlap.
     #[must_use]
     pub fn key_at(
         &self,
@@ -370,17 +317,10 @@ impl KeyRegistry {
             return Err(KeyLookupError::NoSigningComponent);
         }
 
-        // Specificity is decided by what the registry knows about the
-        // component, **not** by which entry happens to hold a live key.
-        //
-        // Choosing the first candidate with a *valid* key instead lets a
-        // gateway-and-meter key whose window has closed fall through to a bare
-        // meter key registered for the same physical meter — so which key
-        // verifies a record depends on which side of a window boundary it
-        // falls, which is the load-order hazard `insert` refuses one level up,
-        // arriving through the clock instead. Once the component is
-        // identified, an expired window is an answer the operator needs rather
-        // than a reason to consult a different identity.
+        // The registry decides the most specific component first, and only then whether
+        // its key is live. Taking the first candidate with a live key would let an
+        // expired gateway-and-meter key fall through to a bare meter key of the same
+        // meter.
         let component = candidates
             .iter()
             .find(|candidate| self.keys.contains_key(candidate))
@@ -423,12 +363,7 @@ pub enum RegistryError {
         offered: String,
     },
 
-    /// A key's window covers no instant.
-    ///
-    /// `[from, until)` with `until <= from` is empty, so the key can never be
-    /// the one a record verifies against — and nothing downstream would say so:
-    /// the component would simply have no key at every instant, which reads
-    /// exactly like a component nobody registered.
+    /// A key's window covers no instant: `[from, until)` with `until <= from`.
     #[error(
         "the key offered for {component} is valid over {window}, which is no instant at all: \
          a half-open window ending at or before it begins can never be the key a record          verifies against, and the component would read as unprovisioned"
@@ -447,11 +382,8 @@ mod tests {
     use ocmf::{Curve, PublicKey};
     use time::macros::datetime;
 
-    /// An uncompressed secp256r1 point whose only job is to be distinguishable.
-    ///
-    /// `0x04` is the SEC1 tag for an uncompressed point, and the registry never
-    /// does arithmetic with a key — it stores and returns one. A key that has to
-    /// be *usable* is signed for in `evidence`.
+    /// An uncompressed secp256r1 point (`0x04` is the SEC1 tag) that only has to be
+    /// distinguishable; the registry does no arithmetic with it.
     fn key(byte: u8) -> PublicKey {
         let mut bytes = vec![byte; 65];
         bytes[0] = 0x04;
@@ -640,15 +572,9 @@ mod tests {
 
     #[test]
     fn an_expired_specific_key_does_not_fall_through_to_a_broader_one() {
-        // The record names both serials, so the gateway-and-meter pair is the
-        // identification `[OCMF §Relation of Serial Numbers]` prescribes. Its
-        // key's window has closed, and the same physical meter is also
-        // registered on its own — with a *different* key.
-        //
-        // Resolving the first candidate that happens to hold a live key would
-        // make which key verifies a record depend on which side of a window
-        // boundary it falls, which is the load-order hazard `insert` refuses,
-        // arriving through the clock instead.
+        // The record names both serials, so the gateway-and-meter pair identifies it
+        // `[OCMF §Relation of Serial Numbers]`. Its key has expired, and the same meter
+        // is also registered on its own with a different key, which must not be used.
         let mut registry = KeyRegistry::new();
         registry
             .insert(
@@ -721,11 +647,7 @@ mod tests {
 
     #[test]
     fn two_keys_may_not_claim_one_instant() {
-        // The reason `valid_until` is exclusive is that consecutive windows
-        // partition the timeline. Two windows over one instant put that back
-        // where it started: `key_at` would answer with whichever was loaded
-        // first, so the same record verifies or does not depending on the order
-        // a provisioning run happened to run in.
+        // The insertion order must not decide which key verifies a record.
         let component = ComponentRef::Meter {
             serial: "BQ1".into(),
         };
@@ -788,10 +710,8 @@ mod tests {
 
     #[test]
     fn an_unbounded_key_leaves_room_for_nothing_else() {
-        // An unbounded window covers every instant, so a second key for the
-        // same component is always an overlap — which is the honest answer: a
-        // registry holding two keys with no dates for one meter cannot say
-        // which signed a record.
+        // An unbounded window covers every instant, so a second key for the same
+        // component always overlaps.
         let component = ComponentRef::Meter {
             serial: "BQ1".into(),
         };
@@ -808,11 +728,8 @@ mod tests {
 
     #[test]
     fn a_window_that_covers_no_instant_is_refused_rather_than_stored() {
-        // `[from, until)` with `until <= from` is empty, and the overlap sweep
-        // cannot see it: an empty interval overlaps nothing, so it would
-        // register cleanly, verify nothing, and leave an operator reading the
-        // registry believing the component is provisioned. `TariffHistory`
-        // refuses the same shape in a price history for the same reason.
+        // `[from, until)` with `until <= from` is empty; the overlap check does not see
+        // it.
         let component = ComponentRef::Meter {
             serial: "BQ1".into(),
         };

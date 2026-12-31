@@ -1,16 +1,9 @@
-//! Asking `empd` whether a token may charge — and what silence means.
+//! Asking `empd` whether a token may charge, and what silence means.
 //!
-//! `[OCPP 1.6 §4.2]` and `[OCPP 2.0.1 C01]` leave the answer to the CSMS. Until
-//! this module the answer was `Accepted`, for every card, without asking
-//! anybody: a blocked card charged, and a CDR left with nobody named to pay it.
-//!
-//! # Fail closed
-//!
-//! `empd` that does not answer in time, answers something other than `200`, or
-//! cannot be reached is an `Invalid` — with the failure as the reason, in the
-//! journal. A station's own local authorisation list stays the station's
-//! decision; what the backend says when asked is never "probably fine"
-//! (SR-032).
+//! `[OCPP 1.6 §4.2]` and `[OCPP 2.0.1 C01]` leave the answer to the CSMS. When `empd` does not
+//! answer in time, answers something other than `200`, or cannot be reached, the answer is
+//! `Invalid`, with the failure as the reason in the journal. A station's own local
+//! authorisation list stays the station's decision.
 
 use core::future::Future;
 use core::pin::Pin;
@@ -32,7 +25,7 @@ pub enum Status {
     Expired,
     /// Anything else, including no answer.
     Invalid,
-    /// The asked provider never issued the card: another may have (spec 051).
+    /// The asked provider never issued the card: another may have.
     /// A station hears `Invalid`.
     Unknown,
 }
@@ -71,7 +64,7 @@ pub struct Answer {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authorization_reference: Option<String>,
     /// The contract certificate the session rests on, when the station
-    /// forwarded one and it held (spec 053). Set by `csmsd`, never taken from
+    /// forwarded one and it held. Set by `csmsd`, never taken from
     /// a provider's answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub contract: Option<crate::pnc::Contract>,
@@ -79,10 +72,14 @@ pub struct Answer {
     /// `[AFIR Art. 5(1)]`. Set by `csmsd`, never taken from a provider's answer.
     #[serde(default, skip_serializing_if = "core::ops::Not::not")]
     pub paid_at_station: bool,
+    /// Nobody could be asked: the refusal stands for this message only, and the
+    /// station may ask again. Set by `csmsd`.
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    pub unanswered: bool,
 }
 
 /// Whether an `idToken` type says the station took payment itself, or needs
-/// no authorisation, so no provider is asked (spec 053).
+/// no authorisation, so no provider is asked.
 #[must_use]
 pub fn paid_at_station(kind: &str) -> bool {
     matches!(kind, "DirectPayment" | "NoAuthorization")
@@ -101,6 +98,16 @@ impl Answer {
             authorization_reference: None,
             contract: None,
             paid_at_station: false,
+            unanswered: false,
+        }
+    }
+
+    /// Refused because no authority answered, for `reason`.
+    #[must_use]
+    pub fn unanswered(reason: impl Into<String>) -> Self {
+        Self {
+            unanswered: true,
+            ..Self::invalid(reason)
         }
     }
 
@@ -210,10 +217,9 @@ impl Backend {
         )
     }
 
-    /// `roamd` at `base`: `POST /v1/roamd/authorize`, which answers for the
-    /// cards roaming partners issued (spec 051). It is told what is left of
-    /// the budget, so it stops asking a partner before the station stops
-    /// waiting (SR-449).
+    /// `roamd` at `base`: `POST /v1/roamd/authorize`, which answers for the cards roaming partners
+    /// issued. It is told what is left of the budget, so it stops asking a partner before the
+    /// station stops waiting.
     ///
     /// # Errors
     ///
@@ -245,7 +251,7 @@ impl Backend {
     async fn call(&self, uid: &str, evse: Option<&emob_core::EvseId>, within: Duration) -> Answer {
         let name = self.name;
         if within.is_zero() {
-            return Answer::invalid(format!(
+            return Answer::unanswered(format!(
                 "no time was left to ask {name}, so the token is refused rather than waved through"
             ));
         }
@@ -264,13 +270,13 @@ impl Backend {
         let response = match response {
             Ok(response) => response,
             Err(error) if error.is_timeout() => {
-                return Answer::invalid(format!(
+                return Answer::unanswered(format!(
                     "{name} did not answer within the configured timeout, so the token is refused \
                      rather than waved through: {error}"
                 ));
             }
             Err(error) => {
-                return Answer::invalid(format!(
+                return Answer::unanswered(format!(
                     "{name} could not be reached, so the token is refused rather than waved \
                      through: {error}"
                 ));
@@ -278,18 +284,18 @@ impl Backend {
         };
         let status = response.status();
         if !status.is_success() {
-            return Answer::invalid(format!(
+            return Answer::unanswered(format!(
                 "{name} answered {status}, so the token is refused rather than waved through"
             ));
         }
         response.json::<Answer>().await.unwrap_or_else(|error| {
-            Answer::invalid(format!("{name}'s answer could not be read: {error}"))
+            Answer::unanswered(format!("{name}'s answer could not be read: {error}"))
         })
     }
 }
 
 /// `empd` first; `roamd` only when `empd` never issued the card, inside what
-/// is left of one budget (spec 051, SR-391, SR-392).
+/// is left of one budget.
 ///
 /// `empd` stays the authority for this provider's own cards: a blocked emob
 /// card is `Blocked`, and no partner is asked about it. A card `empd` answers
@@ -574,6 +580,7 @@ mod tests {
             authorization_reference: None,
             contract: None,
             paid_at_station: false,
+            unanswered: false,
         };
         assert!(!answer.is_accepted());
     }

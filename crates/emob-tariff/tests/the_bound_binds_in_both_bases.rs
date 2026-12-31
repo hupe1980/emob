@@ -1,27 +1,10 @@
-//! **A published bound binds in the basis it was published in.**
+//! A published bound binds before taxes and after taxes: "as a rule, they both apply"
+//! `[OCPI 2.3.0 §mod_tariffs_pricelimit_class]`.
 //!
-//! `[OCPI 2.3.0 §mod_tariffs_pricelimit_class]` states a limit before taxes and
-//! one after taxes and says both apply — *"as a rule, they both apply"* — so a
-//! tariff quoting net prices with a **gross** ceiling has to reach that ceiling
-//! through the tax, and one quoting gross prices with a net ceiling the other
-//! way. The limb in the tariff's own basis is a subtraction and cannot be wrong;
-//! the other one is an inversion, and that is where a ceiling goes missing.
-//!
-//! # Why an example could not state this
-//!
-//! Reaching the other basis needs to know what a unit of movement does to it,
-//! which is a property of the VAT category the movement lands in — so the
-//! answer is piecewise-linear in how deep the cut goes, with a slope change at
-//! every category boundary. A tariff with one VAT rate makes the two limbs
-//! proportional and the whole question invisible; every hand-written example in
-//! this crate had one rate, or two that were both ordinary.
-//!
-//! The shape that broke it was a rate of exactly **−100 %**, which a partner's
-//! document may carry and this crate treats as data rather than as a promise. On
-//! gross lines that rate has no reciprocal, and the conversion refused it — for
-//! both bases, though on **net** lines it is an ordinary multiplication by zero
-//! with no hole in it. Refusing there dropped the whole limb, and a tariff with a
-//! published gross `max_price` was not capped at all (D295).
+//! The figure in the tariff's own basis is a subtraction. The other depends on the VAT category
+//! the movement lands in, so it is piecewise linear with a change at every category boundary.
+//! The generated tariffs therefore have several rates, including exactly −100 %, which a
+//! partner may send: there a gross amount has no reciprocal, while a net one still converts.
 
 use emob_core::{Currency, Energy, TimeZone};
 use emob_tariff::{
@@ -31,13 +14,11 @@ use emob_tariff::{
 use rust_decimal::Decimal;
 use time::macros::datetime;
 
-/// One minor unit of slack, because [`Rated::net`] and [`Rated::gross`] are the
-/// figures a *document* states and each rounds its categories. The bound is
-/// solved against the exact totals, which is the whole of D245.
+/// One minor unit of slack: [`Rated::net`] and [`Rated::gross`] round each category, while the
+/// bound is solved against the exact totals.
 const SLACK: Decimal = Decimal::from_parts(1, 0, 0, false, 2);
 
-/// SplitMix64 — the workspace takes no `rand`, and a replayable property test
-/// wants a seeded sequence anyway.
+/// SplitMix64: a seeded sequence, so the test can be replayed without a `rand` dependency.
 struct Rng(u64);
 
 impl Rng {
@@ -58,13 +39,10 @@ fn dec(units: i64, scale: u32) -> Decimal {
     Decimal::new(units, scale)
 }
 
-/// The rates a partner's document actually carries, plus the one that has no
-/// reciprocal.
+/// The rates a partner's document carries, plus −100 %, which has no reciprocal.
 ///
-/// A rate **below** −100 % is deliberately absent: it makes the other basis fall
-/// as the cut deepens, and an inversion of a function that is not monotone has
-/// no unique answer. That limb is documented as not binding, and the tariff's
-/// own basis still does.
+/// A rate below −100 % is left out: the other basis then falls as the cut deepens, and the
+/// bound is documented as not binding there.
 fn vat(rng: &mut Rng) -> Decimal {
     match rng.between(0, 5) {
         0 => Decimal::ZERO,
@@ -128,6 +106,7 @@ fn every_published_bound_binds_in_the_basis_it_was_published_in() {
             max_price: limit(&mut rng, true),
             valid_from: None,
             valid_until: None,
+            feed_back: None,
         };
 
         let minutes = i64::try_from(rng.between(1, 300)).unwrap_or(1);
@@ -141,17 +120,8 @@ fn every_published_bound_binds_in_the_basis_it_was_published_in() {
 
         let rated = rate(&tariff, &session);
 
-        // ── The escape hatch is itself an assertion ────────────────────────
-        //
-        // A limb the rating cannot solve for is a real answer, and it is the
-        // one a weak property would hide behind: skip every note and reverting
-        // the fix changes nothing, because the defect *was* a limb that did not
-        // bind. So the note is bounded before it is honoured.
-        //
-        // No rate here is below −100 %, so no slope runs backwards, so a **cut**
-        // always has an answer: the walk spends a flat segment and moves on. A
-        // maximum that reports itself unreachable is the regression this file
-        // exists for.
+        // No rate here is below −100 %, so a cut always has an answer, and a maximum reported as
+        // unreachable is an error.
         let unreachable: Vec<_> = rated
             .notes
             .iter()
@@ -165,8 +135,8 @@ fn every_published_bound_binds_in_the_basis_it_was_published_in() {
             "case {case}: a published maximum was not applied on a tariff whose every rate has a \
              positive factor or a flat one — a cut walks a flat segment and moves on"
         );
-        // …and a minimum only fails to lift where the category it lands in
-        // cannot move the other basis at all, which needs the dead rate.
+        // A minimum fails to lift only where its category cannot move the other basis, which needs
+        // a −100 % rate.
         let has_dead_rate = tariff.elements[0]
             .components
             .iter()
@@ -175,7 +145,7 @@ fn every_published_bound_binds_in_the_basis_it_was_published_in() {
             unreachable.is_empty() || has_dead_rate,
             "case {case}: a bound was reported unreachable on a tariff every rate of which splits"
         );
-        // …and it says so twice: the rate is named as well as the bound.
+        // It says so twice: the rate is named as well as the bound.
         if !unreachable.is_empty() {
             assert!(
                 rated

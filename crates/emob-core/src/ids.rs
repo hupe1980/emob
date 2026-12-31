@@ -1,42 +1,22 @@
-//! The identifiers the e-mobility market runs on.
+//! The identifiers of the e-mobility market.
 //!
-//! # Several grammars, one identity, and the text that arrived
+//! Each identifier accepts more than one written form. An `EvseId` may be
+//! `DE*AB7*E840*6487` or `DEAB7E8406487`; an [`Emaid`] may follow ISO 15118
+//! (`NL-TNM-000122045-U`), EMI3 (`NL-TNM-C00122045-K`) or DIN SPEC 91286
+//! (`NL-TNM-012204-5`).
 //!
-//! Every identifier here accepts more than one written form of the same thing.
-//! An `EvseId` may be `DE*AB7*E840*6487` or `DEAB7E8406487`; an [`Emaid`] may
-//! follow ISO 15118 (`NL-TNM-000122045-U`), EMI3 (`NL-TNM-C00122045-K`) or
-//! DIN SPEC 91286 (`NL-TNM-012204-5`). Two rules follow, and both are
-//! load-bearing:
+//! 1. **Equality is canonical.** The separated and packed spellings of one charge point
+//!    compare equal and hash the same.
+//! 2. **`Display` returns the text that arrived, byte for byte.** Do not normalise on
+//!    ingest: Hubject compares an identifier with the TLS client certificate as text and
+//!    answers a mismatch with `017 Unauthorized Access`.
 //!
-//! 1. **Equality is canonical.** The separated and packed spellings of one
-//!    charge point are the same charge point, hash the same and compare equal.
-//! 2. **`Display` returns the text that arrived, byte for byte.** Hubject
-//!    compares the identifier in a URL against the TLS client certificate *as
-//!    text* and answers a mismatch with `017 Unauthorized Access`; a partner
-//!    that sent a separated id and gets a packed one back sees a different
-//!    party. Normalising on ingest is the single most common way a roaming
-//!    integration fails in production, so this module refuses to do it.
+//! [`canonical`](EvseId::canonical) is the normalised form.
 //!
-//! [`canonical`](EvseId::canonical) is the normalised form, for anyone who
-//! wants it deliberately.
+//! [`Emaid`] verifies the check digit it was given and computes a missing one.
 //!
-//! # And the check digit is checked
-//!
-//! A contract identifier ends in a digit whose only job is to catch a
-//! transcription error — a card read wrong, a character lost in a support
-//! form, a column shifted in a partner's export. An identifier that has lost
-//! one still parses, still routes, and bills a session to somebody else's
-//! contract; so [`Emaid`] verifies the digit it was given and computes the one
-//! it was not. The two grammars use **different algorithms**, which is why
-//! telling them apart is the first thing the parser does.
-//!
-//! # Why not reuse the sibling kits' types
-//!
-//! `ocpi-kit` and `oicp-kit` each carry their own `EvseId`, correct for their
-//! own wire. A platform that speaks both needs one type the handlers are
-//! written against, or the translation layer becomes a spiderweb of
-//! `From`/`TryFrom` between two vocabularies that agree. These are that type;
-//! the adapters at the edge convert to and from the kits' spellings.
+//! `ocpi-kit` and `oicp-kit` have their own `EvseId`; the adapters at the edge convert to
+//! and from these types.
 
 use core::fmt;
 use core::str::FromStr;
@@ -45,8 +25,7 @@ use crate::error::IdError;
 
 /// How an identifier was spelled on the wire it arrived on.
 ///
-/// Kept beside every parsed id so [`fmt::Display`] can reproduce the input
-/// exactly. Never used for equality.
+/// Kept so [`fmt::Display`] can reproduce the input. Not part of equality.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Spelling {
     /// Separators present, e.g. `DE*AB7*E840*6487` or `NL-TNM-000122045-U`.
@@ -65,23 +44,9 @@ fn canonicalise(raw: &str, separators: &[char]) -> String {
 
 /// What a party does on an OCPI wire `[OCPI 2.3.0 §credentials]`.
 ///
-/// # Why this is in `emob-core`
-///
-/// Two crates state rules about it, which is the same argument the settlement
-/// grid and [`Crossing`] are here for. `emob-roam` routes a record by asking
-/// whether a partner is an eMSP or a hub; `emob-service` carries the role a
-/// credentials exchange declared, because it decides which modules a peer may
-/// call at all. Two enums for one concept is a conversion table between two
-/// vocabularies that agree — and the narrower of the two silently drops the
-/// roles it never learned.
-///
-/// # It is carried, and it is not the authorisation
-///
-/// A role says what a party *does*, not what it may reach. A CPO's credential
-/// does not thereby reach another CPO's records, and
-/// `emob_service::Principal` keeps the two apart for exactly that reason.
-///
-/// [`Crossing`]: crate::Crossing
+/// `emob-roam` routes records by it, and `emob-service` decides by it which modules a
+/// peer may call. It does not say whose records a peer may reach:
+/// `emob_service::Principal` keeps that apart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "SCREAMING_SNAKE_CASE"))]
@@ -131,17 +96,15 @@ impl fmt::Display for Role {
 
 /// An EVSE identifier: country, operator, and the charge point within it.
 ///
-/// Grammar (ISO 15118-1 / eMI3, as OICP and OCPI both use it):
+/// Grammar (ISO 15118-1 / eMI3, used by OICP and OCPI):
 ///
 /// ```text
 /// <country: 2 alpha> <operator: 3 alnum> "E" <power outlet: 1..=30 alnum or *>
 /// ```
 ///
-/// The separated form writes `*` between country, operator and the `E`-prefixed
-/// outlet id. The `E` is part of the grammar, not a separator, and an id whose
-/// outlet section does not start with it is not an EVSE id — it is very
-/// probably an [`EvcoId`], and mixing the two is how a session gets billed to a
-/// contract that does not exist.
+/// The separated form writes `*` between country, operator and outlet. The `E` is part of
+/// the grammar: an id whose outlet does not start with it is refused, and is probably an
+/// [`EvcoId`].
 ///
 /// ```
 /// use emob_core::ids::EvseId;
@@ -187,15 +150,11 @@ impl EvseId {
             Spelling::Packed
         };
         // [ISO 15118-2 Annex H]: `[A-Za-z]{2}\*?[A-Za-z0-9]{3}\*?E[A-Za-z0-9*]{1,30}`,
-        // read on the spelling as it arrived. A `*` may follow the country and
-        // the operator, and may split the outlet, where it carries no meaning;
-        // anywhere else it is refused, not stripped. ocpi-kit and oicp-kit read
-        // the same grammar, and the three meet in the roaming layer: an id one
-        // accepts and another refuses routes a session to nobody.
+        // read on the spelling as it arrived. A `*` anywhere else is refused, not
+        // stripped. ocpi-kit and oicp-kit read the same grammar.
         //
-        // `-` is not a separator here, unlike in a contract id. Eating a hyphen
-        // would make `DE-AB7-E840`, which is not an EVSE id, compare equal to a
-        // real charge point.
+        // `-` is not a separator here, unlike in a contract id: dropping it would make
+        // `DE-AB7-E840` equal to a real charge point.
         let bytes = trimmed.as_bytes();
         let misplaced = |at: usize| IdError::BadSeparator {
             kind: "EvseId",
@@ -327,17 +286,13 @@ impl FromStr for EvseId {
 
 /// Which grammar a contract identifier was written in.
 ///
-/// Three, not two, and the difference is the length of the instance section:
-///
 /// | Grammar | Instance | Packed length | Example |
 /// |---|---|---|---|
 /// | [`Din91286`](ContractGrammar::Din91286) | 6 alphanumerics | 11, or 12 with the check digit | `NL-TNM-012204-5` |
 /// | [`Iso15118`](ContractGrammar::Iso15118) | 9 alphanumerics | 14, or 15 with the check digit | `NL-TNM-000122045-U` |
 /// | [`Emi3`](ContractGrammar::Emi3) | `C` + 8 alphanumerics | 14, or 15 with the check digit | `NL-TNM-C00122045-K` |
 ///
-/// EMI3 is ISO's instance section with a `C` in front, so the two are one
-/// grammar with a marker rather than two shapes — but the marker is what makes
-/// a DIN identifier convertible, so it is worth naming.
+/// EMI3 is ISO's instance section with a leading `C`; only an EMI3 id converts to DIN.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
@@ -391,20 +346,12 @@ impl fmt::Display for ContractGrammar {
     }
 }
 
-/// A contract identifier — an EMAID (ISO 15118 / EMI3) or an EVCOID
-/// (DIN SPEC 91286).
+/// A contract identifier: an EMAID (ISO 15118 / EMI3) or an EVCOID (DIN SPEC 91286).
 ///
-/// This is what a Plug & Charge contract, an app authorisation and a roaming
-/// `Authorize` all key on. All three grammars carry the same three parts and a
-/// check digit, so one type models them and remembers which it was given.
+/// Plug & Charge contracts, app authorisations and roaming `Authorize` calls key on it.
+/// It remembers which grammar it was read in.
 ///
-/// # The check digit is checked
-///
-/// It exists to catch a transcription error — a card read wrong, a digit lost
-/// in a support form, a column shifted in a partner's export — and a contract
-/// id that has lost a digit still *parses* and bills a session to somebody
-/// else. So a supplied check digit is verified against the grammar's own
-/// algorithm, and an omitted one is computed:
+/// A supplied check digit is verified, and an omitted one is computed:
 ///
 /// ```
 /// use emob_core::ids::{ContractGrammar, Emaid};
@@ -426,8 +373,8 @@ impl fmt::Display for ContractGrammar {
 #[derive(Debug, Clone, Eq)]
 pub struct Emaid {
     raw: String,
-    /// Country, provider and instance — uppercase, separators removed, **no**
-    /// check digit. This is the identity.
+    /// Country, provider and instance: uppercase, separators removed, no check digit.
+    /// This is the identity.
     body: String,
     check_digit: char,
     carried_check_digit: bool,
@@ -438,18 +385,16 @@ pub struct Emaid {
 impl Emaid {
     /// Parse a contract id in any of the three grammars and either spelling.
     ///
-    /// The grammar follows from the length and the shape: 11 or 12 characters
-    /// is DIN SPEC 91286, 14 or 15 is ISO 15118-1 — or EMI3 when the instance
-    /// begins with `C`, which is the marker that makes it convertible back to
-    /// DIN.
+    /// The length decides the grammar: 11 or 12 characters is DIN SPEC 91286, 14 or 15 is
+    /// ISO 15118-1, or EMI3 when the instance begins with `C`.
     ///
     /// # Errors
     ///
     /// [`IdError::BadContractLength`] when the length fits no grammar,
-    /// [`IdError::BadCountry`], [`IdError::BadProvider`] or
-    /// [`IdError::BadInstance`] for a malformed section, and
-    /// [`IdError::BadCheckDigit`] when the supplied digit is not the one the
-    /// grammar computes.
+    /// [`IdError::BadSeparator`] or [`IdError::SeparatorLayout`] for a separator no
+    /// grammar explains, [`IdError::BadCountry`], [`IdError::BadProvider`] or
+    /// [`IdError::BadInstance`] for a malformed section, and [`IdError::BadCheckDigit`]
+    /// when the supplied digit is not the one the grammar computes.
     pub fn parse(raw: &str) -> Result<Self, IdError> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -477,11 +422,8 @@ impl Emaid {
             return Err(error);
         }
 
-        // 11/12 is DIN's six-character instance, 14/15 is ISO's nine — the
-        // lengths do not overlap, so nothing has to be guessed. The longer
-        // pair splits again on the instance's first character: a leading `C`
-        // is EMI3's marker, and it is what carries a DIN identifier's six
-        // digits and its check digit into a nine-character instance.
+        // 11/12 is DIN's six-character instance, 14/15 is ISO's nine, so the length
+        // decides. A leading `C` in the longer pair marks EMI3.
         let (grammar, carried_check_digit) = match canonical.len() {
             11 => (ContractGrammar::Din91286, false),
             12 => (ContractGrammar::Din91286, true),
@@ -553,14 +495,13 @@ impl Emaid {
 
     /// Parse, and require one particular grammar.
     ///
-    /// Use it where the wire already says which grammar it speaks — an OICP
-    /// `EvcoID` field, a DIN-only card reader — so that an identifier of the
-    /// wrong shape is refused at the boundary rather than three layers in.
+    /// For a wire that speaks only one, such as an OICP `EvcoID` field or a DIN-only card
+    /// reader.
     ///
     /// # Errors
     ///
-    /// [`IdError::WrongContractGrammar`] when the id parses as something else,
-    /// plus everything [`Self::parse`] can return.
+    /// [`IdError::WrongContractGrammar`] when the id parses as something else, plus
+    /// everything [`Self::parse`] can return.
     pub fn parse_as(raw: &str, grammar: ContractGrammar) -> Result<Self, IdError> {
         let id = Self::parse(raw)?;
         if id.grammar != grammar {
@@ -580,10 +521,8 @@ impl Emaid {
         out
     }
 
-    /// The identity: country, provider and instance, without the check digit.
-    ///
-    /// What equality and hashing are over — the digit is derived from these, so
-    /// including it would only make two spellings of one contract differ.
+    /// The identity: country, provider and instance, without the check digit. Equality
+    /// and hashing are over this.
     #[must_use]
     pub fn body(&self) -> &str {
         &self.body
@@ -607,11 +546,9 @@ impl Emaid {
         &self.body[5..]
     }
 
-    /// The check digit: the one that arrived, or the one the grammar computes
-    /// when the id was written without it.
+    /// The check digit: the one that arrived, or the one the grammar computes.
     ///
-    /// Always available, because it is always derivable. Ask
-    /// [`Self::carried_check_digit`] whether it was actually written down.
+    /// [`Self::carried_check_digit`] says whether it was written down.
     #[must_use]
     pub const fn check_digit(&self) -> char {
         self.check_digit
@@ -637,16 +574,14 @@ impl Emaid {
 
     /// The same contract as an EMI3 identifier.
     ///
-    /// A DIN identifier lifts into EMI3 by becoming its own instance: `C0`,
-    /// then the six-character instance, then the DIN check digit — so
-    /// `NL-TNM-012204-5` and `NL-TNM-C00122045-K` are one contract written for
-    /// two worlds. An identifier that is already ISO or EMI3 is returned
-    /// unchanged in identity.
+    /// A DIN identifier becomes its own EMI3 instance: `C0`, the six-character instance,
+    /// then the DIN check digit, so `NL-TNM-012204-5` becomes `NL-TNM-C00122045-K`. An
+    /// ISO or EMI3 identifier is returned as it is.
     ///
     /// # Errors
     ///
-    /// [`IdError::BadInstance`] if the conversion cannot produce a valid
-    /// identifier, which the grammars make unreachable.
+    /// [`IdError::BadInstance`] if the conversion cannot produce a valid identifier,
+    /// which the grammars make unreachable.
     pub fn to_emi3(&self) -> Result<Self, IdError> {
         match self.grammar {
             ContractGrammar::Emi3 | ContractGrammar::Iso15118 => Ok(self.clone()),
@@ -662,15 +597,13 @@ impl Emaid {
 
     /// The same contract as a DIN SPEC 91286 identifier, when it has one.
     ///
-    /// Only an EMI3 instance can go back: it has to begin `C0`, and its last
-    /// character has to be the DIN check digit of what precedes it. An ISO
-    /// identifier that was never a DIN one has no DIN spelling, and inventing
-    /// one would mint a contract nobody issued.
+    /// Only an EMI3 instance converts: it begins `C0`, and its last character is the DIN
+    /// check digit of what precedes it.
     ///
     /// # Errors
     ///
-    /// [`IdError::NotConvertibleToDin`] when the instance carries no DIN
-    /// identifier, including when its embedded check digit does not check out.
+    /// [`IdError::NotConvertibleToDin`] when the instance carries no DIN identifier,
+    /// including when its embedded check digit is wrong.
     pub fn to_din(&self) -> Result<Self, IdError> {
         if self.grammar == ContractGrammar::Din91286 {
             return Ok(self.clone());
@@ -736,16 +669,12 @@ fn compute_check_digit(grammar: ContractGrammar, body: &str) -> Option<char> {
 }
 
 impl PartialEq for Emaid {
-    /// Two contract ids are the same contract when their country, provider and
-    /// instance agree — the check digit is a transcription guard derived from
-    /// them, not part of the identity, and one wire carries it while another
-    /// does not.
+    /// Equal when country, provider and instance agree; the check digit is derived from
+    /// them.
     ///
-    /// A DIN identifier and its EMI3 lift are **not** equal, because their
-    /// instances differ; [`Emaid::to_emi3`] is how a caller says it wants them
-    /// compared, and saying so is the point. Treating the two as one silently
-    /// would make an ISO identifier that merely happens to start `C0` collide
-    /// with a DIN contract nobody issued.
+    /// A DIN identifier and its EMI3 form are not equal, because an ISO identifier that
+    /// happens to start `C0` would then match a foreign DIN contract. Convert with
+    /// [`Emaid::to_emi3`] to compare them.
     fn eq(&self, other: &Self) -> bool {
         self.body == other.body
     }
@@ -784,24 +713,16 @@ impl FromStr for Emaid {
     }
 }
 
-/// An EVCOID — the DIN SPEC 91286 spelling of a contract id.
+/// An EVCOID: the DIN SPEC 91286 name of a contract id.
 ///
-/// An alias rather than a separate type: one value carries all three grammars,
-/// [`Emaid::grammar`] records which one it was read as, and
-/// [`Emaid::parse_as`] is how a wire that speaks only one says so. A separate
-/// type would need a conversion at every boundary and would still not stop a
-/// DIN identifier being handed to an ISO field, because the compiler cannot
-/// see which wire a string came off.
+/// An alias: one value carries all three grammars, [`Emaid::grammar`] says which, and
+/// [`Emaid::parse_as`] requires one.
 pub type EvcoId = Emaid;
 
 // ── Serde ───────────────────────────────────────────────────────────────────
 //
-// Hand-written rather than derived, and the reason is the whole point of these
-// types: an id serialises as **the text that arrived**, and deserialising
-// re-parses it. A derive would either emit the canonical form — changing what a
-// partner sent, which is how a Hubject certificate check starts failing — or
-// emit all three fields and let a hand-edited document set `canonical` to
-// something the `raw` does not mean.
+// Not derived: an id serialises as the text that arrived, and deserialising re-parses it.
+// A derive would let a document set `canonical` to something `raw` does not mean.
 
 #[cfg(feature = "serde")]
 macro_rules! serde_via_string {
@@ -841,38 +762,18 @@ serde_via_string!(Emaid, "a contract id such as NL-TNM-000122045-U");
 
 // ── Party identity ──────────────────────────────────────────────────────────
 
-/// An OCPI party: a country code and a three-character party id.
-///
-/// The pair is the routing key for every roaming message, so it is one value
-/// rather than two fields that can drift apart.
+/// An OCPI party: a country code and a three-character party id. The pair is the routing
+/// key for every roaming message.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct PartyId {
     country_code: String,
     party_id: String,
 }
 
-/// On the wire as the one string it is written as — `DE*ABC` — and read back
-/// through [`FromStr`], which is where the shape and the case are decided.
+/// On the wire one string, `DE*ABC`, read back through [`FromStr`].
 ///
-/// # Why not a derive
-///
-/// A derived pair emitted `{"country_code":"DE","party_id":"ABC"}` and read one
-/// back **without touching [`PartyId::new`]**. Two things followed, on the
-/// routing key for every roaming message and the tenancy key in
-/// `emob_service::authority`:
-///
-/// - `{"country_code":"Deutschland","party_id":"!"}` deserialised. It is not a
-///   party and there is no party it routes to.
-/// - `{"country_code":"de","party_id":"abc"}` deserialised to a value that
-///   compares **unequal** to `PartyId::new("DE", "ABC")`, because `new`
-///   upper-cases and a derive does not. A scope holding one reaches nothing, a
-///   routing table holding one matches nothing, and neither fails — which is
-///   the failure [`PartyId::from_str`]'s own documentation names: *"which is how
-///   `DE*ABC` and `DEABC` come to be two entries in one routing table"* (D264).
-///
-/// This is the same correction [`crate::Currency`] carries, generalised: a
-/// constructor that states a rule is one the wire has to go through, or the rule
-/// is enforced everywhere except where the values come from.
+/// Not derived: a derive would skip [`PartyId::new`], which checks the shape and
+/// upper-cases, so `de`/`abc` would compare unequal to `DE`/`ABC` and match no route.
 #[cfg(feature = "serde")]
 impl serde::Serialize for PartyId {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -933,16 +834,8 @@ impl FromStr for PartyId {
 
     /// Read a party from the one string it is written as.
     ///
-    /// A type with a `Display` and no `FromStr` cannot round-trip, and every
-    /// caller that reads a party out of a configuration file, a URL segment or
-    /// a partner's registration form ends up splitting the string by hand —
-    /// each in its own slightly different way, which is how `DE*ABC` and
-    /// `DEABC` come to be two entries in one routing table.
-    ///
-    /// Both separators the field uses are accepted, and so is the packed
-    /// spelling: OCPI writes the pair as two members, the EVSE-ID format joins
-    /// them with `*`, the contract-ID format with `-`, and a URL path carries
-    /// them bare. All five are one party.
+    /// Accepts the separators `*` (EVSE ids) and `-` (contract ids) and the packed
+    /// spelling of a URL path. All are one party.
     fn from_str(raw: &str) -> Result<Self, Self::Err> {
         let canonical = canonicalise(raw.trim(), &['-', '*']);
         if canonical.len() != 5 || !canonical.is_ascii() {
@@ -962,12 +855,8 @@ macro_rules! opaque_id {
         #[cfg_attr(feature = "serde", serde(transparent))]
         pub struct $name(String);
 
-        /// Read back through `new`, which refuses a blank id.
-        ///
-        /// A `#[serde(transparent)]` derive walked past it, so `""` and `"   "`
-        /// arrived as ids from any store or wire that round-trips the canonical
-        /// model — and an empty `CdrId` is a ledger key that collides with every
-        /// other empty one (D264).
+        /// Read back through `new`, which refuses a blank id. An empty id would collide
+        /// with every other empty one as a ledger key.
         #[cfg(feature = "serde")]
         impl<'de> serde::Deserialize<'de> for $name {
             fn deserialize<D: serde::Deserializer<'de>>(
@@ -1152,8 +1041,7 @@ mod tests {
         assert!(EvseId::parse("DE*AB7*E").is_err());
     }
 
-    /// SR-410, SR-411: the cases ocpi-kit reported, at the positions ocpi-kit
-    /// 0.9 reports them.
+    /// SR-410, SR-411: a misplaced separator is refused at its position.
     #[test]
     fn evse_id_refuses_a_separator_inside_a_section() {
         for (raw, position) in [
@@ -1321,9 +1209,8 @@ mod tests {
 
     #[test]
     fn a_transcription_error_is_refused_rather_than_routed() {
-        // The whole purpose of the digit. An identifier that has lost a
-        // character still parses, still routes, and bills a session to
-        // somebody else's contract.
+        // An identifier that has lost a character still parses; only the digit catches
+        // it.
         let err = Emaid::parse("NL-TNM-000122045-X").unwrap_err();
         assert!(
             matches!(
@@ -1448,11 +1335,8 @@ mod tests {
     #[cfg(feature = "serde")]
     #[test]
     fn an_identifier_arrives_through_its_own_constructor() {
-        // The routing key for every roaming message. A derived pair wrote two
-        // members and read them back **without touching `new`**, so a
-        // lower-case party compared unequal to the same party, and
-        // `{"country_code":"Deutschland","party_id":"!"}` compared equal to
-        // nothing at all (D264).
+        // A lower-case party has to compare equal to the same party in upper case, and a
+        // malformed one must not deserialise.
         let canonical = PartyId::new("DE", "ABC").unwrap();
         assert_eq!(serde_json::to_string(&canonical).unwrap(), "\"DE*ABC\"");
         for spelling in ["\"DE*ABC\"", "\"deabc\"", "\"DE-ABC\"", "\" de*abc \""] {

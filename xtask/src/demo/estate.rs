@@ -1,10 +1,9 @@
-//! The demonstration estate: Stadtwerke Musterstadt eMobility, written from a
-//! seed and a set of ports.
+//! The demonstration estate: Stadtwerke Musterstadt eMobility, written from a seed and a
+//! set of ports.
 //!
-//! Every daemon reads its own sections of this one file, exactly as from the
-//! `estate.toml` a production node is given. Secrets are never written here:
-//! each `*_env` key names a variable the demo's in-process environment holds
-//! (SR-071).
+//! Every daemon reads its own sections of this one file, as from the `estate.toml` a
+//! production node is given. Secrets are never written here: each `*_env` key names a
+//! variable the demo's in-process environment holds.
 
 use std::net::SocketAddr;
 use std::path::Path;
@@ -42,20 +41,23 @@ pub const CHARGE_POINTS: [ChargePoint; 3] = [
     },
 ];
 
-/// The `[[agents]]` block: the agent `support` of the operator's own party,
-/// its key file and manifest beside the estate (spec 064).
+/// The `[[agents]]` blocks: the agents emob brings, of the operator's own party.
 #[must_use]
-pub fn agent(public_key: &str) -> String {
-    format!(
-        "\n[[agents]]\nname = \"{name}\"\nparty = \"DE*MUS\"\ntoken_env = \"{token}\"\n\
-         key_file = \"{name}.key\"\npublic_key = \"{public_key}\"\nmanifest = \"{name}.yaml\"\n",
-        name = super::agent::NAME,
-        token = super::agent::TOKEN_ENV,
-    )
+pub fn agents() -> String {
+    let block = |name: &String| {
+        format!(
+            "\n[[agents]]\nname = \"{name}\"\nparty = \"DE*MUS\"\nclient_id = \"{name}\"\n\
+             client_secret_env = \"{}\"\nsigning_key_env = \"{}\"\npublic_key = \"{}\"\n",
+            super::agent::secret(name),
+            super::agent::signing(name),
+            super::agent::key(name).public()
+        )
+    };
+    super::agent::names().iter().map(block).collect()
 }
 
-/// The `[[partners]]` block of the second eMSP, which holds a card uid the
-/// first holds too (spec 064).
+/// The `[[partners]]` block of the second eMSP, which holds a card uid the first holds
+/// too.
 #[must_use]
 pub fn second_partner() -> String {
     let who = super::shared_card::SECOND;
@@ -70,6 +72,14 @@ pub fn second_partner() -> String {
     )
 }
 
+/// The day `at` falls on where the demo's estate bills.
+pub fn billing_day(at: time::OffsetDateTime) -> time::Date {
+    emob_core::TimeZone::new("Europe/Berlin")
+        .expect("a zone of the tz database")
+        .local(at)
+        .date
+}
+
 /// The card the partner's contract carries, and the one it blocked.
 pub const GOOD_CARD: &str = "04A1B2C3D4E5F6";
 /// See [`GOOD_CARD`].
@@ -78,10 +88,10 @@ pub const BLOCKED_CARD: &str = "04DEADBEEF0001";
 /// The variable names the estate refers to. Their values live only in the
 /// demo's process.
 pub mod env {
-    /// The named operator's write credential.
-    pub const OPERATOR: &str = "EMOB_OPERATOR_TOKEN";
-    /// The desk's background read credential.
-    pub const DESK_READ: &str = "EMOB_DESK_READ_TOKEN";
+    /// The desk's client secret at the provider.
+    pub const DESK_CLIENT: &str = "EMOB_DESK_CLIENT_SECRET";
+    /// The customer portal's.
+    pub const PORTAL_CLIENT: &str = "EMOB_PORTAL_CLIENT_SECRET";
     /// Service-to-service bearer.
     pub const SERVICE: &str = "EMOB_SERVICE_TOKEN";
     /// The deliveries' webhook secret.
@@ -95,12 +105,13 @@ pub mod env {
         "EMPD_DATA_KEY",
         "BILLD_DATA_KEY",
     ];
-    /// The head-signing keys (spec 008), one per journalled daemon.
-    pub const SIGNING_KEYS: [&str; 4] = [
+    /// The head-signing keys, one per journalled daemon.
+    pub const SIGNING_KEYS: [&str; 5] = [
         "CSMSD_SIGNING_KEY",
         "ROAMD_SIGNING_KEY",
         "EMPD_SIGNING_KEY",
         "BILLD_SIGNING_KEY",
+        "AGENTD_SIGNING_KEY",
     ];
 }
 
@@ -119,6 +130,8 @@ pub struct Ports {
     pub empd: SocketAddr,
     /// deskd, Heute.
     pub deskd: SocketAddr,
+    /// agentd, where csmsd tells what happened.
+    pub agentd: SocketAddr,
     /// The account system's receiver.
     pub account_system: SocketAddr,
     /// Customer portal.
@@ -143,9 +156,9 @@ pub const ISSUER: &str = "http://127.0.0.1:1";
 /// The estate's text.
 ///
 /// `hashes` are the Argon2id hashes of the three stations' passwords, in
-/// [`CHARGE_POINTS`] order; `tls` is the directory `just dev-ca` wrote.
-/// `price_change` is the day the tariff's announced second version starts
-/// (spec 015): after every session the demo runs, so its totals never move.
+/// [`CHARGE_POINTS`] order; `tls` is the directory `just dev-ca` wrote. `price_change` is
+/// the day the tariff's announced second version starts: after every session the demo
+/// runs, so its totals never move.
 #[must_use]
 pub fn text(
     seed: u64,
@@ -171,13 +184,13 @@ pub fn text(
              longitude = \"10.447700\", time_zone = \"Europe/Berlin\" }}\n\n",
             identity = point.identity,
             ocpp = point.version,
-            // Spec 011: the 2.1 station shows its receipt link for ten minutes.
+            // The 2.1 station shows its receipt link for ten minutes.
             display = if point.version == Version::V2_1 {
                 "receipt_display_minutes = 10\n"
             } else {
                 ""
             },
-            // Spec 015: the 2.x stations show the price and its Preisstand.
+            // The 2.x stations show the price and its Preisstand.
             price = if point.version == Version::V1_6 {
                 ""
             } else {
@@ -209,7 +222,7 @@ time_zone = "Europe/Berlin"
 energy = "0.49"
 vat = "19"
 
-# Announced: from the first of the month after next, a session fee and a lower
+# Announced: from the first of the month after next, an occupancy fee and a lower
 # price per kWh. The price page shows it ahead, and the station's display
 # switches on its own at that minute.
 [[tariffs]]
@@ -217,7 +230,7 @@ id = "ad-hoc"
 currency = "EUR"
 time_zone = "Europe/Berlin"
 energy = "0.45"
-session_fee = "0.50"
+occupancy_per_minute = "0.10"
 vat = "19"
 valid_from = "{price_change}"
 
@@ -247,9 +260,11 @@ billing = {{ name = "MSP Mobility GmbH", street = "Am Markt 2", post_code = "506
 specification = "xrechnung"
 buyer_reference = "MSP-KREDITOR-4711"
 mandate = {{ reference = "MSP-LS-2026-001", iban = "DE02120300000000202051" }}
+account_system = {{ account = "PARTNER-DE-MSP", contract = "emob:partner/DE-MSP" }}
 
 [billing]
 series = "R"
+time_zone = "Europe/Berlin"
 vat_rate = "19"
 seller = {{ name = "Stadtwerke Musterstadt eMobility GmbH", street = "Am Stadtwerk 1", post_code = "12345", city = "Musterstadt", country = "DE", vat_id = "DE999999999", electronic_address = "rechnung@stadtwerke-musterstadt.example" }}
 retail_seller = {{ name = "MSP Mobility GmbH", street = "Ring 9", post_code = "10115", city = "Berlin", country = "DE", vat_id = "DE111222333" }}
@@ -314,19 +329,25 @@ tokens = [
   {{ uid = "{blocked}", visual_number = "MOB-1003", type = "RFID", whitelist = "ALLOWED", blocked = true }},
 ]
 
-[[operators]]
-name = "demo operator"
-token_env = "{operator}"
-write = true
-finance = true
-privacy = true
+# Who works here signs in at the provider: no person and no agent has a
+# credential in this file.
+[staff]
+agent_audience = "https://emob.example/agents"
 
-[[operators]]
-name = "desk reader"
-token_env = "{desk_read}"
+[staff.sign_in]
+issuer = "{issuer}"
+client_id = "emob-desk"
+client_secret_env = "{desk_client}"
+audience = "https://emob.example/staff"
+scopes = ["openid", "profile"]
+
+[staff.roles]
+read = "emob-read"
+write = "emob-write"
+finance = "emob-finance"
+privacy = "emob-privacy"
 
 [csms]
-agent_store = "agents.redb"
 tls_cert = "{cert}"
 tls_key = "{key}"
 client_ca = "{ca}"
@@ -335,7 +356,6 @@ messages_per_minute = 600
 idle_timeout_secs = 900
 
 [desk]
-token_env = "{desk_read}"
 time_zone = "Europe/Berlin"
 
 [portal]
@@ -346,7 +366,7 @@ privacy_url = "https://stadtwerke-musterstadt.example/datenschutz"
 [portal.sign_in]
 issuer = "{issuer}"
 client_id = "emob-portal"
-client_secret_env = "EMOB_PORTAL_CLIENT_SECRET"
+client_secret_env = "{portal_client}"
 audience = "https://emob.example/customer"
 
 [receipts]
@@ -357,6 +377,7 @@ billd = "http://{billd}"
 roamd = "http://{roamd}"
 empd = "http://{empd}"
 csmsd = "http://{csmsd}"
+agentd = "http://{agentd}"
 webhook_secret_env = "{webhook}"
 service_token_env = "{service}"
 authorize_timeout_ms = 2000
@@ -375,8 +396,8 @@ reach_back_allow = ["127.0.0.1", "::1", "localhost"]
         token_a = env::TOKEN_A,
         good = GOOD_CARD,
         blocked = BLOCKED_CARD,
-        operator = env::OPERATOR,
-        desk_read = env::DESK_READ,
+        desk_client = env::DESK_CLIENT,
+        portal_client = env::PORTAL_CLIENT,
         webhook = env::WEBHOOK,
         service = env::SERVICE,
         cert = tls("server.pem"),
@@ -389,6 +410,7 @@ reach_back_allow = ["127.0.0.1", "::1", "localhost"]
         billd = ports.billd,
         roamd = ports.roamd,
         empd = ports.empd,
+        agentd = ports.agentd,
     ));
     out
 }
@@ -406,6 +428,7 @@ mod tests {
             roamd: at(9583),
             billd: at(9584),
             empd: at(9585),
+            agentd: at(9580),
             deskd: at(9587),
             portald: at(9589),
             account_system: at(9591),
@@ -437,6 +460,8 @@ mod tests {
         let _: billd::daemon::Estate = estate::from_str(&both).expect("billd's, with two");
         let _: empd::daemon::Estate = estate::from_str(&text).expect("empd's");
         let _: deskd::Estate = estate::from_str(&text).expect("deskd's");
+        let _: agentd::estate::Estate =
+            estate::from_str(&format!("{text}{}", agents())).expect("agentd's");
     }
 
     #[test]

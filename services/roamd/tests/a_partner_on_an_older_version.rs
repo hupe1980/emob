@@ -86,10 +86,8 @@ fn handshake(node: &Shared, base: &str) -> Handshake<Memory> {
         roamd::daemon::credentials(&parties, base).unwrap(),
         Arc::clone(node),
         mint,
-        ClientConfig::for_testing(),
-        ReachBack::allowing(["127.0.0.1"]),
+        ReachBack::allowing(["127.0.0.1"]).unwrap(),
     )
-    .unwrap()
 }
 
 /// `roamd`'s router over an in-memory node that offered every partner Token A.
@@ -119,8 +117,7 @@ async fn node() -> (String, Shared) {
             "DE*ABC".parse().unwrap(),
             "http://127.0.0.1:9",
             "service".to_owned(),
-            ClientConfig::for_testing(),
-            ReachBack::strict(),
+            ReachBack::strict().unwrap(),
         )
         .unwrap(),
         Handoff {
@@ -409,7 +406,6 @@ fn sent_to(node: &Shared, issuer: &str, id: &str) {
                 ended_at: time::OffsetDateTime::now_utc(),
                 delivery: roamd::Delivery::Pending,
                 supersedes: None,
-                credits: None,
             }),
             document: Some(Personal::new(id, Box::new(cdr))),
             notes: Vec::new(),
@@ -647,8 +643,10 @@ async fn sr_454_a_partner_with_no_common_version_is_refused_by_name_and_leaves_n
     let refused = register(&base, EMSP, Role::Emsp, &VersionNumber::V2_3_0, &theirs)
         .await
         .expect_err("nothing in common");
+    // The versions called and served, and not what this node read at theirs.
+    let refused = refused.to_string();
     assert!(
-        refused.to_string().contains("DE*EMT offers 2.0"),
+        refused.contains("registering in 2.3.0") && !refused.contains("offers 2.0"),
         "{refused}"
     );
     let initiated = handshake(&node, &base)

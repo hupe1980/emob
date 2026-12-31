@@ -1,49 +1,26 @@
 //! The time zone a wall clock is read in.
 //!
-//! # Why an offset is not a zone, and why that is a money question
+//! A `time::OffsetDateTime` carries a UTC offset; a zone is the rule that decides the
+//! offset at any instant. A tariff that charges 0.30 from 22:00 means local time at the
+//! charge point `[OCPI 2.3.0 §mod_tariffs]`, and OCPI states the zone on the Location
+//! `[OCPI 2.3.0 §mod_locations_location_object]`. Judged by the offset of the timestamps
+//! instead, a session stamped `Z` would cost something else than the same session stamped
+//! `+01:00`.
 //!
-//! A `time::OffsetDateTime` carries a **UTC offset** — what a clock was written
-//! with. A **zone** is the rule that decides the offset at any instant,
-//! including the two days a year it changes. The two are not interchangeable,
-//! and in this workspace the difference is paid in cents.
+//! # The database is compiled in
 //!
-//! A tariff that charges 0.30 from 22:00 is a statement about **local civil time
-//! at the charge point** `[OCPI 2.3.0 §mod_tariffs]`, and OCPI carries the zone
-//! it is read in on the Location, where it is mandatory
-//! `[OCPI 2.3.0 §mod_locations_location_object]`. Judge that against whatever
-//! offset the timestamps happened to carry and the same physical session costs a
-//! different amount depending on how its clock was written down: twenty
-//! kilowatt-hours under a German night tariff come to €6.00 stamped `+01:00` and
-//! €9.00 stamped `Z`, silently, because nothing failed to match.
+//! [`TimeZone`] resolves against the copy `jiff-tzdb` embeds at build time; nothing reads
+//! `/usr/share/zoneinfo` or `TZ`. `Cargo.lock` pins the version, so two machines agree
+//! and a replay gives the same answer.
 //!
-//! Every session an eMSP re-rates from a roaming partner arrives in UTC, so the
-//! wrong reading is the ordinary one.
-//!
-//! # Why a zone database does not break replay
-//!
-//! The database is **compiled in, not read**: [`TimeZone`] resolves against the
-//! copy `jiff-tzdb` embeds at build time, so nothing opens
-//! `/usr/share/zoneinfo`, reads `TZ` or asks the operating system anything —
-//! `just purity` holds and two machines with different system tzdata agree.
-//! `Cargo.lock` pins the version a tagged build shipped. And a tzdb release
-//! announces what a zone *will* do, while the civil offsets of instants that
-//! have already happened are frozen — which are the only instants a settled
-//! session has.
-//!
-//! One property of the bundled copy is worth stating rather than discovering:
-//! it carries **no transitions before 1970**, so a zone asked about 1930 answers
-//! with its earliest post-1970 rule rather than with the offset that was in
-//! force. Harmless here — no charging session predates 1970 — and it is the
-//! reason `QuarterHour::periods_in_local_day`'s one non-96 fixture is Liberia in
-//! 1970 rather than Amsterdam in 1930 (D218).
+//! The bundled copy has no transitions before 1970: a zone asked about 1930 answers with
+//! its earliest rule after 1970.
 
 use core::fmt;
 
 /// A named IANA time zone, resolved once against a compiled-in database.
 ///
-/// Identity is the **name**: two `TimeZone`s are equal when they name the same
-/// zone, so a tariff's fingerprint changes when its zone does and a serialised
-/// tariff round-trips to something that compares equal.
+/// Two `TimeZone`s are equal when they have the same name.
 ///
 /// ```
 /// use emob_core::TimeZone;
@@ -66,12 +43,8 @@ pub struct TimeZone {
     tz: jiff::tz::TimeZone,
 }
 
-/// A wall-clock reading: the date, the time and the weekday a zone puts an
-/// instant at, and the offset that was in force.
-///
-/// The three fields a tariff restriction is judged against, computed together
-/// because computing them separately is three chances to use two different
-/// instants.
+/// A wall-clock reading: the date, the time and the weekday a zone puts an instant at,
+/// and the offset that was in force. A tariff restriction is judged against these.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Local {
     /// The local calendar date.
@@ -95,12 +68,10 @@ pub struct ZoneError {
 }
 
 impl TimeZone {
-    /// The zone every instant is already in — offset zero, no transitions.
+    /// The zone with offset zero and no transitions.
     ///
-    /// Correct for a tariff whose restrictions really are written in UTC, and
-    /// wrong for one written in local civil time, which is almost all of them.
-    /// It is a named constructor rather than a default for that reason: a zone
-    /// nobody chose is the bug this module exists to remove.
+    /// Correct only for a tariff whose restrictions are written in UTC. Most are written
+    /// in local time, so this is not a default.
     #[must_use]
     pub fn utc() -> Self {
         Self {
@@ -113,9 +84,8 @@ impl TimeZone {
     ///
     /// # Errors
     ///
-    /// [`ZoneError`] when the compiled-in database does not carry the name. A
-    /// zone that cannot be resolved is refused rather than silently replaced
-    /// with UTC, because the substitution is invisible and moves prices.
+    /// [`ZoneError`] when the compiled-in database does not carry the name. There is no
+    /// fallback to UTC, which would move prices unseen.
     pub fn new(name: &str) -> Result<Self, ZoneError> {
         let tz = jiff::tz::db().get(name).map_err(|_| ZoneError {
             name: name.to_owned(),
@@ -140,10 +110,8 @@ impl TimeZone {
     pub fn local(&self, at: time::OffsetDateTime) -> Local {
         let zoned = self.zoned(at);
         let offset_seconds = zoned.offset().seconds();
-        // Build the local civil fields from the instant shifted into the
-        // offset that was actually in force, rather than from `jiff`'s own
-        // calendar types, so every date this workspace compares is a
-        // `time::Date` produced the same way.
+        // Shift the instant by the offset in force instead of using `jiff`'s calendar
+        // types, so every date compared here is a `time::Date`.
         let shifted = at.to_offset(
             time::UtcOffset::from_whole_seconds(offset_seconds).unwrap_or(time::UtcOffset::UTC),
         );
@@ -155,27 +123,12 @@ impl TimeZone {
         }
     }
 
-    /// **Every** instant at which a local wall clock reads `date` and `time` in
-    /// this zone, in time order.
+    /// Every instant at which a local wall clock reads `date` and `time` in this zone, in
+    /// time order.
     ///
-    /// # Why this is a list
-    ///
-    /// A civil time is not an instant. Twice a year in every zone that observes
-    /// summer time:
-    ///
-    /// - a **gap** swallows an hour — `02:30` simply does not happen on the
-    ///   spring-forward day — and the instant the wall clock passes the
-    ///   threshold is the transition itself, so there is exactly one;
-    /// - a **fold** repeats an hour — `02:30` happens twice on the
-    ///   autumn day — and there are exactly **two**.
-    ///
-    /// A tariff that switches to a night rate at 02:30 switches twice on the
-    /// fold day, and a cut placed only at the first leaves the second hour
-    /// priced by whatever applied before it. That is a real hour of a real
-    /// tariff, so both are returned and the caller cuts at both.
-    ///
-    /// Empty only for a date `time` and `jiff` disagree about the existence of,
-    /// which no calendar date a session carries reaches.
+    /// One on an ordinary day. In the spring **gap** the time does not occur, and the one
+    /// instant is the transition itself. In the autumn **fold** it occurs twice, and both
+    /// are returned: a tariff that switches at 02:30 switches twice that day.
     #[must_use]
     pub fn instants_at(&self, date: time::Date, at: time::Time) -> Vec<time::OffsetDateTime> {
         let Some(civil) = civil_of(date, at) else {
@@ -189,10 +142,8 @@ impl TimeZone {
                 .flatten()
                 .map(jiff::Timestamp::as_second)
                 .collect(),
-            // The hour that never happens, and the ordinary case: one instant.
-            // For a gap `compatible` is the forward shift — the instant the
-            // wall clock jumps past the threshold, which is when the price
-            // changes.
+            // The ordinary case, and the gap: `compatible` is the instant the clock jumps
+            // past the threshold, when the price changes.
             jiff::tz::AmbiguousOffset::Gap { .. }
             | jiff::tz::AmbiguousOffset::Unambiguous { .. } => ambiguous
                 .compatible()
@@ -211,11 +162,8 @@ impl TimeZone {
         out
     }
 
-    /// The first instant at which a local wall clock reads `date` and `time`.
-    ///
-    /// The single-answer form of [`Self::instants_at`], for a caller that wants
-    /// a boundary rather than every crossing of one — the start of a local day,
-    /// say. `None` where the civil value does not name a date at all.
+    /// The first instant at which a local wall clock reads `date` and `time`, such as the
+    /// start of a local day. `None` when the civil value names no date.
     #[must_use]
     pub fn instant_at(&self, date: time::Date, at: time::Time) -> Option<time::OffsetDateTime> {
         self.instants_at(date, at).first().copied()

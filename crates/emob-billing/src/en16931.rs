@@ -1,58 +1,31 @@
-//! The invoice, as the European e-invoice.
+//! The invoice, as the European e-invoice EN 16931.
 //!
-//! # What this crossing is for
+//! [`to_en16931`] maps a [`crate::Invoice`] onto the standard's semantic model and
+//! returns it with its [`ValidationReport`]; what the standard has no field for is
+//! reported in a [`Crossing`], by JSON Pointer. [`write()`] refuses to produce a document
+//! its profile rejects. The model and its rules are the `en16931` crate's.
 //!
-//! [`crate::Invoice`] is this workspace's model: it knows about sessions, EVSE
-//! ids and quarter hours, and it adds up. EN 16931 is the *legal* model: 164
-//! business terms, 223 syntax-independent rules, and a national usage
-//! specification on top that a German public buyer will actually validate
-//! against. The two are not the same document and the second is the one that
-//! gets sent.
+//! A caller states two things, and neither has a default: the [`Specification`] (BT-24
+//! and the rules the document is judged by) and the [`Syntax`] (UBL or CII).
 //!
-//! `en16931` owns that model and its rules, so nothing here re-reads the
-//! standard. What lives here is the mapping and — the part that is worth
-//! writing down — **which of this workspace's facts the standard has no field
-//! for**, reported the way every other seam in this workspace reports it: a
-//! [`Crossing`], with a JSON Pointer into the document the recipient will have
-//! open.
-//!
-//! # The verdict is the deliverable, not the XML
-//!
-//! An invoice that serialises and does not validate is an invoice that will come
-//! back. So [`to_en16931`] returns the semantic invoice and its
-//! [`ValidationReport`] together, and [`write()`] refuses to produce a
-//! document that its profile rejects: `Validated<P>` is a type that cannot be
-//! constructed from an invalid invoice, which is the same discipline
-//! `Evidence::billable_energy` applies to a kilowatt-hour one layer down.
-//!
-//! # Two questions, and neither has a default
-//!
-//! [`Specification`] is BT-24 **and** the rules the document is judged by, in
-//! one argument, so nothing can claim one profile having been checked against
-//! another. [`Syntax`] is UBL or CII, the two CEN/TS 16931-2 makes mandatory:
-//! one semantic invoice, two spellings, and which one an access point takes is a
-//! fact about the recipient.
-//!
-//! # What EN 16931 cannot carry, and is told
+//! # What the document carries of a session
 //!
 //! | Fact | Where it goes |
 //! |---|---|
-//! | the signed meter records | **nowhere**: there is no business term for evidence. `BT-18` carries *an* object identifier and the digests are many. The record is named instead, so a holder of the invoice can ask for it |
-//! | the quarter-hour periods | **nowhere**: a line is a quantity and a price, and the settlement grid is not an invoice concept |
-//! | which record a line came from | `BT-127`, the line's own free text — where a dispute starts |
-//! | compensated cable or rectification loss | the same note, because `[REA 6-A §3.2]` names *"einem Messwert **oder einer Rechnung**"* and this is the line stating the measured value |
-//! | a rating note the **payer** is owed | `BG-1` (BT-22), coded `AAI`, one per note. A quantity billed differently from how it was measured is a sentence the person paying finds on the document rather than discovers |
-//! | a rating note only the **operator** can act on | the [`Crossing`] this returns. A rate no split can be computed from is a fault in a document the payer did not write |
+//! | the signed meter records | **nowhere**: no business term exists for evidence. The record is named instead, so a holder of the invoice can ask for it |
+//! | the quarter-hour periods | **nowhere**: a line is a quantity and a price |
+//! | the record a line came from | `BT-127`, the line's own free text |
+//! | compensated cable or rectification loss | the same note, because `[REA 6-A §3.2]` names *"einem Messwert **oder einer Rechnung**"* |
+//! | a rating note the **payer** is owed | `BG-1` (BT-22), coded `AAI`, one per note |
+//! | a rating note only the **operator** can act on | the [`Crossing`] this returns |
 //!
-//! The first two rows are losses and say so. The tariff version is not among
-//! them and is deliberately absent: a line names its record, and the record
-//! names the tariff by content, so a second identifier here would be a name the
-//! recipient cannot resolve without the record anyway (D253).
+//! The tariff version is not on the document: the line names its record, and the record
+//! names the tariff.
 
 use emob_core::Crossing;
 use en16931::invoice::{
     Code, CreditTransfer, DirectDebit, DocumentAllowanceCharge, Item, LineVat, Party,
-    PaymentInstructions, PaymentMeans, PostalAddress, PriceDetails, VatBreakdown,
+    PaymentInstructions, PostalAddress, PriceDetails, VatBreakdown,
 };
 use en16931::validation::ValidationReport;
 use en16931::{Date, Identifier, InvoiceAmount, Percentage, Quantity};
@@ -65,27 +38,15 @@ const GENERAL_INFORMATION: &str = "AAI";
 use crate::error::BillingError;
 use crate::invoice::{Counterparty, DocumentAdjustmentKind, Invoice, InvoiceLine, PaymentDetails};
 
-/// The specification a document is written against — BT-24, **and** the rule
-/// set it is judged by.
+/// The specification a document is written against: BT-24 and the rule set it is judged
+/// by, as one argument, so a document cannot claim one profile and have been checked
+/// against another.
 ///
-/// # Why the two are one argument
-///
-/// They are the same decision, and separating them is how a document comes to
-/// claim one thing and have been checked against another. That is the single
-/// most common way an invoice passes local validation and is rejected on
-/// receipt, and it is the reason `en16931` carries a typed proof at all: a
-/// `Validated<XRechnung>` cannot be constructed from an invoice the `XRechnung`
-/// rules reject, and the writer stamps BT-24 from the profile that proved it.
-/// Taking BT-24 as a string here would put the mismatch back one layer up.
-///
-/// # Which one an invoice needs
-///
-/// `[UStG §14]` requires a B2B invoice to conform to Directive 2014/55/EU —
-/// which is EN 16931 itself, [`Self::Core`]. `XRechnung`'s `BR-DE-*` rules are a
-/// German **public-sector** usage specification: they demand a Leitweg-ID, a
-/// seller contact and payment instructions that a private company neither has
-/// nor needs. Writing every invoice as `XRechnung` would refuse lawful B2B
-/// documents for want of a routing identifier the recipient does not issue.
+/// `[UStG §14]` requires a B2B invoice to conform to Directive 2014/55/EU, which is EN
+/// 16931 itself: [`Self::Core`]. `XRechnung`'s `BR-DE-*` rules are a German
+/// **public-sector** specification. They demand a Leitweg-ID, a seller contact and
+/// payment instructions, so a B2B invoice written as `XRechnung` can be refused for want
+/// of an identifier its buyer does not have.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
@@ -128,12 +89,10 @@ impl core::fmt::Display for Specification {
     }
 }
 
-/// Which of the two syntaxes CEN/TS 16931-2 makes mandatory.
+/// The two syntaxes CEN/TS 16931-2 makes mandatory.
 ///
-/// Both are the same semantic invoice; a recipient's access point accepts one,
-/// the other or either, and it is a fact about the recipient rather than about
-/// the document. Neither is a default here for the reason a time zone is not:
-/// a syntax nobody chose is a document somebody returns.
+/// Both state the same invoice. A recipient's access point accepts one, the other or
+/// either, so the caller says which.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
@@ -172,11 +131,8 @@ impl Crossed {
         self.report.is_valid()
     }
 
-    /// One line per fatal finding, naming the business term it points at.
-    ///
-    /// EN 16931 findings point at a *term* — `BT-1`, `lines[3]/BT-151` — rather
-    /// than at an `XPath`, which is what makes them actionable before a document
-    /// exists.
+    /// One line per fatal finding, naming the business term it points at (`BT-1`,
+    /// `lines[3]/BT-151`).
     pub fn reasons(&self) -> impl Iterator<Item = String> + '_ {
         self.report
             .fatal()
@@ -186,30 +142,24 @@ impl Crossed {
 
 /// Carry an invoice onto EN 16931's semantic model, and validate it.
 ///
-/// `specification` is BT-24 and it selects the rule set the document will be
-/// judged by — [`Specification::Core`] for a partner settlement or an ordinary
-/// B2B invoice under `[UStG §14]`, [`Specification::XRechnung`] for a German
-/// public buyer. It is an argument because it is a fact about the *recipient*,
-/// and this crate has no way to know one.
+/// `specification` depends on the recipient: [`Specification::Core`] for a partner
+/// settlement or an ordinary B2B invoice `[UStG §14]`, [`Specification::XRechnung`] for a
+/// German public buyer.
 ///
 /// # Errors
 ///
-/// [`BillingError::UnrepresentableAmount`] when a figure will not fit an
-/// EN 16931 amount — which cannot happen for an invoice this crate built, and
-/// can for one that arrived over a wire.
+/// [`BillingError::UnrepresentableAmount`] when a figure will not fit an EN 16931 amount,
+/// which only an invoice this crate did not build can hold.
 pub fn to_en16931(
     invoice: &Invoice,
     specification: Specification,
 ) -> Result<Crossing<Crossed>, BillingError> {
     let mut crossing = Crossing::lossless(());
 
-    // A credit note is built as the document it reverses and then turned into
-    // one, because `en16931::Invoice::to_credit_note` is what knows the four
-    // changes — BT-3, the UBL root element, the new identity, and the BG-3
-    // reference back — and a second spelling of them here would be a second
-    // answer. So BT-1 and BT-2 start as the *cancelled* document's, and the
-    // conversion below moves them into BG-3 and puts this document's own in
-    // their place (D229).
+    // A credit note is built as the document it reverses and then converted by
+    // `en16931::Invoice::to_credit_note`. So BT-1 and BT-2 start as the cancelled
+    // document's; the conversion below moves them into BG-3 and puts this document's own
+    // in their place.
     let (number, issued_on) = invoice.cancels.as_ref().map_or_else(
         || (invoice.number.clone(), invoice.issued_on),
         |cancelled| (cancelled.number.clone(), cancelled.issued_on),
@@ -244,8 +194,7 @@ pub fn to_en16931(
 
     builder = adjustments(invoice, builder)?;
 
-    // BG-23 **repeats**, one entry per category and rate, because a document
-    // can carry two supplies in two places at once (D269).
+    // BG-23 repeats: one entry per category and rate.
     for subtotal in &invoice.tax {
         builder = builder.vat_breakdown(vat_breakdown(invoice, subtotal)?);
     }
@@ -263,13 +212,19 @@ pub fn to_en16931(
         built.due_date = Some(date_of(due, "due date (BT-9)")?);
     }
     built.payment = invoice.payment.as_ref().map(payment_instructions);
+    // BG-3 on the invoice that replaces a cancelled one `[UStDV §31(5)]`.
+    if let Some(original) = &invoice.replaces {
+        built.preceding_invoices = vec![en16931::invoice::PrecedingInvoice {
+            reference: en16931::DocumentReference::new(original.number.clone()),
+            issue_date: Some(date_of(
+                original.issued_on,
+                "preceding invoice issue date (BT-26)",
+            )?),
+        }];
+    }
 
-    // …and now it becomes the credit note, through the upstream function whose
-    // documentation is the specification for what a `Stornorechnung` changes.
-    // A `kind` of `CreditNote` with no `cancels` cannot be built by this crate,
-    // and one that arrived over a wire gets a document with no BG-3 rather than
-    // an invented reference: `BR-55` wants BT-25 to have content, and a blank
-    // one turns a missing number into a second, more confusing finding.
+    // A `CreditNote` without `cancels` can only arrive over a wire. It gets a document
+    // with no BG-3 rather than an invented reference.
     if invoice.kind.is_credit_note() {
         built = built.to_credit_note(
             invoice.number.clone(),
@@ -323,17 +278,10 @@ pub fn to_en16931(
     }))
 }
 
-/// The invoice as an EN 16931 document, in a named specification and one of the
-/// two mandatory syntaxes.
+/// The invoice as an EN 16931 document, in a named specification and one of the two
+/// mandatory syntaxes.
 ///
-/// # The verdict comes first, and it is the profile's own
-///
-/// A document that serialises and does not validate is a document that will come
-/// back, so this refuses rather than warns: the writers here take a
-/// `Validated<P>`, a type that cannot be constructed from an invoice the profile
-/// rejects, and they stamp BT-24 from the profile that proved it. A document
-/// claiming `XRechnung` because somebody typed the string, having been checked
-/// against the bare core, is unrepresentable rather than discouraged.
+/// BT-24 is stamped from the profile the invoice was validated against.
 ///
 /// ```no_run
 /// # use emob_billing::en16931::{Specification, Syntax, write};
@@ -349,11 +297,8 @@ pub fn to_en16931(
 ///
 /// # Errors
 ///
-/// [`BillingError`] from the crossing, or [`BillingError::NotCollectable`]
-/// carrying the profile's own findings when the document would be rejected —
-/// which is a refusal rather than a warning for the reason the whole workspace
-/// draws that line: a document that will come back is not a document, and the
-/// findings name the term to fix.
+/// [`BillingError`] from the crossing, or [`BillingError::NotCollectable`] carrying the
+/// profile's findings when the document would be rejected.
 pub fn write(
     invoice: &Invoice,
     specification: Specification,
@@ -387,10 +332,8 @@ pub fn write(
 
 /// Prove the invoice against one profile and write it in one syntax.
 ///
-/// Generic over the profile marker so the proof and the stamped BT-24 are the
-/// same decision — `en16931_formats::write` stamps
-/// `P::PROFILE.specification_id` — and so a specification added to
-/// [`Specification`] is a `match` arm rather than a second validation path.
+/// `en16931_formats::write` stamps `P::PROFILE.specification_id`, so the proof and BT-24
+/// cannot differ.
 fn serialise<P>(
     invoice: en16931::Invoice,
     specification: Specification,
@@ -447,11 +390,11 @@ fn totals_of(invoice: &Invoice) -> Result<en16931::invoice::DocumentTotals, Bill
     })
 }
 
-/// BG-20 / BG-21 — a tariff's minimum or maximum, on the side the totals chain
-/// subtracts or adds.
+/// BG-20 / BG-21: a tariff's minimum or maximum, on the side the totals chain subtracts
+/// or adds.
 ///
-/// Stated as a positive magnitude, because a cap put on as a line is a negative
-/// BT-146 and `BR-27` refuses the document outright.
+/// Stated as a positive magnitude: as a line, a cap would be a negative BT-146, which
+/// `BR-27` refuses.
 fn adjustments(
     invoice: &Invoice,
     mut builder: en16931::invoice::InvoiceBuilder,
@@ -539,18 +482,10 @@ fn invoice_line(
             attributes: Vec::new(),
         },
     };
-    // BT-127, the line's own free text — 0..1, so everything this line has to
-    // say has to fit in one sentence.
-    //
-    // The record it came from is where a dispute starts: a partner holding the
-    // invoice can ask for that CDR by name. Beside it, when the register this
-    // line was billed from contains compensated loss, the sentence
-    // `[REA 6-A §3.2]` requires — and it is required **here**, because the
-    // paragraph names *"einem Messwert oder einer Rechnung"* and this is the
-    // line stating the measured value (D253).
-    //
-    // And where the session has one, the receipt link: the page the driver
-    // checks this line's signed values on `[MessEG §33]` (spec 003).
+    // BT-127, the line's own free text, 0..1, so everything goes into one note: the
+    // record the line came from; the sentence `[REA 6-A §3.2]` requires on an invoice
+    // when the register contains compensated loss; and the receipt link where the driver
+    // checks the signed values `[MessEG §33]`.
     let Some(key) = &line.cdr else {
         return Ok(built);
     };
@@ -570,19 +505,13 @@ fn invoice_line(
     Ok(built)
 }
 
-/// BG-1, one entry per note the rating owed the **payer**.
+/// BG-1, one entry per note the rating owed the **payer**: a quantity billed differently
+/// from how it was measured, such as a block rounding, a dimension nothing priced, or a
+/// line the station's clock could not resolve.
 ///
-/// A quantity billed differently from how it was measured — a block rounding
-/// that charges for kilowatt-hours nobody delivered, a dimension nothing priced,
-/// a line the station's clock could not resolve. Coded `AAI`, UNCL 4451's
-/// general information, because BT-21 is what a receiving system routes on and
-/// an uncoded note is one it can only display (D253).
-///
-/// The other half of what the rating had to say never reaches a document: a
-/// tariff whose two bounds contradict is a fault the payer did not cause and
-/// cannot act on, and it goes to the operator queue instead. The split is
-/// `emob_tariff::RatingNote::concerns_the_payer`, asked once where the lines are
-/// assembled.
+/// Coded `AAI`, UNCL 4451's general information, because BT-21 is what a receiving system
+/// routes on. Notes only the operator can act on go to the crossing
+/// (`emob_tariff::RatingNote::concerns_the_payer`).
 fn payer_notes(
     invoice: &Invoice,
     mut builder: en16931::invoice::InvoiceBuilder,
@@ -600,10 +529,8 @@ fn payer_notes(
 
 /// One BG-23 entry, from the subtotal `crate::Invoice` already computed.
 ///
-/// Stated rather than reconciled from the lines: the exemption reason is a
-/// sentence `TaxTreatment` decided and `build_reconciled` would recompute the
-/// numbers and then have nowhere to put it. The numbers are the ones the invoice
-/// asserts it can reproduce.
+/// Not recomputed from the lines: `build_reconciled` has no field for the exemption
+/// reason `TaxTreatment` decided.
 fn vat_breakdown(
     invoice: &Invoice,
     subtotal: &crate::invoice::TaxSubtotal,
@@ -631,52 +558,39 @@ fn vat_breakdown(
 
 /// BG-16, from the invoice's own statement of how it will be paid.
 fn payment_instructions(details: &PaymentDetails) -> PaymentInstructions {
-    let means = match details {
+    let mut instructions = PaymentInstructions {
+        means_code: Some(Code::new(details.means_code())),
+        ..PaymentInstructions::default()
+    };
+    match details {
         PaymentDetails::CreditTransfer { iban, holder } => {
-            PaymentMeans::CreditTransfer(vec![CreditTransfer {
+            instructions.credit_transfers = vec![CreditTransfer {
                 account_identifier: Some(iban.clone()),
                 account_name: holder.clone(),
                 provider_identifier: None,
-            }])
+            }];
         }
         PaymentDetails::DirectDebit {
             mandate_reference,
             creditor_identifier,
             debited_iban,
-        } => PaymentMeans::DirectDebit(DirectDebit {
-            mandate_reference: Some(mandate_reference.clone()),
-            creditor_identifier: Some(creditor_identifier.clone()),
-            debited_account: Some(debited_iban.clone()),
-        }),
-    };
-    PaymentInstructions {
-        means_code: Some(Code::new(details.means_code())),
-        means_text: None,
-        remittance_information: None,
-        means: Some(means),
+        } => {
+            instructions.direct_debit = Some(DirectDebit {
+                mandate_reference: Some(mandate_reference.clone()),
+                creditor_identifier: Some(creditor_identifier.clone()),
+                debited_account: Some(debited_iban.clone()),
+            });
+        }
     }
+    instructions
 }
 
 /// A party, as the document's own tax statement permits it to be stated.
 ///
-/// # The identifier that has to be left off
-///
-/// Almost every category *wants* a VAT identifier — `BR-AE-2` and `BR-AE-3`
-/// refuse a reverse charge without one on both sides, which is why
-/// [`crate::TaxTreatment::decide`] refuses to produce that category without
-/// them. `O` is the exception and it runs the other way: `BR-O-02` allows
-/// **none** — not the seller's BT-31, not a tax representative's BT-63, not the
-/// buyer's BT-48 — because a supply outside the scope of the tax is not one any
-/// VAT registration is being exercised under.
-///
-/// A German operator invoicing a reseller established outside the Union
-/// therefore omits its own identifier from that document, which is exactly the
-/// field a platform would fill in from a customer master without asking.
-///
-/// The question is asked of the **document** rather than of a category, because
-/// `O` is exclusive: `BR-O-11` … `BR-O-14` forbid it to share one at all, so a
-/// document either states nothing else or is refused before it reaches here.
-/// [`Invoice::exclusive_category`] is that fact, decided once by the builder.
+/// A document in category `O` may state no VAT identifier at all, neither BT-31, BT-63
+/// nor BT-48 (`BR-O-02`), so it is left off here. `O` never shares a document (`BR-O-11`
+/// … `BR-O-14`), so the question is asked of the document:
+/// [`Invoice::exclusive_category`].
 fn party(counterparty: &Counterparty, exclusive: bool) -> Party {
     let identifiers_allowed = !exclusive;
     Party {
@@ -721,21 +635,8 @@ fn party(counterparty: &Counterparty, exclusive: bool) -> Party {
 
 /// A calendar day, through `en16931`'s own `time` conversion.
 ///
-/// # A date that will not fit is refused, not replaced
-///
-/// `en16931::Date` bounds the year to four digits, which every date a charging
-/// session carries satisfies — so this cannot fail in practice. The tempting
-/// answer when it does is the **epoch**: a domain crate must not abort a
-/// billing run over one record, and `1970-01-01` is a fault anybody notices.
-///
-/// Neither half holds. `1970-01-01` is a perfectly valid `BT-2`, so no validator
-/// objects and the document is sendable: an invoice issued fifty-six years ago,
-/// or — where the field is `BT-9` — one that fell due before the customer
-/// existed. And refusing does not abort anything: every caller here already
-/// returns a `Result`, exactly as [`amount`] does for a figure that will not
-/// fit. Substituting a date is inventing one on behalf of somebody who will be
-/// invoiced for it, which is the repair this workspace refuses at every other
-/// seam.
+/// `en16931::Date` bounds the year to four digits. A date that does not fit is refused,
+/// never replaced: `1970-01-01` would be a valid BT-2 that no validator objects to.
 fn date_of(date: time::Date, what: &str) -> Result<Date, BillingError> {
     Date::try_from(date).map_err(|_| BillingError::UnrepresentableDate {
         what: what.to_owned(),
@@ -758,15 +659,8 @@ mod tests {
 
     #[test]
     fn a_date_the_standard_cannot_state_is_refused_rather_than_replaced() {
-        // It used to fall back to the epoch, on the argument that `1970-01-01`
-        // is a fault anybody notices. It is not: it is a perfectly valid BT-2,
-        // so no validator objects and the document is sendable — an invoice
-        // issued fifty-six years ago, or one that fell due before the customer
-        // existed. Substituting a date is inventing one on behalf of somebody
-        // who will be invoiced for it, which is the repair this workspace
-        // refuses at every other seam.
-        // `time` reaches back before the common era; EN 16931 bounds the year
-        // to `0..=9999`.
+        // `time` reaches back before the common era; EN 16931 bounds the year to
+        // `0..=9999`.
         let before_the_era = time::Date::from_calendar_date(-44, time::Month::March, 15)
             .expect("a `time` date outside EN 16931's four-digit year");
         let err = date_of(before_the_era, "issue date (BT-2)").unwrap_err();

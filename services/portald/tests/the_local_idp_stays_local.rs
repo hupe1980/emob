@@ -1,7 +1,7 @@
-//! The local identity provider answers on loopback and nowhere else (SR-444).
+//! The local identity provider answers on loopback and nowhere else.
 use std::sync::Arc;
 
-use portald::idp::{self, Options};
+use emob_service::idp::{self, Options};
 
 fn options(listen: &str) -> Options {
     Options {

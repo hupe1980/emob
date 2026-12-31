@@ -1,36 +1,24 @@
 +++
 title = "Build a service on emob-service"
-weight = 13
-description = "Write a service that runs beside emob's daemons with the same probes, shutdown, journal, signed events and estate file, using the published emob-service crate."
+weight = 22
+description = "Write a Rust service that runs beside emob's own: probes, shutdown, a signed journal, CloudEvents and the estate file from the emob-service crate."
 
 [extra]
-state = "built"
 nav = "Service SDK"
 +++
 
-[`emob-service`](https://crates.io/crates/emob-service) is the shell every emob
-daemon is built on. Use it when a service of your own should run beside them
-and look the same to an operator:
-
-- the same `/livez`, `/readyz` and `/metrics` on an operations port;
-- the same shutdown, which drains before it stops;
-- the same journal, from which state is rebuilt after a restart;
-- the same signed CloudEvents and estate file.
-
-It carries emob's own estate sections and `de.emob.*` event catalogue. Its API
-follows emob's daemons, so pin the minor version.
+[`emob-service`](https://crates.io/crates/emob-service) is the shell of every emob service. Use it for a service of your own that runs beside them: it gets the same probes, shutdown, journal, signed CloudEvents and estate file. Its API follows emob's services, so pin the minor version.
 
 ```toml
 [dependencies]
-emob-service = "0.19"
+emob-service = "0.20"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
 ## The heartbeat example
 
 The [example](https://docs.rs/crate/emob-service/latest/source/examples/heartbeat.rs)
-is the smallest service that does all of it. It reads one file, records a fact
-each time it starts and serves the count. From an emob checkout:
+reads one file, records each start as a fact and serves the count. From an emob checkout:
 
 ```console
 $ cargo run -p emob-service --example heartbeat -- --check-config
@@ -44,8 +32,7 @@ $ curl -s -o /dev/null -w '%{http_code}\n' localhost:9699/readyz
 200
 ```
 
-Stop it with Ctrl-C and start it again: `starts` is 2. The count was never
-stored as a number. It is the number of `Started` facts in the journal.
+Stop it with Ctrl-C and start it again: `starts` is 2, the number of `Started` facts in the journal.
 
 ### 1. Configuration: one file, overridable from the environment
 
@@ -60,8 +47,7 @@ let config: Config = emob_service::config::load(&path, "HEARTBEAT")?;
 `HEARTBEAT_GREETING=hi` overrides `greeting`, and `HEARTBEAT_A__B` overrides a
 nested `[a] b`. An override that would change a field's type is refused. A typo
 in the file is refused with its name, because the struct denies unknown fields.
-A variable that names no field, such as `HEARTBEAT_HTTP_BIND`, is ignored.
-The process inherited it, and the bind address reads it.
+A variable that names no field is ignored.
 
 ### 2. State is the journal
 
@@ -101,14 +87,14 @@ service stops reporting ready first, then drains.
 
 | Need | Module |
 |---|---|
-| Who may read whose records (OCPI parties, capabilities, attenuation) | `authority`, `policy` (Cedar, feature `policy`) |
+| Who may read whose records (OCPI parties and capabilities) | `authority` |
 | Emit a CloudEvent from a catalogue entry, with `partitionkey`, cause and instant | `cloudevent::Emitter`, with [`emob-events`](https://crates.io/crates/emob-events) |
-| Sign and verify Standard Webhooks; send with retries | `webhook`, feature `webhook-client` |
+| Check that an agent signed a call and is not paused; read its manifest (feature `agents`) | `agent` |
+| Sign and verify Standard Webhooks; send with retries | `webhook` |
 | Read emob's estate file | `estate` |
 | Validate a payload against emob's event schemas, or a contract you bundle | `dataschema`, feature `dataschema` |
 | A signed journal end for a witness; a standby on a shared store | `head`, `witness`, `journal` |
 | Server-rendered pages in the stack's design | `ui`, `page` |
 | JSON logs and OTLP traces | `telemetry` |
 
-The [architecture page](@/docs/architecture.md#the-daemon-shell-emob-service)
-explains the authority model and the event envelope in detail.
+**Related:** [Architecture](@/docs/architecture.md) · [Interfaces](@/docs/interfaces.md) · [Operate emob](@/docs/operate.md)

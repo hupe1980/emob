@@ -1,32 +1,22 @@
 //! The estate: one file every daemon reads its own sections of.
 //!
-//! # One file, many readers, each reading only what it uses
+//! A daemon declares a struct of the sections it reads, made of the types below, and
+//! [`load`] deserialises the text into it. A section the daemon does not name is not
+//! read, so a malformed tariff does not stop `empd`; one it names is read with
+//! `deny_unknown_fields`, so a typo in a key is refused.
 //!
-//! An estate is the parties an operator acts as, the stations it runs, the
-//! meter keys that make their energy billable, the tariffs that price it, the
-//! partners it settles with, and who may look. Before this module each daemon
-//! hard-coded its share — `CP-1`, `DE*ABC`, a 0.49 €/kWh tariff — and an
-//! estate was eight copies of a guess.
+//! # Refusals
 //!
-//! So a daemon declares a struct of the sections it reads, made of the section
-//! types below, and [`load`] deserialises the whole text into it. A section the
-//! daemon does not name is not read, so a malformed tariff does not stop `empd`;
-//! a section it does name is read whole, with `deny_unknown_fields`, so a typo
-//! in a key is a refusal rather than a default — refuse rather than guess.
+//! A refusal carries the line, the column and the key. Identifiers deserialise through
+//! their validating constructors (`PartyId`, `EvseId`), so `evse = "nonsense"` is refused
+//! at its line. Checks that need a domain crate (a meter key's curve, a tariff's shape)
+//! name `section[index].field`.
 //!
-//! # A refusal names the key
+//! # Secrets
 //!
-//! The error is `toml`'s own, which carries the line, the column and the key —
-//! and the identifiers inside a section deserialise through their validating
-//! constructors (`PartyId`, `EvseId`), so `evse = "nonsense"` is refused at its
-//! line. Checks that need a domain crate (a meter key's curve, a tariff's
-//! shape) are the daemon's, and name `section[index].field` themselves.
-//!
-//! # A secret is never a value here
-//!
-//! Every field that holds a credential ends in `_env` and holds the **name** of
-//! an environment variable ([`EnvRef`]). The file is the reviewed artefact and
-//! goes into an image; a secret written into it is in every copy of both.
+//! Every field for a credential ends in `_env` and holds the name of an environment
+//! variable ([`EnvRef`]). Never write a secret into the file: it is reviewed, copied and
+//! put into images.
 
 use core::fmt;
 use std::path::{Path, PathBuf};
@@ -106,7 +96,7 @@ pub fn load<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, EstateErro
     parse(&text, &display)
 }
 
-/// The same, from text — what the tests and an embedding caller use.
+/// [`load`] from text.
 ///
 /// # Errors
 ///
@@ -115,7 +105,7 @@ pub fn from_str<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, EstateE
     parse(text, "<in memory>")
 }
 
-/// The same, from text read from `path` — so a refusal names the file.
+/// [`load`] from text read from `path`, so a refusal names the file.
 ///
 /// # Errors
 ///
@@ -136,12 +126,11 @@ fn parse<T: serde::de::DeserializeOwned>(text: &str, path: &str) -> Result<T, Es
 
 pub mod report;
 
-/// The whole estate: every section any daemon reads (spec 012).
+/// The whole estate: every section any daemon reads.
 ///
-/// The daemons keep their own narrower views — a malformed tariff does not
-/// stop `empd` — and this one is what `cargo xtask check` and the published JSON
-/// Schema describe. A section no daemon reads is refused here, so
-/// `[[subscriber]]` for `[[subscribers]]` is a refusal and not a silence.
+/// `cargo xtask check` and the published JSON Schema describe this one; each daemon reads
+/// a narrower view. A section no daemon reads is refused, so `[[subscriber]]` for
+/// `[[subscribers]]` is an error.
 #[derive(Debug, Clone, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
@@ -156,6 +145,12 @@ pub struct Estate {
     /// The grid operator's feeders: a limit over a set of stations (`csmsd`).
     #[serde(default)]
     pub feeders: Vec<FeederSpec>,
+    /// The sites a grid operator may limit under § 14a `EnWG` (`sited`).
+    #[serde(default)]
+    pub sites: Vec<SiteSpec>,
+    /// The points where a car may feed energy back (`csmsd`).
+    #[serde(default)]
+    pub feed_back: Vec<FeedBackSpec>,
     /// Whom to tell about a vulnerability in this deployment: every daemon the
     /// internet reaches answers `/.well-known/security.txt` with it.
     #[serde(default)]
@@ -169,7 +164,7 @@ pub struct Estate {
     /// Explicitly approved public provider plans (AFIR Art. 5(5)).
     #[serde(default)]
     pub public_plans: Vec<PublicPlan>,
-    /// Partner CPOs' points a provider plan may be offered at (spec 043).
+    /// Partner CPOs' points a provider plan may be offered at.
     #[serde(default)]
     pub external_points: Vec<ExternalPoint>,
     /// The roaming partners.
@@ -190,12 +185,15 @@ pub struct Estate {
     /// Unassigned provider RFID cards available for native enrolment.
     #[serde(default)]
     pub card_stock: Vec<CardStock>,
-    /// Who may read and act.
+    /// Where the operator's staff sign in, and what their roles allow.
     #[serde(default)]
-    pub operators: Vec<Operator>,
+    pub staff: Option<Staff>,
     /// Agents that reach a station through `csmsd`'s gate.
     #[serde(default)]
     pub agents: Vec<Agent>,
+    /// `agentd`, which runs the agents emob brings.
+    #[serde(default)]
+    pub agentd: Option<Agentd>,
     /// The OCPP listener.
     #[serde(default)]
     pub csms: Option<Csms>,
@@ -229,6 +227,79 @@ pub struct Estate {
     /// A shared store for the journals, where an instance can take over.
     #[serde(default)]
     pub journal: Option<JournalStore>,
+    /// Announcements for the THG-Quote newer than this version knows (`csmsd`).
+    #[serde(default)]
+    pub quota: Quota,
+}
+
+/// `[quota]` — Bundesanzeiger announcements for the THG-Quote that are newer
+/// than this version. A year stated here wins over the one shipped.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct Quota {
+    /// Emissions of electricity, one entry per obligation year.
+    #[serde(default)]
+    pub emissions: Vec<QuotaEmissions>,
+    /// Estimates per vehicle, each from an obligation year on.
+    #[serde(default)]
+    pub estimates: Vec<QuotaEstimates>,
+}
+
+/// The emissions announced for one obligation year `[38k §5(4), §5(5)]`, in kg
+/// of CO₂ equivalent per GJ.
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct QuotaEmissions {
+    /// The obligation year.
+    pub year: i32,
+    /// The German average.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
+    pub grid: Decimal,
+    /// Photovoltaics.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
+    pub photovoltaics: Decimal,
+    /// Wind on land.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
+    pub wind_onshore: Decimal,
+    /// Wind at sea.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
+    pub wind_offshore: Decimal,
+    /// The notice, like `BAnz AT 02.11.2026 B6`.
+    pub notice: String,
+}
+
+/// The estimates per vehicle and year `[38k §7(3)]`, in kWh.
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct QuotaEstimates {
+    /// The first obligation year they apply to.
+    pub from_year: i32,
+    /// Passenger cars.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
+    pub m1: Decimal,
+    /// Minibuses.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
+    pub m2: Decimal,
+    /// Buses.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
+    pub m3: Decimal,
+    /// Light goods vehicles.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
+    pub n1: Decimal,
+    /// Medium goods vehicles.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
+    pub n2: Decimal,
+    /// Heavy goods vehicles.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
+    pub n3: Decimal,
+    /// Every other class.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
+    pub other: Decimal,
+    /// The notice.
+    pub notice: String,
 }
 
 /// A feeder the grid operator limits, and the stations on it.
@@ -386,6 +457,11 @@ mod schema {
         json_schema!({ "type": "string", "enum": names })
     }
 
+    /// `[[sites]] stations.control`, in the spelling the estate accepts.
+    pub fn control(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({ "type": "string", "enum": ["ems", "direct"] })
+    }
+
     /// `[[stations]] security_profile`: OCPP security profile 1, 2 or 3.
     pub fn security_profile(_: &mut SchemaGenerator) -> Schema {
         json_schema!({ "type": "integer", "minimum": 1, "maximum": 3 })
@@ -468,12 +544,11 @@ impl fmt::Debug for EnvRef {
     }
 }
 
-/// `[security]` — the deployment's own security.txt [RFC 9116].
+/// `[security]`: the deployment's own security.txt [RFC 9116].
 ///
-/// The file names whoever runs the deployment, so the operator writes and signs
-/// it; `file` names the signed result, which `csmsd`, `billd` and `portald`
-/// serve as written. The other fields are the input of `emob security-txt`, which drafts
-/// the file from them. Without `file` no daemon answers
+/// The operator writes and signs the file; `file` names the signed result, which `csmsd`,
+/// `billd` and `portald` serve as written. The other fields are the input of
+/// `emob security-txt`, which drafts the file from them. Without `file` no daemon answers
 /// `/.well-known/security.txt`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Security {
@@ -701,11 +776,11 @@ impl Security {
     }
 }
 
-/// `[deployment]` — where this estate runs.
+/// `[deployment]`: where this estate runs.
 ///
-/// Every event's `source` is `<origin>/tenants/<tenant>/emob/<daemon>`, so two
-/// estates feeding one consumer never share a `source`, and `source` plus
-/// `id` stays the unique key consumers deduplicate on (`CloudEvents` §3.1).
+/// Every event's `source` is `<origin>/tenants/<tenant>/emob/<daemon>`, so two estates
+/// feeding one consumer never share a `source`, and `source` plus `id` stays the unique
+/// key consumers deduplicate on (`CloudEvents` §3.1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Deployment {
     /// The estate's public origin: `https://…`, or `http://` on loopback.
@@ -959,21 +1034,43 @@ pub struct Station {
     pub connector: emob_core::ConnectorType,
     /// Where it stands.
     pub location: Location,
-    /// How many minutes (1–15) the station's display shows the receipt link
-    /// after a session — `csmsd` sends it as `SetDisplayMessage`
-    /// `[OCPP 2.0.1 Part 2 §O]` (spec 011). Absent is off: a screen is public,
-    /// and the next person at it can read the link.
+    /// How many minutes (1–15) the station's display shows the receipt link after a
+    /// session, sent as `SetDisplayMessage` `[OCPP 2.0.1 Part 2 §O]`. Absent is off: the
+    /// display is public, and the next person at it can read the link.
     #[serde(default)]
     pub receipt_display_minutes: Option<u8>,
     /// The day it went into service, `YYYY-MM-DD` — the asset card's age.
     #[serde(default)]
     pub commissioned: Option<String>,
-    /// Whether its display shows the price and the Preisstand — and on OCPP
-    /// 2.1 the price page's code — sent after every boot, one message per
-    /// tariff version over that version's window (spec 015). OCPP 1.6 has no
-    /// display message.
+    /// Its entry in the Bundesnetzagentur's register. Without it a public
+    /// point's kilowatt-hours do not count towards the THG-Quote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub register: Option<RegisterEntry>,
+    /// Whether its display shows the price and the Preisstand, and on OCPP 2.1 the price
+    /// page's code. `csmsd` sends one message per tariff version after every boot, over
+    /// that version's window. OCPP 1.6 has no display message.
     #[serde(default, skip_serializing_if = "core::ops::Not::not")]
     pub show_price: bool,
+}
+
+/// A point's entry in the Bundesnetzagentur's register of charge points.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct RegisterEntry {
+    /// The id the register gave it (Ladeeinrichtungs-ID).
+    pub id: String,
+    /// The day its commissioning was notified `[LSV26 §4(1)]`.
+    #[serde(with = "emob_core::wire::date")]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(with = "String", regex(pattern = r"^\d{4}-\d{2}-\d{2}$"))
+    )]
+    pub notified: time::Date,
+    /// Whether it is published there, or the operator consented to it
+    /// `[38k §6(3) Nr. 1]`.
+    #[serde(default)]
+    pub published: bool,
 }
 
 /// The OCPP security profile a station is provisioned for.
@@ -1034,6 +1131,14 @@ pub struct Csms {
     pub tls_key: Option<PathBuf>,
     /// The CA a profile-3 station's certificate must chain to, PEM.
     pub client_ca: Option<PathBuf>,
+    /// The CA stations' certificate requests are signed with. Without it a
+    /// station's `SignCertificate` is answered `NotSupported`.
+    #[serde(default)]
+    pub station_ca: Option<StationCaFiles>,
+    /// Take P-384 alone, for the TLS handshake and for certificate requests:
+    /// for a fleet that has left P-256 behind (OCA-SecAdv-2026-001).
+    #[serde(default)]
+    pub p384_only: bool,
     /// TLS is terminated in front of `csmsd` by a proxy the operator runs.
     #[serde(default)]
     pub tls_terminated_by_proxy: bool,
@@ -1050,12 +1155,14 @@ pub struct Csms {
     /// `Authorize`. Empty: a forwarded contract certificate is refused.
     #[serde(default)]
     pub plug_and_charge: Vec<PlugAndChargePool>,
-    /// The file the agents' signed records are kept in; required with `[[agents]]`.
-    #[serde(default)]
-    pub agent_store: Option<PathBuf>,
     /// The most actions agents may send one station in an hour.
     #[serde(default = "default_agent_actions_per_hour")]
     pub agent_actions_per_hour: u32,
+    /// The most resets and unlocks agents may send in an hour, all stations
+    /// together: an outage that looks like a hundred faults does not become a
+    /// hundred resets.
+    #[serde(default = "default_agent_interventions_per_hour")]
+    pub agent_interventions_per_hour: u32,
     /// The directory the estate file is in, which relative paths are read
     /// against. Set by the daemon that loads the file; empty (the working
     /// directory) for an estate parsed from text.
@@ -1069,16 +1176,36 @@ impl Default for Csms {
             tls_cert: None,
             tls_key: None,
             client_ca: None,
+            station_ca: None,
+            p384_only: false,
             tls_terminated_by_proxy: false,
             max_connections: default_max_connections(),
             messages_per_minute: default_messages_per_minute(),
             idle_timeout_secs: default_idle_timeout_secs(),
             plug_and_charge: Vec::new(),
-            agent_store: None,
             agent_actions_per_hour: default_agent_actions_per_hour(),
+            agent_interventions_per_hour: default_agent_interventions_per_hour(),
             dir: PathBuf::new(),
         }
     }
+}
+
+/// `[csms.station_ca]`: a CA below `client_ca`, kept for stations alone.
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct StationCaFiles {
+    /// Its certificate, PEM.
+    pub cert: PathBuf,
+    /// Its private key, PEM.
+    pub key: PathBuf,
+    /// How many days a station's certificate is valid; more than 30.
+    #[serde(default = "default_certificate_days")]
+    pub days: u16,
+}
+
+const fn default_certificate_days() -> u16 {
+    365
 }
 
 /// `[[csms.plug_and_charge]]`: one Plug & Charge ecosystem (Hubject,
@@ -1117,6 +1244,10 @@ const fn default_max_connections() -> usize {
 
 const fn default_messages_per_minute() -> u32 {
     120
+}
+
+const fn default_agent_interventions_per_hour() -> u32 {
+    20
 }
 
 const fn default_agent_actions_per_hour() -> u32 {
@@ -1163,7 +1294,7 @@ pub struct TariffSpec {
         schemars(with = "String", regex(pattern = r"^[A-Z]{3}$"))
     )]
     pub currency: emob_core::Currency,
-    /// The IANA zone its times are read in (D175).
+    /// The IANA zone its times are read in.
     pub time_zone: String,
     /// Gross price per kWh, VAT included — the figure a driver is shown
     /// `[PAngV §3(1)]`; [`TariffSpec::vat`] is the rate inside it.
@@ -1199,17 +1330,24 @@ pub struct TariffSpec {
         schemars(with = "Option<String>", regex(pattern = r"^\d+(\.\d+)?$"))
     )]
     pub session_fee: Option<Decimal>,
-    /// From when this version is in force (RFC 3339, on a quarter hour) —
-    /// spec 015. A tariff id may appear once per version; the version without
-    /// one has always been in force, and each version ends where the next
-    /// begins.
+    /// What the driver is paid per kWh the car feeds back, when the tariff pays
+    /// for it. It needs `[billing] feed_back_vat`.
+    #[serde(default)]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(with = "Option<String>", regex(pattern = r"^\d+(\.\d+)?$"))
+    )]
+    pub feed_back: Option<Decimal>,
+    /// From when this version is in force (RFC 3339, on a quarter hour).
+    ///
+    /// A tariff id may appear once per version. The version without `valid_from` has
+    /// always been in force, and each version ends where the next begins.
     #[serde(default)]
     pub valid_from: Option<String>,
 }
 
 impl TariffSpec {
-    /// The tariff that rates — the one object `csmsd` prices with and
-    /// `tariffd` publishes, so the price shown is the price billed.
+    /// The tariff `csmsd` prices with and `tariffd` publishes.
     ///
     /// # Errors
     ///
@@ -1252,13 +1390,15 @@ impl TariffSpec {
                     .with_vat(self.vat),
             );
         }
-        Ok(emob_tariff::Tariff::simple(
+        let mut tariff = emob_tariff::Tariff::simple(
             id,
             self.currency,
             emob_tariff::TariffKind::AdHoc,
             zone,
             components,
-        ))
+        );
+        tariff.feed_back = self.feed_back;
+        Ok(tariff)
     }
 
     fn valid_from(&self, index: usize) -> Result<Option<time::OffsetDateTime>, EstateError> {
@@ -1277,15 +1417,14 @@ impl TariffSpec {
     }
 }
 
-/// Every tariff's history by id — the one function `csmsd` prices with and
-/// `tariffd` publishes from, so the version a driver is shown is the version a
-/// session is rated with (spec 015).
+/// Every tariff's history by id. `csmsd` prices with it and `tariffd` publishes from it,
+/// so the version a driver is shown is the version a session is rated with.
 ///
 /// # Errors
 ///
-/// [`EstateError::Invalid`] naming `tariffs[index]` for a version that does
-/// not build, two versions of one id without a `valid_from` between them, or a
-/// history `emob-tariff` refuses (a change off the quarter-hour grid).
+/// [`EstateError::Invalid`] naming `tariffs[index]` for a version that does not build,
+/// two versions of one id without a `valid_from` between them, or a history `emob-tariff`
+/// refuses (a change off the quarter-hour grid).
 pub fn histories(
     specs: &[TariffSpec],
 ) -> Result<std::collections::BTreeMap<String, emob_tariff::TariffHistory>, EstateError> {
@@ -1394,8 +1533,8 @@ pub enum InvoiceSyntax {
     Cii,
 }
 
-/// `[billing.delivery]` — the operator system (ERP, Peppol provider) every
-/// issued invoice is handed to, signed (spec 010).
+/// `[billing.delivery]`: the operator system (ERP, Peppol provider) every issued invoice
+/// is handed to, signed.
 #[derive(Debug, Clone, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
@@ -1437,11 +1576,11 @@ impl InvoiceDelivery {
     }
 }
 
-/// `[[senders]]` — a system outside the estate that sends it events.
+/// `[[senders]]`: a system outside the estate that sends it events.
 ///
-/// Each sender signs with its own Standard Webhooks secret, and may send only
-/// the `dataschemas` listed: role contracts `empd` receives, which `empd`
-/// checks, because only it reads this section.
+/// Each sender signs with its own Standard Webhooks secret, and may send only the
+/// `dataschemas` listed: the role contracts `empd` receives. `empd` checks them, because
+/// only it reads this section.
 #[derive(Debug, Clone, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
@@ -1481,13 +1620,12 @@ pub fn plain_personal(
         .collect()
 }
 
-/// `[[subscribers]]` — a system outside the estate that receives events.
+/// `[[subscribers]]`: a system outside the estate that receives events.
 ///
-/// Each event a daemon emits whose type one of `types` admits
-/// ([`emob_events::matches`]) is posted to `url` as a structured-mode
-/// [`emob_events::envelope::CloudEvent`], signed with this subscriber's own secret,
-/// and retried until it answers `2xx`. A subscriber added later receives what
-/// is emitted from then on.
+/// Each event a daemon emits whose type one of `types` admits ([`emob_events::matches`])
+/// is posted to `url` as a structured-mode [`emob_events::envelope::CloudEvent`], signed
+/// with this subscriber's own secret, and retried until it answers `2xx`. A subscriber
+/// added later receives what is emitted from then on.
 #[derive(Debug, Clone, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
@@ -1529,13 +1667,11 @@ impl Subscription {
 ///
 /// # Errors
 ///
-/// [`EstateError::Invalid`] for a name outside the actor alphabet, a name
-/// used twice, a target that is not `https` (or `http` on loopback), no
-/// types, or a pattern that can be known to admit nothing: one outside
-/// `de.emob.`, or one naming an entity of the catalogue but none of its types.
-/// A typo would otherwise subscribe to nothing and say nothing. A pattern for
-/// an entity only a role event has is left to its sender, which knows it:
-/// [`check_types`]. [`EstateError::Unset`] for a missing secret.
+/// [`EstateError::Invalid`] for a name outside the actor alphabet, a name used twice, a
+/// target that is not `https` (or `http` on loopback), no types, or a pattern that can
+/// admit nothing: one outside `de.emob.`, or one naming an entity of the catalogue but
+/// none of its types. A pattern for an entity only a role event has is checked by its
+/// sender ([`check_types`]). [`EstateError::Unset`] for a missing secret.
 pub fn subscriptions(
     subscribers: &[Subscriber],
     env: &Env,
@@ -1719,10 +1855,72 @@ pub struct Partner {
     /// Its direct-debit mandate; without one, it pays by transfer.
     #[serde(default)]
     pub mandate: Option<MandateSeed>,
+    /// Where the account system keeps what it owes; without it, its invoices
+    /// are not handed over.
+    #[serde(default)]
+    pub account_system: Option<PartnerAccount>,
     /// Register with it from this side: its versions URL and the Token A it
     /// handed over out of band. Without it, the partner registers with emob.
     #[serde(default)]
     pub register: Option<Registering>,
+}
+
+/// A partner's contract account at the account system.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct PartnerAccount {
+    /// The contract account (Vertragskonto) that owes the invoices.
+    #[cfg_attr(feature = "schema", schemars(length(min = 1, max = 128)))]
+    pub account: String,
+    /// The contract they are owed under: `emob:partner/<id>`. The account
+    /// system takes from emob only what is emob's own.
+    #[cfg_attr(
+        feature = "schema",
+        schemars(length(max = 128), regex(pattern = r"^emob:[a-z][a-z0-9-]*/\S+$"))
+    )]
+    pub contract: String,
+}
+
+impl PartnerAccount {
+    /// Check both references, as the account system does.
+    ///
+    /// # Errors
+    ///
+    /// An account that is empty, too long or has spaces, and a contract that
+    /// is not one of emob's.
+    pub fn validate(&self) -> Result<(), EstateError> {
+        let plain = |text: &str| {
+            !text.is_empty()
+                && text.len() <= 128
+                && !text.contains(|c: char| c.is_whitespace() || c.is_control())
+        };
+        let invalid = |field: &str, reason: &str| EstateError::Invalid {
+            key: format!("partners.account_system.{field}"),
+            reason: reason.to_owned(),
+        };
+        if !plain(&self.account) {
+            return Err(invalid("account", "1 to 128 characters without spaces"));
+        }
+        let kind = self
+            .contract
+            .strip_prefix("emob:")
+            .and_then(|rest| rest.split_once('/'))
+            .filter(|(kind, id)| {
+                kind.starts_with(|c: char| c.is_ascii_lowercase())
+                    && kind
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                    && !id.is_empty()
+            });
+        if kind.is_none() || !plain(&self.contract) {
+            return Err(invalid(
+                "contract",
+                "expected a contract of emob's own, such as emob:partner/DE-MSP",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// A role a roaming partner holds.
@@ -1758,6 +1956,10 @@ pub struct Registering {
 pub struct BillingSection {
     /// The invoice number series prefix.
     pub series: String,
+    /// The time zone of months, invoice dates and the year in an invoice number.
+    #[serde(default = "billing_zone")]
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
+    pub time_zone: emob_core::TimeZone,
     /// The CPO seller on partner invoices.
     pub seller: Billing,
     /// The mobility provider that sells to retail customers.
@@ -1768,6 +1970,10 @@ pub struct BillingSection {
         schemars(with = "String", regex(pattern = r"^-?\d+(\.\d+)?$"))
     )]
     pub vat_rate: Decimal,
+    /// How energy a private person feeds back is taxed. Needed as soon as a
+    /// tariff pays for it, and never assumed.
+    #[serde(default)]
+    pub feed_back_vat: Option<FeedBackVat>,
     /// The operator's account, paid into by transfer (BT-84).
     #[serde(default)]
     pub iban: Option<String>,
@@ -1783,6 +1989,11 @@ pub struct BillingSection {
     /// The operator system invoices are handed to.
     #[serde(default)]
     pub delivery: Option<InvoiceDelivery>,
+}
+
+fn billing_zone() -> emob_core::TimeZone {
+    emob_core::TimeZone::new("Europe/Berlin")
+        .unwrap_or_else(|_| unreachable!("the zone database is compiled in"))
 }
 
 /// The printable number a driver reads from a card, trimmed for exact operator lookup.
@@ -1903,28 +2114,6 @@ pub struct ContractSeed {
     pub tokens: Vec<TokenSeed>,
 }
 
-/// `[[operators]]` — a named credential for estate reads and optional writes.
-#[derive(Debug, Clone, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(deny_unknown_fields)]
-pub struct Operator {
-    /// Who this is: the name every journal record and log line this operator
-    /// causes carries (`operator:<name>`), 1 to 64 of `[A-Za-z0-9*._:=+|@ -]`
-    /// with no surrounding spaces.
-    pub name: String,
-    /// The variable holding the bearer token.
-    pub token_env: EnvRef,
-    /// Permit named operator actions. Omit for read-only access.
-    #[serde(default)]
-    pub write: bool,
-    /// Permit finance reads: the handovers to the account system, the partner invoices, the credits.
-    #[serde(default)]
-    pub finance: bool,
-    /// Permit a named reviewer to erase customer portal access bindings.
-    #[serde(default)]
-    pub privacy: bool,
-}
-
 /// `[services]` — where the daemons reach each other, and how.
 #[derive(Debug, Clone, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -1939,6 +2128,10 @@ pub struct Services {
     /// `csmsd`'s shell base URL: its read model and service calls, not its
     /// OCPP socket.
     pub csmsd: String,
+    /// `agentd`'s base URL, when the estate runs emob's agents: `csmsd` tells it
+    /// of a point that changed and a session that was refused.
+    #[serde(default)]
+    pub agentd: Option<String>,
     /// The variable holding the Standard Webhooks secret (`whsec_…`).
     pub webhook_secret_env: EnvRef,
     /// The variable holding the token `csmsd` presents to `empd`.
@@ -1959,14 +2152,11 @@ const fn default_retry_secs() -> u64 {
     5
 }
 
-/// `[desk]` — what the operator page reads, and with which token.
+/// `[witness]`: what the witness trusts.
 ///
-/// `[witness]` — what the witness trusts (spec 008).
-///
-/// `keys` names a daemon's head-verifier key (`emob/<daemon>+<8 hex>+<base64>`,
-/// what `GET /v1/<daemon>/head` sends in `Emob-Verifier-Key`). A daemon not
-/// named is pinned the first time the witness sees it — trust on first use,
-/// which Heute says.
+/// `keys` names a daemon's head-verifier key (`emob/<daemon>+<8 hex>+<base64>`, what
+/// `GET /v1/<daemon>/head` sends in `Emob-Verifier-Key`). A daemon not named is pinned
+/// the first time the witness sees it (trust on first use), and Heute says so.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
@@ -1976,17 +2166,14 @@ pub struct Witness {
     pub keys: std::collections::BTreeMap<String, String>,
 }
 
-/// What the operator page reads with; the daemons themselves are reached at
-/// their `[services]` addresses.
+/// `[desk]` — the operator's desk. The daemons it reads are reached at their
+/// `[services]` addresses.
 #[derive(Debug, Clone, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct Desk {
     /// Optional POI publication service for the operator delivery view.
     pub poid: Option<String>,
-    /// The variable holding the operator token `deskd` reads the read models
-    /// with — a read-only `[[operators]]` credential.
-    pub token_env: EnvRef,
     /// The IANA zone the page tells the time and "today" in.
     pub time_zone: String,
     /// Where stations reach the CSMS, as an installer types it
@@ -1994,8 +2181,8 @@ pub struct Desk {
     #[serde(default)]
     pub ocpp_url: Option<String>,
     /// The origin operators and their assistants reach the desk at
-    /// (`https://desk.example.com`). The desk's MCP endpoint answers only
-    /// requests for this host or loopback, against DNS rebinding (spec 046).
+    /// (`https://desk.example.com`). The desk's MCP endpoint answers only requests for
+    /// this host or loopback, against DNS rebinding.
     #[serde(default)]
     pub public_url: Option<String>,
 }
@@ -2032,95 +2219,15 @@ pub fn webhook_secret(
     })
 }
 
-/// Resolve every operator's token.
+/// The token one daemon presents to another (`services.service_token_env`).
 ///
 /// # Errors
 ///
-/// [`EstateError::Unset`] for the first operator whose variable is missing,
-/// and [`EstateError::Invalid`] for an invalid or repeated actor name or a
-/// repeated credential value.
-pub fn operator_tokens(
-    operators: &[Operator],
-    env: &Env,
-) -> Result<crate::authority::Operators, EstateError> {
-    use crate::authority::{OperatorAccess, Token};
-    let mut tokens: Vec<(crate::Actor, Token, OperatorAccess)> =
-        Vec::with_capacity(operators.len());
-    for (index, operator) in operators.iter().enumerate() {
-        let actor =
-            crate::Actor::operator(&operator.name).map_err(|error| EstateError::Invalid {
-                key: format!("operators[{index}].name"),
-                reason: error.to_string(),
-            })?;
-        let secret = operator
-            .token_env
-            .resolve_in(&format!("operators[{index}].token_env"), env)?;
-        if operator.name.trim() != operator.name || tokens.iter().any(|(name, _, _)| name == &actor)
-        {
-            return Err(EstateError::Invalid {
-                key: format!("operators[{index}].name"),
-                reason: "every operator needs a distinct name without surrounding spaces"
-                    .to_owned(),
-            });
-        }
-        if tokens
-            .iter()
-            .any(|(_, token, _)| token.verify(secret.expose()))
-        {
-            return Err(EstateError::Invalid {
-                key: format!("operators[{index}].token_env"),
-                reason: "each operator credential must have a distinct value".to_owned(),
-            });
-        }
-        let access = OperatorAccess::new(operator.write, operator.finance, operator.privacy);
-        tokens.push((actor, Token::new(secret.expose()), access));
-    }
-    Ok(crate::authority::Operators::from_grants(tokens))
-}
-
-/// The read-only credential used for background requests by the operator desk.
-///
-/// # Errors
-///
-/// Returns an estate error if the secret is missing, unknown or write-enabled.
-pub fn desk_read_credential(
-    desk: &Desk,
-    env: &Env,
-    operators: &crate::Operators,
-) -> Result<Secret, EstateError> {
-    let key = "desk.token_env";
-    let secret = desk.token_env.resolve_in(key, env)?;
-    if !matches!(
-        operators.identify(secret.expose()),
-        Some((_, access)) if access == crate::authority::OperatorAccess::default()
-    ) {
-        return Err(EstateError::Invalid {
-            key: key.to_owned(),
-            reason: "the desk needs a configured read-only operator credential".to_owned(),
-        });
-    }
-    Ok(secret)
-}
-
-/// The station authorization service credential, separately held from operator bearers.
-///
-/// # Errors
-///
-/// Returns an estate error if the secret is missing or belongs to an operator.
-pub fn service_credential(
-    services: &Services,
-    env: &Env,
-    operators: &crate::Operators,
-) -> Result<Secret, EstateError> {
-    let key = "services.service_token_env";
-    let secret = services.service_token_env.resolve_in(key, env)?;
-    if operators.identify(secret.expose()).is_some() {
-        return Err(EstateError::Invalid {
-            key: key.to_owned(),
-            reason: "the service token must differ from every operator credential".to_owned(),
-        });
-    }
-    Ok(secret)
+/// [`EstateError::Unset`] when the variable is missing.
+pub fn service_credential(services: &Services, env: &Env) -> Result<Secret, EstateError> {
+    services
+        .service_token_env
+        .resolve_in("services.service_token_env", env)
 }
 
 #[cfg(feature = "meter-keys")]
@@ -2132,15 +2239,14 @@ fn invalid(key: String, reason: &impl ToString) -> EstateError {
 }
 
 #[cfg(feature = "meter-keys")]
-/// The meter-key registry, each key with the provenance the estate states:
-/// what `csmsd` verifies its stations' records against, and `roamd` a
-/// partner's (spec 043).
+/// The meter-key registry, each key with the provenance the estate states: what `csmsd`
+/// verifies its stations' records against, and `roamd` a partner's.
 ///
 /// # Errors
 ///
 /// [`EstateError::Invalid`] naming `meter_keys[index].<field>` for a curve
-/// `[OCMF Tab. 23]` does not name, a key that does not decode, a window that is
-/// not RFC 3339, or two keys for one component whose windows overlap.
+/// `[OCMF Tab. 23]` does not name, a key that does not decode, a window that is not RFC
+/// 3339, or two keys for one component whose windows overlap.
 pub fn key_registry(keys: &[MeterKey]) -> Result<emob_eichrecht::KeyRegistry, EstateError> {
     use emob_eichrecht::registry::{ComponentRef, RegisteredKey};
     let mut registry = emob_eichrecht::KeyRegistry::new();
@@ -2307,46 +2413,6 @@ service_token_env = "EMOB_SERVICE_TOKEN"
         assert_eq!(format!("{secret:?}"), "Secret(…)", "and it never prints");
     }
 
-    // heute-acts/SR-037: validation runs on the resolved secrets.
-    #[test]
-    fn the_desk_and_service_credentials_cannot_impersonate_a_writer() {
-        let mut estate: Estate =
-            from_str(include_str!("../../../deploy/estate.example.toml")).unwrap();
-        let env: Env = std::sync::Arc::new(|name| Some(name.to_owned()));
-        let operators = operator_tokens(&estate.operators, &env).unwrap();
-        let mut desk = estate.desk.unwrap();
-        let mut services = estate.services.unwrap();
-        assert!(desk_read_credential(&desk, &env, &operators).is_ok());
-        assert!(service_credential(&services, &env, &operators).is_ok());
-
-        for operator in &estate.operators {
-            services.service_token_env = operator.token_env.clone();
-            assert!(service_credential(&services, &env, &operators).is_err());
-            desk.token_env = operator.token_env.clone();
-            assert_eq!(
-                desk_read_credential(&desk, &env, &operators).is_ok(),
-                !operator.write
-            );
-        }
-        desk.token_env = EnvRef("UNKNOWN".to_owned());
-        assert!(desk_read_credential(&desk, &env, &operators).is_err());
-
-        let reused: Env = std::sync::Arc::new(|_| Some("shared-test-secret".to_owned()));
-        let error = operator_tokens(&estate.operators, &reused)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("operators[1].token_env") && !error.contains("shared-test-secret"));
-        estate.operators[1].name = " ".to_owned();
-        assert!(operator_tokens(&estate.operators, &env).is_err());
-        estate.operators[1].name = estate.operators[0].name.clone();
-        assert!(
-            operator_tokens(&estate.operators, &env)
-                .unwrap_err()
-                .to_string()
-                .contains("operators[1].name")
-        );
-    }
-
     #[test]
     fn unissued_inventory_has_unique_codes_and_canonical_unassigned_uids() {
         // native-driver-enrolment/SR-301
@@ -2396,7 +2462,7 @@ service_token_env = "EMOB_SERVICE_TOKEN"
             partners: Vec<Partner>,
             billing: BillingSection,
             contracts: Vec<ContractSeed>,
-            operators: Vec<Operator>,
+            staff: Staff,
             services: Services,
             roaming: Roaming,
             csms: super::Csms,
@@ -2408,8 +2474,8 @@ service_token_env = "EMOB_SERVICE_TOKEN"
             let estate: Everything =
                 from_str(text).expect("the demo estate is one every daemon runs on");
             assert!(!estate.meter_keys.is_empty());
-            assert!(!estate.operators.is_empty());
-            // SC-002: the demo runs with profile 2 and TLS on.
+            estate.staff.validate().unwrap();
+            // The demo runs with profile 2 and TLS on.
             assert_eq!(
                 estate.stations[0].security_profile,
                 SecurityProfile::TlsBasic
@@ -2599,7 +2665,17 @@ use account_system::names_a_variable;
 pub use account_system::{AccountCredentials, AccountSystem, led_accounts};
 
 mod sign_in;
+mod staff;
 pub use sign_in::SignIn;
+pub use staff::{Roles, Staff};
 
 mod agent;
-pub use agent::{Agent, AgentCredential, agents, public_half as agent_public_key};
+pub use agent::{Agent, AgentCredential, Agentd, agents};
+
+mod feed_back;
+pub use feed_back::{
+    FeedBackSite, FeedBackSpec, FeedBackVat, MeteringConcept, check_feed_back_price, feed_back,
+};
+
+mod site;
+pub use site::{ControlledSite, Eebus, Point, SiteSpec, SiteStation, sites};

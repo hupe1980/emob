@@ -7,11 +7,11 @@ use axum::extract::{DefaultBodyLimit, Form, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse as _, Redirect, Response};
 use axum::routing::{get, post};
+use emob_service::session::{Callback, Ended, Finished};
 use emob_service::ui::Lang;
 use serde::Deserialize;
 
-use crate::browser::{App, Params, cookie, same_origin, set_cookie};
-use crate::session::{Callback, Ended, Finished, return_path};
+use crate::browser::{App, Params};
 use crate::views;
 
 /// A logout request holds one signed token [OIDC BCL 1.0 §2.5].
@@ -50,15 +50,16 @@ fn accepted(headers: &HeaderMap, lang: Option<&str>) -> Lang {
 /// To the provider. A browser that is signed in goes straight to its page:
 /// this GET never ends or replaces a session.
 async fn signin(State(app): App, Query(q): Query<Begin>, headers: HeaderMap) -> Response {
-    let path = return_path(q.path.as_deref());
-    let held = cookie(&headers);
+    let path = app.sign_in.return_path(q.path.as_deref());
+    let held = app.sign_in.cookie(&headers);
     if app.sign_in.signed_in(held) {
         return Redirect::to(&path).into_response();
     }
     match app.sign_in.begin(held, path).await {
         Ok((url, binding)) => {
             let mut response = Redirect::to(&url).into_response();
-            set_cookie(Some(&binding), &mut response);
+            app.sign_in
+                .set_cookie(Some(&binding), response.headers_mut());
             response
         }
         Err(refused) => {
@@ -71,10 +72,14 @@ async fn signin(State(app): App, Query(q): Query<Begin>, headers: HeaderMap) -> 
 /// Back from the provider: the only GET that sets a session.
 async fn callback(State(app): App, Query(answer): Query<Callback>, headers: HeaderMap) -> Response {
     let lang = accepted(&headers, None);
-    match app.sign_in.finish(cookie(&headers), &answer).await {
+    match app
+        .sign_in
+        .finish(app.sign_in.cookie(&headers), &answer)
+        .await
+    {
         Finished::Session { id, path } => {
             let mut response = Redirect::to(&path).into_response();
-            set_cookie(Some(&id), &mut response);
+            app.sign_in.set_cookie(Some(&id), response.headers_mut());
             response
         }
         Finished::Already { path } => Redirect::to(&path).into_response(),
@@ -100,17 +105,21 @@ async fn callback(State(app): App, Query(answer): Query<Callback>, headers: Head
 /// Sign out here, then at the provider. The address comes from the estate
 /// and the provider's discovery, never from the request.
 async fn logout(State(app): App, Query(q): Query<Params>, headers: HeaderMap) -> Response {
-    if !same_origin(&app, &headers) {
+    if !app.sign_in.same_origin(&headers) {
         return views::problem(&app, q.lang(&headers), StatusCode::FORBIDDEN, true);
     }
-    let id_token = cookie(&headers).and_then(|id| app.sign_in.end(id));
+    let id_token = app
+        .sign_in
+        .cookie(&headers)
+        .and_then(|id| app.sign_in.end(id));
     let to = app.sign_in.signed_out_at(id_token.as_deref()).await;
     let mut response = (StatusCode::SEE_OTHER, [(header::LOCATION, to)]).into_response();
-    set_cookie(None, &mut response);
-    // What the browser kept of the session goes with it.
+    app.sign_in.set_cookie(None, response.headers_mut());
+    // What the browser kept of the session goes with it. Not "cookies": that
+    // clears every site under the operator's domain, the desk's too.
     response.headers_mut().insert(
         "clear-site-data",
-        HeaderValue::from_static(r#""cache", "cookies", "storage""#),
+        HeaderValue::from_static(r#""cache", "storage""#),
     );
     response
 }
@@ -150,10 +159,10 @@ async fn invitation(
     data: Result<Form<Invitation>, FormRejection>,
 ) -> Response {
     let lang = q.lang(&headers);
-    if !same_origin(&app, &headers) {
+    if !app.sign_in.same_origin(&headers) {
         return views::problem(&app, lang, StatusCode::FORBIDDEN, true);
     }
-    let token = match app.sign_in.access(cookie(&headers)).await {
+    let token = match app.sign_in.access(app.sign_in.cookie(&headers)).await {
         Ok(token) => token,
         Err(Ended::SignedOut) => return crate::browser::expired(&app, lang),
         Err(Ended::Unavailable) => return views::unreachable(&app, lang),

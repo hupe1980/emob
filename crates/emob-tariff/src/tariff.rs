@@ -1,41 +1,22 @@
-//! The tariff: what a session costs, and the only thing allowed to say so.
+//! The tariff: what a session costs, for rating and for display.
 //!
-//! # One object, two jobs
+//! A price is displayed before the session starts `[AFIR Art. 5(4)]` and charged after it ends.
+//! [`crate::rating::rate`] and [`crate::display::describe`] read the same price components, so
+//! a driver is charged the price that was shown.
 //!
-//! A charging tariff has to do two things that platforms usually implement
-//! twice: it has to **rate** a finished session, and it has to be **displayed**
-//! to a driver before the session starts `[AFIR Art. 5(4)]`. When those come
-//! from two places they drift, and the failure mode is a driver charged
-//! something other than the price they were shown — which is the
-//! price-transparency breach the article exists to prevent.
-//!
-//! So there is one [`Tariff`]. [`crate::rating::rate`] reads its price
-//! components; [`crate::display::describe`] reads the same ones. Neither can
-//! quote a number the other does not use, and a test asserts it.
-//!
-//! # Shape
-//!
-//! The structure follows OCPI's, because that is what a roaming partner will
-//! send and expect: a tariff is a list of *elements*, each a list of *price
-//! components* guarded by *restrictions*.
-//!
-//! Which component prices a period is asked **once per dimension**, not once
-//! per period: the first element that carries a component for that dimension
-//! *and* whose restrictions match `[OCPI 2.3.0 §Tariff]`. Several elements can
-//! therefore be in force at the same instant — one per dimension — which is
-//! why the specification advises writing a tariff as one unrestricted default
-//! element per dimension after the restricted ones. See
-//! [`crate::rating::matching_component`].
+//! The structure is OCPI's: a tariff is a list of *elements*, each a list of *price components*
+//! guarded by *restrictions*. For each dimension the first element that prices it and whose
+//! restrictions match applies `[OCPI 2.3.0 §Tariff]`, so several elements can be in force at
+//! one instant. See [`crate::rating::matching_component`].
 
 use emob_core::{Currency, TariffId, TimeZone};
 use rust_decimal::Decimal;
 
 /// What a price component charges for.
 ///
-/// The order of the variants is the order `[AFIR Art. 5(4)]` prescribes for
-/// display below 50 kW — per kWh, per minute, per session, then anything else —
-/// and [`Ord`] is derived so that sorting a list of components *is* complying
-/// with the article. See [`crate::display`].
+/// The order of the variants is the display order for points below 50 kW: per kWh, per minute,
+/// per session, then anything else `[AFIR Art. 5(4)]`. [`Ord`] is derived from it. See
+/// [`crate::display`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "SCREAMING_SNAKE_CASE"))]
@@ -53,16 +34,10 @@ pub enum Dimension {
 }
 
 impl Dimension {
-    /// The stable token this dimension is written as wherever an encoding has
-    /// to survive a refactor — the fingerprint above all.
+    /// The stable token this dimension is written as, in the fingerprint too.
     ///
-    /// The same spelling `[OCPI 2.3.0 §Tariff]` and `[OCPP 2.1 Part 2]` use, so
-    /// the token is one an outside reader recognises rather than an internal
-    /// name. It is deliberately **not** `Debug`: a derived `Debug` is a
-    /// rendering of a variant name, and renaming a variant would silently split
-    /// one tariff into two across a refactor — the exact failure
-    /// [`crate::TariffFingerprint`] exists to prevent, committed by the code
-    /// that computes it.
+    /// The spelling is the one `[OCPI 2.3.0 §Tariff]` and `[OCPP 2.1 Part 2]` use. It is not
+    /// `Debug`: renaming a variant would change every [`crate::TariffFingerprint`].
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -83,13 +58,10 @@ impl Dimension {
         }
     }
 
-    /// The dimension's **base** unit — the one every quantity is accumulated
-    /// and reconciled in, which is exact.
+    /// The unit quantities are accumulated and reconciled in, which is exact.
     ///
-    /// Differs from [`Self::unit`] for the two time dimensions: a price is
-    /// quoted per hour and a duration is counted in whole seconds, because
-    /// 3600 has two factors of three and no scale states twenty-five minutes
-    /// as a decimal fraction of an hour.
+    /// It differs from [`Self::unit`] for the two time dimensions: a price is quoted per hour, a
+    /// duration is counted in whole seconds, and 25 minutes have no exact decimal in hours.
     #[must_use]
     pub const fn base_unit(self) -> &'static str {
         match self {
@@ -101,11 +73,9 @@ impl Dimension {
 
     /// Which dimension prices a slice of a session, if any.
     ///
-    /// The one mapping from what a period *was* to what may charge for it, and
-    /// the reason it returns an `Option`: `[OCPI 2.3.0
-    /// §mod_cdrs_chargingperiod_class]` prices "time charging" and "time the
-    /// vehicle was not requesting power", and a minute the *operator* withheld
-    /// is neither. See [`emob_core::Activity`].
+    /// `[OCPI 2.3.0 §mod_cdrs_chargingperiod_class]` prices "time charging" and "time the vehicle
+    /// was not requesting power". A minute the operator withheld is neither. See
+    /// [`emob_core::Activity`].
     #[must_use]
     pub const fn pricing(activity: emob_core::Activity) -> Option<Self> {
         match activity {
@@ -141,13 +111,10 @@ pub struct PriceComponent {
     pub price: Decimal,
     /// The VAT percentage, when one applies.
     pub vat: Option<Decimal>,
-    /// The block size the dimension is billed in.
+    /// The block size the dimension is billed in: Wh for [`Dimension::Energy`], seconds for the
+    /// time dimensions, without meaning for [`Dimension::Flat`].
     ///
-    /// One Wh for [`Dimension::Energy`], one second for the time dimensions,
-    /// meaningless for [`Dimension::Flat`]. OCPI 3.0 removes the field and
-    /// advises setting it to 1; [`PriceComponent::new`] does, and a value above
-    /// 1 is deliberate rounding *against* the customer that has to be written
-    /// out in full.
+    /// [`PriceComponent::new`] sets 1. A larger value rounds against the customer.
     pub step_size: u32,
 }
 
@@ -180,13 +147,7 @@ impl PriceComponent {
         self
     }
 
-    /// The same component billed in blocks.
-    ///
-    /// # Panics
-    ///
-    /// Never. A `step_size` of 0 is coerced to 1, because billing in blocks of
-    /// zero is not a rounding policy, it is a division by zero waiting to
-    /// happen in whatever reads the field next.
+    /// The same component billed in blocks. A `step_size` of 0 becomes 1.
     #[must_use]
     pub const fn with_step_size(mut self, step_size: u32) -> Self {
         self.step_size = if step_size == 0 { 1 } else { step_size };
@@ -194,31 +155,20 @@ impl PriceComponent {
     }
 }
 
-/// Whether an element prices a **reservation** rather than a charging session
+/// Whether an element prices a reservation rather than a charging session
 /// `[OCPI 2.3.0 §mod_tariffs_reservation_restriction_type]`.
 ///
-/// A reservation is not a session and is not priced like one: it starts when the
-/// reservation is *made* and ends when the driver plugs in on the reserved point
-/// or when it expires, so its clock has already run before any session begins.
-/// The specification keeps it apart with a restriction rather than a dimension —
-/// *"When this field is present, the Tariff Element describes reservation
-/// costs"* — and narrows what may price it: *"A reservation can only have `FLAT`
-/// and `TIME` `TariffDimensions`, where `TIME` is for the duration of the
-/// reservation."*
-///
-/// An element carrying one therefore never prices a session, and an element
-/// carrying none never prices a reservation. That is what
-/// [`crate::rate_reservation`] is a separate entry point for: a tariff whose
-/// unrestricted element prices `TIME` would otherwise have the reservation's
-/// minutes and the session's charging minutes compete for one dimension, and
-/// `[OCPI 2.3.0 §Tariff]`'s per-dimension rule would silently drop one of them.
+/// A reservation starts when it is made and ends when the driver plugs in or it expires. "When
+/// this field is present, the Tariff Element describes reservation costs", and only `FLAT` and
+/// `TIME` may price it. Such an element never prices a session, and one without it never prices
+/// a reservation: see [`crate::rate_reservation`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "SCREAMING_SNAKE_CASE"))]
 pub enum ReservationRestriction {
     /// Costs for a reservation.
     Reservation,
-    /// Costs for a reservation that **expired** — the driver never started a
+    /// Costs for a reservation that expired — the driver never started a
     /// session before the reservation ran out.
     ReservationExpires,
 }
@@ -242,23 +192,13 @@ impl core::fmt::Display for ReservationRestriction {
 
 /// When an element applies.
 ///
-/// # The restrictions are cumulative, and that is what makes tiers work
+/// `min_kwh` and `min_duration_s` are read against what the session has done *so far*, not
+/// against its final total. That is what makes "the first 10 kWh at one price, the rest at
+/// another" work.
 ///
-/// `min_kwh` and `min_duration_s` are read against what the session has done
-/// **so far**, not against its final total. That is what OCPI means by "valid
-/// from this amount of energy being used", and it is the difference between a
-/// tariff that charges the first 10 kWh at one price and the rest at another —
-/// which is what the field is for — and one that retroactively reprices the
-/// whole session the moment it crosses a threshold, which is what a
-/// whole-session reading produces.
-///
-/// # A restriction this crate cannot evaluate is not an absent restriction
-///
-/// [`Self::unevaluable`] carries anything a wire adapter parsed and this crate
-/// cannot judge — an OCPI `reservation` restriction, a partner extension. An
-/// element carrying one **never matches**, and [`crate::rating::rate`] says so
-/// in a note. Silently treating it as unrestricted is how a night tariff gets
-/// applied at noon.
+/// [`Self::unevaluable`] carries what a wire adapter parsed and this crate cannot judge, such
+/// as a partner extension. An element carrying one never matches, and [`crate::rating::rate`]
+/// says so in a note.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Restrictions {
@@ -287,12 +227,9 @@ pub struct Restrictions {
     pub min_duration_s: Option<u64>,
     /// Applies only below this duration, in seconds.
     pub max_duration_s: Option<u64>,
-    /// Applies only to a **reservation**, and to which kind of outcome
-    /// `[OCPI 2.3.0 §mod_tariffs_tariffrestrictions_class]`.
-    ///
-    /// `None` is an ordinary session element. `Some(_)` never prices a session,
-    /// and an element without one never prices a reservation. See
-    /// [`ReservationRestriction`] and [`crate::rate_reservation`].
+    /// Applies only to a reservation, and to which outcome of it
+    /// `[OCPI 2.3.0 §mod_tariffs_tariffrestrictions_class]`. `None` is an ordinary session element.
+    /// See [`ReservationRestriction`].
     pub reservation: Option<ReservationRestriction>,
     /// Applies only on these weekdays. Empty means every day.
     #[cfg_attr(feature = "serde", serde(with = "emob_core::wire::weekday"))]
@@ -316,15 +253,10 @@ impl Restrictions {
         self.unevaluable.is_empty()
     }
 
-    /// Whether anything here is read against the **wall clock** rather than
-    /// against a quantity.
+    /// Whether anything here is read against the wall clock: a time of day, a weekday or a date.
     ///
-    /// A time of day, a weekday and a calendar date are judged on the local
-    /// civil clock [`Tariff::time_zone`] puts an instant at; kilowatt-hours,
-    /// seconds elapsed and kilowatts have no clock in them. A crossing that
-    /// cannot carry the zone — or a partner's document that arrives without one
-    /// — needs to know which of the two kinds a tariff restricts on, because
-    /// only the first is affected.
+    /// Those need [`Tariff::time_zone`]; kilowatt-hours, elapsed seconds and kilowatts do not. A
+    /// wire that cannot carry the zone has to know which kind a tariff uses.
     #[must_use]
     pub fn reads_the_wall_clock(&self) -> bool {
         self.start_time.is_some()
@@ -465,9 +397,8 @@ impl core::fmt::Display for TaxIncluded {
 pub enum TariffKind {
     /// The price a driver with no contract pays at the point.
     ///
-    /// The one `[AFIR Art. 5(4)]` regulates: it must be shown before the
-    /// session starts, and at 50 kW and above it must be based on a price per
-    /// kWh.
+    /// It must be shown before the session starts, and at 50 kW and above it must be based on a
+    /// price per kWh `[AFIR Art. 5(4)]`.
     AdHoc,
     /// The price under a contract with an e-mobility provider.
     Contract,
@@ -492,47 +423,26 @@ impl core::fmt::Display for TariffKind {
     }
 }
 
-/// A bound on what a session costs — **in both bases, because they bind
-/// separately** `[OCPI 2.3.0 §mod_tariffs_pricelimit_class]`.
+/// A bound on what a session costs, before and after taxes
+/// `[OCPI 2.3.0 §mod_tariffs_pricelimit_class]`.
 ///
-/// # Why this is not one number
+/// Where a tariff has two VAT rates, the two figures are not proportional, and which one binds
+/// first depends on the session. "So as a rule, they both apply."
 ///
-/// A bound in the basis the tariff quotes in, with the other derived at its VAT
-/// rate, works exactly while the tariff has **one** rate — and a charging tariff
-/// routinely does not. Where the rates differ the two ceilings stop being
-/// proportional, so which of them binds first depends on the session:
-///
-/// > … there might be situations where the maximum cost after taxes is reached
-/// > earlier or later than the maximum price before taxes. So as a rule, **they
-/// > both apply**.
-///
-/// Modelled as one figure, the specification's own example — a €10 net / €11
-/// gross cap over a 20 % session fee and 10 % energy — settles at €11.05 gross:
-/// five cents above a maximum the operator published to the driver, out of a
-/// tariff the operator wrote correctly.
-///
-/// # Both are optional here, and one is mandatory on the wire
-///
-/// OCPI requires `before_taxes`. A gross price list whose author knows only the
-/// gross ceiling would otherwise have to invent the net one at construction,
-/// which is the derivation this type exists to stop being implicit — so both are
-/// optional here, at least one is required, and the *crossing* derives the
-/// mandatory field at the tariff's own rate, where the residual is a note.
+/// At least one figure is required. OCPI requires `before_taxes`; for a bound that states only
+/// the gross, the OCPI crossing derives it at the tariff's own rate and notes any residual.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PriceLimit {
-    /// The bound on the total **before** taxes.
+    /// The bound on the total before taxes.
     pub before_taxes: Option<Decimal>,
-    /// The bound on the total **after** taxes.
+    /// The bound on the total after taxes.
     pub after_taxes: Option<Decimal>,
 }
 
 impl core::fmt::Display for PriceLimit {
-    /// `"<net>/<gross>"`, with an empty half for a bound that states one only.
-    ///
-    /// A **declared** spelling rather than a derived `Debug`, for the reason
-    /// [`crate::TariffFingerprint`] exists: a fingerprint built from a variant
-    /// name splits one tariff into two the day somebody renames a field.
+    /// `"<net>/<gross>"`, with an empty half for a bound that states only one. The spelling enters
+    /// [`crate::TariffFingerprint`], so it is fixed.
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match (self.before_taxes, self.after_taxes) {
             (Some(net), Some(gross)) => write!(f, "{net}/{gross}"),
@@ -606,27 +516,19 @@ pub struct Tariff {
     pub currency: Currency,
     /// Who it is for.
     pub kind: TariffKind,
-    /// The zone this tariff's **wall-clock** restrictions are read in.
+    /// The zone this tariff's wall-clock restrictions are read in.
     ///
-    /// [`Restrictions::start_time`], [`Restrictions::end_time`],
-    /// [`Restrictions::start_date`], [`Restrictions::end_date`] and
-    /// [`Restrictions::days_of_week`] are statements about local civil time at
-    /// the charge point `[OCPI 2.3.0 §mod_tariffs_tariffrestrictions_class]`,
-    /// and OCPI carries the zone they are read in on the Location, where it is
-    /// mandatory `[OCPI 2.3.0 §mod_locations_location_object]`. A tariff that
-    /// travels without it is a set of prices whose conditions cannot be
-    /// evaluated, so it travels with it here.
+    /// [`Restrictions::start_time`], [`Restrictions::end_time`], [`Restrictions::start_date`],
+    /// [`Restrictions::end_date`] and [`Restrictions::days_of_week`] mean local time at the charge
+    /// point `[OCPI 2.3.0 §mod_tariffs_tariffrestrictions_class]`. OCPI carries the zone on the
+    /// Location `[OCPI 2.3.0 §mod_locations_location_object]`; here it travels with the tariff.
     ///
-    /// **Not** the offset the session's timestamps happen to carry. An offset
-    /// is what a clock was written with; a zone is the rule that decides the
-    /// offset, including on the two days a year it changes. Reading "0.30 from
-    /// 22:00" against a UTC timestamp prices a German night rate from 23:00 —
-    /// the same physical session at a different price, decided by nothing but
-    /// how its clock was spelled. See [`emob_core::TimeZone`].
+    /// It is not the offset of the session's timestamps: "0.30 from 22:00" read against UTC would
+    /// start a German night rate at 23:00 or midnight. See [`emob_core::TimeZone`].
     pub time_zone: TimeZone,
     /// Whether the prices include tax.
     pub tax_included: TaxIncluded,
-    /// The elements, in the order they are tried — **per dimension**
+    /// The elements, in the order they are tried — per dimension
     /// `[OCPI 2.3.0 §Tariff]`, so an element pricing only a session fee does
     /// not end the search for a price per kWh. Cardinality `+`.
     pub elements: Vec<TariffElement>,
@@ -634,30 +536,31 @@ pub struct Tariff {
     pub min_price: Option<PriceLimit>,
     /// A session under this tariff costs at most this much.
     pub max_price: Option<PriceLimit>,
-    /// The first instant this version of the tariff is in force, **inclusive**.
+    /// The first instant this version of the tariff is in force, inclusive.
     ///
     /// `None` for a tariff that has always been in force.
     #[cfg_attr(feature = "serde", serde(with = "time::serde::rfc3339::option"))]
     pub valid_from: Option<time::OffsetDateTime>,
-    /// The instant it stops being in force, **exclusive**.
-    ///
-    /// Half-open on purpose, and for the reason the key registry's windows are:
-    /// with two inclusive bounds a tariff replaced at midnight has two versions
-    /// covering that instant, and the answer depends on insertion order.
-    /// `[from, until)` makes consecutive versions partition the timeline
-    /// exactly, which is what a price history is.
+    /// The instant it stops being in force, exclusive. With `[from, until)` a tariff replaced at
+    /// midnight has exactly one version covering that instant.
     #[cfg_attr(feature = "serde", serde(with = "time::serde::rfc3339::option"))]
     pub valid_until: Option<time::OffsetDateTime>,
+    /// What the driver is paid per kWh the car feeds back; `None` pays nothing.
+    ///
+    /// It is never subtracted from the energy drawn, which is another register. No VAT stands
+    /// beside it: whether the driver owes any is the driver's tax position.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub feed_back: Option<Decimal>,
 }
 
 impl Tariff {
     /// A tariff with one unrestricted element.
     ///
-    /// The zone is an argument rather than a default, because a tariff whose
-    /// wall-clock restrictions are read in a zone nobody chose is the failure
-    /// [`Tariff::time_zone`] exists to remove. [`TimeZone::utc`] is the honest
-    /// answer for a tariff that really is written in UTC, and for one with no
-    /// wall-clock restrictions at all it changes nothing.
+    /// The zone has no default. [`TimeZone::utc`] is right for a tariff written in UTC, and for one
+    /// without wall-clock restrictions it changes nothing.
     #[must_use]
     pub fn simple(
         id: TariffId,
@@ -677,7 +580,15 @@ impl Tariff {
             max_price: None,
             valid_from: None,
             valid_until: None,
+            feed_back: None,
         }
+    }
+
+    /// The same tariff, paying the driver `per_kwh` for energy fed back.
+    #[must_use]
+    pub const fn paying_feed_back(mut self, per_kwh: Decimal) -> Self {
+        self.feed_back = Some(per_kwh);
+        self
     }
 
     /// The same tariff, in force over a half-open window.
@@ -720,13 +631,8 @@ impl Tariff {
         self.dimensions().iter().any(|d| d.is_energy())
     }
 
-    /// The VAT rate that governs the whole tariff — and, where there is none,
-    /// which of the two reasons applies.
-    ///
-    /// See [`VatBasis`]: "no component states a rate" and "the components
-    /// disagree" are different facts with different answers, and an
-    /// `Option<Decimal>` that returns `None` for both makes the first
-    /// unrepresentable.
+    /// The VAT rate that governs the whole tariff, or which of two reasons there is none. See
+    /// [`VatBasis`].
     #[must_use]
     pub fn vat_basis(&self) -> VatBasis {
         let mut rates = self
@@ -746,46 +652,25 @@ impl Tariff {
 
 /// What one tariff's components say, together, about VAT.
 ///
-/// # Why this is not an `Option<Decimal>`
-///
-/// It was, and the two `None`s meant different things. A tariff whose
-/// components state no rate at all is the ordinary shape of a price list from a
-/// party that quotes gross and leaves the rate to the invoice; a tariff whose
-/// components state *different* rates has no single taxable amount and genuinely
-/// cannot answer the question. Collapsing them made every crossing that needs a
-/// rate — OCPI's `PriceLimit`, OCPP 2.1's `Price` — refuse the first with the
-/// second's diagnostic, so a lawful gross tariff with a `min_price` could not be
-/// published to a partner or to a station, and the reason it gave was untrue.
-///
-/// The arithmetic already had the answer one layer down:
-/// [`crate::Rated::tax_summary`] reads an absent rate as zero per cent, so an
-/// unstated basis grosses up by a factor of one and net equals gross. Stating
-/// the three cases here is what lets the crossings agree with the rating.
+/// "No component states a rate" and "the components disagree" are different answers. The first
+/// is an ordinary gross price list, and [`crate::Rated::tax_summary`] reads it as zero per
+/// cent. The second has no single taxable amount, so a field that holds one cannot be filled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
 pub enum VatBasis {
     /// Every component that states a rate states this one.
     Rate(Decimal),
-    /// No component states a rate at all.
-    ///
-    /// Not the same as zero per cent *stated*: a record should not claim a rate
-    /// nobody wrote down. It **is** zero for any arithmetic that needs a
-    /// divisor, which is what [`Self::rate`] returns and what the rating engine
-    /// already does.
+    /// No component states a rate. [`Self::rate`] returns zero for arithmetic; a record must not
+    /// claim that a rate was stated.
     Unstated,
-    /// Components state different rates.
-    ///
-    /// Lawful — delivered electricity and a service fee can sit in different
-    /// categories — and it means there is no single taxable amount, so a field
-    /// that holds one cannot be filled.
+    /// Components state different rates, as when a service fee has another VAT category than
+    /// electricity. There is no single taxable amount.
     Mixed,
 }
 
 impl VatBasis {
-    /// The rate to compute with, where the arithmetic needs one.
-    ///
-    /// `None` only for [`Self::Mixed`], which is the only case with no answer.
+    /// The rate to compute with, where the arithmetic needs one. `None` only for [`Self::Mixed`].
     #[must_use]
     pub const fn rate(self) -> Option<Decimal> {
         match self {
@@ -795,7 +680,7 @@ impl VatBasis {
         }
     }
 
-    /// The rate to **state** on a record, where one has to be written down.
+    /// The rate to state on a record, where one has to be written down.
     ///
     /// `None` for both [`Self::Unstated`] and [`Self::Mixed`], because neither
     /// is a rate anybody wrote.
@@ -895,16 +780,15 @@ mod tests {
             max_price: None,
             valid_from: None,
             valid_until: None,
+            feed_back: None,
         };
         assert_eq!(t.dimensions(), vec![Dimension::Energy, Dimension::Flat]);
     }
 
     #[test]
     fn a_tariff_that_states_no_rate_is_not_a_tariff_that_cannot_answer() {
-        // The distinction the crossings turn on. Read as one answer, a gross
-        // price list naming no VAT rate anywhere cannot publish a `min_price`
-        // to OCPI or to a 2.1 station: refused with a diagnostic about a second
-        // rate it does not have.
+        // A gross price list without a VAT rate can still publish a `min_price`; one with two
+        // different rates cannot.
         let unstated = Tariff::simple(
             "t".parse().unwrap(),
             Currency::EUR,
@@ -915,7 +799,7 @@ mod tests {
         assert_eq!(unstated.vat_basis(), VatBasis::Unstated);
         // Zero for the arithmetic, exactly as `Rated::tax_summary` reads it…
         assert_eq!(unstated.vat_basis().rate(), Some(Decimal::ZERO));
-        // …and nothing to write on a record, because nobody wrote it.
+        // Nothing to write on a record, because nobody wrote it.
         assert_eq!(unstated.vat_basis().stated(), None);
         assert!(!unstated.vat_basis().is_mixed());
 

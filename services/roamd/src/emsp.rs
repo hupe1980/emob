@@ -1,12 +1,10 @@
-//! What a CPO partner's platform asks of emob as its eMSP: the cards it may
-//! let charge (OCPI Tokens, sender interface) and the sessions running at its
-//! stations (OCPI Sessions, receiver interface).
+//! What a CPO partner's platform asks of emob as its eMSP: the cards it may let charge
+//! (OCPI Tokens, sender interface) and the sessions running at its stations (OCPI
+//! Sessions, receiver interface).
 //!
-//! `empd` is the card authority: the token list and every real-time
-//! authorisation are read from it at the moment they are asked, so a card
-//! blocked or suspended a second ago is not on offer. Only a registered
-//! partner holding the CPO role is answered (SR-150), and authorisation is
-//! limited per partner (SR-154).
+//! `empd` is the card authority: the token list and every real-time authorisation are
+//! read from it at the moment they are asked. Only a registered partner holding the CPO
+//! role is answered, and authorisation is limited per partner.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -32,8 +30,8 @@ pub struct Tokens<J: emob_service::journal::Journal> {
     service_token: String,
     provider: emob_core::PartyId,
     budget: Arc<Mutex<BTreeMap<String, (Instant, u32)>>>,
-    /// Partner points by the OCPI `evse_uid` their CPO names them by, to the
-    /// EVSE id an agreement covers (spec 043).
+    /// Partner points by the OCPI `evse_uid` their CPO names them by, to the EVSE id an
+    /// agreement covers.
     points: BTreeMap<String, String>,
 }
 
@@ -72,8 +70,8 @@ impl<J: emob_service::journal::Journal> Tokens<J> {
         }
     }
 
-    /// Name these partner points by the EVSE id an agreement covers when a
-    /// partner asks about one by its `evse_uid` (spec 043).
+    /// Name these partner points by the EVSE id an agreement covers when a partner asks
+    /// about one by its `evse_uid`.
     #[must_use]
     pub fn at_points(mut self, points: &[emob_service::estate::ExternalPoint]) -> Self {
         self.points = points
@@ -174,16 +172,15 @@ impl<J: emob_service::journal::Journal> TokensSender for Tokens<J> {
         self.admit(&context)?;
         if !self.within_budget(&context.peer.peer_id) {
             tracing::info!(peer = %context.peer.peer_id, allowed = "LIMITED", "real-time authorisation");
-            // HTTP 429 with `Retry-After`: "not now", which a client retries,
-            // never a judgement on the card (SR-154).
+            // HTTP 429 with `Retry-After`: "not now", which a client retries, never a
+            // judgement on the card.
             return Err(OcpiError::TooManyRequests {
                 retry_after: Some(std::time::Duration::from_secs(1)),
             });
         }
-        // An OCPI EVSE uid is the CPO's own handle; an agreement covers an
-        // EVSE id. The estate names each partner point by both (spec 043); a
-        // uid it does not name is asked about as no point, which a card bound
-        // to a point is refused at.
+        // An OCPI EVSE uid is the CPO's own handle; an agreement covers an EVSE id. The
+        // estate names each partner point by both; a uid it does not name is asked about
+        // as no point, which a card bound to a point is refused at.
         let evse = location
             .as_ref()
             .and_then(|l| l.evse_uids.first())
@@ -240,9 +237,9 @@ impl<J: emob_service::journal::Journal> TokensSender for Tokens<J> {
                 status_code: ocpi_kit::transport::StatusCode::new(2004),
                 status_message: Some("unknown token".into()),
             })?;
-        // The reference the partner echoes in its session and record, so the
-        // charge reaches the agreement's frozen offer and payer (spec 043),
-        // and the point it was asked about.
+        // The reference the partner echoes in its session and record, so the charge
+        // reaches the agreement's frozen offer and payer, and the point it was asked
+        // about.
         let reference = answer["authorization_reference"]
             .as_str()
             .filter(|_| allowed == "ALLOWED");
@@ -293,7 +290,7 @@ impl<J: emob_service::journal::Journal> Sessions<J> {
         Self { node }
     }
 
-    /// The owner the partner may speak for, by its registration (SR-153).
+    /// The owner the partner may speak for, by its registration.
     fn owner(
         &self,
         context: &RequestContext,
@@ -386,10 +383,9 @@ impl<J: emob_service::journal::Journal> SessionsReceiver for Sessions<J> {
     }
 }
 
-/// A patched session must still be the one its URL names (N72). The kit holds
-/// a PUT's body to its URL; a patch is applied here, so a patch renaming the
-/// party would put another CPO's name on a session it never reported, and one
-/// renaming the id would overwrite another session.
+/// A patched session must still be the one its URL names. The kit holds a PUT's body to
+/// its URL; a patch is applied here, and one that renames the party or the id would write
+/// to another CPO's or another session.
 fn names(session: &Session, owner: &emob_core::PartyId, id: &str) -> Result<(), OcpiError> {
     let same = session.id.as_str() == id
         && session
@@ -415,11 +411,9 @@ fn names(session: &Session, owner: &emob_core::PartyId, id: &str) -> Result<(), 
     }
 }
 
-/// Refuse a session that would go back: a `COMPLETED` or `INVALID` one is
-/// final — "no more modifications will be made" — and one that started does
-/// not return to `PENDING` or `RESERVATION`
-/// `[OCPI 2.3.0 §mod_sessions_sessionstatus_enum]`. Stored, a partner's
-/// `ACTIVE` after `COMPLETED` would show a finished charge as running.
+/// Refuse a session that would go back: a `COMPLETED` or `INVALID` one is final ("no more
+/// modifications will be made"), and one that started does not return to `PENDING` or
+/// `RESERVATION` `[OCPI 2.3.0 §mod_sessions_sessionstatus_enum]`.
 fn moves_forward(before: &SessionStatus, after: &SessionStatus) -> Result<(), OcpiError> {
     let started = |status: &SessionStatus| {
         !matches!(status, SessionStatus::Pending | SessionStatus::Reservation)

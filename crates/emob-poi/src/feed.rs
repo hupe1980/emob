@@ -1,24 +1,12 @@
-//! The two publications, held together.
+//! The table and the status publication, checked against each other.
 //!
-//! # The failure this module exists for
+//! Every object in a DATEX II status message is a reference (`targetClass`, `idG`,
+//! `versionG`) into a table publication that was sent separately. A consumer silently
+//! drops a reference it cannot resolve: no HTTP status and no schema validation says that
+//! the point has left the map.
 //!
-//! A DATEX II status message says nothing on its own. Every object in it is a
-//! reference — `targetClass`, `idG`, `versionG` — into a table publication that
-//! was sent separately, on a different schedule, usually by a different job. A
-//! reference that does not resolve is not an error: the consumer has nothing to
-//! attach the status to, so it drops it, and the point's availability
-//! disappears from every map that reads the feed. No HTTP status changes. No
-//! schema validation fails. Nobody is told.
-//!
-//! It is the quietest failure in `[AFIR Art. 20]` compliance and it has three
-//! ordinary causes: publishing a status for a point the table does not carry,
-//! bumping a facility's `versionG` in the table without telling the status job,
-//! and bumping it in the status job without republishing the table.
-//!
-//! [`Feed`] makes all three unreachable by building both publications from one
-//! inventory. [`check`] is for a deployment that cannot do that — one where the
-//! table is exported nightly by a different system — and wants the disagreement
-//! to be an error rather than a silence.
+//! [`Feed`] builds both publications from one inventory. [`check`] finds the disagreement
+//! when another system exports the table.
 
 use crate::datex::status::PointUpdate;
 use crate::datex::table::{InformationStatus, Published, Publisher};
@@ -27,11 +15,8 @@ use crate::error::{PoiError, Result};
 use crate::rate::Rate;
 use crate::site::{ChargingPoint, Facility, Site};
 
-/// One operator's published infrastructure, and the feeds it generates.
-///
-/// Both publications come from this one value, so the references in the status
-/// message address facilities at the versions the table publishes them at —
-/// there is no second inventory to drift from.
+/// One operator's published infrastructure. Both publications are built from it, so a
+/// status addresses facilities at the versions the table publishes.
 pub struct Feed<'a> {
     /// Who publishes, and under what national identifier.
     pub publisher: Publisher,
@@ -45,32 +30,20 @@ pub struct Feed<'a> {
     pub sites: Vec<Site>,
     /// The published rate for a point, when it has one.
     ///
-    /// A closure rather than a field on the point: prices change on a different
-    /// clock from concrete, and the same point may be published under different
-    /// rates to different national access points.
+    /// A closure, not a field on the point, because the same point may be published under
+    /// different rates to different access points.
     pub rate_for: &'a dyn Fn(&ChargingPoint) -> Option<Rate>,
 }
 
 impl Feed<'_> {
-    /// Every station's power claim checked against the points it holds, and
-    /// every published price checked against the clock the site runs on.
-    ///
-    /// # The second half is the one that is otherwise silent
-    ///
-    /// A tariff's `22:00` is local civil time at the charge point, and the site
-    /// says which clock that is. Publishing a rate written in `Europe/Berlin` at
-    /// a site in `Europe/Lisbon` produces a feed whose night price starts an
-    /// hour after the driver standing there thinks it does — a well-formed
-    /// document, a lawful tariff, a real site, and nothing failing until
-    /// somebody compares a bill against a map. It is exactly the display-versus-
-    /// bill drift `emob_tariff::display` exists to prevent, one object out.
+    /// Every station's power claim checked against the points it holds, and every
+    /// published price checked against the clock the site runs on.
     ///
     /// # Errors
     ///
     /// Whatever [`crate::site::Station::check`] objects to,
-    /// [`PoiError::RateZoneIsNotTheSites`] for a price published on the wrong
-    /// clock, and [`PoiError::AmountNotInCents`] for a price the profile cannot
-    /// state.
+    /// [`PoiError::RateZoneIsNotTheSites`] for a price written in another zone than the
+    /// site's, and [`PoiError::AmountNotInCents`] for a price the profile cannot state.
     pub fn check(&self) -> Result<()> {
         self.sites.iter().try_for_each(Site::check)?;
         for site in &self.sites {
@@ -86,7 +59,7 @@ impl Feed<'_> {
                         site_zone: site.time_zone.to_string(),
                     });
                 }
-                in_cents(&rate)?;
+                rate.in_cents()?;
             }
         }
         Ok(())
@@ -96,8 +69,7 @@ impl Feed<'_> {
     ///
     /// # Errors
     ///
-    /// As [`Feed::check`] — a feed is not published before its own
-    /// contradictions are.
+    /// As [`Feed::check`].
     pub fn table(&self, published_at: time::OffsetDateTime) -> Result<TablePublication> {
         self.check()?;
         Ok(table::publication(
@@ -113,33 +85,22 @@ impl Feed<'_> {
 
     /// The dynamic publication `[AFIR Art. 20(2)(f)]`.
     ///
-    /// # Two inventories, and the update has to resolve against both
+    /// `accepted` is what the national access point has: the [`Published`] manifest of
+    /// the table publication it took. An update has to resolve against both inventories:
     ///
-    /// `accepted` is what the national access point actually **has** — the
-    /// [`Published`] manifest of the table publication it took — and it is a
-    /// different object from `self.sites`, which is what the operator runs
-    /// now. An update is refused unless it resolves against both, and the two
-    /// answer different questions:
+    /// * `self.sites` says whether the operator runs this point, at this version, in a
+    ///   state the register `[LSV26 §5(3)]` allows it to be reported in;
+    /// * `accepted` says whether the consumer has an object to attach the message to.
     ///
-    /// * the inventory says whether this describes something the operator runs,
-    ///   at the version it holds, in a state `[LSV26 §5(3)]`'s register allows
-    ///   it to be reported in;
-    /// * the accepted table says whether the consumer on the other end has an
-    ///   object to attach the message to at all.
-    ///
-    /// They agree until the estate moves, and between snapshots the estate
-    /// always has. Checking only the first published a well-formed document
-    /// addressed to versions nobody had, which `[DATEX-II-Profil]` gives a
-    /// consumer no way to resolve and no way to complain about (D308).
+    /// They differ whenever the estate has changed since the last table.
     ///
     /// # Errors
     ///
-    /// [`PoiError::FacilityNotPublished`] or [`PoiError::VersionNotPublished`]
-    /// when an update addresses something this feed's own inventory does not
-    /// carry at that version; [`PoiError::NotInAcceptedTable`] or
-    /// [`PoiError::RateNotInAcceptedTable`] when it addresses something the
-    /// accepted table does not — the failure that is otherwise silent; and
-    /// [`PoiError::AmountNotInCents`] for a new price the profile cannot state.
+    /// [`PoiError::FacilityNotPublished`] or [`PoiError::VersionNotPublished`] when this
+    /// feed's own inventory does not carry what an update addresses at that version;
+    /// [`PoiError::NotInAcceptedTable`] or [`PoiError::RateNotInAcceptedTable`] when the
+    /// accepted table does not; and [`PoiError::AmountNotInCents`] for a new price the
+    /// profile cannot state.
     pub fn status(
         &self,
         accepted: &Published,
@@ -165,18 +126,28 @@ impl Feed<'_> {
     }
 }
 
-/// Every amount on a rate, in whole cents.
-fn in_cents(rate: &Rate) -> Result<()> {
-    for price in &rate.prices {
-        cents(&rate.id, "energyPrice", price.value)?;
+impl Rate {
+    /// Whether the profile can state every amount on this rate.
+    ///
+    /// [`Feed::check`] refuses the whole table over one rate that fails this,
+    /// so a publisher asks first and leaves that point's price out.
+    ///
+    /// # Errors
+    ///
+    /// [`PoiError::AmountNotInCents`] naming the first amount with a fraction
+    /// of a cent.
+    pub fn in_cents(&self) -> Result<()> {
+        for price in &self.prices {
+            cents(&self.id, "energyPrice", price.value)?;
+        }
+        if let Some(fee) = self.minimum_delivery_fee {
+            cents(&self.id, "minimumDeliveryFee", fee)?;
+        }
+        if let Some(fee) = self.maximum_delivery_fee {
+            cents(&self.id, "maximumDeliveryFee", fee)?;
+        }
+        Ok(())
     }
-    if let Some(fee) = rate.minimum_delivery_fee {
-        cents(&rate.id, "minimumDeliveryFee", fee)?;
-    }
-    if let Some(fee) = rate.maximum_delivery_fee {
-        cents(&rate.id, "maximumDeliveryFee", fee)?;
-    }
-    Ok(())
 }
 
 fn cents(rate: &str, field: &'static str, amount: rust_decimal::Decimal) -> Result<()> {
@@ -190,18 +161,14 @@ fn cents(rate: &str, field: &'static str, amount: rust_decimal::Decimal) -> Resu
     })
 }
 
-/// Check that every status update resolves against the table the access point
-/// **accepted**.
-///
-/// The mirror of [`check`], one party out: that one asks the operator's own
-/// inventory whether the update describes something real, this asks the
-/// consumer's copy whether it describes something it holds.
+/// Check that every status update resolves against the table the access point accepted.
+/// [`check`] asks the operator's own inventory instead.
 ///
 /// # Errors
 ///
-/// [`PoiError::NotInAcceptedTable`] for a facility reference the accepted table
-/// cannot resolve, and [`PoiError::RateNotInAcceptedTable`] for a price update
-/// addressed to a rate it never named.
+/// [`PoiError::NotInAcceptedTable`] for a facility reference the accepted table cannot
+/// resolve, and [`PoiError::RateNotInAcceptedTable`] for a price update addressed to a
+/// rate it never named.
 pub fn resolves(accepted: &Published, updates: &[PointUpdate]) -> Result<()> {
     for update in updates {
         for facility in [&update.site, &update.station, &update.point] {
@@ -232,11 +199,8 @@ pub fn resolves(accepted: &Published, updates: &[PointUpdate]) -> Result<()> {
 ///
 /// # Errors
 ///
-/// [`PoiError::FacilityNotPublished`] when a reference names something absent,
-/// and [`PoiError::VersionNotPublished`] when it names the right object at the
-/// wrong version. The second is the one worth having a type for: it is
-/// indistinguishable from a working feed until somebody notices a charger
-/// missing from a map.
+/// [`PoiError::FacilityNotPublished`] when a reference names something absent, and
+/// [`PoiError::VersionNotPublished`] when it names the right object at the wrong version.
 pub fn check(sites: &[Site], updates: &[PointUpdate]) -> Result<()> {
     for update in updates {
         let site = sites
@@ -265,11 +229,8 @@ pub fn check(sites: &[Site], updates: &[PointUpdate]) -> Result<()> {
             })?;
         agree(&point.facility, &update.point)?;
 
-        // …and the register has the last word on what may be said about it.
-        // `ChargingPoint::report` enforces this at construction against the
-        // point the caller held; this asks the same question of the point this
-        // feed actually publishes, which catches an update built against one
-        // inventory and sent against another.
+        // `ChargingPoint::report` checked the status against the caller's point. Check it
+        // against the published one too, which may come from another inventory.
         point.report(update.report.status())?;
     }
     Ok(())
@@ -319,9 +280,7 @@ mod tests {
     }
 
     fn update(point: Facility) -> PointUpdate {
-        // Through the published point, because that is the only constructor:
-        // a status a caller can state beside a point is one every test walks
-        // around (D217).
+        // Through the published point, which is the only constructor.
         let sites = inventory();
         let published = &sites[0].stations[0].points[0];
         PointUpdate {
@@ -338,9 +297,8 @@ mod tests {
 
     #[test]
     fn a_status_for_a_version_the_table_never_published_is_an_error_and_not_a_silence() {
-        // The table publishes version 1. The status job, having been restarted
-        // after somebody edited a connector, addresses version 2. Every
-        // consumer drops it, and the charger vanishes from the map.
+        // The table publishes version 1 and the status job addresses version 2, so every
+        // consumer would drop the message.
         let refused = check(
             &inventory(),
             &[update(Facility::new("point").at_version(2))],

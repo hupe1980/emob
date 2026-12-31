@@ -1,9 +1,8 @@
-//! Spec 064: a uid two roaming partners hold. Every holder is asked at once,
-//! under one deadline, and the tap is the card of the one that allowed it;
-//! nobody charges on a guess, and the collision is in the journal.
+//! A uid two roaming partners hold. Every holder is asked at once, under one deadline,
+//! and the tap is the card of the one that allowed it. The collision is in the journal.
 //!
-//! Each partner is a small HTTP server that records what it is sent and
-//! answers real-time authorisation as its test chooses.
+//! Each partner is a small HTTP server that records what it is sent and answers real-time
+//! authorisation as its test chooses.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -11,7 +10,6 @@ use std::time::{Duration, Instant};
 use emob_core::{PartyId, Role};
 use emob_service::Actor;
 use emob_service::journal::{Journal, Personal, Store};
-use ocpi_kit::client::ClientConfig;
 use ocpi_kit::server::{AuthenticatedPeer, RequestContext, SessionsSender, TokensReceiver};
 use ocpi_kit::transport::{PageQuery, RequestIds, TokenRole};
 use ocpi_kit::types::PartyRef;
@@ -228,8 +226,7 @@ async fn world(name: &str, says: [Says; 3]) -> World {
         party("DE*EMB"),
         &csmsd().await,
         "service".into(),
-        ClientConfig::for_testing(),
-        ReachBack::allowing(["127.0.0.1"]),
+        ReachBack::allowing(["127.0.0.1"]).unwrap(),
     )
     .unwrap();
     let parties = emob_service::estate::Parties {
@@ -413,7 +410,9 @@ async fn sr_447_sr_448_the_one_holder_that_allows_it_is_the_card_and_nobody_else
     // The session goes to that partner and no other holder, and so does the
     // record: it is routed by the issuer the answer named.
     world.cpo.session_changed(&session(UID, B)).unwrap();
-    world.cpo.drain().await;
+    for peer in world.cpo.owing() {
+        world.cpo.drain_to(&peer).await;
+    }
     let sessions = |peer: &str| {
         world.seen[peer]
             .lock()
@@ -745,7 +744,9 @@ async fn sr_448_the_session_keeps_the_method_of_its_tap() {
     let mut later = session(UID, B);
     later.at += time::Duration::minutes(5);
     world.cpo.session_changed(&later).unwrap();
-    world.cpo.drain().await;
+    for peer in world.cpo.owing() {
+        world.cpo.drain_to(&peer).await;
+    }
 
     let told: Vec<Value> = world.seen[B]
         .lock()
@@ -1037,8 +1038,7 @@ async fn a_card_of_a_partner_the_estate_no_longer_grants_starts_nothing() {
         party("DE*EMB"),
         "http://127.0.0.1:9",
         "service".into(),
-        ClientConfig::for_testing(),
-        ReachBack::strict(),
+        ReachBack::strict().unwrap(),
     )
     .unwrap();
     let ask = Ask {

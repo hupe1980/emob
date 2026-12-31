@@ -1,6 +1,5 @@
-//! emob as a roaming partner's CPO (spec 051): what a partner eMSP's app
-//! reads of emob's stations and prices, how its cards charge here, how it sees
-//! the session, and how it starts one.
+//! emob as a roaming partner's CPO: what a partner eMSP's app reads of emob's stations
+//! and prices, how its cards charge here, how it sees the session, and how it starts one.
 //!
 //! | Module | Interface | What it is built from |
 //! |---|---|---|
@@ -10,14 +9,12 @@
 //! | Sessions | Sender, and PUT to the issuer's Receiver | `de.emob.session.changed` |
 //! | Commands | Receiver | `csmsd`'s remote start, stop and hold |
 //!
-//! A card a partner holds is answered at the tap by [`authorize`]: `ALWAYS`
-//! from the held list, `ALLOWED` and `ALLOWED_OFFLINE` by the issuer in real
-//! time with the held list behind it, `NEVER` by the issuer only
-//! `[OCPI 2.3.0 §mod_tokens_whitelisttype_enum]`.
+//! A card a partner holds is answered at the tap by [`authorize`]: `ALWAYS` from the held
+//! list, `ALLOWED` and `ALLOWED_OFFLINE` by the issuer in real time with the held list
+//! behind it, `NEVER` by the issuer only `[OCPI 2.3.0 §mod_tokens_whitelisttype_enum]`.
 //!
-//! A uid two partners hold is a collision (spec 064): every holder is asked
-//! at once, and the tap is the card of the one that allowed it. No list is
-//! read, and nobody charges on a guess.
+//! A uid two partners hold is a collision: every holder is asked at once, and the tap is
+//! the card of the one that allowed it. No list is read.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, RwLock};
@@ -45,16 +42,18 @@ use ocpi_kit::v2_3_0::tokens::{
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::node::{Event, Node};
+use crate::dispatch::{Failure, resuming};
+use crate::node::{Event, Node, NodeError};
+use crate::peering::Registration;
 use crate::reach::ReachBack;
 
-/// The most commands one partner may send in a minute (SR-394).
+/// The most commands one partner may send in a minute.
 pub const COMMANDS_PER_MINUTE: u32 = 10;
 /// How long a command's pre-authorisation lets its card start at its EVSE.
 pub const PRE_AUTHORISED: time::Duration = time::Duration::minutes(5);
-/// The longest a real-time authorisation at the issuer may take (SR-392).
+/// The longest a real-time authorisation at the issuer may take.
 pub const REAL_TIME: Duration = Duration::from_millis(1500);
-/// What `csmsd` needs of its own budget to read the answer (SR-449).
+/// What `csmsd` needs of its own budget to read the answer.
 pub const MARGIN: Duration = Duration::from_millis(100);
 /// How long a completed session stays listed for the issuer's `GET`.
 pub const KEPT: time::Duration = time::Duration::days(31);
@@ -129,6 +128,25 @@ pub struct Sent {
     pub transaction: String,
     /// The session.
     pub session: Session,
+    /// Whether the issuer has yet to answer for this state of it.
+    pub owed: bool,
+}
+
+/// Why a session's change was not taken.
+#[derive(Debug, thiserror::Error)]
+pub enum SessionError {
+    /// Nobody to send it to.
+    #[error("no registered partner issues {0}'s cards")]
+    NoIssuer(PartyId),
+    /// Deliveries arrive out of order; a session only moves forward.
+    #[error("a newer state of the session is held")]
+    Older,
+    /// A field OCPI cannot carry.
+    #[error("the session cannot be written as OCPI: {0}")]
+    Unwritable(serde_json::Error),
+    /// Nothing was recorded.
+    #[error(transparent)]
+    Node(#[from] NodeError),
 }
 
 /// The CPO side's folded state: what the journal says.
@@ -151,7 +169,7 @@ pub struct Held {
     raised: u64,
 }
 
-/// A uid two or more partners hold a valid card of (SR-450).
+/// A uid two or more partners hold a valid card of.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Collision {
     /// The keyed digest of the uid.
@@ -323,8 +341,32 @@ impl Held {
                 station,
                 transaction,
                 session,
+                owed: true,
             },
         );
+    }
+
+    pub(crate) fn delivered(&mut self, station: String, transaction: String) {
+        if let Some(sent) = self.sent.get_mut(&(station, transaction)) {
+            sent.owed = false;
+        }
+    }
+
+    /// The sessions a platform has yet to answer for, when it takes any.
+    fn owed_to<'a>(&'a self, to: &'a Registration) -> impl Iterator<Item = Key> + 'a {
+        self.sent
+            .iter()
+            .filter(|(_, sent)| {
+                sent.owed
+                    && to
+                        .roles
+                        .contains(&(sent.issuer.clone(), emob_core::Role::Emsp))
+                    && to.endpoint("sessions", "RECEIVER").is_some()
+            })
+            .map(|((station, transaction), _)| Key::Session {
+                station: station.clone(),
+                transaction: transaction.clone(),
+            })
     }
 
     /// Every partner's card of a uid.
@@ -405,8 +447,8 @@ impl Held {
     }
 }
 
-/// What a partner reads of emob: Locations and Tariffs, and what could not be
-/// published with the reason (spec 051).
+/// What a partner reads of emob: Locations and Tariffs, and what could not be published
+/// with the reason.
 #[derive(Debug, Default, Clone)]
 pub struct Published {
     /// Every Location, by id.
@@ -417,8 +459,44 @@ pub struct Published {
     pub excluded: Vec<Excluded>,
     /// Each EVSE uid's station and Location.
     pub evses: BTreeMap<String, (String, String)>,
-    /// When `csmsd`'s points were last read.
+    /// When `csmsd`'s points were last asked for.
     pub fetched: Option<time::OffsetDateTime>,
+    /// When `csmsd` announced the status of an EVSE, where that was after
+    /// `fetched`.
+    announced: BTreeMap<String, time::OffsetDateTime>,
+}
+
+impl Published {
+    fn evse(&self, uid: &str) -> Option<&Evse> {
+        let (_, location) = self.evses.get(uid)?;
+        let mut evses = self.locations.get(location)?.evses.iter();
+        evses.find(|evse| evse.uid.as_str() == uid)
+    }
+
+    /// Whether the status held of an EVSE is newer than `at`. A listed status
+    /// carries its station's clock, which may run ahead, so it is taken for no
+    /// newer than the list itself.
+    fn knows_newer(&self, uid: &str, at: time::OffsetDateTime) -> bool {
+        let listed = self
+            .evse(uid)
+            .zip(self.fetched)
+            .is_some_and(|(held, asked)| held.last_updated > at.into() && asked > at);
+        self.announced.get(uid).map_or(listed, |held| *held > at)
+    }
+
+    /// Set an EVSE's status, answering with its Location's id.
+    fn announce(&mut self, uid: &str, status: &Status, at: time::OffsetDateTime) -> Option<String> {
+        let (_, id) = self.evses.get(uid)?;
+        let location = self.locations.get_mut(id)?;
+        for evse in &mut location.evses {
+            if evse.uid.as_str() == uid {
+                evse.status = status.clone();
+                evse.last_updated = at.into();
+            }
+        }
+        location.last_updated = at.into();
+        Some(id.clone())
+    }
 }
 
 /// One thing left out of what partners read.
@@ -430,9 +508,8 @@ pub struct Excluded {
     pub reason: String,
 }
 
-/// Build what partners read from `csmsd`'s public points and the estate's
-/// tariffs, as they stand `now` — what does not cross is left out with its
-/// reason, never truncated (constitution VIII).
+/// Build what partners read from `csmsd`'s public points and the estate's tariffs, as
+/// they stand `now`. What does not cross is left out with its reason, never truncated.
 #[must_use]
 pub fn publish(
     operator: &PartyId,
@@ -529,38 +606,61 @@ pub struct Pushed {
     pub waiting: usize,
 }
 
-/// One object owed to a partner: the latest state wins.
-#[derive(Debug, Clone)]
-pub enum Push {
-    /// A whole Location.
-    Location(Box<Location>),
-    /// An EVSE's status.
-    Status {
-        /// Its Location.
-        location: String,
-        /// The EVSE.
-        evse: String,
-        /// Its status.
-        status: Status,
-        /// When it changed.
-        at: time::OffsetDateTime,
-    },
-    /// A Tariff.
-    Tariff(Box<Tariff>),
+/// What is owed to a partner. A Location goes before the sessions and statuses
+/// that name it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Key {
+    /// A Location, by id.
+    Location(String),
+    /// A Tariff, by id.
+    Tariff(String),
     /// A session, to its issuer.
-    Session(Box<Session>),
+    Session {
+        /// The station.
+        station: String,
+        /// The transaction.
+        transaction: String,
+    },
+    /// An EVSE's status, by uid.
+    Status(String),
 }
 
-impl Push {
-    fn key(&self) -> String {
+impl Key {
+    /// The module whose Receiver takes it.
+    fn module(&self) -> &'static str {
         match self {
-            Self::Location(location) => format!("location/{}", location.id.as_str()),
-            Self::Status { evse, .. } => format!("status/{evse}"),
-            Self::Tariff(tariff) => format!("tariff/{}", tariff.id.as_str()),
-            Self::Session(session) => format!("session/{}", session.id.as_str()),
+            Self::Location(_) | Self::Status(_) => "locations",
+            Self::Tariff(_) => "tariffs",
+            Self::Session { .. } => "sessions",
         }
     }
 }
+
+/// An owed object as it stands when it is sent: the latest state wins.
+#[derive(Debug, Clone, PartialEq)]
+enum Push {
+    /// A whole Location.
+    Location(Box<Location>),
+    /// An EVSE's status.
+    Status(Announced),
+    /// A Tariff.
+    Tariff(Box<Tariff>),
+    /// A session.
+    Session(Box<Session>),
+}
+
+/// An EVSE's status as `csmsd` announced it.
+#[derive(Debug, Clone, PartialEq)]
+struct Announced {
+    location: String,
+    evse: String,
+    status: Status,
+    at: time::OffsetDateTime,
+}
+
+/// What waits for a partner beside its sessions. In memory: a restarted node
+/// pushes every Location and Tariff again.
+type Queue = BTreeMap<Key, Option<Announced>>;
 
 /// The CPO side's handlers and their shared state.
 pub struct Cpo<J: emob_service::journal::Journal> {
@@ -583,17 +683,29 @@ struct Inner<J: emob_service::journal::Journal> {
     csmsd: String,
     service: String,
     http: reqwest::Client,
-    client: OcpiClient,
     reach: ReachBack,
     budget: Mutex<BTreeMap<String, (Instant, u32)>>,
-    queue: Mutex<BTreeMap<String, BTreeMap<String, Push>>>,
+    queue: Mutex<BTreeMap<String, Queue>>,
+    /// What each partner last went silent on.
+    silent_on: Mutex<BTreeMap<String, Key>>,
     pushed: Mutex<BTreeMap<String, Pushed>>,
     welcomed: Mutex<std::collections::BTreeSet<String>>,
+    /// When each partner's card list was last asked for, read or not.
+    pull_tried: Mutex<BTreeMap<String, Instant>>,
 }
 
 fn lock<T>(held: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     held.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The registered platforms holding the eMSP role.
+fn emsps<J: emob_service::journal::Journal>(node: &Node<J>) -> impl Iterator<Item = &Registration> {
+    node.state().peers().registered().filter(|r| {
+        r.roles
+            .iter()
+            .any(|(_, role)| *role == emob_core::Role::Emsp)
+    })
 }
 
 /// Whether the caller is a registered partner holding the eMSP role, and the
@@ -625,12 +737,11 @@ impl<J: emob_service::journal::Journal> Cpo<J> {
     ///
     /// # Errors
     ///
-    /// The OCPI client could not be built, or the operator is not a party.
+    /// The HTTP client could not be built, or the operator is not a party.
     pub fn new(
         node: &Arc<Mutex<Node<J>>>,
         estate: &crate::daemon::Estate,
         service: &emob_service::Secret,
-        config: &ocpi_kit::client::ClientConfig,
         reach: &ReachBack,
     ) -> anyhow::Result<Self> {
         Self::reaching(
@@ -638,7 +749,6 @@ impl<J: emob_service::journal::Journal> Cpo<J> {
             estate.parties.operator.clone(),
             &estate.services.csmsd,
             service.expose().to_owned(),
-            config.clone(),
             reach.clone(),
         )
     }
@@ -648,13 +758,12 @@ impl<J: emob_service::journal::Journal> Cpo<J> {
     ///
     /// # Errors
     ///
-    /// The OCPI client could not be built, or the operator is not a party.
+    /// The HTTP client could not be built, or the operator is not a party.
     pub fn reaching(
         node: Arc<Mutex<Node<J>>>,
         operator: PartyId,
         csmsd: &str,
         service: String,
-        config: ocpi_kit::client::ClientConfig,
         reach: ReachBack,
     ) -> anyhow::Result<Self> {
         let me = PartyRef::new(operator.country_code(), operator.party_id())
@@ -670,13 +779,13 @@ impl<J: emob_service::journal::Journal> Cpo<J> {
                 http: reqwest::Client::builder()
                     .timeout(Duration::from_secs(10))
                     .build()?,
-                client: OcpiClient::with_config(config)
-                    .map_err(|error| anyhow::anyhow!("the OCPI client: {error}"))?,
                 reach,
                 budget: Mutex::new(BTreeMap::new()),
                 queue: Mutex::new(BTreeMap::new()),
+                silent_on: Mutex::new(BTreeMap::new()),
                 pushed: Mutex::new(BTreeMap::new()),
                 welcomed: Mutex::new(std::collections::BTreeSet::new()),
+                pull_tried: Mutex::new(BTreeMap::new()),
             }),
         })
     }
@@ -737,10 +846,35 @@ impl<J: emob_service::journal::Journal> Cpo<J> {
     #[must_use]
     pub fn pushes(&self) -> BTreeMap<String, Pushed> {
         let mut pushed = lock(&self.inner.pushed).clone();
-        for (peer, queue) in lock(&self.inner.queue).iter() {
-            pushed.entry(peer.clone()).or_default().waiting = queue.len();
+        for (peer, waiting) in self.waiting() {
+            pushed.entry(peer).or_default().waiting = waiting;
         }
         pushed
+    }
+
+    /// The platforms something is owed to.
+    #[must_use]
+    pub fn owing(&self) -> Vec<String> {
+        self.waiting().into_keys().collect()
+    }
+
+    fn waiting(&self) -> BTreeMap<String, usize> {
+        let mut waiting: BTreeMap<String, usize> = lock(&self.inner.queue)
+            .iter()
+            .map(|(peer, queue)| (peer.clone(), queue.len()))
+            .collect();
+        let node = self.node();
+        for to in emsps(&node) {
+            *waiting.entry(to.peer_id.clone()).or_default() += node.state().cpo.owed_to(to).count();
+        }
+        waiting.retain(|_, count| *count > 0);
+        waiting
+    }
+
+    fn registration(&self, peer_id: &str) -> Option<Registration> {
+        let node = self.node();
+        let mut registered = node.state().peers().registered();
+        registered.find(|r| r.peer_id == peer_id).cloned()
     }
 
     /// Read `csmsd`'s public points and rebuild what partners read; queue a
@@ -755,30 +889,41 @@ impl<J: emob_service::journal::Journal> Cpo<J> {
         parties: &emob_service::estate::Parties,
         tariffs: &BTreeMap<String, emob_tariff::TariffHistory>,
     ) -> anyhow::Result<()> {
+        // Stamped before the list is read: what was announced since is newer.
+        let asked = time::OffsetDateTime::now_utc();
         let points = self.points().await?;
-        let now = time::OffsetDateTime::now_utc();
-        let fresh = publish(&self.inner.operator, parties, &points, tariffs, now);
-        let before = self.published();
-        let mut pushes = Vec::new();
-        for (id, location) in &fresh.locations {
-            if before.locations.get(id) != Some(location) {
-                pushes.push(Push::Location(Box::new(location.clone())));
+        let mut fresh = publish(&self.inner.operator, parties, &points, tariffs, asked);
+        let mut changed = Vec::new();
+        {
+            let mut held = self
+                .inner
+                .published
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (evse, at) in &held.announced {
+                if *at > asked
+                    && let Some(status) = held.evse(evse).map(|evse| evse.status.clone())
+                    && fresh.announce(evse, &status, *at).is_some()
+                {
+                    fresh.announced.insert(evse.clone(), *at);
+                }
             }
+            if held.fetched.is_some() {
+                for (id, location) in &fresh.locations {
+                    if held.locations.get(id) != Some(location) {
+                        changed.push(Key::Location(id.clone()));
+                    }
+                }
+                for (id, tariff) in &fresh.tariffs {
+                    if held.tariffs.get(id) != Some(tariff) {
+                        changed.push(Key::Tariff(id.clone()));
+                    }
+                }
+            }
+            *held = fresh;
         }
-        for (id, tariff) in &fresh.tariffs {
-            if before.tariffs.get(id) != Some(tariff) {
-                pushes.push(Push::Tariff(Box::new(tariff.clone())));
-            }
-        }
-        *self
-            .inner
-            .published
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = fresh;
-        if before.fetched.is_some() {
-            for push in pushes {
-                self.queue_to_all(&push);
-            }
+        for key in changed {
+            self.queue_to_all(&key, None);
         }
         Ok(())
     }
@@ -816,41 +961,27 @@ impl<J: emob_service::journal::Journal> Cpo<J> {
     /// Every registered eMSP partner, with the Receiver it published for
     /// `module`.
     fn receivers(&self, module: &str) -> Vec<String> {
-        self.node()
-            .state()
-            .peers()
-            .registered()
-            .filter(|r| {
-                r.roles
-                    .iter()
-                    .any(|(_, role)| *role == emob_core::Role::Emsp)
-            })
+        emsps(&self.node())
             .filter(|r| r.endpoint(module, "RECEIVER").is_some())
             .map(|r| r.peer_id.clone())
             .collect()
     }
 
-    fn queue_to(&self, peer: &str, push: Push) {
+    fn queue_to(&self, peer: &str, key: Key, announced: Option<Announced>) {
         lock(&self.inner.queue)
             .entry(peer.to_owned())
             .or_default()
-            .insert(push.key(), push);
+            .insert(key, announced);
     }
 
-    fn queue_to_all(&self, push: &Push) {
-        let module = match push {
-            Push::Location(_) | Push::Status { .. } => "locations",
-            Push::Tariff(_) => "tariffs",
-            Push::Session(_) => "sessions",
-        };
-        for peer in self.receivers(module) {
-            self.queue_to(&peer, push.clone());
+    fn queue_to_all(&self, key: &Key, announced: Option<&Announced>) {
+        for peer in self.receivers(key.module()) {
+            self.queue_to(&peer, key.clone(), announced.cloned());
         }
     }
 
-    /// The minute's work: read `csmsd`'s points again, push everything to a
-    /// partner that registered since, and read each partner's cards that are
-    /// due (FR-004).
+    /// The minute's work: read `csmsd`'s points again, and push everything to a
+    /// partner that registered since.
     pub async fn tick(
         &self,
         parties: &emob_service::estate::Parties,
@@ -862,17 +993,7 @@ impl<J: emob_service::journal::Journal> Cpo<J> {
         let fresh: Vec<String> = {
             let node = self.node();
             let mut welcomed = lock(&self.inner.welcomed);
-            let registered: Vec<String> = node
-                .state()
-                .peers()
-                .registered()
-                .filter(|r| {
-                    r.roles
-                        .iter()
-                        .any(|(_, role)| *role == emob_core::Role::Emsp)
-                })
-                .map(|r| r.peer_id.clone())
-                .collect();
+            let registered: Vec<String> = emsps(&node).map(|r| r.peer_id.clone()).collect();
             welcomed.retain(|peer| registered.contains(peer));
             registered
                 .into_iter()
@@ -886,21 +1007,19 @@ impl<J: emob_service::journal::Journal> Cpo<J> {
         } else {
             lock(&self.inner.welcomed).retain(|peer| !fresh.contains(peer));
         }
-        self.pull_cards().await;
     }
 
     /// A partner just registered: everything it may read, pushed once.
     pub fn welcome(&self, peer_id: &str) {
         let published = self.published();
-        for location in published.locations.into_values() {
-            self.queue_to(peer_id, Push::Location(Box::new(location)));
-        }
-        for tariff in published.tariffs.into_values() {
-            self.queue_to(peer_id, Push::Tariff(Box::new(tariff)));
+        let locations = published.locations.into_keys().map(Key::Location);
+        for key in locations.chain(published.tariffs.into_keys().map(Key::Tariff)) {
+            self.queue_to(peer_id, key, None);
         }
     }
 
-    /// A point changed: its EVSE's status, to every partner (spec 051).
+    /// A point changed: its EVSE's status, to every partner. One that arrives behind a
+    /// newer one is dropped.
     pub fn point_changed(&self, changed: &emob_events::point::Changed) {
         let status = emob_roam::ocpi::location::evse_status(
             PointStatus::from_profile_str(&changed.status).unwrap_or(PointStatus::Unknown),
@@ -912,40 +1031,42 @@ impl<J: emob_service::journal::Journal> Cpo<J> {
                 .published
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let Some((_, location_id)) = published.evses.get(&evse).cloned() else {
+            if published.knows_newer(&evse, changed.at) {
+                return;
+            }
+            let Some(location) = published.announce(&evse, &status, changed.at) else {
                 return;
             };
-            if let Some(location) = published.locations.get_mut(&location_id) {
-                for held in &mut location.evses {
-                    if held.uid.as_str() == evse {
-                        held.status = status.clone();
-                        held.last_updated = changed.at.into();
-                    }
-                }
-                location.last_updated = changed.at.into();
-            }
-            location_id
+            published.announced.insert(evse.clone(), changed.at);
+            location
         };
-        self.queue_to_all(&Push::Status {
-            location,
-            evse,
-            status,
-            at: changed.at,
-        });
+        self.queue_to_all(
+            &Key::Status(evse.clone()),
+            Some(&Announced {
+                location,
+                evse,
+                status,
+                at: changed.at,
+            }),
+        );
     }
 
-    /// A partner card's session changed: journal it and send it to the issuer
-    /// (SR-395).
+    /// A partner card's session changed: journal it and send it to the issuer.
     ///
     /// # Errors
     ///
-    /// The session names no issuer this node peers with, or the journal
-    /// refused it.
-    pub fn session_changed(&self, changed: &emob_events::session::Changed) -> anyhow::Result<()> {
+    /// [`SessionError`]: nobody peers with this node for the card, a newer
+    /// state is held, or the journal refused it.
+    pub fn session_changed(
+        &self,
+        changed: &emob_events::session::Changed,
+    ) -> Result<(), SessionError> {
         let issuer = changed.card.issuer.clone();
         let location = changed.location.clone();
-        let (peer_id, auth_method) = {
-            let node = self.node();
+        // One lock from what is held to what is noted, so that of two changes
+        // at once the newer one stands.
+        let mut node = self.node();
+        let auth_method = {
             let held = &node.state().cpo;
             let card = held.card_of(&issuer, &changed.card.uid);
             let commanded = changed
@@ -958,11 +1079,14 @@ impl<J: emob_service::journal::Journal> Cpo<J> {
             let told = held
                 .sent
                 .get(&(changed.station.clone(), changed.session.clone()))
-                .map(|sent| sent.session.auth_method.as_str().to_owned());
+                .map(|sent| &sent.session);
+            if told.is_some_and(|told| supersedes(told, changed)) {
+                return Err(SessionError::Older);
+            }
             // A shared uid is settled by asking, whatever its list says.
             let shared = held.valid_holders(&changed.card.uid).len() > 1;
             let method = if let Some(told) = told {
-                told
+                told.auth_method.as_str().to_owned()
             } else if commanded {
                 "COMMAND".to_owned()
             } else if !shared && card.is_some_and(|c| c.token.whitelist == WhitelistType::Always) {
@@ -970,14 +1094,10 @@ impl<J: emob_service::journal::Journal> Cpo<J> {
             } else {
                 "AUTH_REQUEST".to_owned()
             };
-            let peer = node
-                .state()
-                .peers()
-                .registered()
-                .find(|r| r.roles.contains(&(issuer.clone(), emob_core::Role::Emsp)))
-                .map(|r| r.peer_id.clone())
-                .ok_or_else(|| anyhow::anyhow!("no registered partner issues {issuer}'s cards"))?;
-            (peer, method)
+            if !emsps(&node).any(|r| r.roles.contains(&(issuer.clone(), emob_core::Role::Emsp))) {
+                return Err(SessionError::NoIssuer(issuer));
+            }
+            method
         };
         let (station, transaction) = (changed.station.clone(), changed.session.clone());
         let session: Session = serde_json::from_value(json!({
@@ -1006,171 +1126,265 @@ impl<J: emob_service::journal::Journal> Cpo<J> {
                 emob_events::session::State::Invalid => "INVALID",
             },
             "last_updated": rfc3339(changed.at),
-        }))?;
-        self.node().note(
+        }))
+        .map_err(SessionError::Unwritable)?;
+        node.note(
             &Actor::station(&changed.station).unwrap_or(Actor::Timer),
             Event::SessionSent {
                 issuer: issuer.clone(),
                 station,
                 transaction,
-                session: Personal::new(
-                    format!("{issuer}/{}", changed.card.uid),
-                    Box::new(session.clone()),
-                ),
+                session: Personal::new(format!("{issuer}/{}", changed.card.uid), Box::new(session)),
             },
         )?;
-        self.queue_to(&peer_id, Push::Session(Box::new(session)));
         Ok(())
     }
 
-    /// Send every queued push once; what fails stays queued, latest state
-    /// first.
-    pub async fn drain(&self) {
-        let queued: Vec<(String, Vec<Push>)> = lock(&self.inner.queue)
-            .iter()
-            .map(|(peer, pushes)| (peer.clone(), pushes.values().cloned().collect()))
-            .collect();
-        for (peer_id, pushes) in queued {
-            let Some(registration) = self
-                .node()
-                .state()
-                .peers()
-                .registered()
-                .find(|r| r.peer_id == peer_id)
-                .cloned()
-            else {
-                lock(&self.inner.queue).remove(&peer_id);
+    /// Send a platform what it is owed, each object once and as it stands now.
+    /// What fails stays owed; when the platform takes nothing at all the pass
+    /// ends, and the next one begins behind the object it went silent on.
+    pub async fn drain_to(&self, peer_id: &str) {
+        let Some(to) = self.registration(peer_id) else {
+            lock(&self.inner.queue).remove(peer_id);
+            return;
+        };
+        let key = self.node().key();
+        let peer = match to.as_client_peer(&key, &self.inner.me) {
+            Ok(peer) => peer,
+            Err(error) => return self.failed(peer_id, error.to_string()),
+        };
+        let mut owed: Vec<Key> = self.node().state().cpo.owed_to(&to).collect();
+        if let Some(queue) = lock(&self.inner.queue).get_mut(peer_id) {
+            // It may have registered anew without a Receiver.
+            queue.retain(|key, _| to.endpoint(key.module(), "RECEIVER").is_some());
+            owed.extend(queue.keys().cloned());
+        }
+        owed.sort();
+        let after = lock(&self.inner.silent_on).remove(peer_id);
+        let owed = resuming(owed, |key| after.as_ref().is_none_or(|after| key > after));
+
+        let mut clients: BTreeMap<&str, Option<OcpiClient>> = BTreeMap::new();
+        for key in owed {
+            let module = key.module();
+            let Some(url) = to.endpoint(module, "RECEIVER") else {
                 continue;
             };
-            let key = self.node().key();
-            let peer = match registration.as_client_peer(&key, &self.inner.me) {
-                Ok(peer) => peer,
+            let Some(push) = self.as_it_stands(peer_id, &key) else {
+                self.unqueue(peer_id, &key, None);
+                continue;
+            };
+            if !clients.contains_key(module) {
+                let client = match self.inner.reach.to(url).await {
+                    Ok(client) => Some(client.clone()),
+                    Err(why) => {
+                        self.failed(peer_id, why);
+                        None
+                    }
+                };
+                clients.insert(module, client);
+            }
+            let Some(client) = clients.get(module).and_then(Option::as_ref) else {
+                continue;
+            };
+            let answered = self
+                .push(&client.peer(&peer, self.inner.me.clone()), &push)
+                .await;
+            let refused = match answered {
+                Ok(()) => {
+                    lock(&self.inner.pushed)
+                        .entry(peer_id.to_owned())
+                        .or_default()
+                        .ok_at = Some(time::OffsetDateTime::now_utc());
+                    None
+                }
                 Err(error) => {
-                    self.failed(&peer_id, error.to_string());
-                    continue;
+                    let why = crate::inbound::clause(&error);
+                    self.failed(peer_id, why.clone());
+                    match Failure::of(&error) {
+                        Failure::Closed => {
+                            lock(&self.inner.silent_on).insert(peer_id.to_owned(), key);
+                            return;
+                        }
+                        // An answer to a withdrawn token is no verdict, and a
+                        // Location not known yet may still arrive.
+                        Failure::Judged
+                            if !unknown_location(&error)
+                                && self
+                                    .registration(peer_id)
+                                    .is_some_and(|held| held.incoming == to.incoming) =>
+                        {
+                            Some(why)
+                        }
+                        _ => continue,
+                    }
                 }
             };
-            for push in pushes {
-                let target = match &push {
-                    Push::Session(_) => "sessions",
-                    Push::Tariff(_) => "tariffs",
-                    _ => "locations",
-                };
-                let Some(url) = registration.endpoint(target, "RECEIVER") else {
-                    lock(&self.inner.queue)
-                        .entry(peer_id.clone())
-                        .or_default()
-                        .remove(&push.key());
-                    continue;
-                };
-                if let Err(why) = self.inner.reach.admit(url).await {
-                    self.failed(&peer_id, why);
-                    continue;
-                }
-                let session = self.inner.client.peer(&peer, self.inner.me.clone());
-                let owner = self.inner.me.clone();
-                let sent = match &push {
-                    Push::Location(location) => {
-                        session
-                            .locations_receiver()
-                            .put_location(&owner, location)
-                            .await
-                    }
-                    Push::Status {
-                        location,
-                        evse,
-                        status,
-                        at,
-                    } => {
-                        let patch: Patch<Evse> = match serde_json::from_value(json!({
-                            "status": status,
-                            "last_updated": rfc3339(*at),
-                        })) {
-                            Ok(patch) => patch,
-                            Err(error) => {
-                                self.failed(&peer_id, error.to_string());
-                                continue;
-                            }
-                        };
-                        session
-                            .locations_receiver()
-                            .patch(&owner, location, Some(evse), None, &patch)
-                            .await
-                    }
-                    Push::Tariff(tariff) => {
-                        session.tariffs_receiver().put_tariff(&owner, tariff).await
-                    }
-                    Push::Session(sent) => self.push_session(&session, sent).await,
-                };
-                match sent {
-                    Ok(()) => {
-                        let mut queue = lock(&self.inner.queue);
-                        if let Some(pending) = queue.get_mut(&peer_id) {
-                            // Only if nothing newer replaced it meanwhile.
-                            if pending
-                                .get(&push.key())
-                                .is_some_and(|held| same(held, &push))
-                            {
-                                pending.remove(&push.key());
-                            }
-                        }
-                        lock(&self.inner.pushed)
-                            .entry(peer_id.clone())
-                            .or_default()
-                            .ok_at = Some(time::OffsetDateTime::now_utc());
-                    }
-                    Err(error) => self.failed(&peer_id, crate::inbound::clause(&error)),
-                }
+            match (&key, &push) {
+                (
+                    Key::Session {
+                        station,
+                        transaction,
+                    },
+                    Push::Session(session),
+                ) => self.answered_for(station, transaction, session, refused),
+                _ if refused.is_none() => self.unqueue(peer_id, &key, Some(&push)),
+                _ => {}
             }
         }
     }
 
+    /// What `key` names, as it stands now; `None` when it is no longer owed.
+    fn as_it_stands(&self, peer_id: &str, key: &Key) -> Option<Push> {
+        if let Key::Session {
+            station,
+            transaction,
+        } = key
+        {
+            let node = self.node();
+            let held = &node.state().cpo.sent;
+            return held
+                .get(&(station.clone(), transaction.clone()))
+                .filter(|sent| sent.owed)
+                .map(|sent| Push::Session(Box::new(sent.session.clone())));
+        }
+        self.queued(lock(&self.inner.queue).get(peer_id)?, key)
+    }
+
+    fn queued(&self, queue: &Queue, key: &Key) -> Option<Push> {
+        let announced = queue.get(key)?;
+        let published = self
+            .inner
+            .published
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match key {
+            Key::Location(id) => {
+                let location = published.locations.get(id)?;
+                Some(Push::Location(Box::new(location.clone())))
+            }
+            Key::Tariff(id) => {
+                let tariff = published.tariffs.get(id)?;
+                Some(Push::Tariff(Box::new(tariff.clone())))
+            }
+            Key::Status(_) => announced.clone().map(Push::Status),
+            Key::Session { .. } => None,
+        }
+    }
+
+    async fn push(
+        &self,
+        partner: &ocpi_kit::client::PeerSession<'_>,
+        push: &Push,
+    ) -> Result<(), OcpiError> {
+        let owner = &self.inner.me;
+        match push {
+            Push::Location(location) => {
+                partner
+                    .locations_receiver()
+                    .put_location(owner, location)
+                    .await
+            }
+            Push::Status(said) => {
+                let patch: Patch<Evse> = serde_json::from_value(json!({
+                    "status": said.status,
+                    "last_updated": rfc3339(said.at),
+                }))
+                .map_err(|error| OcpiError::MalformedJson(error.to_string()))?;
+                partner
+                    .locations_receiver()
+                    .patch(owner, &said.location, Some(&said.evse), None, &patch)
+                    .await
+            }
+            Push::Tariff(tariff) => partner.tariffs_receiver().put_tariff(owner, tariff).await,
+            Push::Session(session) => self.push_session(partner, session).await,
+        }
+    }
+
+    /// The partner has `sent`, or nothing is left to send: no longer queued,
+    /// unless something newer replaced it meanwhile. What changes is published
+    /// before it is queued, so one look under the queue's lock settles it.
+    fn unqueue(&self, peer_id: &str, key: &Key, sent: Option<&Push>) {
+        if let Some(queue) = lock(&self.inner.queue).get_mut(peer_id)
+            && self.queued(queue, key).as_ref() == sent
+        {
+            queue.remove(key);
+        }
+    }
+
+    /// The issuer answered for a session, so a restart does not send it again.
+    fn answered_for(
+        &self,
+        station: &str,
+        transaction: &str,
+        session: &Session,
+        refused: Option<String>,
+    ) {
+        let mut node = self.node();
+        let held = &node.state().cpo.sent;
+        // Only if nothing newer replaced it meanwhile.
+        if held
+            .get(&(station.to_owned(), transaction.to_owned()))
+            .is_none_or(|held| held.session != *session)
+        {
+            return;
+        }
+        if let Err(error) = node.note(
+            &Actor::Timer,
+            Event::SessionDelivered {
+                station: station.to_owned(),
+                transaction: transaction.to_owned(),
+                refused,
+            },
+        ) {
+            tracing::error!(%error, "a session's answer could not be recorded; it is sent again");
+        }
+    }
+
     fn failed(&self, peer_id: &str, why: String) {
-        tracing::warn!(peer = %peer_id, %why, "a push to a partner failed; it stays queued");
+        tracing::warn!(peer = %peer_id, %why, "a push to a partner failed");
         let mut pushed = lock(&self.inner.pushed);
         let entry = pushed.entry(peer_id.to_owned()).or_default();
         entry.failed = Some(why);
         entry.failed_at = Some(time::OffsetDateTime::now_utc());
     }
 
-    /// Read the card list of every registered eMSP partner never read or last
-    /// read an hour ago, since that pull (`date_from`), and hold what changed
-    /// (FR-004).
-    pub async fn pull_cards(&self) {
+    /// The platforms whose card list is due: never read, or read an hour ago.
+    /// One that could not be read is tried again after a minute.
+    #[must_use]
+    pub fn cards_due(&self) -> Vec<String> {
         let now = time::OffsetDateTime::now_utc();
-        let partners: Vec<crate::peering::Registration> = {
-            let node = self.node();
-            node.state()
-                .peers()
-                .registered()
-                .filter(|r| {
-                    r.roles
-                        .iter()
-                        .any(|(_, role)| *role == emob_core::Role::Emsp)
-                })
-                .filter(|r| r.endpoint("tokens", "SENDER").is_some())
-                .filter(|r| {
-                    node.state()
-                        .cpo
-                        .pulled
+        let node = self.node();
+        let tried = lock(&self.inner.pull_tried);
+        emsps(&node)
+            .filter(|r| r.endpoint("tokens", "SENDER").is_some())
+            .filter(|r| {
+                let pulled = node.state().cpo.pulled.get(&r.peer_id);
+                pulled.is_none_or(|at| now - *at >= time::Duration::hours(1))
+                    && tried
                         .get(&r.peer_id)
-                        .is_none_or(|at| now - *at >= time::Duration::hours(1))
-                })
-                .cloned()
-                .collect()
+                        .is_none_or(|at| at.elapsed() >= Duration::from_mins(1))
+            })
+            .map(|r| r.peer_id.clone())
+            .collect()
+    }
+
+    /// Read a platform's card list, since the last read (`date_from`), and
+    /// hold what changed.
+    pub async fn pull_cards_of(&self, peer_id: &str) {
+        let Some(registration) = self.registration(peer_id) else {
+            return;
         };
-        for registration in partners {
-            let started = time::OffsetDateTime::now_utc();
-            if let Err(why) = self.pull_from(&registration, started).await {
-                tracing::warn!(peer = %registration.peer_id, %why, "a partner's cards could not be read");
-                self.failed(&registration.peer_id, format!("card list: {why}"));
-            }
+        lock(&self.inner.pull_tried).insert(peer_id.to_owned(), Instant::now());
+        let started = time::OffsetDateTime::now_utc();
+        if let Err(why) = self.pull_from(&registration, started).await {
+            tracing::warn!(peer = %peer_id, %why, "a partner's cards could not be read");
+            self.failed(peer_id, format!("card list: {why}"));
         }
     }
 
     async fn pull_from(
         &self,
-        registration: &crate::peering::Registration,
+        registration: &Registration,
         started: time::OffsetDateTime,
     ) -> anyhow::Result<()> {
         let since = self
@@ -1186,23 +1400,20 @@ impl<J: emob_service::journal::Journal> Cpo<J> {
             .filter(|(_, role)| *role == emob_core::Role::Emsp)
             .map(|(party, _)| party.clone())
             .collect();
-        if let Some(url) = registration.endpoint("tokens", "SENDER") {
-            self.inner
-                .reach
-                .admit(url)
-                .await
-                .map_err(anyhow::Error::msg)?;
-        }
+        let url = registration
+            .endpoint("tokens", "SENDER")
+            .ok_or_else(|| anyhow::anyhow!("the partner publishes none"))?;
+        let client = self.inner.reach.to(url).await.map_err(anyhow::Error::msg)?;
         let peer = registration.as_client_peer(&self.node().key(), &self.inner.me)?;
-        let session = self.inner.client.peer(&peer, self.inner.me.clone());
+        let session = client.peer(&peer, self.inner.me.clone());
         let query = PageQuery {
             date_from: since.and_then(|at| {
                 ocpi_kit::types::DateTime::from_unix_timestamp(at.unix_timestamp()).ok()
             }),
             ..PageQuery::default()
         };
-        // The partner's words are not repeated in the log or on the desk: a
-        // body can echo the token it was sent (SR-151).
+        // The partner's words are not repeated in the log or on the desk: a body can echo
+        // the token it was sent.
         let said = |error: OcpiError| anyhow::anyhow!(crate::inbound::clause(&error));
         let cards = session
             .tokens()
@@ -1242,8 +1453,8 @@ impl<J: emob_service::journal::Journal> Cpo<J> {
         Ok(())
     }
 
-    /// Hold a partner's card, and journal the collision it raises or ends:
-    /// a uid is shared while two partners hold a valid card of it (SR-450).
+    /// Hold a partner's card, and journal the collision it raises or ends: a uid is
+    /// shared while two partners hold a valid card of it.
     fn hold(
         &self,
         issuer: &PartyId,
@@ -1297,17 +1508,20 @@ impl<J: emob_service::journal::Journal> Cpo<J> {
     }
 }
 
-fn same(a: &Push, b: &Push) -> bool {
-    match (a, b) {
-        (Push::Location(x), Push::Location(y)) => x == y,
-        (Push::Tariff(x), Push::Tariff(y)) => x == y,
-        (Push::Session(x), Push::Session(y)) => {
-            x.last_updated.unix_timestamp() == y.last_updated.unix_timestamp()
-                && x.status == y.status
-        }
-        (Push::Status { at: x, .. }, Push::Status { at: y, .. }) => x == y,
-        _ => false,
-    }
+/// Whether what the issuer was told stands against `changed`: it is newer, or
+/// the session ended and `changed` still has it running. A transaction id the
+/// station used again starts after the end.
+fn supersedes(told: &Session, changed: &emob_events::session::Changed) -> bool {
+    let ended = matches!(told.status.as_str(), "COMPLETED" | "INVALID");
+    told.last_updated > changed.at.into()
+        || (ended
+            && changed.state == emob_events::session::State::Active
+            && told.last_updated >= changed.started_at.into())
+}
+
+/// `2003 Unknown Location` `[OCPI 2.3.0 §status_codes]`.
+fn unknown_location(error: &OcpiError) -> bool {
+    matches!(error, OcpiError::Remote { status_code, .. } if *status_code == StatusCode::UNKNOWN_LOCATION)
 }
 
 fn rfc3339(at: time::OffsetDateTime) -> String {
@@ -1452,8 +1666,8 @@ impl<J: emob_service::journal::Journal> TokensReceiver for Cpo<J> {
         context: RequestContext,
     ) -> Handled<Created> {
         let parties = self.admit(&context)?;
-        // The card's own party, the URL's and a declared eMSP must all be one
-        // (SR-390): a partner pushes only cards it issues.
+        // The card's own party, the URL's and a declared eMSP must all be one: a partner
+        // pushes only cards it issues.
         let issuer = party_of(token.country_code.as_str(), token.party_id.as_str())
             .filter(|party| parties.contains(party))
             .filter(|party| {
@@ -1492,7 +1706,7 @@ impl<J: emob_service::journal::Journal> TokensReceiver for Cpo<J> {
             .apply(&current)
             .map_err(|error| remote(2001, error.to_string()))?;
         // The kit holds a PUT's body to its URL; a patch is applied here, so a
-        // patch renaming the uid would overwrite another card (N72).
+        // patch renaming the uid would overwrite another card.
         if patched.uid.as_str() != token_uid {
             return Err(remote(2001, "a patch does not rename a token's uid"));
         }
@@ -1590,9 +1804,9 @@ struct Gated {
 }
 
 impl<J: emob_service::journal::Journal> Cpo<J> {
-    /// The gate every command passes (SR-394): a card of a party the caller
-    /// declared, an EVSE emob publishes, a session or reservation of its own.
-    /// A refusal is the OCPI result and why.
+    /// The gate every command passes: a card of a party the caller declared, an EVSE emob
+    /// publishes, a session or reservation of its own. A refusal is the OCPI result and
+    /// why.
     fn gate(
         &self,
         command: &Command,
@@ -1690,12 +1904,11 @@ impl<J: emob_service::journal::Journal> Cpo<J> {
         }
     }
 
-    /// Refuse a reference another partner's live command already holds (N72).
+    /// Refuse a reference another partner's live command already holds.
     ///
     /// Commands are folded by reference, and OCPI makes a reservation id or an
-    /// authorisation reference unique only within its eMSP: a second partner
-    /// reusing one would take over the first's hold — its cancellation, its
-    /// reservation number, its pre-authorised card.
+    /// authorisation reference unique only within its eMSP: a second partner reusing one
+    /// would take over the first's hold.
     fn own_reference(
         &self,
         reference: &str,
@@ -1898,30 +2111,25 @@ impl<J: emob_service::journal::Journal> Cpo<J> {
         the_stations_word(&said)
     }
 
-    /// POST the result to the partner's `response_url`, only where the
-    /// reach-back guard admits it (SR-393).
+    /// POST the result to the partner's `response_url`, only where the reach-back guard
+    /// admits it.
     async fn post_result(&self, peer_id: &str, response_url: &str, result: &CommandResult) {
-        if let Err(why) = self.inner.reach.admit(response_url).await {
-            tracing::warn!(peer = %peer_id, %why, "a command result was not posted: the response_url is not reachable from here");
-            return;
-        }
-        let Some(registration) = self
-            .node()
-            .state()
-            .peers()
-            .registered()
-            .find(|r| r.peer_id == peer_id)
-            .cloned()
-        else {
+        let client = match self.inner.reach.to(response_url).await {
+            Ok(client) => client,
+            Err(why) => {
+                tracing::warn!(peer = %peer_id, %why, "a command result was not posted: the response_url is not reachable from here");
+                return;
+            }
+        };
+        let Some(registration) = self.registration(peer_id) else {
             return;
         };
         let key = self.node().key();
         let Ok(peer) = registration.as_client_peer(&key, &self.inner.me) else {
             return;
         };
-        // The kit's typed post: through the client's URL policy and egress
-        // guard as well as this node's reach-back guard, and never retried.
-        let session = self.inner.client.peer(&peer, self.inner.me.clone());
+        // The kit's typed post, never retried.
+        let session = client.peer(&peer, self.inner.me.clone());
         let posted = session
             .commands()
             .post_result(&ocpi_kit::types::Url::new_lenient(response_url), result)
@@ -1958,8 +2166,8 @@ pub struct Ask {
 }
 
 impl Ask {
-    /// How long an issuer may take: `min(1.5 s, within_ms − 100 ms)`, or
-    /// `None` when no time is left (SR-449).
+    /// How long an issuer may take: `min(1.5 s, within_ms − 100 ms)`, or `None` when no
+    /// time is left.
     #[must_use]
     pub fn real_time(&self) -> Option<Duration> {
         Duration::from_millis(self.within_ms)
@@ -2002,8 +2210,8 @@ fn from_the_list(card: &HeldCard) -> (&'static str, &'static str) {
     }
 }
 
-/// Answer `csmsd` about a card `empd` never issued (FR-005, SR-391, SR-392):
-/// the empd answer contract, with `Unknown` for a card nobody holds.
+/// Answer `csmsd` about a card `empd` never issued: the empd answer contract, with
+/// `Unknown` for a card nobody holds.
 pub async fn authorize<J: emob_service::journal::Journal>(
     cpo: &Cpo<J>,
     ask: &Ask,
@@ -2059,8 +2267,8 @@ pub async fn authorize<J: emob_service::journal::Journal>(
         }
     };
     let issuer = card.issuer().map(|p| p.to_string()).unwrap_or_default();
-    // Only the card's own issuer starts a charge on it: a command of anybody
-    // else settles nothing (SR-448).
+    // Only the card's own issuer starts a charge on it: a command of anybody else settles
+    // nothing.
     let own = commanded
         .into_iter()
         .find(|command| card.issuer().as_ref() == Some(&command.partner));
@@ -2107,8 +2315,8 @@ pub async fn authorize<J: emob_service::journal::Journal>(
         )
     };
     tracing::info!(peer = %card.peer_id, %issuer, status, %reason, "partner authorisation");
-    // The held card names the person, not the issuer's echo of it: its
-    // party was checked when it was held (SR-390).
+    // The held card names the person, not the issuer's echo of it: its party was checked
+    // when it was held.
     answered(status, &reason, Some(&card.token), authorization, digest)
 }
 
@@ -2140,8 +2348,8 @@ impl Shared<'_> {
             .find(|card| card.issuer().as_ref() == Some(party))
     }
 
-    /// The command of the one holder that started this charge; none when two
-    /// holders did, which are asked like any tap (SR-448).
+    /// The command of the one holder that started this charge; none when two holders did,
+    /// which are asked like any tap.
     fn commander(&self) -> Option<&Commanded> {
         let mut by_holder = BTreeMap::new();
         for command in &self.commanded {
@@ -2157,9 +2365,9 @@ impl Shared<'_> {
 }
 
 impl<J: emob_service::journal::Journal> Cpo<J> {
-    /// Settle a tap on a shared uid by asking every holder at once, under one
-    /// deadline: exactly one `ALLOWED` is the card, anything else refuses. No
-    /// whitelist entry is read, also for `ALWAYS` (SR-447 to SR-450).
+    /// Settle a tap on a shared uid by asking every holder at once, under one deadline:
+    /// exactly one `ALLOWED` is the card, anything else refuses. No whitelist entry is
+    /// read, also for `ALWAYS`.
     async fn settle(
         &self,
         shared: &Shared<'_>,
@@ -2222,8 +2430,7 @@ impl<J: emob_service::journal::Journal> Cpo<J> {
             Err(reason) => (None, reason),
         };
         tracing::info!(card = %shared.card, ?party, %reason, "a tap on a shared uid");
-        // Journalled before it is answered: a tap that charges and is not in
-        // the journal is one nobody can account for (SR-450).
+        // Journalled before it is answered, so every tap that charges is in the journal.
         let noted = self.node().note(
             &Actor::service("csmsd"),
             Event::CollisionTapped {
@@ -2250,13 +2457,13 @@ impl<J: emob_service::journal::Journal> Cpo<J> {
         }
     }
 
-    /// Ask every holder with a Tokens endpoint at once: each with what it
-    /// answered, when that was `ALLOWED` before the deadline. Silence, a
-    /// failure and a late answer are each one `not allowed` (SR-449).
+    /// Ask every holder with a Tokens endpoint at once: each with what it answered, when
+    /// that was `ALLOWED` before the deadline. Silence, a failure and a late answer are
+    /// each one `not allowed`.
     ///
-    /// The question names no party `[OCPI 2.3.0 §mod_tokens]`, so a platform
-    /// is asked once for all its parties that hold the uid, and its `ALLOWED`
-    /// counts for the holder its answer's token names, or for nobody.
+    /// The question names no party `[OCPI 2.3.0 §mod_tokens]`, so a platform is asked
+    /// once for all its parties that hold the uid, and its `ALLOWED` counts for the
+    /// holder its answer's token names, or for nobody.
     async fn ask_holders(
         &self,
         cards: &[&HeldCard],
@@ -2341,20 +2548,17 @@ impl<J: emob_service::journal::Journal> Cpo<J> {
         evse: Option<&str>,
     ) -> Result<AuthorizationInfo, OcpiError> {
         let registration = self
-            .node()
-            .state()
-            .peers()
-            .registered()
-            .find(|r| r.peer_id == card.peer_id)
-            .cloned()
+            .registration(&card.peer_id)
             .ok_or_else(|| OcpiError::NotFound("the issuer is not registered".into()))?;
-        if let Some(url) = registration.endpoint("tokens", "SENDER") {
-            self.inner
-                .reach
-                .admit(url)
-                .await
-                .map_err(OcpiError::Transport)?;
-        }
+        let url = registration
+            .endpoint("tokens", "SENDER")
+            .ok_or_else(|| OcpiError::NotFound("the issuer publishes no Tokens Sender".into()))?;
+        let client = self
+            .inner
+            .reach
+            .to(url)
+            .await
+            .map_err(OcpiError::Transport)?;
         let key = self.node().key();
         let peer = registration
             .as_client_peer(&key, &self.inner.me)
@@ -2367,8 +2571,7 @@ impl<J: emob_service::journal::Journal> Cpo<J> {
             }))
             .ok()
         });
-        self.inner
-            .client
+        client
             .peer(&peer, self.inner.me.clone())
             .tokens()
             .authorize(
@@ -2380,10 +2583,9 @@ impl<J: emob_service::journal::Journal> Cpo<J> {
     }
 }
 
-/// Only the station's own `Accepted` is an accepted start. An answer without its
-/// word is not one (refuse rather than guess), and a `Rejected` — a profile the
-/// station cannot accept among them `[OCPP 2.0.1 F01.FR.26]` — is passed on with
-/// the reason code the station gave.
+/// Only the station's own `Accepted` is an accepted start. An answer without its word is
+/// not one, and a `Rejected`, such as for a profile the station cannot accept
+/// `[OCPP 2.0.1 F01.FR.26]`, is passed on with the station's reason code.
 fn the_stations_word(said: &serde_json::Value) -> CommandResult {
     match (said["status"].as_str(), said["reason_code"].as_str()) {
         (Some("Accepted"), _) => result(CommandResultType::Accepted, "accepted by the station"),

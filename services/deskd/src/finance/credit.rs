@@ -4,7 +4,6 @@
 
 use std::sync::Arc;
 
-use axum::extract::State;
 use axum::routing::post;
 use axum::{Json, Router};
 use emob_core::Currency;
@@ -14,9 +13,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::Page;
-use crate::api::{Answer, Body, FinanceWriter, Operator, Problem, Writer, at, valid_reference};
+use crate::api::{Answer, Body, FinanceWriter, Problem, Writer, at, valid_reference};
 use crate::fetch::Why;
 use crate::retail::{valid_account, valid_period};
+use crate::signin::Desk;
 
 pub(super) fn routes() -> Router<Arc<Page>> {
     Router::new()
@@ -231,25 +231,18 @@ impl CreditDecision {
     }
 }
 
-async fn ask<T: DeserializeOwned>(
-    desk: &Page,
-    operator: &Operator,
-    action: &str,
-    input: &Value,
-) -> Result<T, Why> {
+async fn ask<T: DeserializeOwned>(desk: &Desk, action: &str, input: &Value) -> Result<T, Why> {
     let url = at(&desk.billd, &format!("/v1/billd/{action}"));
-    desk.reader
-        .operator_action(&url, &operator.token, input)
-        .await
+    desk.reader.act(&url, input).await
 }
 
 /// Whoever handles a withdrawal sees its lines; every other line is finance's.
 async fn lines(
-    State(desk): State<Arc<Page>>,
-    Writer(operator): Writer,
+    desk: Desk,
+    Writer(access): Writer,
     Body(asked): Body<Selection>,
 ) -> Answer<MonthLines> {
-    if asked.agreement.is_none() && !operator.access.can_finance() {
+    if asked.agreement.is_none() && !access.can_finance() {
         return Err(Problem::new(
             axum::http::StatusCode::FORBIDDEN,
             crate::api::Code::ReadOnly,
@@ -266,7 +259,7 @@ async fn lines(
     } else {
         "adjustment/lookup"
     };
-    match ask::<MonthLines>(&desk, &operator, action, &json!(asked)).await {
+    match ask::<MonthLines>(&desk, action, &json!(asked)).await {
         Ok(lines) if lines.answers(&asked) => Ok(Json(lines)),
         Ok(_) => Err(Problem::unavailable("billd")),
         Err(why) => Err(Problem::asked("billd", why)),
@@ -283,15 +276,15 @@ const fn desk_of(credit: &Credit, confirm: bool) -> &'static str {
 }
 
 async fn review(
-    State(desk): State<Arc<Page>>,
-    FinanceWriter(operator): FinanceWriter,
+    desk: Desk,
+    _: FinanceWriter,
     Body(mut asked): Body<Credit>,
 ) -> Answer<CreditDecision> {
     if !asked.valid() || asked.review.is_some() {
         return Err(Problem::invalid());
     }
     asked.amount = amount(&asked.amount).ok_or(Problem::invalid().at("amount"))?;
-    match ask::<CreditDecision>(&desk, &operator, desk_of(&asked, false), &json!(asked)).await {
+    match ask::<CreditDecision>(&desk, desk_of(&asked, false), &json!(asked)).await {
         Ok(decision) if decision.answers(&asked) => Ok(Json(decision)),
         Ok(_) => Err(Problem::unavailable("billd")),
         Err(why) => Err(Problem::asked("billd", why)),
@@ -300,8 +293,8 @@ async fn review(
 
 /// `billd` compares the reviewed amount as text: it goes back as it came.
 async fn confirm(
-    State(desk): State<Arc<Page>>,
-    FinanceWriter(operator): FinanceWriter,
+    desk: Desk,
+    _: FinanceWriter,
     Body(asked): Body<Credit>,
 ) -> Answer<CreditDecision> {
     if !asked.valid()
@@ -310,7 +303,7 @@ async fn confirm(
     {
         return Err(Problem::invalid());
     }
-    match ask::<CreditDecision>(&desk, &operator, desk_of(&asked, true), &json!(asked)).await {
+    match ask::<CreditDecision>(&desk, desk_of(&asked, true), &json!(asked)).await {
         Ok(decision) if decision.answers(&asked) => Ok(Json(decision)),
         Ok(_) => Err(Problem::confirmed("billd", Why::Unreadable)),
         Err(why) => Err(Problem::confirmed("billd", why)),

@@ -1,6 +1,6 @@
 [package]
 name        = "emob-eebus"
-description = "EEBUS seam for § 14a EnWG: a grid operator's SPINE power limit as an exact decimal, and the five LPC states of a controllable site"
+description = "EEBUS seam for § 14a EnWG: a grid operator's SPINE power limit as an exact decimal, and the LPC state of a site as the ceiling it is held to"
 keywords    = ["eebus", "spine", "ev-charging", "smart-charging", "enwg-14a"]
 categories  = ["network-programming", "encoding"]
 readme      = "README.md"
@@ -13,20 +13,12 @@ homepage.workspace     = true
 rust-version.workspace = true
 
 [dependencies]
-emob-core    = { workspace = true }
 # The edge points this way so `emob-smart` stays free of protocol implementations.
 emob-smart   = { workspace = true }
 # Without `runtime`: sockets, TLS and mDNS belong to the daemon (`check-graph` holds this).
 eebus        = { workspace = true }
 rust_decimal = { workspace = true }
-serde        = { workspace = true, optional = true }
-thiserror    = { workspace = true }
 time         = { workspace = true }
 
-[features]
-default = ["serde"]
-## Serialize/deserialize every public type.
-serde = ["dep:serde", "emob-core/serde", "emob-smart/serde", "time/serde-well-known"]
-
 [dev-dependencies]
-serde_json = { workspace = true }
+time = { workspace = true, features = ["macros"] }

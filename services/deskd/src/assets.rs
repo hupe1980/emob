@@ -19,7 +19,7 @@ pub const STYLE: &str = include_str!("../../../web/desk/dist/desk/desk.css");
 const LICENSES: &str = include_str!("../../../web/desk/dist/desk/licenses.txt");
 
 /// Only the desk's own script runs, it writes no HTML, and it talks to `deskd`
-/// alone (SR-467). React needs no Trusted Types policy, so none is allowed.
+/// alone. React needs no Trusted Types policy, so none is allowed.
 pub const POLICY: &str = "default-src 'none'; img-src 'self' data:; style-src 'self'; \
                           script-src 'self'; connect-src 'self'; object-src 'none'; \
                           frame-ancestors 'none'; base-uri 'none'; form-action 'none'; \
@@ -75,7 +75,7 @@ fn file(path: &'static str, body: &'static str, kind: &'static str) -> Router {
     )
 }
 
-/// The build's files. They hold no data and need no credential.
+/// The build's files. They hold no data and need no sign-in.
 pub(crate) fn files() -> Router {
     file("/desk/desk.js", SCRIPT, "text/javascript; charset=utf-8")
         .merge(file("/desk/desk.css", STYLE, "text/css; charset=utf-8"))

@@ -18,7 +18,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 # Not the workspace entry: `xml` and `session` would double the WebAssembly module.
-ocmf = { version = "0.2", default-features = false, features = ["alloc", "verify", "curve-p192", "curve-p256", "curve-p384", "curve-k256"] }
+ocmf = { version = "0.3", default-features = false, features = ["alloc", "verify", "curve-p192", "curve-p256", "curve-p384", "curve-k256"] }
 
 [dev-dependencies]
 emob-eichrecht = { workspace = true }

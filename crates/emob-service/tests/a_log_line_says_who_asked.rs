@@ -1,5 +1,5 @@
-//! SR-102: a request's log lines carry its id and its actor, as JSON fields,
-//! and never the raw path, the token or a forged id.
+//! A request's log lines carry its id and its actor, as JSON fields, and never the raw
+//! path, the token or a forged id.
 //!
 //! Its own test binary, because a process has one global subscriber.
 
@@ -7,7 +7,8 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::Request;
 use axum::routing::get;
-use emob_service::authority::{Operators, Token};
+use emob_service::authority::Operators;
+use emob_service::idp;
 use emob_service::telemetry::Captured;
 use emob_service::{Actor, Identity, Readiness, Server, Shutdown};
 use tower_service::Service as _;
@@ -15,10 +16,10 @@ use tower_service::Service as _;
 #[tokio::test]
 async fn sr_102_a_request_is_logged_with_its_id_and_actor_and_without_its_secrets() {
     let captured = Captured::start("debug").expect("the only subscriber in this binary");
-    let operators = Operators::new(vec![(
-        Actor::operator("leitstelle").unwrap(),
-        Token::new("operator-token-secret"),
-    )]);
+    let idp = idp::shared();
+    let token = idp.staff_token("leitstelle", &["read"]);
+    let who = idp.operator("leitstelle").to_string();
+    let operators = Operators::of(Some(&idp.staff()), emob_service::system_clock()).unwrap();
     let gated = emob_service::serve::operator_only(
         Router::new().route(
             "/v1/testd/today",
@@ -44,7 +45,7 @@ async fn sr_102_a_request_is_logged_with_its_id_and_actor_and_without_its_secret
         .call(
             Request::builder()
                 .uri("/v1/testd/today")
-                .header("authorization", "Bearer operator-token-secret")
+                .header("authorization", format!("Bearer {token}"))
                 .header("x-request-id", "req-42")
                 .body(Body::empty())
                 .unwrap(),
@@ -55,7 +56,7 @@ async fn sr_102_a_request_is_logged_with_its_id_and_actor_and_without_its_secret
     let body = axum::body::to_bytes(response.into_body(), 1024)
         .await
         .unwrap();
-    assert_eq!(&body[..], b"operator:leitstelle");
+    assert_eq!(&body[..], who.as_bytes());
 
     let response = router
         .call(
@@ -87,7 +88,7 @@ async fn sr_102_a_request_is_logged_with_its_id_and_actor_and_without_its_secret
         .find(|line| line["message"] == "read by the operator")
         .expect("the handler's line");
     assert_eq!(read["span"]["id"], "req-42");
-    assert_eq!(read["span"]["actor"], "operator:leitstelle");
+    assert_eq!(read["span"]["actor"], who.as_str());
     assert_eq!(read["span"]["route"], "/v1/testd/today");
     assert!(
         lines
@@ -96,7 +97,8 @@ async fn sr_102_a_request_is_logged_with_its_id_and_actor_and_without_its_secret
         "{logs}"
     );
     for secret in [
-        "operator-token-secret",
+        token.as_str(),
+        "leitstelle",
         "receipt-capability-secret",
         "forged",
     ] {

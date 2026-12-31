@@ -1,134 +1,141 @@
 +++
 title = "Bidirectional charging and MiSpeL"
 weight = 11
-description = "Bidirectional EV charging under MiSpeL: levy netting per month on quarter-hour values (Abgrenzungsoption A2/A11), the Pauschaloption and Rumpfmonate, in Rust."
+description = "Let electric cars feed energy back (V2G): signed export records, a price for the driver, a plan over OCPP 2.1, and levy netting per month under MiSpeL."
 
 [extra]
-state = "built"
-nav = "MiSpeL"
+nav = "Feeding back"
 +++
 
-**MiSpeL** is the Bundesnetzagentur's ruling (Festlegung 618-25-02, adopted
-01.10.2026) on how much of a storage site's grid draw is relieved of levies —
-and a bidirectional charge point is a store `[MiSpeL A1 3.2.5]`. Energy a car
-feeds back is *saldierungsfähig*: the levies on that much of the site's grid
-draw fall to zero `[MiSpeL Tenor 1]`; everything else drawn stays levied,
-including what the cars drove away with. `emob_session::mispel` computes that
-split for a month or a year, to the digit of the ruling's own worked examples,
-and refuses by name whatever the ruling does not allow it to net.
+A car that can may feed energy back at a charge point. emob asks it to on a
+plan, keeps a signed record of what came back, pays the driver, and nets the
+site's month under **MiSpeL**, the Bundesnetzagentur's ruling 618-25-02 on levy
+relief for storage and bidirectional charge points.
 
-Too large a figure keeps money the levies were owed; too small pays twice. So
-the module keeps every intermediate figure, numbered as in the Festlegung,
-because a *Nachweis* (the evidence filed with the grid operator) is checked by
-somebody re-deriving it.
+## Set up a site
 
-## Two options: Abgrenzungsoption and Pauschaloption
+```toml
+[[feed_back]]
+id = "hof"
+name = "Betriebshof Nord"
+stations = ["CP-3"]                       # each speaks OCPP 2.1
+plan_token_env = "EMOB_FEED_BACK_HOF"     # optional: the site's own energy management
 
-| Option | Period | Function | Formelsatz |
-|---|---|---|---|
-| **Abgrenzungsoption** (Anlage 1) — measured, per quarter hour | calendar month, or **Rumpfmonat** | `emob_session::mispel::month` | **A2**: grid meter Z1 plus a meter Z2 behind the points, formulas (1)–(21); **A11**: Z1 alone, where no other generation sits behind the connection |
-| **Pauschaloption** (Anlage 2) — a flat allowance | calendar year, or Rumpfjahr | `emob_session::mispel::pauschal_year` | **P2**: one bidirectional point and a solar plant of at most 30 kWp, factor **0,2** |
+[feed_back.metering_concept]              # without it nobody is paid
+reference = "MK-2026-0815"
+approved_on = "2026-11-02"
+formelsatz = "A2"                         # or "A11"
+assigned_from = "2026-12-01"
+operator_consent = true                   # needed until 30.09.2027
 
-Under A2, the grid draw in each quarter hour goes to the points first, and the
-feed-in comes out of the points first. Energy a car brought from elsewhere
-(*Fremdtankstrom*) is taken back out, and a charge point's storage efficiency
-is presumed to be 85 % `[MiSpeL A1 (14)]`. The levy-reducing quantity is never
-larger than the month's grid draw. Under P2, the allowance
-is 500 kWh per kWp of solar `[MiSpeL A2 (P1)]`, prorated to the period, and only
-feed-in in quarter hours with a non-negative spot price counts `[MiSpeL A2 (P5)]`.
+[[tariffs]]
+# …
+feed_back = "0.18"                        # per kWh, paid to the driver
 
-Only the **levy** side is modelled. The other half of the ruling, the
-förderfähige Netzeinspeisung, is a premium-supported plant operator's market
-premium and plays no part without such a plant. A stationary battery is not
-modelled either.
+[billing]
+feed_back_vat = "not_subject"             # no default: ask your tax adviser
+```
+
+Stations on OCPP 1.6 or 2.0.1 are refused here: neither version can ask a car
+to feed back.
+
+## Two records per session
+
+The draw is measured, signed and billed as in every other session. What the car
+fed back becomes a **second record** with its own signed export register
+(OBIS `C*`) `[OCMF Tab. 25]`. The two are never subtracted from each other. A
+discharge without a valid signature is recorded as a finding and is worth
+nothing `[MessEG §33]`.
+
+## Who is paid
+
+The driver sees the price for feeding back before the start, on the price page
+and on the station's display, and the energy with what it earned on the receipt
+and in the portal. A discharge is paid when all of this holds; otherwise it is
+recorded and shown with the reason.
+
+| Condition | Otherwise |
+|---|---|
+| the point is at a `[[feed_back]]` site | "not declared" |
+| the site has an approved metering concept, on or before that day | "no metering concept" |
+| the tariff shown before the start has a `feed_back` price | "no price" |
+| the driver has a contract with this operator | "no agreement" |
+
+The credit is a line of its own on the monthly bill, negative and without VAT;
+the draw's line stays as it is. `feed_back_vat` has no default because whether a
+private person acts as an entrepreneur is a tax question. A business that feeds
+back needs a credit note under `[UStG §14(2)]`, which emob does not issue: the
+record is set aside with that reason.
+
+Roaming partners receive the draw alone. In OCPI the `ENERGY_EXPORT` dimension
+exists for a session, not for a CDR.
+
+## When cars feed back
+
+A plan is a list of windows, each with a power per car, and a lowest state of
+charge. The desk sets it, or the site's own energy management does:
+
+```console
+curl -X PUT https://csms.example.com/v1/csmsd/feed-back-plans/hof \
+  -H "Authorization: Bearer $EMOB_FEED_BACK_HOF" -H "Content-Type: application/json" \
+  -d '{"min_soc": 40, "windows": [
+        {"from": "2026-12-01T17:00:00+01:00", "until": "2026-12-01T20:00:00+01:00", "kw": "8"}]}'
+```
+
+emob does not optimise: it carries the plan out, inside these limits.
+
+- **The driver's needs.** A car is asked only while it can still charge what its
+  driver wants before departure.
+- **The state of charge.** Below the lowest state of charge, or while the car
+  does not report one, nothing is taken.
+- **[§ 14a](@/docs/smart-charging.md).** The grid operator's limit is a station
+  limit and stays above the order.
+- **Ten minutes.** Each order ends by itself and is renewed. When `csmsd` stops,
+  so does the discharge.
 
 ## Netting a month
 
-```rust
-use emob_core::Formelsatz;
-use emob_session::mispel::{self, Conditions, Site};
-use std::collections::BTreeSet;
-use time::macros::date;
+Energy fed back out of a store relieves the same amount of the site's grid draw
+of levies `[MiSpeL Tenor 1]`; a bidirectional point is such a store
+`[MiSpeL A1 3.2.5]`. For each closed month the desk needs one file, the grid
+operator's quarter hours at the connection:
 
-let site = Site { formelsatz: Formelsatz::A2, covered: BTreeSet::from([evse.clone()]) };
-let conditions = Conditions {
-    assigned_from: date!(2027-11-01),
-    first_assignment: false,
-    operator_consent: false,          // not needed from 01.10.2027
-    state_aid_approved_on: None,
-};
-
-// `grid`: every quarter hour of the grid meter Z1; `sessions`: (EvseId, SessionSplit).
-let month = mispel::month(2027, time::Month::November, &site, &conditions, &grid, &sessions)?;
-println!("relieved {} kWh, still levied {} kWh", month.levy_reducing, month.levied_grid_draw);
+```text
+quarter_hour;draw_kwh;feed_in_kwh
+2026-12-01T00:00:00+01:00;3.25;0
 ```
 
-The grid series (`GridQuarter`: draw, feed-in, whether the spot price was
-negative) comes from the metering operator and is never derived from sessions.
-The point's quarter hours are the same `SessionSplit` that
-[settlement](@/docs/settlement.md) bills, with import and export kept apart until
-the formula takes the minimum — nothing nets a draw against a discharge before
-the Festlegung does.
+The other values are the signed quarter hours of emob's own sessions. The desk
+shows every numbered figure of Anlage 1, settles the month, and offers a CSV
+file for the grid operator. If values change later, settling again adds a
+revision and the earlier one stays. Heute reminds of months that wait.
 
-## When the rules govern: the Tenor window
-
-`emob_session::mispel::governed` turns the ruling's operative part (*Tenor*)
-into the one window a settlement may cover. Every condition is a declared
-input in `Conditions`; nothing is assumed.
+| Formelsatz | Meters |
+|---|---|
+| **A2** | the grid meter Z1 and a meter Z2 behind the points, formulas (1)–(21); a charge point's efficiency is presumed to be 85 % `[MiSpeL A1 (14)]` |
+| **A11** | Z1 alone, where nothing else generates behind the connection |
 
 | Date or condition | Rule |
 |---|---|
-| **21.10.2026** | the ruling takes effect with its publication `[MiSpeL Tenor 8]` |
-| until **30.09.2027** | it applies only with the grid and metering operators' consent `[MiSpeL Tenor 9]` |
-| Pauschaloption | only from the first day of the month after the European Commission's state-aid approval of § 19 Abs. 3c EEG — and not at all while there is none `[MiSpeL Tenor 9]` |
-| a switch of an installation already assigned | only on the first day of a month |
-| a first assignment mid-month | allowed; the rest of the month is a **Rumpfmonat**, which takes the calendar month's place `[MiSpeL A1 11]` |
+| **21.10.2026** | the ruling takes effect `[MiSpeL Tenor 8]` |
+| until **30.09.2027** | only with the grid and metering operators' consent `[MiSpeL Tenor 9]` |
+| a switch of an installation already assigned | only on the first of a month |
+| a first assignment mid-month | allowed; the rest is a **Rumpfmonat** `[MiSpeL A1 11]` |
 
-Months are counted in German legal time: a month's quarter hours are those
-starting on a Europe/Berlin day of the window, so the 92- and 100-quarter-hour
-days of a clock change are counted, not assumed.
+A month is refused, with the reason and what to do, when:
 
-## What is refused, and why
+- the grid file has a gap, a repeated quarter hour or an unreadable line;
+- a car fed back at a point the metering concept does not cover;
+- under A2, a session has no signed record, still runs, or lacks a signed value
+  on a quarter hour. Set the station to send signed values on every quarter hour
+  (`Sample.Clock`).
 
-Each refusal is a `mispel::Refusal` variant whose message names the rule:
+The *Pauschaloption* of Anlage 2 is not offered: it applies only after a
+state-aid approval by the European Commission `[MiSpeL Tenor 9]`. The market
+premium of a supported plant and stationary batteries are not computed.
 
-- **Before the rules or the assignment** — a period that ends before
-  21.10.2026, or before the installation was assigned.
-- **Missing consent** — a period before 01.10.2027 without the operators'
-  consent.
-- **No state aid** — the Pauschaloption while no approval date is known, or
-  before the month after it. Without a declared approval date every
-  Pauschaloption year is refused.
-- **Mid-month switch** — an installation already assigned that switches on any
-  day but the first.
-- **Uncovered discharge** — a point the declared metering concept does not
-  cover fed back: a discharge no approved Formelsatz sees cannot be netted
-  `[MiSpeL A1 3.2.5]`. A unidirectional point may only draw and stays out of Z2.
-- **Interpolated quarter hour** — a covered point's slot whose energy was
-  interpolated, not measured, under A2: the ruling nets measurements.
-- **Incomplete grid series** — a grid meter series missing a quarter hour of
-  the window, or holding one twice: a missing quarter hour of draw is levied
-  draw that vanishes.
-- **No solar, or more than 30 kWp** — outside the Pauschaloption.
-
-## In the compliance calendar
-
-Two calendar entries are entitlements, not duties: a point that feeds back
-without them breaks no law but pays the levies on all of its grid draw.
-`ChargePointProfile::mispel` (a `MispelPosture`: bidirectional, the
-`Formelsatz`, operator consent) decides both.
-
-| Entry | Source | From | Satisfied when |
-|---|---|---|---|
-| `mispel-metering-concept` | `[MiSpeL A1 3.2.5]` | 21.10.2026 | a bidirectional point's site has a Formelsatz (A2 or A11) |
-| `mispel-operator-consent` | `[MiSpeL Tenor 9]` | 21.10.2026–30.09.2027 | the grid and metering operators consented |
-
-## Tests and limits
-
-The month and the year are tested against Anlage 1's Beispielrechnungen 1 and 2
-to the digit, Anlage 2's Rumpfjahr example, every refusal, and a property over
-500 seeded months. The computation is library-only: no daemon receives a
-grid-meter series, so none nets a month and Heute shows no MiSpeL figures.
+The computation is a library function, `emob_session::mispel::month`, tested
+against the worked examples of Anlage 1 to the digit.
 
 **Related:** [Sessions and settlement](@/docs/settlement.md) ·
 [The obligation calendar](@/docs/compliance.md) ·

@@ -1,29 +1,9 @@
-//! **The consignment ledger's invariants hold whatever order the calls arrive
-//! in.**
+//! **The consignment ledger's invariants hold whatever order the calls arrive in.**
 //!
-//! # Why a property over *sequences* and not over values
-//!
-//! Every property in this workspace so far is about a **value** — a price, a
-//! record, a document — and can be stated by rating one session or building one
-//! invoice. A service is not a value. It holds what *happened*, and its rules
-//! are about the pair: what was true before a call and what may be true after.
-//! No property over a single value can see one, and none of the nine guards
-//! looks at a transition.
-//!
-//! That is why three defects of the same shape survived every review in three
-//! different services on the same day (D297–D299): a delivery that was accepted,
-//! an invoice that was posted, a month that was billed — each a fact true at an
-//! instant, stored, and read later by something with no way to know the world
-//! had moved. `roamd`'s seal was the sharpest: `consign` enforced
-//! `[OCPI 2.3.0 §mod_cdrs]` by reading a field that `refused` would overwrite,
-//! so the seal was exactly as durable as the field.
-//!
-//! So this drives the node with a **generated sequence of calls** — consign,
-//! accept, refuse, credit, in whatever order a transport and an operator produce
-//! between them — and checks the invariants after every one of them. The
-//! sequences include the orders nobody writes a test for, which is the whole
-//! point: the defect was not that the rule was wrong but that one call could
-//! undo another.
+//! The node is driven with a generated sequence of calls (consign, accept, refuse,
+//! replace) and every invariant is checked after each of them, because the rules are
+//! about transitions: one call must not undo what another established
+//! `[OCPI 2.3.0 §mod_cdrs]`.
 
 use emob_cdr::{CdrBuilder, CdrKey, EvidenceRef};
 use emob_core::{Currency, Direction, Energy, PartyId};
@@ -221,11 +201,6 @@ fn node() -> Roamd {
 }
 
 /// Every rule the ledger states, asked of the whole ledger after every call.
-///
-/// Stated as one function rather than five assertions at five call sites,
-/// because the claim is about the ledger and not about any one operation: a rule
-/// that only holds after the calls somebody thought to check it after is a rule
-/// that holds by coincidence.
 fn invariants_hold(node: &Roamd, keys: &[CdrKey], now: time::OffsetDateTime) -> Result<(), String> {
     let accepted: Vec<&CdrKey> = keys
         .iter()
@@ -235,9 +210,7 @@ fn invariants_hold(node: &Roamd, keys: &[CdrKey], now: time::OffsetDateTime) -> 
         })
         .collect();
 
-    // 1. `[OCPI 2.3.0 §mod_cdrs]` — a record the eMSP has is sealed. The seal is
-    //    the whole point of the ledger, so it is asked of every accepted record
-    //    rather than of the one a test just accepted.
+    // 1. `[OCPI 2.3.0 §mod_cdrs]`: a record the eMSP has is sealed.
     for key in &accepted {
         if node.pending().any(|consignment| &&consignment.key == key) {
             return Err(format!("{key} is accepted and also waiting for a socket"));
@@ -258,9 +231,8 @@ fn invariants_hold(node: &Roamd, keys: &[CdrKey], now: time::OffsetDateTime) -> 
         }
     }
 
-    // 3. Every record `unsettled` names is one somebody addressed, and every one
-    //    of them is past the window that partner agreed to rather than a
-    //    constant.
+    // 3. Every record `unsettled` names is one somebody addressed, and past the window
+    //    that partner agreed to.
     for late in node.unsettled(now) {
         let Some(held) = node.consignment(&late.key) else {
             return Err(format!("{} is unsettled and was never consigned", late.key));
@@ -276,9 +248,8 @@ fn invariants_hold(node: &Roamd, keys: &[CdrKey], now: time::OffsetDateTime) -> 
         }
     }
 
-    // 4. The operator view's index (spec 007) is exactly the records nobody
-    //    has accepted — no accepted one left in it, no open one missing — and
-    //    its positions only grow, so a page cut at one is stable.
+    // 4. The operator view's index is exactly the records nobody has accepted, and its
+    //    positions only grow, so a page cut at one is stable.
     let indexed: Vec<(u64, &CdrKey)> = node
         .unaccepted_before(u64::MAX)
         .map(|(position, consignment)| (position, &consignment.key))
@@ -303,7 +274,7 @@ fn invariants_hold(node: &Roamd, keys: &[CdrKey], now: time::OffsetDateTime) -> 
 }
 
 #[test]
-fn the_seal_and_the_correction_order_hold_under_any_sequence_of_calls() {
+fn the_seal_holds_under_any_sequence_of_calls() {
     let token = token();
     // Four records and the replacement each of them may have, which is the
     // smallest set in which a correction has an order at all.
@@ -312,16 +283,9 @@ fn the_seal_and_the_correction_order_hold_under_any_sequence_of_calls() {
     let replacements: Vec<emob_cdr::Cdr> = (0..4)
         .map(|n| issued(&format!("cdr-{n}-R"), Some(keys[n].clone())))
         .collect();
-    let credits: Vec<CdrKey> = (0..4)
-        .map(|n| CdrKey {
-            party: PartyId::new("DE", "ABC").expect("a valid party"),
-            id: format!("cdr-{n}-C").parse().expect("a valid CDR id"),
-        })
-        .collect();
     let all: Vec<CdrKey> = keys
         .iter()
         .chain(replacements.iter().map(|cdr| &cdr.key))
-        .chain(credits.iter())
         .cloned()
         .collect();
 
@@ -336,7 +300,7 @@ fn the_seal_and_the_correction_order_hold_under_any_sequence_of_calls() {
         for step in 0..24 {
             let n = usize::try_from(rng.below(4)).unwrap_or(0);
             let now = at(60 * 24 * 40); // past every partner's window
-            match rng.below(6) {
+            match rng.below(4) {
                 0 => {
                     let outcome = node.consign(&originals[n], &token);
                     if taken[n] {
@@ -359,27 +323,18 @@ fn the_seal_and_the_correction_order_hold_under_any_sequence_of_calls() {
                         "run {run} step {step}: an acceptance was taken back: {outcome:?}"
                     );
                 }
-                3 => {
-                    let _ = node.credit(&keys[n], credits[n].clone(), at(42));
-                }
-                4 => {
-                    let _ = node.accepted(&credits[n], at(43), None);
-                }
                 _ => {
-                    // A replacement may go exactly when nothing is owed back:
-                    // the original was never taken, or its reversal has been.
-                    // Read before the call, because the call borrows the node.
-                    let credit_taken = node
-                        .consignment(&credits[n])
-                        .is_some_and(|held| held.delivery.is_accepted());
+                    // A replacement may go exactly when the original was never
+                    // taken. Read before the call, because the call borrows
+                    // the node.
                     let already = node.consignment(&replacements[n].key).is_some();
                     let outcome = node
                         .consign(&replacements[n], &token)
                         .map(|held| held.key.to_string());
-                    if taken[n] && !credit_taken {
+                    if taken[n] {
                         assert!(
-                            matches!(outcome, Err(DispatchError::CreditNotAcceptedYet { .. })),
-                            "run {run} step {step}: a replacement overtook its own reversal: \
+                            matches!(outcome, Err(DispatchError::NotReversed { .. })),
+                            "run {run} step {step}: a replacement went beside a taken record: \
                              {outcome:?}"
                         );
                     } else if !already {
@@ -399,18 +354,10 @@ fn the_seal_and_the_correction_order_hold_under_any_sequence_of_calls() {
     }
 }
 
-// ── …and it holds across a restart, which is a step the sequence never took ──
+// ── …and it holds across a restart ──────────────────────────────────────
 //
-// Every invariant above is checked after every call **in one process**. The
-// property that produced them cannot express the step that matters most,
-// because the step is not a call: a node that is stopped and started again.
-//
-// `[OCPI 2.3.0 §mod_cdrs]` seals a record the moment the eMSP has it, and
-// `consign` enforces that by reading a delivery this node recorded. A ledger
-// that lived only in memory answered *"nobody has this"* to every question
-// after a restart, which re-opens every record the node had already sent — and
-// the partner has already billed them. The seal is exactly as durable as the
-// place the answer is kept (D297, one layer down).
+// `consign` enforces the seal of `[OCPI 2.3.0 §mod_cdrs]` by reading a delivery this node
+// recorded, so a stopped and restarted node has to know it.
 
 use emob_service::Actor;
 use emob_service::journal::{Journal, Store};
@@ -490,7 +437,7 @@ fn a_record_the_partner_has_taken_is_still_sealed_after_a_restart() {
 }
 
 #[test]
-fn a_replacement_still_cannot_overtake_its_reversal_after_a_restart() {
+fn a_replacement_still_cannot_go_beside_a_taken_record_after_a_restart() {
     let scratch = Scratch::new("correction");
     let original = issued("two", None);
     let token = token();
@@ -509,11 +456,11 @@ fn a_replacement_still_cannot_overtake_its_reversal_after_a_restart() {
     let replacement = issued("two-r", Some(key.clone()));
     let refused = node
         .consign(&Actor::service("csmsd"), &replacement, &token, None)
-        .expect_err("the Credit CDR has not been taken");
+        .expect_err("the original stands");
     assert!(
         matches!(
             refused,
-            NodeError::Dispatch(ref e) if matches!(**e, DispatchError::CreditNotAcceptedYet { .. })
+            NodeError::Dispatch(ref e) if matches!(**e, DispatchError::NotReversed { .. })
         ),
         "a restart must not forget that the original is out and unreversed: {refused:?}"
     );
@@ -573,17 +520,10 @@ fn a_journal_edited_in_the_middle_will_not_start_the_node() {
     assert!(refused.to_string().contains("is broken"), "{refused}");
 }
 
-/// The half a chain cannot prove about itself, asserted so that nobody reads
-/// the test above as more than it is.
-///
-/// A journal with its **last** record cut off is byte-for-byte a journal that
-/// was never written — the same file a process killed mid-append leaves — and
-/// `records` has to tolerate the second, so it cannot refuse the first. The
-/// remedy is a witness outside the process: `head` is the digest the journal
-/// ends on, and a head that went backwards between two observations is a
-/// truncated tail. That is an operator's monitoring, not this node's
-/// arithmetic, and the honest thing is to say so in a test rather than to let a
-/// reader assume the chain covers it.
+/// What a chain cannot prove about itself: a journal with its **last** record cut off is
+/// byte-for-byte the file a process killed mid-append leaves, so `records` accepts it.
+/// The remedy is a witness outside the process: a head that went backwards between two
+/// observations is a truncated tail.
 #[test]
 fn a_truncated_tail_is_not_detectable_from_the_file_and_the_head_is_the_witness() {
     let scratch = Scratch::new("truncated");

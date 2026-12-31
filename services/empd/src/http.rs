@@ -1,18 +1,16 @@
 //! `empd` over HTTP: the one question `csmsd` asks, and the operator's view.
 //!
-//! - `POST /v1/authorize` — behind the estate's **service** token (SR-033). An
-//!   unauthenticated caller would turn the token store into an oracle for which
-//!   cards are valid and whose contract they bill.
-//! - `GET /v1/empd` — behind the **operator** tokens (SR-034), and without a
-//!   single uid: the reference a session holds is what an operator needs.
-//! - `POST /v1/empd/cards/lookup` — a bounded operator search with sensitive
-//!   lookup terms in the request body and private, non-cacheable responses.
-//! - Card preview and confirmation require the named operator’s write permission.
+//! - `POST /v1/authorize`, behind the estate's **service** token: to anybody else it
+//!   would tell which cards are valid and whose contract they bill.
+//! - `GET /v1/empd`, behind the **operator** sign-in, and without a single uid.
+//! - `POST /v1/empd/cards/lookup`: a bounded operator search with sensitive lookup terms
+//!   in the request body and private, non-cacheable responses.
+//! - Card preview and confirmation require the operator’s write permission.
 
 use std::sync::{Arc, Mutex};
 
 use axum::extract::{DefaultBodyLimit, State, rejection::JsonRejection};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::Response;
 use axum::routing::{get, post};
 use axum::{Extension, Json};
@@ -34,9 +32,9 @@ pub struct Request {
     pub evse: Option<EvseId>,
 }
 
-/// The answers: the four a station understands, and `Unknown` — a uid this
-/// provider never issued, which `csmsd` may then ask a roaming partner about
-/// (spec 051). The station hears `Unknown` as `Invalid`.
+/// The answers: the four a station understands, and `Unknown`, a uid this provider never
+/// issued, which `csmsd` may then ask a roaming partner about. The station hears
+/// `Unknown` as `Invalid`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Status {
     /// Charge.
@@ -78,9 +76,8 @@ pub struct Answer {
     /// For a native card, the current CSMS offer must match this binding before charging.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub retail: Option<crate::RetailBinding>,
-    /// For a card under an agreement, the reference a roaming partner echoes
-    /// in its session and record, so the charge reaches the frozen offer and
-    /// payer (spec 043).
+    /// For a card under an agreement, the reference a roaming partner echoes in its
+    /// session and record, so the charge reaches the frozen offer and payer.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub authorization_reference: Option<String>,
 }
@@ -196,16 +193,8 @@ pub(crate) fn lock<T>(held: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 async fn authorize<J: Journal>(
     State(shared): State<Shared<J>>,
-    headers: HeaderMap,
     input: Result<Json<Request>, JsonRejection>,
 ) -> Result<Json<Answer>, StatusCode> {
-    let offered = headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "));
-    if !offered.is_some_and(|offered| shared.service.verify(offered)) {
-        return Err(StatusCode::UNAUTHORIZED);
-    }
     let request = payload(input)?;
     Ok(Json(decide_at(
         &lock(&shared.book),
@@ -231,22 +220,12 @@ const fn page_limit() -> usize {
 /// roaming partner's CPO in the OCPI Tokens module, a page at a time.
 async fn tokens<J: Journal>(
     State(shared): State<Shared<J>>,
-    headers: HeaderMap,
     axum::extract::Query(page): axum::extract::Query<TokenPage>,
-) -> Result<Json<serde_json::Value>, StatusCode> {
-    let offered = headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "));
-    if !offered.is_some_and(|offered| shared.service.verify(offered)) {
-        return Err(StatusCode::UNAUTHORIZED);
-    }
+) -> Json<serde_json::Value> {
     let (total, tokens) = lock(&shared.book)
         .state()
         .roaming_tokens(page.offset, page.limit.min(page_limit()));
-    Ok(Json(
-        serde_json::json!({ "total": total, "tokens": tokens }),
-    ))
+    Json(serde_json::json!({ "total": total, "tokens": tokens }))
 }
 
 /// The read model.
@@ -568,7 +547,7 @@ async fn private(mut response: Response) -> Response {
     response
 }
 
-/// Serve station authorisation behind the service token and provider reads behind operator tokens.
+/// Serve station authorisation behind the service token and provider reads for signed-in staff.
 pub fn router<J: Journal>(shared: Shared<J>, operators: Operators) -> axum::Router {
     let view =
         axum::Router::new()
@@ -609,13 +588,16 @@ pub fn router<J: Journal>(shared: Shared<J>, operators: Operators) -> axum::Rout
         )
         .layer(DefaultBodyLimit::max(2048))
         .with_state(shared.clone());
-    axum::Router::new()
+    let service = axum::Router::new()
         .route(
             "/v1/authorize",
             post(authorize::<J>).layer(DefaultBodyLimit::max(2048)),
         )
         .route("/v1/empd/tokens", get(tokens::<J>))
-        // Signed by a configured sender; no operator credential (SR-106, SR-140).
+        .with_state(shared.clone());
+    let service = emob_service::serve::service_only(service, shared.service.clone());
+    axum::Router::new()
+        // Signed by a configured sender; no operator credential.
         .route(
             "/v1/empd/orders",
             post(crate::order::intake::<J>).layer(DefaultBodyLimit::max(crate::order::BODY_LIMIT)),
@@ -626,6 +608,7 @@ pub fn router<J: Journal>(shared: Shared<J>, operators: Operators) -> axum::Rout
                 .layer(DefaultBodyLimit::max(crate::customer::request::BODY_LIMIT)),
         )
         .with_state(shared)
+        .merge(service)
         .merge(customer)
         .merge(
             emob_service::serve::operator_only(view, operators.clone())

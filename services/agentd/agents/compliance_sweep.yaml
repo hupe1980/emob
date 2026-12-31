@@ -1,0 +1,17 @@
+# Judges the points against the obligation calendar. It reads and reports.
+apiVersion: agentplane.hupe1980.github.io/v1alpha1
+kind: Agent
+metadata:
+  name: compliance_sweep
+  version: "1.0.0"
+  annotations:
+    emob.de/title-de: "Pflichten prüfen"
+    emob.de/title-en: "Compliance sweep"
+    emob.de/purpose-de: "Findet Punkte, die eine Pflicht verletzen oder ab einem Stichtag verletzen werden."
+    emob.de/purpose-en: "Finds points that fail a duty, or will from its first day."
+spec:
+  capabilities: { provides: [emob.agent.compliance_sweep] }
+  budgets: { max_effects: 20 }
+  tools:
+    - ref: "tool://csmsd/offers"
+      mutates: false

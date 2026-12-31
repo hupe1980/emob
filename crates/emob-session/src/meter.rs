@@ -1,20 +1,12 @@
-//! The meter readings a session leaves behind, and where each one came from.
+//! The meter readings of a session and why each was taken.
 //!
-//! A charging station reports its energy register several times during a
-//! session: once at the start, once at the end, periodically in between, and —
-//! when configured for it — on every quarter-hour boundary of the clock. OCPP
-//! calls that last kind `Sample.Clock`, and it is the one that matters most
-//! here, because it is the only kind that can settle a quarter hour without
-//! anybody having to guess.
+//! A station reports its energy register at the start, at the end and in
+//! between. Only `Sample.Clock` readings fall on quarter-hour boundaries by
+//! design.
 
 use emob_core::{Direction, Energy};
 
-/// Why a reading was taken.
-///
-/// The OCPP `ReadingContext` values, kept because the distinction decides how
-/// much a reading is worth for settlement. `Sample.Clock` is a measurement of a
-/// quarter-hour boundary; `Sample.Periodic` is a measurement of whenever the
-/// station felt like it.
+/// Why a reading was taken: the OCPP `ReadingContext` values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
@@ -39,12 +31,9 @@ pub enum ReadingContext {
 }
 
 impl ReadingContext {
-    /// Whether this reading lands on a clock boundary by construction.
+    /// Whether this reading is aligned to the clock by design.
     ///
-    /// Only `Sample.Clock` does. A periodic sample that happens to fall on
-    /// `:15:00` is a coincidence, and settling a quarter hour on a coincidence
-    /// is how two suppliers end up disagreeing by the same kilowatt-hour in
-    /// opposite directions.
+    /// Only `Sample.Clock` is. A periodic sample at `:15:00` is a coincidence.
     #[must_use]
     pub const fn is_clock_aligned(self) -> bool {
         matches!(self, Self::SampleClock)
@@ -57,11 +46,6 @@ impl ReadingContext {
     }
 
     /// The OCPP spelling, identical in 1.6, 2.0.1 and 2.1.
-    ///
-    /// Beside the variants rather than in the OCPP crate, because these *are*
-    /// the OCPP names — the variant documentation gives them one line up — and a
-    /// spelling kept somewhere else is a spelling that drifts from the enum it
-    /// spells.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -83,11 +67,8 @@ impl core::fmt::Display for ReadingContext {
     }
 }
 
-/// One reading of a cumulative energy register.
-///
-/// Cumulative, not incremental: this is the register's own running total, the
-/// quantity OCMF signs and the quantity a difference between two readings is
-/// taken of. An incremental value cannot be checked against anything.
+/// One reading of a cumulative energy register: the running total that OCMF
+/// signs, not an increment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct MeterReading {
@@ -100,11 +81,8 @@ pub struct MeterReading {
     pub direction: Direction,
     /// Why this reading was taken.
     pub context: ReadingContext,
-    /// Whether a signed record backs this reading.
-    ///
-    /// Set by the layer that has the evidence. A reading nobody signed may
-    /// still be perfectly good telemetry; it may not be the basis of an
-    /// invoice `[MessEG §33]`.
+    /// Whether a signed record backs this reading, set by the layer that has
+    /// the evidence. An unsigned reading may not be billed `[MessEG §33]`.
     pub signed: bool,
 }
 
@@ -136,11 +114,7 @@ impl MeterReading {
 
 /// A session's readings for one direction, in time order.
 ///
-/// One direction, because import and export are separate registers counting
-/// separate quantities. Interleaving them into one series and taking
-/// differences would net a V2G discharge against a draw, and both would leave
-/// their supplier's balance group unaccounted for — the same rule
-/// `mako-emob` enforces on the market side `[A6 §IV.1]`.
+/// Import and export are separate registers and never net `[A6 §IV.1]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct MeterSeries {
@@ -148,14 +122,8 @@ pub struct MeterSeries {
     readings: Vec<MeterReading>,
 }
 
-/// Read back through [`MeterSeries::new`], because the ordering, the single
-/// direction and the register that never runs backwards are what the type
-/// **is**.
-///
-/// A derived `Deserialize` restored the fields and asked none of it, so a series
-/// read from a store could interleave two directions, contradict itself about
-/// one instant, or run its register backwards — and every consumer downstream
-/// takes differences of exactly those numbers (D264).
+/// Reads through [`MeterSeries::new`], so a stored series is checked like a new
+/// one.
 #[cfg(feature = "serde")]
 impl<'de> serde::Deserialize<'de> for MeterSeries {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -178,9 +146,7 @@ impl MeterSeries {
     /// # Errors
     ///
     /// [`MeterError`] when the readings are empty, mix directions, contradict
-    /// each other about one instant, or contain a register that runs
-    /// backwards — the last being a fault to escalate, never a negative
-    /// quantity to bill.
+    /// each other about one instant, or contain a register that runs backwards.
     pub fn new(direction: Direction, mut readings: Vec<MeterReading>) -> Result<Self, MeterError> {
         if readings.is_empty() {
             return Err(MeterError::Empty);
@@ -195,18 +161,9 @@ impl MeterSeries {
         readings.sort_by_key(|r| r.at);
 
         for pair in readings.windows(2) {
-            // Two readings of one register at one instant that disagree about
-            // its value. A meter had one value at that moment, so one of the
-            // two is wrong — and which one decides the energy either side of
-            // the boundary.
-            //
-            // Asked **before** the monotonicity question, because otherwise the
-            // sort decides which fault is reported: the same contradiction is
-            // `RegisterRanBackwards` when the larger value happens to be sorted
-            // first, and silently accepted when the smaller is. A stable sort
-            // preserves the caller's order at equal keys, so that is the
-            // arrival order of two messages — which is not evidence about a
-            // meter.
+            // Asked before the monotonicity check: at equal instants the stable
+            // sort keeps the arrival order, which would otherwise decide
+            // whether the contradiction is reported, and as which fault.
             if pair[0].at == pair[1].at && pair[0].register != pair[1].register {
                 return Err(MeterError::ContradictoryReading {
                     at: pair[0].at,
@@ -258,9 +215,8 @@ impl MeterSeries {
     ///
     /// # Errors
     ///
-    /// [`MeterError::RegisterRanBackwards`] cannot occur — `new` already
-    /// rejected it — but the subtraction is fallible in the type system, so the
-    /// error is surfaced rather than unwrapped.
+    /// [`MeterError::RegisterRanBackwards`] in the type only: `new` rejects
+    /// such a series.
     pub fn total(&self) -> Result<Energy, MeterError> {
         self.last()
             .register
@@ -272,12 +228,8 @@ impl MeterSeries {
             })
     }
 
-    /// How many readings land on a clock boundary.
-    ///
-    /// The number that decides whether a quarter-hour settlement is measured or
-    /// interpolated, so it is worth being able to ask for directly — an
-    /// operator's answer to "why is this session's allocation marked
-    /// interpolated?" usually starts here.
+    /// How many readings land on a clock boundary, which decides whether a
+    /// quarter-hour settlement is measured or interpolated.
     #[must_use]
     pub fn clock_aligned_count(&self) -> usize {
         self.readings
@@ -321,14 +273,9 @@ pub enum MeterError {
         to: Energy,
     },
 
-    /// Two readings state different values for one register at one instant.
-    ///
-    /// A meter had one value at that moment, so one of the two is wrong — and
-    /// which one decides the energy on both sides of the boundary. Kept apart
-    /// from [`Self::RegisterRanBackwards`] because it is a different fault with
-    /// a different fix: a register that decreased over time is a metrology
-    /// incident, while two values at one instant is a station or a transport
-    /// sending the same reading twice with different content.
+    /// Two readings state different values for one register at one instant, so
+    /// one is wrong. Unlike [`Self::RegisterRanBackwards`], this points to a
+    /// duplicated message and not to the meter.
     #[error(
         "two readings state different values for one register at {at}: {one} and {other}. A meter had one value at that instant"
     )]
@@ -365,10 +312,7 @@ mod tests {
     #[cfg(feature = "serde")]
     #[test]
     fn a_series_arrives_through_the_constructor_that_orders_it() {
-        // The ordering, the single direction and the register that never runs
-        // backwards are what the type is. A derived `Deserialize` restored the
-        // fields and asked none of it, and every consumer downstream takes
-        // differences of exactly those numbers (D264).
+        // Reading back applies the same checks as `new`.
         let backwards = r#"{"direction":"import","readings":[
             {"at":"2026-01-02T10:00:00+01:00","register":"110.000","direction":"import","context":"TransactionBegin","signed":false},
             {"at":"2026-01-02T10:15:00+01:00","register":"100.000","direction":"import","context":"TransactionEnd","signed":false}]}"#;
@@ -387,12 +331,7 @@ mod tests {
 
     #[test]
     fn two_values_for_one_instant_are_a_contradiction_rather_than_an_order() {
-        // A meter had one value at that moment. Which of the two is believed
-        // decides the energy on both sides of the boundary, and the sort cannot
-        // decide it: a stable sort preserves the caller's order at equal keys,
-        // so the same contradiction read as `RegisterRanBackwards` when the
-        // larger value arrived first and was silently accepted when the smaller
-        // did.
+        // The arrival order of the two readings must not change the finding.
         let descending = MeterSeries::new(
             Direction::Import,
             vec![
@@ -416,8 +355,7 @@ mod tests {
             );
         }
 
-        // …and a retransmission that says the same thing is not a
-        // contradiction, because it does not contradict anything.
+        // A retransmission with the same value is not a contradiction.
         assert!(
             MeterSeries::new(
                 Direction::Import,
@@ -490,8 +428,7 @@ mod tests {
             vec![
                 reading(0, "10", ReadingContext::TransactionBegin),
                 reading(15, "20", ReadingContext::SampleClock),
-                // Falls on a boundary by coincidence, which is not the same
-                // thing as being aligned to one.
+                // On a boundary by coincidence, not aligned to one.
                 reading(30, "25", ReadingContext::SamplePeriodic),
                 reading(45, "30", ReadingContext::TransactionEnd),
             ],

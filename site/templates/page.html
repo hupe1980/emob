@@ -1,5 +1,7 @@
 {% extends "base.html" %}
 {% block schema %}
+{%- set in_docs = page.relative_path is starting_with(pat="docs/") %}
+{{ super() }}
 <script type="application/ld+json">
 {
   "@context": "https://schema.org",
@@ -14,14 +16,18 @@
       "publisher": { "@id": "{{ config.base_url }}/#org" },
       "license": "https://spdx.org/licenses/Apache-2.0.html",
       "proficiencyLevel": "Expert",
-      "about": {{ config.extra.keywords | split(pat=", ") | json_encode | safe }}
+      "image": "{{ get_url(path='og.png') }}",
+      "author": { "@id": "{{ config.base_url }}/#org" },
+      "about": { "@id": "{{ config.base_url }}/#software" }
     },
     {
       "@type": "BreadcrumbList",
       "itemListElement": [
         { "@type": "ListItem", "position": 1, "name": "emob", "item": "{{ config.base_url }}/" },
+        {%- if in_docs %}
         { "@type": "ListItem", "position": 2, "name": "Documentation", "item": "{{ get_url(path='@/docs/_index.md') }}" },
-        { "@type": "ListItem", "position": 3, "name": {{ page.title | json_encode | safe }} }
+        {%- endif %}
+        { "@type": "ListItem", "position": {% if in_docs %}3{% else %}2{% endif %}, "name": {{ page.title | json_encode | safe }}, "item": "{{ page.permalink }}" }
       ]
     }
   ]
@@ -29,30 +35,44 @@
 </script>
 {% endblock %}
 {% block content %}
+{%- set in_docs = page.relative_path is starting_with(pat="docs/") %}
 <nav class="crumbs" aria-label="Breadcrumb">
   <a href="{{ get_url(path='@/_index.md') }}">emob</a> <span aria-hidden="true">/</span>
+  {%- if in_docs %}
   <a href="{{ get_url(path='@/docs/_index.md') }}">Documentation</a> <span aria-hidden="true">/</span>
+  {%- endif %}
   <span aria-current="page">{{ page.title }}</span>
 </nav>
-{%- set docs = get_section(path="docs/_index.md") %}
-<nav class="docnav" aria-label="Documentation sections">
-  {%- for p in docs.pages %}
-  <a href="{{ p.permalink }}"{% if p.permalink == page.permalink %} aria-current="page"{% endif %}>{{ p.extra.nav | default(value=p.title) }}</a>
+{%- for group in config.extra.nav %}
+{%- if in_docs and page.slug in group.pages %}
+<nav class="docnav" aria-label="{{ group.title }}">
+  {%- for name in group.pages %}
+  {%- set path = "docs/" ~ name ~ ".md" %}
+  {%- set p = get_page(path=path) %}
+  <a href="{{ p.permalink }}"{% if name == page.slug %} aria-current="page"{% endif %}>{{ p.extra.nav | default(value=p.title) }}</a>
   {%- endfor %}
 </nav>
-<h1>{{ page.title }}{% if page.extra.state == "built" %} <span class="state" title="Built and tested">✅</span>{% endif %}</h1>
-{% if page.description %}<p class="lead">{{ page.description }}</p>{% endif %}
+{%- endif %}
+{%- endfor %}
+<h1>{{ page.title }}</h1>
 {% if page.toc | length > 2 %}
-<nav class="toc" aria-label="On this page">
-  <strong>On this page</strong>
+<nav class="toc" aria-label="On this page"><details>
+  <summary>On this page</summary>
   <ul>
   {% for h in page.toc %}<li><a href="{{ h.permalink | safe }}">{{ h.title }}</a></li>{% endfor %}
   </ul>
-</nav>
+</details></nav>
 {% endif %}
 {{ page.content | safe }}
-<nav class="pager" aria-label="Documentation">
-  <span>{% if page.lower %}<a rel="prev" href="{{ page.lower.permalink }}">← {{ page.lower.title }}</a>{% endif %}</span>
-  <span>{% if page.higher %}<a rel="next" href="{{ page.higher.permalink }}">{{ page.higher.title }} →</a>{% endif %}</span>
+{%- if in_docs %}
+{%- set_global before = "" %}{% set_global after = "" %}{% set_global last = "" %}
+{%- for group in config.extra.nav %}{% for name in group.pages %}
+  {%- if name == page.slug %}{% set_global before = last %}{% elif last == page.slug %}{% set_global after = name %}{% endif %}
+  {%- set_global last = name %}
+{%- endfor %}{% endfor %}
+<nav class="pager" aria-label="Previous and next page">
+  <span>{% if before %}{% set path = "docs/" ~ before ~ ".md" %}{% set p = get_page(path=path) %}<a rel="prev" href="{{ p.permalink }}">← {{ p.title }}</a>{% endif %}</span>
+  <span>{% if after %}{% set path = "docs/" ~ after ~ ".md" %}{% set p = get_page(path=path) %}<a rel="next" href="{{ p.permalink }}">{{ p.title }} →</a>{% endif %}</span>
 </nav>
+{%- endif %}
 {% endblock %}

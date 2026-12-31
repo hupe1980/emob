@@ -1,17 +1,14 @@
-//! What a station is, as the platform knows it (spec 012).
+//! What a station is, as the platform knows it.
 //!
-//! Two sources, and they are not equally strong. What a station says about
-//! itself in `BootNotification` — vendor, model, serial, firmware — is a claim
-//! on an authenticated socket. What its meter signs — `MV`, `MM`, `MS`, `MF`,
-//! `GV` in every OCMF record — is evidence, taken here only from a session that
-//! billed, which is to say one whose signatures verified against the registry.
-//! The page shows both, labelled as what they are.
+//! What a station says about itself in `BootNotification` (vendor, model, serial, firmware) is
+//! a claim on an authenticated socket. What its meter signs (`MV`, `MM`, `MS`, `MF`, `GV` in
+//! every OCMF record) is evidence, taken only from a session that billed, whose signatures
+//! therefore verified. The page shows both, labelled.
 //!
-//! A change of either firmware is an intervention on the measuring instrument
-//! whose record `[MessEG §31(2) Nr. 4]` makes the operator keep — "Nachweise
-//! über … Eingriffe am Messgerät, einschließlich solcher durch elektronisch
-//! vorgenommene Maßnahmen". The fold keeps the last ten changes per station;
-//! the journal keeps every one.
+//! A change of either firmware is an intervention on the measuring instrument, and the operator
+//! must keep "Nachweise über … Eingriffe am Messgerät, einschließlich solcher durch
+//! elektronisch vorgenommene Maßnahmen" `[MessEG §31(2) Nr. 4]`. The fold keeps the last ten
+//! changes per station; the journal keeps every one.
 
 use serde::{Deserialize, Serialize};
 
@@ -36,16 +33,15 @@ pub struct StationIdentity {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub firmware: Option<String>,
     /// The mobile network its SIM belongs to — the IMSI's MCC and MNC, never
-    /// the IMSI (spec 022, SR-149).
+    /// the IMSI.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network: Option<String>,
 }
 
-/// The mobile network of an IMSI: its country code and network code, and
-/// nothing that identifies the SIM (SR-149). An IMSI is 6–15 digits (ITU-T
-/// E.212); anything else names no network (SR-150). The network
-/// code is three digits under the North American country codes (3xx) and two
-/// elsewhere — where Europe's carriers are.
+/// The mobile network of an IMSI: its country code and network code, and nothing that
+/// identifies the SIM. An IMSI has 6–15 digits (ITU-T E.212); anything else names no network.
+/// The network code is three digits under the North American country codes (3xx) and two
+/// elsewhere.
 #[must_use]
 pub fn network(imsi: Option<&String>) -> Option<String> {
     let imsi = imsi?.trim();
@@ -103,7 +99,7 @@ impl MeterIdentity {
 }
 
 /// A station-supplied string as it may be kept and shown: control characters
-/// removed, trimmed, at most [`MAX_LEN`] characters (SR-137).
+/// removed, trimmed, at most [`MAX_LEN`] characters.
 #[must_use]
 pub fn clean(text: &str) -> String {
     text.chars()
@@ -159,12 +155,12 @@ pub fn of_v2_1(boot: &ocpp_kit::v2_1::BootNotificationRequest) -> StationIdentit
     }
 }
 
-/// The longest note (spec 023, SR-154).
+/// The longest note.
 pub const NOTE_LEN: usize = 500;
 
 /// A note as it may be kept: control characters other than line breaks
 /// removed, trimmed; `None` when that leaves nothing or more than
-/// [`NOTE_LEN`] characters (SR-154, SR-155).
+/// [`NOTE_LEN`] characters.
 #[must_use]
 pub fn note_text(text: &str) -> Option<String> {
     let kept: String = text

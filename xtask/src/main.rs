@@ -1,8 +1,7 @@
 //! Workspace guards, and the estate tools ([`tools`]).
 //!
-//! Checks that are cheap to run and expensive to skip. Each one exists because
-//! the failure it catches is silent: nothing crashes, nothing logs, the system
-//! is simply wrong in a way that surfaces on an invoice months later.
+//! A guard checks what no compiler or lint sees: a count in a document, a citation
+//! without a source, an API the prose names and the code does not have.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -39,39 +38,81 @@ fn main() -> Result<std::process::ExitCode> {
     Ok(std::process::ExitCode::SUCCESS)
 }
 
-/// `cargo xtask idp --listen 127.0.0.1:<port> [--backchannel <url>] [--clock <RFC 3339>]`:
-/// `portald`'s local identity provider on its own, for a test kit that is not Rust. Prints
-/// the `[portal.sign_in]` section and the client secret, then serves until killed.
-/// An address that is not loopback is refused. `--clock` dates its tokens from a fixed
-/// instant, for an estate whose daemons run on fixture clocks.
+#[cfg(feature = "local-idp")]
+const IDP_USAGE: &str = "usage: cargo xtask idp [--listen 127.0.0.1:<port>] [--person <sub>:<Name>:<roles>]… \
+    [--agent <client id>]… [--portal <origin>] [--desk <origin>] [--tokens]\n\
+    roles: read, write, finance, privacy, comma-separated; none for a customer";
+
+/// `cargo xtask idp`: the local identity provider on its own, for `just dev`
+/// and for a test kit that is not Rust.
+///
+/// Prints the `[portal.sign_in]` and `[staff]` sections and the client secrets,
+/// then serves until killed. `--portal` and `--desk` are told when a session
+/// ends. `--tokens` adds an access token per member of staff and agent, good
+/// for a day, for calls no browser makes. An address that is not loopback is
+/// refused.
 #[cfg(feature = "local-idp")]
 fn idp(args: &[String]) -> Result<std::process::ExitCode> {
-    use portald::idp::{Options, SECRET_ENV, start};
-    use time::format_description::well_known::Rfc3339;
-    let (mut listen, mut backchannel) = ("127.0.0.1:0".to_owned(), None);
-    let mut clock = emob_service::system_clock();
-    for pair in args.chunks(2) {
-        match pair {
-            [flag, value] if flag == "--listen" => listen.clone_from(value),
-            [flag, value] if flag == "--backchannel" => backchannel = Some(value.clone()),
-            [flag, value] if flag == "--clock" => {
-                let at = time::OffsetDateTime::parse(value, &Rfc3339).context("--clock")?;
-                clock = std::sync::Arc::new(move || at);
+    use emob_service::idp::{DESK_SECRET_ENV, Options, Person, SECRET_ENV, start};
+    const ROLES: [&str; 4] = ["read", "write", "finance", "privacy"];
+    let mut options = Options::local(emob_service::system_clock());
+    let (mut portal, mut desk, mut tokens) = (None, None, false);
+    let mut args = args.iter();
+    while let Some(flag) = args.next() {
+        if flag == "--tokens" {
+            tokens = true;
+            continue;
+        }
+        let value = args.next().context(IDP_USAGE)?;
+        match flag.as_str() {
+            "--listen" => options.listen = value.parse().context("--listen")?,
+            "--person" => {
+                let mut parts = value.splitn(3, ':');
+                let (Some(sub), Some(name)) = (parts.next(), parts.next()) else {
+                    bail!(IDP_USAGE);
+                };
+                let roles = parts.next().unwrap_or_default().split(',');
+                let roles = roles
+                    .filter(|role| !role.is_empty())
+                    .map(|role| ROLES.into_iter().find(|known| *known == role))
+                    .collect::<Option<Vec<_>>>()
+                    .context(IDP_USAGE)?;
+                options.people.push(Person::new(sub, name, &roles));
             }
-            _ => bail!(
-                "usage: cargo xtask idp --listen 127.0.0.1:<port> [--backchannel <url>] [--clock <RFC 3339>]"
-            ),
+            "--agent" => options.agents.push(value.clone()),
+            "--portal" => portal = Some(format!("{value}/customer/backchannel-logout")),
+            "--desk" => desk = Some(format!("{value}/backchannel-logout")),
+            _ => bail!(IDP_USAGE),
         }
     }
+    if options.people.is_empty() {
+        options.people = vec![
+            Person::new("mika", "Mika", &[]),
+            Person::new("ada", "Ada Muster", &ROLES),
+            Person::new("ben", "Ben Beispiel", &["read"]),
+        ];
+    }
+    let (staff, agents) = (options.people.clone(), options.agents.clone());
     tokio::runtime::Runtime::new()?.block_on(async {
-        let idp = start(Options {
-            listen: listen.parse().context("--listen")?,
-            people: vec![("mika".into(), "Mika".into())],
-            ..Options::local(clock)
-        })
-        .await?;
-        idp.behave(|b| b.backchannel = backchannel);
-        println!("{}{SECRET_ENV}={}", idp.section(), idp.client_secret());
+        let idp = start(options).await?;
+        idp.behave(|b| (b.backchannel, b.desk_backchannel) = (portal, desk));
+        println!("{}{}", idp.section(), idp.staff_section());
+        for name in [SECRET_ENV, DESK_SECRET_ENV] {
+            println!("{name}={}", idp.client_secret());
+        }
+        if tokens {
+            idp.behave(|b| b.access_seconds = 86_400);
+            for person in staff.iter().filter(|person| !person.roles.is_empty()) {
+                let token = idp.staff_token(&person.sub, &person.roles);
+                println!("token:{}={token}", person.sub);
+            }
+            for agent in &agents {
+                println!("token:{agent}={}", idp.agent_token(agent));
+            }
+            idp.behave(|b| {
+                b.access_seconds = emob_service::idp::Behaviour::default().access_seconds
+            });
+        }
         std::future::pending::<()>().await;
         Ok(std::process::ExitCode::SUCCESS)
     })
@@ -169,8 +210,7 @@ cargo xtask <task>
                     count something holds: the decision log's own total, the
                     numbered list of rules concepts/README.md says how many of
                     there are, the size of the test suite four documents open
-                    by quoting, the count the root README opens by stating,
-                    and the per-crate column beside the suite total —
+                    by quoting, and the per-crate column beside the suite total —
                     because a guard on a sum is not a guard on its terms. Also
                     that every Markdown table row has its header's columns:
                     a surplus cell is dropped and a missing one is blanked,
@@ -206,53 +246,13 @@ cargo xtask <task>
     print!("\n{}", tools::USAGE);
 }
 
-/// Every count `concepts/` states about itself is the count it holds.
+/// Every count `concepts/` states about itself is the count it holds: the number of
+/// decisions, their numbering, the rules, the size of the calendar and of the test suite,
+/// and the shape of every table.
 ///
-/// # Why a prose document needs a guard at all
-///
-/// The rest of this workspace keeps its concrete claims in code, where a test
-/// can hold them. Two of them are not in code and cannot be: how many decisions
-/// the log records, and how many rules the design keeps re-learning. Both are
-/// *stated in words* in the document that holds them, and prose has no test —
-/// which is the argument D168 made for keeping such claims few, and is exactly
-/// why the two that exist drifted.
-///
-/// They drifted in the way an unchecked claim always does: one-directionally and
-/// invisibly. `DECISIONS.md` said "a hundred and seventy-four things" over two
-/// hundred and thirteen entries, and `README.md` headed **nine** rules over a
-/// list of ten whose ninth and tenth were in the wrong order (D211–D213). No
-/// link broke, no reference dangled, and nothing anywhere disagreed — because
-/// nothing anywhere was looking.
-///
-/// So those claims are checked, and the numbering is checked with them: a
-/// stable identifier that skips or repeats is a citation from code that quietly
-/// means something else.
-///
-/// # …and a fourth, which is why a guard on a total is not enough
-///
-/// The size of the test suite joined them (D213), and being derived from
-/// `cargo test -- --list` it has been right ever since. The **per-crate column**
-/// stating the same suite row by row was not derived from anything, drifted into
-/// three counting conventions with two wrong figures in them, and sat on the same
-/// page as the guarded figure — where it read as guarded (D225). It is checked
-/// now, and so is the completeness of the table, because a crate with no row is a
-/// crate no reviewer is looking at. See [`check_test_count`].
-///
-/// # What runs without `concepts/`, and why it has to
-///
-/// `concepts/` is **gitignored** — internal design notes, not part of the
-/// published repository — so a fresh clone does not have it, and CI runs on a
-/// fresh clone. A guard that returns at its first line when the directory is
-/// missing is inert in the only place it was ever going to catch anything
-/// (D228). The counts it holds are not all in `concepts/`: the test total is
-/// stated in the root `README.md` and on two site pages, all three of them
-/// tracked, and the table-shape check reads every prose file in the workspace.
-///
-/// So the checks are split by what they read. The decision log, the rule list
-/// and the per-crate column are `concepts/`' own and skip with it, **named** in
-/// the summary line rather than in silence; the test counts across the tracked
-/// documents and the shape of every table run always. A guard that skips has to
-/// say which half it skipped, or it reads exactly like a guard that passed.
+/// `concepts/` is **gitignored**, so a clone, and CI, does not have it. What reads it is
+/// skipped there and **named** in the summary line; the test counts across the tracked
+/// documents and the tables are always checked.
 fn check_concepts(root: &Path) -> Result<()> {
     let concepts = root.join("concepts");
     let internal = concepts.is_dir();
@@ -280,16 +280,9 @@ fn check_concepts(root: &Path) -> Result<()> {
                     .to_owned(),
             ),
         }
-        // `D` numbers are cited from code comments and from the other documents, so
-        // a repeat is two entries answering to one citation and a gap is a citation
-        // with nothing behind it.
-        //
-        // **Not** file order. The log is grouped by topic — "Exactness and
-        // representation", "Cryptography and identifiers" — so D3 sits after D27
-        // and always has. What has to hold is that the identifiers are unique and
-        // the range is dense, which is a property of the set rather than of the
-        // sequence; checking the sequence instead reports twelve findings about the
-        // document's shape and none about its content.
+        // `D` numbers are cited, so a repeat is two entries answering to one citation and
+        // a gap is a citation with nothing behind it. The order in the file is not
+        // checked: the log is grouped by topic.
         let mut sorted = numbers.clone();
         sorted.sort_unstable();
         for pair in sorted.windows(2) {
@@ -339,9 +332,6 @@ fn check_concepts(root: &Path) -> Result<()> {
         rules_held = items.len();
     }
 
-    // ── The count the root README opens with ────────────────────────────────
-    let properties = check_property_count(root, &mut problems)?;
-
     // ── The tables, which lose content without failing anything ─────────────
     let tables = check_table_shapes(root, &mut problems)?;
 
@@ -368,13 +358,12 @@ fn check_concepts(root: &Path) -> Result<()> {
     if internal {
         println!(
             "✅ check-concepts: {decisions_held} decisions, {rules_held} rules, {suite} tests, \
-             {duties} duties, {properties} properties, {tables} tables, each the number stated"
+             {duties} duties, {tables} tables, each the number stated"
         );
     } else {
-        // Named rather than silent: this is the shape the whole guard had, and
-        // it read as a pass (D228).
+        // Named rather than silent, so a skipped half does not read as a pass.
         println!(
-            "✅ check-concepts: {suite} tests, {properties} properties, {tables} tables, each \
+            "✅ check-concepts: {suite} tests, {tables} tables, each \
              the number stated (concepts/ is absent, so the decision log, the rule list and the \
              per-crate column were not read)"
         );
@@ -382,58 +371,11 @@ fn check_concepts(root: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The root README opens by counting the properties it then lists, and nothing
-/// held it to the number.
+/// The landing page's headline numbers, against the things that produced them.
 ///
-/// # Why this one is worth a guard on its own
-///
-/// It is the first sentence of the first document anybody reads, it is
-/// **tracked** — unlike `concepts/`, so it is the count a stranger checks — and
-/// it drifts one-directionally, because a property is added by writing a section
-/// and a section is written a long way below the heading. It was two out.
-///
-/// A property is a `### ` heading under the `## The <n> properties …` one. A
-/// heading opening with `…` continues the property above it — *"…and the law
-/// binds a third subject nobody models"* is the second half of a sentence, not a
-/// second property — and is not counted, which is exactly how a reader counts
-/// them.
-fn check_property_count(root: &Path, problems: &mut Vec<String>) -> Result<usize> {
-    let readme = std::fs::read_to_string(root.join("README.md")).context("reading README.md")?;
-    let (stated, held) = property_count(&readme);
-    match stated {
-        Some(stated) if stated == held => {}
-        Some(stated) => problems.push(format!(
-            "README.md opens by counting {stated} properties and lists {held}: the first sentence \
-             of the first document anybody reads"
-        )),
-        None => problems.push(
-            "README.md has no '## The <spelled-out> properties that decide quality' heading"
-                .to_owned(),
-        ),
-    }
-    Ok(held)
-}
-
-/// The landing page's five headline numbers, against the things that produced
-/// them.
-///
-/// # Why the site needed its own guard
-///
-/// `check-concepts` holds every *prose* claim: the suite total four documents
-/// open by quoting, the decision log's own count, the size of the calendar. The
-/// landing page states five numbers and states them in **TOML**, as
-/// `stat_tests = "662"` rather than as `**662 tests**` — so every one of those
-/// checks walked straight past them, and three of the five were wrong for four
-/// milestones: forty duties against forty-seven, six hundred and sixty-two tests
-/// against nine hundred, nine crates against twelve.
-///
-/// They are the first thing a visitor sees, above the fold, before a word of
-/// prose. The config's own comment said *"a number here that no longer matches
-/// its source is worse than no number"*, and nothing enforced it (D288).
-///
-/// Two of the five are not checked here and say so: `stat_floats` is `no-floats`'
-/// own answer, which is a guard rather than a count, and `stat_curves` is a fact
-/// about the `ocmf` crate's pure-Rust backend rather than about this workspace.
+/// It states them in **TOML** (`stat_tests = "662"`), which [`check_concepts`] does not
+/// read. `stat_floats` is [`no_floats`]' answer and `stat_curves` a fact about the `ocmf`
+/// crate; neither is checked here.
 fn check_site_stats(
     root: &Path,
     problems: &mut Vec<String>,
@@ -450,11 +392,8 @@ fn check_site_stats(
         .filter(|entry| entry.path().join("Cargo.toml").is_file())
         .count();
 
-    // Every page's `description` is its meta description, and a search engine
-    // truncates one past about 160 characters — so the half a reader is meant to
-    // be persuaded by is the half that gets cut. It is also the on-page lead
-    // paragraph, where 400 characters is a wall rather than a summary. Nine of
-    // the ten were over, one of them at 424 (D288).
+    // Every page's `description` is its meta description and its on-page lead paragraph;
+    // a search engine truncates one past [`SERP_DESCRIPTION_LIMIT`].
     for entry in std::fs::read_dir(root.join("site/content"))?
         .chain(std::fs::read_dir(root.join("site/content/docs"))?)
     {
@@ -498,17 +437,11 @@ fn check_site_stats(
     Ok(())
 }
 
-/// What a search engine shows of a meta description before it truncates.
-///
-/// Google's is closer to 155 on a phone and a little more on a desktop; 160 is
-/// the figure every style guide settles on, and the point is that a description
-/// written past it has a tail nobody reads.
+/// What a search engine shows of a meta description before it truncates: about 155
+/// characters on a phone, a little more on a desktop.
 const SERP_DESCRIPTION_LIMIT: usize = 160;
 
-/// The `description = "…"` of a page's TOML front matter.
-///
-/// Read from the front matter only — a `description = ` inside the body is prose
-/// about the field rather than the field.
+/// The `description = "…"` of a page's TOML front matter, and not one in its body.
 fn front_matter_description(page: &str) -> Option<String> {
     let body = page.strip_prefix("+++\n")?;
     let (front, _) = body.split_once("\n+++")?;
@@ -534,26 +467,16 @@ fn stated_stat(config: &str, key: &str) -> Option<usize> {
     })
 }
 
-/// The obligation calendar's size, against the figure `COMPLIANCE.md` states.
+/// The obligation calendar's size, against the figure `COMPLIANCE.md` and the other
+/// documents state.
 ///
-/// # Why this is the same guard as the test count and not a new idea
-///
-/// `check-concepts` exists because prose has no test, and the figure a document
-/// opens with is the sentence a reader trusts furthest and nothing checks. The
-/// suite total was one such figure (D225). The calendar's is another, and it is
-/// the one a *regulator* would read: `COMPLIANCE.md` opens its table with "Forty
-/// duties", and adding a duty to `CALENDAR` moved nothing in that sentence.
-///
-/// Counted off the source rather than off the built binary, for the reason the
-/// test count is: this guard is a text check over documents, and running the
-/// calendar would make it a dependency of the crate it is auditing.
+/// Counted off the source, so that this text check does not depend on the crate it
+/// audits.
 fn check_duty_count(root: &Path, problems: &mut Vec<String>, internal: bool) -> Result<usize> {
     let calendar = std::fs::read_to_string(root.join("crates/emob-core/src/obligation.rs"))
         .context("reading crates/emob-core/src/obligation.rs")?;
-    // Sliced to the `CALENDAR` literal rather than grepped over the file: the
-    // test module builds an `Obligation` of its own to exercise `applies_until`
-    // with, and counting that would report forty-six duties in a calendar of
-    // forty-five — a guard about a number being wrong by one.
+    // Sliced to the `CALENDAR` literal: the test module builds an `Obligation` of its
+    // own.
     let Some(from) = calendar.find("pub const CALENDAR:") else {
         bail!("crates/emob-core/src/obligation.rs declares no `pub const CALENDAR`");
     };
@@ -567,21 +490,8 @@ fn check_duty_count(root: &Path, problems: &mut Vec<String>, internal: bool) -> 
         bail!("crates/emob-core/src/obligation.rs holds no `id: ObligationId::…` calendar entries");
     }
 
-    // Wherever the figure is written it is written **bold**, the convention the
-    // test count already uses — and it is checked in Rust doc comments as well
-    // as in prose, because the sentence that had drifted was `agentd`'s module
-    // documentation rather than a design note. A specialist telling a reader it
-    // sweeps forty duties while sweeping forty-four is the same untruth in a
-    // place nobody thinks to re-read.
-    //
-    // …and the convention is not self-enforcing, which is what the second sweep
-    // is for. Five sentences had drifted to "forty" while the calendar held
-    // forty-seven — a design note calling it *the forty-duty obligation
-    // calendar*, two documents opening a table with *thirty-nine of the forty
-    // entries*, one crate's own test module counting *thirty-four of the forty*,
-    // and an overview saying *two of the forty-four* — and every one of them
-    // passed, because none of them was bold (D291). A guard that only reads the
-    // convention checks the sentences somebody remembered to write correctly.
+    // The figure is written **bold**, in prose and in Rust doc comments. The second sweep
+    // reads the ones that are not.
     let mut sources = prose_sources(root)?;
     sources.extend(rust_sources(root)?);
     for file in sources {
@@ -600,10 +510,8 @@ fn check_duty_count(root: &Path, problems: &mut Vec<String>, internal: bool) -> 
                 ));
             }
         }
-        // The decision log is the one document that is *about* history, so a
-        // figure that was true when an entry was written stays written. Every
-        // other document here describes current state, which is the convention
-        // `concepts/README.md` opens with.
+        // The decision log is about history, so a figure that was true when an entry was
+        // written stays written.
         if file.ends_with("concepts/DECISIONS.md") {
             continue;
         }
@@ -618,9 +526,7 @@ fn check_duty_count(root: &Path, problems: &mut Vec<String>, internal: bool) -> 
         }
     }
 
-    // …and `COMPLIANCE.md` is the document that has to state it at all. A count
-    // nobody writes down cannot drift, and a calendar whose own design note
-    // does not say how big it is has stopped being a map.
+    // `COMPLIANCE.md` has to state the count at all.
     if internal {
         let compliance = std::fs::read_to_string(root.join("concepts/COMPLIANCE.md"))
             .context("reading concepts/COMPLIANCE.md")?;
@@ -634,10 +540,6 @@ fn check_duty_count(root: &Path, problems: &mut Vec<String>, internal: bool) -> 
 }
 
 /// Every `**<n> duties**` a document states, spelled in words or in digits.
-///
-/// Both spellings, because prose here writes "**Forty-four duties**" at the head
-/// of a table and "the **44 duties**" inside a sentence, and a guard that read
-/// one of them would pass the other by.
 fn stated_duty_counts(text: &str) -> Vec<usize> {
     let mut out = Vec::new();
     let mut rest = text;
@@ -659,38 +561,13 @@ fn stated_duty_counts(text: &str) -> Vec<usize> {
 }
 
 /// Every claim about the calendar's size a document makes **without** the bold
-/// the convention asks for, with the phrase it made it in.
+/// [`stated_duty_counts`] reads, with the phrase it made it in.
 ///
-/// # Why the un-bolded half needs its own reader
+/// Spelled in words only, because `[DA-656 Anh. 2.1.2]` reaches this sweep as "656 duty",
+/// and only from ten up, because a small count is about something else (*"two duties from
+/// the Cyber Resilience Act"*).
 ///
-/// [`stated_duty_counts`] enforces a convention, and a convention is exactly
-/// what a sentence written in a hurry does not follow. The figure had drifted in
-/// five places at once and none of them was bold: *the forty-duty obligation
-/// calendar*, *thirty-nine of the forty entries* (twice), *thirty-four of the
-/// forty entries*, *two of the forty-four*. Each reads as prose rather than as a
-/// figure, which is precisely why nobody re-checked it.
-///
-/// # Spelled in words only, and only from ten up
-///
-/// Digits are how a citation is written — `[DA-656 Anh. 2.1.2]` reaches this
-/// sweep as "656 duty", `[EN 61851]` as "61851 duty" — so reading them would be
-/// a guard whose findings are all false. Words are unambiguous.
-///
-/// And only from **ten**, because the small counts in this prose are about
-/// something else and are correct: *"[38k §6(3)]'s four conditions"*, *"the
-/// calendar carries seven more duties"*, *"two duties from the Cyber Resilience
-/// Act"*. A calendar-size claim has never been a single digit and never will be.
-///
-/// # …and "entries" needs a subject
-///
-/// Two of the drifted sentences count *entries* rather than *duties*, because
-/// one entry in the calendar is an entitlement rather than a duty and the
-/// sentence is about exactly that distinction. But `concepts/README.md` opens a
-/// paragraph *"Eleven entries in DECISIONS.md came from running one record this
-/// workspace did not write"*, which is a true sentence about a different set —
-/// so the noun on its own is not the subject and the sweep asks for the word
-/// `calendar` or `dut…` nearby. `duty` and `duties` need no such window: they
-/// name the thing being counted.
+/// *Entries* counts only near the word `calendar` or `dut…`: other sets have entries too.
 fn unbolded_calendar_counts(text: &str) -> Vec<(String, usize)> {
     const NOUNS: [&str; 3] = ["duty", "duties", "entries"];
     /// How far either side of an `entries` the sweep looks for its subject.
@@ -757,60 +634,12 @@ fn floor_boundary(text: &str, mut index: usize) -> usize {
     index
 }
 
-/// The heading's spelled-out count, and the properties the table under it holds.
-///
-/// # Why it counts rows and no longer sections
-///
-/// The list used to be twenty-seven `###` sections with their own code — fifteen
-/// hundred lines, four fifths of a README nobody scrolls, restating what the
-/// documentation site already says at more length and better. It is now an index:
-/// one numbered row per property, each linking to the page that explains it, so
-/// the front door is scannable and the depth lives in one place (D289).
-///
-/// The guard is the same guard. A document that states how many of something it
-/// holds is one that can be wrong about it, and this one was.
-fn property_count(readme: &str) -> (Option<usize>, usize) {
-    let Some(start) = readme.find(" properties that decide quality") else {
-        return (None, 0);
-    };
-    let line_start = readme[..start].rfind('\n').map_or(0, |i| i + 1);
-    let stated = words_to_number(&readme[line_start..start]);
-
-    let body = &readme[start..];
-    let end = body[1..].find("\n## ").map_or(body.len(), |i| i + 1);
-    // A numbered row: `| 12 | … | … |`. The header and the delimiter row are not
-    // numbered, so nothing else in the table counts.
-    let held = body[..end]
-        .lines()
-        .filter(|line| {
-            line.strip_prefix('|')
-                .map(str::trim_start)
-                .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
-        })
-        .count();
-    (stated, held)
-}
-
 /// Every row of every Markdown table has the columns its header does.
 ///
-/// # Why a shape is worth a guard
+/// Markdown silently **drops** a cell too many and renders a blank for one too few.
 ///
-/// A row with one cell too many does not fail: Markdown renders the header's
-/// number of columns and **drops the rest**, silently. A row with one too few
-/// renders a blank. So a cell can move from the row it belongs to into its
-/// neighbour and the document still builds, still validates, still looks like a
-/// table — and the sentence is gone.
-///
-/// That is what happened to `DECISIONS.md`'s own summary of passes: the "shape
-/// of the error" for D211–D220, a paragraph naming seven separate defects, sat
-/// as a fourth cell on the D221–D224 row. The row above it rendered empty and
-/// the row below it rendered short. Nothing anywhere disagreed, which is the
-/// same sentence [`check_concepts`] opens with.
-///
-/// A table is a run of lines opening with `|` whose second line is the delimiter
-/// row; anything else is prose that happens to start with a pipe. Cells are split
-/// on pipes outside code spans and outside `\|`, because a table cell in this
-/// workspace routinely carries `` `a|b` ``.
+/// A table is a run of lines opening with `|` whose second line is the delimiter row.
+/// Cells are split on pipes outside code spans and outside `\|`.
 fn check_table_shapes(root: &Path, problems: &mut Vec<String>) -> Result<usize> {
     let mut tables = 0;
     for file in prose_sources(root)? {
@@ -866,10 +695,8 @@ fn check_table_shapes(root: &Path, problems: &mut Vec<String>) -> Result<usize> 
     Ok(tables)
 }
 
-/// One table row's cells.
-///
-/// The outer pipes delimit rather than separate, so they contribute no cell. A
-/// pipe inside a code span or escaped as `\|` is content.
+/// One table row's cells. The outer pipes delimit, so they contribute no cell; a pipe
+/// inside a code span or escaped as `\|` is content.
 fn table_cells(line: &str) -> Vec<&str> {
     let line = line.trim();
     let mut cells = Vec::new();
@@ -879,12 +706,8 @@ fn table_cells(line: &str) -> Vec<&str> {
     for (at, ch) in line.char_indices() {
         match ch {
             _ if escaped => escaped = false,
-            // A backslash escapes the next character — but **not** inside a code
-            // span, where Markdown takes it literally. Honouring it there
-            // swallows the closing backtick of `` `\` ``, leaves the parser
-            // inside a code span for the rest of the line, and reports the row
-            // as short: a guard finding its own false positive on the first row
-            // that mentioned an escape.
+            // A backslash escapes the next character, but **not** inside a code span,
+            // where Markdown takes it literally.
             '\\' if !in_code => escaped = true,
             '`' => in_code = !in_code,
             '|' if !in_code => {
@@ -904,43 +727,16 @@ fn table_cells(line: &str) -> Vec<&str> {
     cells
 }
 
-/// Every count a prose file in this workspace states about the test suite is a
-/// count the suite holds — the workspace total, and the per-package column
-/// beside it.
+/// Every count a prose file in this workspace states about the test suite is a count the
+/// suite holds: the workspace total, and the per-package column of
+/// `concepts/OVERVIEW.md`.
 ///
-/// The total appears in four documents — the root README, `concepts/OVERVIEW.md`
-/// and two site pages — and it is the first figure a reader checks, because it
-/// is the one that says whether any of the rest is real.
+/// A row counts the tests in a package's own targets; doc tests are in the total and in
+/// no row. Every workspace member has to have a row.
 ///
-/// # The total was guarded and the terms were not
-///
-/// D213 put this guard on `**N tests**` and it has been green ever since. The
-/// column beside it in `OVERVIEW.md` states the same suite crate by crate, was
-/// governed by nothing, and had drifted in two directions at once: three
-/// counting conventions, and two figures simply wrong. The total stayed right
-/// through all of it, because a total that comes from `cargo test -- --list` is
-/// not the sum of anything a human typed. **A guard on the sum is not a guard on
-/// the terms** (D225).
-///
-/// So the column is checked too, one convention: the tests in a package's own
-/// targets, doc tests excluded — those are in the total and in no row, because a
-/// row is about a crate and a doc test is about a sentence. Every workspace
-/// member has to have a row, so a new crate cannot arrive unstated.
-///
-/// # One invocation
-///
-/// `cargo test -- --list` enumerates without running. `just ci` runs `test`
-/// before `guards`, so the binaries this asks are already built and the guard
-/// costs a few hundred milliseconds; on its own it pays for a compile, which is
-/// the honest price of a claim about a test suite.
-///
-/// Attributing a test to a package needs the `Running …` lines, and those go to
-/// **stderr** while the test names go to stdout. Captured as two pipes they
-/// cannot be interleaved, so the command is run through a shell that merges them
-/// into one: `cargo` prints `Running X`, waits for `X` to exit, then prints the
-/// next, so a single stream is in order by construction. Running `cargo test -p`
-/// per package instead would be seventeen invocations *and* seventeen different
-/// feature unifications, which is a slower way to answer a different question.
+/// `cargo test -- --list` enumerates without running. The `Running …` lines that name a
+/// target go to **stderr** and the test names to stdout, so the command runs through a
+/// shell that merges the two into one ordered stream.
 fn check_test_count(root: &Path, problems: &mut Vec<String>, internal: bool) -> Result<usize> {
     let suite = enumerate_suite(root)?;
 
@@ -1035,10 +831,9 @@ fn running_target(rest: &str) -> Option<String> {
 
 /// The workspace member a test target belongs to, as an index into `members`.
 ///
-/// A `lib`/`bin` target is named for its package, with `-` spelled `_`; an
-/// integration target is named for its file under the package's `tests/`. A
-/// target neither rule places is an error rather than a silent zero, because a
-/// guard that undercounts reports every row as wrong or none.
+/// A `lib`/`bin` target is named for its package, with `-` spelled `_`; an integration
+/// target is named for its file under the package's `tests/`. A target neither rule
+/// places is an error, not a silent zero.
 fn owner_of(target: &str, members: &[Member]) -> Option<usize> {
     let as_package = target.replace('_', "-");
     members
@@ -1072,10 +867,8 @@ struct Member {
     dir: PathBuf,
 }
 
-/// The `[workspace] members` list, in the order the manifest states it.
-///
-/// The directory's last segment is the package name throughout this workspace,
-/// and `check-manifests` is what would notice if that stopped being true.
+/// The `[workspace] members` list, in the order the manifest states it. The directory's
+/// last segment is the package name.
 fn workspace_members(root: &Path) -> Result<Vec<Member>> {
     let manifest =
         std::fs::read_to_string(root.join("Cargo.toml")).context("reading Cargo.toml")?;
@@ -1105,12 +898,9 @@ fn workspace_members(root: &Path) -> Result<Vec<Member>> {
     Ok(members)
 }
 
-/// Every workspace member has a row in `concepts/OVERVIEW.md`, and the row opens
-/// with the number of tests that member holds.
-///
-/// The row's verdict cell reads `✅ <n> tests …`, and only that leading figure is
-/// checked: the prose after it says how the tests divide, which is worth reading
-/// and is not a claim a guard can hold.
+/// Every workspace member has a row in `concepts/OVERVIEW.md`, and the row opens with the
+/// number of tests that member holds (`✅ <n> tests …`). The prose after the figure is not
+/// checked.
 fn check_package_counts(root: &Path, suite: &Suite, problems: &mut Vec<String>) -> Result<()> {
     let path = root.join("concepts/OVERVIEW.md");
     let text = std::fs::read_to_string(&path).context("reading concepts/OVERVIEW.md")?;
@@ -1201,8 +991,7 @@ fn stated_test_counts(text: &str) -> Vec<usize> {
 /// The `D` numbers of the log's entries, in the order they appear.
 ///
 /// An entry opens a line as `**D<n> — `. A *section* intro opens as
-/// `**D<n>–D<m> came from …**` and is not one, which is why the em dash after
-/// the number is part of the pattern.
+/// `**D<n>–D<m> came from …**` and is not one.
 fn decision_numbers(text: &str) -> Vec<usize> {
     text.lines()
         .filter_map(|line| {
@@ -1217,9 +1006,6 @@ fn decision_numbers(text: &str) -> Vec<usize> {
 }
 
 /// The count a document opens by claiming, written out in words.
-///
-/// Spelled out rather than in digits because that is how the document reads, and
-/// a guard that only understood `213` would be satisfied by prose nobody writes.
 fn stated_count(text: &str) -> Option<usize> {
     // The opening sentence, which is the only place the total is claimed.
     let head: String = text.lines().take(12).collect::<Vec<_>>().join(" ");
@@ -1299,10 +1085,7 @@ fn words_to_number(text: &str) -> Option<usize> {
     for token in tokens {
         let word = token.trim_end_matches('s');
         if word == "hundred" || word == "thousand" {
-            // English writes "a hundred and seventy-four", so the article is
-            // the multiplier. Without this the commonest spelling of the very
-            // claim being checked parses as "no number here at all", and the
-            // guard reports the wrong reason for a real finding.
+            // "A hundred and seventy-four": the article is the multiplier.
             let scale = if word == "hundred" { 100 } else { 1000 };
             current = current.max(1) * scale;
             seen = true;
@@ -1331,28 +1114,15 @@ fn words_to_number(text: &str) -> Option<usize> {
     seen.then_some(total + current)
 }
 
-/// Every date, time and instant in a serialisable type pins the spelling it
-/// crosses the wire in.
+/// Every date, time and instant in a serialisable type pins the spelling it crosses the
+/// wire in.
 ///
-/// # Why this is a guard and not a review note
+/// `time`'s derived `Serialize` writes its internal representation: an `OffsetDateTime`
+/// becomes a nine-element array, a `Date` a year and an *ordinal day*. That round-trips
+/// here and no partner can read it.
 ///
-/// `time`'s derived `Serialize` writes its internal representation: an
-/// `OffsetDateTime` becomes a nine-element array, a `Date` becomes a year and an
-/// *ordinal day*. All of it round-trips through this codebase perfectly, which
-/// is exactly why nothing notices — `from_str(to_string(x)) == x` holds for any
-/// encoding, including one no partner can read (D85).
-///
-/// That was found once by reading, fixed across the workspace, and **came back
-/// on the next timestamp added to a serialisable type** — `EvidenceRef`'s list
-/// of signed tariff-change instants, which went out as a list of arrays for
-/// exactly as long as it took to write this check (D209). A defect that returns
-/// the moment attention moves is a defect that needs a build failure rather than
-/// a convention.
-///
-/// The rule: a field whose type mentions a `time` type, inside a struct that
-/// derives `Serialize`, must carry `#[serde(with = …)]`. What that module is —
-/// `time::serde::rfc3339`, `emob_core::wire::date`, one of this workspace's own
-/// — is the author's call; *saying* is not.
+/// A field whose type mentions a `time` type, inside a struct that derives `Serialize`,
+/// must carry `#[serde(with = …)]`, whichever module it names.
 fn check_wire(root: &Path) -> Result<()> {
     let mut problems = Vec::new();
     let mut checked = 0usize;
@@ -1429,13 +1199,8 @@ fn serialisable_structs(source: &str) -> Vec<(String, String, String)> {
 fn struct_fields(body: &str) -> Vec<(String, String, String)> {
     let mut out = Vec::new();
     let mut attrs = String::new();
-    // How deep inside an attribute's brackets the scan is. An attribute
-    // `rustfmt` wrapped continues on lines that do **not** start with `#[`, and
-    // reading each of those as "not an attribute" threw the whole thing away —
-    // so a field whose `serde(with = …)` was one character too long to fit on a
-    // line was reported as having none. A guard that fails on correctly written
-    // code is one that gets switched off, which is the failure mode this
-    // workspace names about every over-broad check (D312).
+    // How deep inside an attribute's brackets the scan is. An attribute `rustfmt` wrapped
+    // continues on lines that do **not** start with `#[`.
     let mut depth: i32 = 0;
     for line in body.lines() {
         let trimmed = line.trim();
@@ -1538,16 +1303,12 @@ fn rust_sources(root: &Path) -> Result<Vec<PathBuf>> {
     Ok(files)
 }
 
-/// Every prose file that makes regulatory claims: the crate and service
-/// READMEs, the site, and the architecture notes when they are present.
+/// Every prose file that makes regulatory claims: the crate and service READMEs, the
+/// site, and the architecture notes when they are present.
 ///
-/// A citation in a document is the same promise as a citation in a comment —
-/// "this rule comes from that paragraph of that text" — and a reader who cannot
-/// follow it is in exactly the position the guard exists to prevent. `concepts/`
-/// is gitignored, so this finds the notes on a working copy and skips them on a
-/// fresh clone. The third-party corpus under `concepts/reference/` and its index,
-/// `concepts/REFERENCES.md`, are not this workspace's prose and are left out —
-/// a vendored README is not a claim emob makes.
+/// `concepts/` is gitignored, so a clone skips it. The third-party corpus under
+/// `concepts/reference/` and its index, `concepts/REFERENCES.md`, are not emob's prose
+/// and are left out.
 fn prose_sources(root: &Path) -> Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     let readme = root.join("README.md");
@@ -1645,8 +1406,7 @@ fn version_names(source: &str) -> Vec<(usize, String)> {
 
 // ── check-words ─────────────────────────────────────────────────────────────
 
-/// What only the changelog may still name: the deleted ledger, and the
-/// customer's second way in beside the identity provider (SR-441).
+/// What only the changelog may still name.
 const GONE: [&str; 7] = [
     "accountingd",
     "portal_users",
@@ -1711,18 +1471,12 @@ fn gone_words(text: &str) -> Vec<(usize, &'static str)> {
 
 // ── no-floats ───────────────────────────────────────────────────────────────
 
-/// Every energy and money value in this workspace either *is* money or
-/// *becomes* money. OCMF defines a session's energy as a subtraction of two
-/// register readings, and in `f64` `10.1 - 0.1` is `10.000000000000002`.
+/// No binary float carries an energy or money value: in `f64` `10.1 - 0.1` is
+/// `10.000000000000002`.
 ///
-/// The failure it prevents: a workspace that is exact everywhere it was
-/// reviewed and approximate in the one helper nobody looked at, reconciling
-/// against nothing and losing the dispute.
-///
-/// Two shapes are checked, because one of them a token search cannot see:
-/// the tokens `f32`/`f64` themselves, and **`Decimal::try_from`**, which
-/// accepts an `f64` and therefore launders a dependency's float field into an
-/// exact type without the word appearing anywhere here.
+/// Refuses the tokens `f32` and `f64`, and **`Decimal::try_from`**, which accepts an
+/// `f64` and would launder a dependency's float field into an exact type without the word
+/// appearing here.
 fn no_floats(root: &Path) -> Result<()> {
     let mut offenders = Vec::new();
 
@@ -1770,16 +1524,9 @@ fn no_floats(root: &Path) -> Result<()> {
                 }
             }
 
-            // The hole a token search cannot see. `Decimal::try_from` accepts an
-            // `f64`, so a value laundered out of a dependency's float field —
-            // `Decimal::try_from(event.meter_wh?)` — reaches an exact type
-            // without the word `f64` appearing anywhere in this workspace. The
-            // guard would pass and the invoice would be wrong.
-            //
-            // Every other `Decimal::try_from` conversion has an infallible
-            // spelling (`Decimal::from` for the integers, `from_str_exact` for
-            // text), so refusing the whole name costs nothing and closes the
-            // one path a token search misses.
+            // `Decimal::try_from` accepts an `f64` without naming it. Every other
+            // conversion has an infallible spelling (`Decimal::from` for the integers,
+            // `from_str_exact` for text), so the whole name is refused.
             if let Some(col) = find_type_token(code, "Decimal::try_from") {
                 offenders.push(format!(
                     "{}:{}:{} — {} (use Decimal::from or from_str_exact: try_from accepts an f64)",
@@ -1805,12 +1552,9 @@ fn no_floats(root: &Path) -> Result<()> {
 
 /// Find `f32`/`f64` where it means a binary float.
 ///
-/// A match counts when it is not glued to an identifier: `let x: f64`,
-/// `(f64, f64)` — and `Decimal::from_f64(x)`, deliberately. That last one is
-/// the boundary conversion that matters most: turning an `f64` into a `Decimal`
-/// preserves whatever error the float already had, so the exactness downstream
-/// is a formality. An underscore before the match is therefore *not* an escape
-/// hatch; only a letter or digit is, so `sf64x` and `my_f64_helper` stay quiet.
+/// A match counts when no letter or digit is glued to it: `let x: f64`, `(f64, f64)` and
+/// `Decimal::from_f64(x)`, which preserves whatever error the float had, but not `sf64x`
+/// or `my_f64_helper`.
 fn find_type_token(line: &str, needle: &str) -> Option<usize> {
     let bytes = line.as_bytes();
     let mut from = 0;
@@ -1833,10 +1577,9 @@ fn is_ident_byte(b: u8) -> bool {
 
 /// The bracketed phrases in a line that look like regulatory citations.
 ///
-/// A citation here is `[` … `]` with no nesting, starting with an upper-case
-/// letter or a digit, containing one of [`CITATION_MARKERS`], and holding no
-/// backtick — which is what separates `[MessEG §33]` from a Rust doc link like
-/// ``[`Self::foo`]`` and from a markdown reference.
+/// A citation is `[` … `]` with no nesting, starting with an upper-case letter or a
+/// digit, containing one of [`CITATION_MARKERS`], and holding no backtick, which tells
+/// `[MessEG §33]` from a Rust doc link like ``[`Self::foo`]``.
 fn citation_phrases(line: &str) -> Vec<String> {
     let mut found = Vec::new();
     let mut rest = line;
@@ -1859,18 +1602,11 @@ fn citation_phrases(line: &str) -> Vec<String> {
     found
 }
 
-/// Whether a bracketed phrase is a numbered requirement rather than a section.
+/// Whether a bracketed phrase is a numbered requirement rather than a section:
+/// `[LPC-021]`, `[LPC-901/1]`.
 ///
-/// `[LPC-021]`, `[LPC-901/1]`. A EEBUS use case specification numbers its rules
-/// where the other documents here number their sections, so `CITATION_MARKERS`
-/// — which are all section markers — saw nothing to check and the guard
-/// reported success. That is the D65 hole in a second shape, and it opened the
-/// moment this workspace cited its first requirement id.
-///
-/// Narrow, for the reason the marker list is: an uppercase family, a hyphen,
-/// then digits and slashes and nothing else. `[DA-656 Art. 3]` is not one (the
-/// number has a space in it) and is already caught by its marker; a crate name
-/// like `en16931-formats` is not one either.
+/// An uppercase family, a hyphen, then digits and slashes and nothing else.
+/// `[DA-656 Art. 3]` has a marker instead; `en16931-formats` is a crate name.
 fn is_requirement_id(phrase: &str) -> bool {
     let Some((family, number)) = phrase.split_once('-') else {
         return false;
@@ -1885,14 +1621,14 @@ fn is_requirement_id(phrase: &str) -> bool {
 
 // ── check-citations ─────────────────────────────────────────────────────────
 
-/// Which document each citation prefix belongs to, and a string that must
-/// appear in `concepts/REFERENCES.md` for that document to count as indexed.
+/// Which document each citation prefix belongs to, and a string that must appear in
+/// `concepts/REFERENCES.md` for that document to count as indexed.
 ///
-/// A family is added here only once the document is actually indexed. An entry
-/// whose needle is broad enough to match anything is worse than no entry: it
-/// reports a citation as checked when nothing checked it.
+/// Add a family only once its document is indexed, with a needle narrow enough to match
+/// that document alone.
 const CITATION_SOURCES: &[(&str, &str, &str)] = &[
     ("[RFC 9110 ", "HTTP Semantics", "rfc9110.txt"),
+    ("[RFC 9421 ", "HTTP Message Signatures", "rfc9421.txt"),
     ("[RFC 6797", "HTTP Strict Transport Security", "rfc6797.txt"),
     ("[RFC 6585", "Additional HTTP Status Codes", "rfc6585.txt"),
     ("[RFC 9727", "api-catalog", "rfc9727.txt"),
@@ -1901,7 +1637,14 @@ const CITATION_SOURCES: &[(&str, &str, &str)] = &[
         "The OAuth 2.0 Authorization Framework",
         "rfc6749.txt",
     ),
+    ("[RFC 5280", "X.509 certificates", "rfc5280.txt"),
+    ("[RFC 6750", "Bearer Token Usage", "rfc6750.txt"),
     ("[RFC 7636", "Proof Key for Code Exchange", "rfc7636.txt"),
+    (
+        "[RFC 9728",
+        "OAuth 2.0 Protected Resource Metadata",
+        "rfc9728.txt",
+    ),
     (
         "[RFC 8707",
         "Resource Indicators for OAuth 2.0",
@@ -1962,6 +1705,7 @@ const CITATION_SOURCES: &[(&str, &str, &str)] = &[
     ("[REA ", "REA Dokument 6-A", "rea-dokument-6-a"),
     ("[38k", "38. BImSchV", "bimschv-38"),
     ("[UStG ", "UStG", "ustg.pdf"),
+    ("[UStDV ", "UStDV", "ustdv-31.html"),
     (
         "[DSGVO ",
         "Regulation (EU) 2016/679 (GDPR)",
@@ -1999,68 +1743,51 @@ const CITATION_SOURCES: &[(&str, &str, &str)] = &[
         "ocpp-kit/concepts/reference",
     ),
     ("[BGB ", "Bürgerliches Gesetzbuch", "bgb.pdf"),
-    // § 14a's dimmable consumer devices are the reason a charge point can be
-    // held at zero by its operator, which is a fact about *money* here and a
-    // fact about the grid there. The statute lives in the sibling `hems`
-    // workspace, which concepts/REFERENCES.md points at rather than duplicating.
+    // § 14a's dimmable consumer devices. The statute is in the sibling `ems` workspace,
+    // which concepts/REFERENCES.md points at.
     (
         "[EnWG ",
         "Energiewirtschaftsgesetz",
-        "hems/concepts/reference/law/enwg.pdf",
+        "ems/concepts/reference/law/enwg.pdf",
     ),
-    // …and the Festlegung that says what § 14a means in numbers: which devices
-    // it reaches, what they are owed back, and that the grid operator's
-    // reduction outranks a market signal. In the sibling `hems` workspace for
-    // the same reason the statute is.
+    // The Festlegung that says what § 14a means in numbers, in the sibling `ems`
+    // workspace.
     (
         "[BK6-22-300 ",
         "BNetzA BK6-22-300 (§ 14a EnWG), Anlage 1",
-        "hems/concepts/reference/bnetza/bk6-22-300-anlage1",
+        "ems/concepts/reference/bnetza/bk6-22-300-anlage1",
     ),
-    // …and the statute beside it. `[EEG §9]` is where a curtailment stops being
-    // a control question and becomes a payment one: the reduced figure is what
-    // a feed-in tariff is computed against, which is why an exact decimal
-    // matters on a wire that carries watts. In the sibling `hems` workspace,
-    // beside the EnWG.
+    // The statute beside it: `[EEG §9]` makes a curtailment a payment question. In the
+    // sibling `ems` workspace.
     (
         "[EEG ",
         "Erneuerbare-Energien-Gesetz",
-        "hems/concepts/reference",
+        "ems/concepts/reference",
     ),
-    // …and the Festlegung that decides what a bidirectional point's fed-back
-    // kilowatt-hour is worth: MiSpeL, BNetzA 618-25-02 of 01.10.2026 — Anlage 1
-    // (Abgrenzungsoption), Anlage 2 (Pauschaloption) and the Tenor in Amtsblatt
-    // 19/2026. In the sibling `hems` workspace, which settled the household
-    // side from the same three files.
+    // MiSpeL, BNetzA 618-25-02 of 01.10.2026: what a bidirectional point's fed-back
+    // kilowatt-hour is worth. Anlage 1 (Abgrenzungsoption), Anlage 2 (Pauschaloption) and
+    // the Tenor in Amtsblatt 19/2026, in the sibling `ems` workspace.
     (
         "[MiSpeL",
         "BNetzA 618-25-02 (MiSpeL), Anlagen 1 and 2 and the Tenor",
         "bnetza/mispel-",
     ),
-    // …and the use case the Festlegung is carried over: EEBUS's Limitation of
-    // Power Consumption, whose §2.3.2 gives a controllable system five states
-    // where a summary gives it two, and whose numbered requirements say what a
-    // site draws while nobody is telling it anything. In the sibling `eebus`
-    // workspace, which implements it; this workspace consumes the *rule*.
+    // EEBUS's Limitation of Power Consumption, the use case the § 14a Festlegung is
+    // carried over. In the sibling `eebus` workspace, which implements it.
     (
         "[LPC",
         "EEBUS UC TS Limitation of Power Consumption 1.0.0",
         "EEBus_UC_TS_LimitationOfPowerConsumption",
     ),
-    // Plug & Charge, and its two documents. `[OPCP …]` is Hubject's Open
-    // Plug&Charge Protocol — the four pools a contract certificate is actually
-    // issued through, and the only place the ecosystem's own rules about PCIDs,
-    // per-MO separation and revocation are written down.
+    // `[OPCP …]` is Hubject's Open Plug&Charge Protocol: the certificate pools and the
+    // ecosystem's rules about PCIDs, per-MO separation and revocation.
     (
         "[OPCP",
         "Hubject's Open Plug&Charge Protocol",
         "opcp-main.zip",
     ),
-    // …and `[V2G2-…]` are ISO 15118-2's numbered requirements. The standard is
-    // paywalled, so the corpus is the sibling kit's — which quotes each
-    // requirement beside the code that implements it, and is why a citation
-    // here is followed to a sentence rather than to a page number nobody can
-    // open.
+    // `[V2G2-…]` are ISO 15118-2's numbered requirements. The standard is paywalled; the
+    // sibling kit quotes each requirement beside the code that implements it.
     (
         "[V2G2-",
         "ISO 15118-2's numbered requirements",
@@ -2068,35 +1795,19 @@ const CITATION_SOURCES: &[(&str, &str, &str)] = &[
     ),
 ];
 
-/// The markers that make a bracketed phrase a citation rather than a doc link,
-/// an array type or a markdown reference.
+/// The markers that make a bracketed phrase a citation rather than a doc link, an array
+/// type or a markdown reference.
 ///
-/// Deliberately narrow. A citation this misses is one the prefix table still
-/// checks; a false positive here would fail the build over a Rust doc link,
-/// which is how a guard gets switched off.
+/// Narrow on purpose: a citation this misses is still checked by its prefix.
 const CITATION_MARKERS: &[&str] = &["§", "Art. ", "Tab. ", "Anh. ", "Ziff. "];
 
-/// Every regulatory claim in emob cites its source in the form `[AFIR Art. 5(1)]`
-/// or `[OCMF Tab. 7]`. This checks that the documents those refer to are indexed
-/// in `concepts/REFERENCES.md`, so a citation can always be followed to a file and a
-/// retrieval URL — in the **documentation** as well as the code, because a
-/// README that cites a paragraph is making the same promise a comment does and
-/// is read by more people.
-///
-/// The failure it prevents: a rule that cites a Verordnung nobody can produce,
-/// which is indistinguishable from a rule somebody invented.
+/// Every regulatory claim cites its source in the form `[AFIR Art. 5(1)]` or
+/// `[OCMF Tab. 7]`, in code and documentation, and the document it names is indexed in
+/// `concepts/REFERENCES.md`, so it can be followed to a file and a retrieval URL.
 fn check_citations(root: &Path) -> Result<()> {
-    // `concepts/` is gitignored — the documents are third-party and copyrighted —
-    // so a clone has no index, and CI builds a clone. Returning here was the
-    // whole guard skipping in the one environment that gates a merge (D228).
-    //
-    // Only *half* of it needs the index. "Does `concepts/REFERENCES.md` list this
-    // document" cannot be asked without the file; "is this citation a form this
-    // workspace recognises at all" is asked of `CITATION_SOURCES`, a table
-    // compiled into this binary — and that is the half D65 added, because a
-    // citation whose prefix is unknown used to be checked by nothing and report
-    // success. So the second half runs everywhere and the first says when it did
-    // not run.
+    // `concepts/` is gitignored, so a clone has no index. Whether a citation's form is
+    // known at all is asked of `CITATION_SOURCES` everywhere; whether its document is
+    // indexed only where the index is, and the summary says when it was not.
     let index_path = root.join("concepts/REFERENCES.md");
     let index = match std::fs::read_to_string(&index_path) {
         Ok(index) => Some(index),
@@ -2108,9 +1819,7 @@ fn check_citations(root: &Path) -> Result<()> {
     let mut missing = Vec::new();
     let mut unknown = Vec::new();
 
-    // Code and prose alike: a citation in a README is the same promise as one
-    // in a comment, and a site page nobody can follow to a document is the
-    // failure this guard is named after.
+    // Code and prose alike.
     let mut sources = rust_sources(root)?;
     sources.extend(prose_sources(root)?);
     let mut scanned = 0;
@@ -2135,10 +1844,7 @@ fn check_citations(root: &Path) -> Result<()> {
                 }
             }
 
-            // …and the other half of the promise. Until now a citation whose
-            // prefix was not in the table above was not checked *at all*: the
-            // guard reported success because it had nothing to say, which is
-            // the failure it exists to prevent, wearing its own uniform.
+            // A citation whose prefix is not in the table is a finding too.
             for phrase in citation_phrases(line) {
                 if !CITATION_SOURCES
                     .iter()
@@ -2225,10 +1931,8 @@ fn array_field(text: &str, field: &str) -> Option<Vec<String>> {
     )
 }
 
-/// `cargo publish` cannot be undone, and it fails on a `readme` that is not
-/// there — after the version has already been consumed on the registry.
-/// The crates that promise to read no clock, open no socket and touch no
-/// filesystem — the same list `just purity` greps.
+/// The crates that read no clock, open no socket and touch no filesystem: the same list
+/// `just purity` greps.
 const PURE_CRATES: [&str; 14] = [
     "emob-core",
     "emob-eichrecht",
@@ -2242,27 +1946,18 @@ const PURE_CRATES: [&str; 14] = [
     "emob-roam",
     "emob-sim",
     "emob-smart",
-    // The two seams M6c added, and the two the guard has most to say about.
-    // `emob-pnc` links ISO 15118's Annex F path validation, and `emob-eebus`
-    // links SHIP and SPINE — both of which have runtimes a feature flag away,
-    // and neither of which may reach a crate that promises replay.
+    // `emob-pnc` links ISO 15118's Annex F path validation, and `emob-eebus` links SHIP
+    // and SPINE. Both have runtimes a feature flag away.
     "emob-eebus",
     "emob-pnc",
 ];
 
-/// Crates whose presence in a graph means an ambient-state path was activated.
+/// Crates whose presence in a graph means an ambient-state path was activated: an async
+/// runtime, a database driver, a v7 or v4 identifier that reads the clock or the OS
+/// random source, a system time-zone lookup.
 ///
-/// Each entry is here because reaching it is the *only* thing it is for: an
-/// async runtime drives sockets, a driver talks to a database, a v7 or v4
-/// identifier reads the clock or the OS random source, and a system time-zone
-/// lookup reads `TZ` and `/etc/localtime`. None of them is a crate a domain
-/// crate can hold and still be replayable.
-///
-/// Deliberately not a list of everything that *could* do I/O. `libc` is in every
-/// graph, `time` can format an instant it was handed, and `rand_core` is a trait
-/// crate the elliptic-curve stack needs to *verify* a signature it was given.
-/// A guard that failed on those would be turned off within a week, which is the
-/// failure mode of every over-broad check.
+/// Not everything that *could* do I/O: `libc` is in every graph, `time` formats an
+/// instant it was handed, and `rand_core` is needed to *verify* a signature.
 const AMBIENT: [(&str, &str); 16] = [
     (
         "tokio",
@@ -2288,53 +1983,22 @@ const AMBIENT: [(&str, &str); 16] = [
     ("notify", "watches the filesystem"),
 ];
 
-/// No domain crate carries a clock, a socket or a database in its dependency
-/// graph.
-///
-/// # Why this is a separate guard from `just purity`
-///
-/// `just purity` greps *this workspace's* source for `SystemTime::now`, a
-/// socket and a filesystem call. It cannot see into a dependency, and a
-/// dependency is not our source — so the guarantee that a two-year-old dispute
-/// replays to the same answer rests on the feature sets the manifests declare
-/// as much as on the code the crates call. That half was reviewable and is now
-/// checked (D181): `emob-billing` carried `uuid`/`v7`, and therefore
-/// `SystemTime::now`, for sixty lines of adapter that belonged in a daemon.
-///
-/// Run with `--all-features`, because a feature is exactly how such a
-/// dependency comes back.
 /// No string a user reads carries a lost line continuation.
 ///
-/// # The defect this is named after
-///
-/// Rust joins a `\`-continued string literal with no separator, so a long
-/// diagnostic is written as
+/// Rust joins a `\`-continued string literal with no separator:
 ///
 /// ```text
 /// "the record is refused because \
 ///  the evidence does not verify"
 /// ```
 ///
-/// and the indentation of the second line is *outside* the literal. Delete the
-/// backslash — or let an editor reflow the line — and the indentation moves
-/// **inside** it: the message still compiles, still passes every test that
-/// checks it `contains` a phrase, and reaches an operator as "because
-/// ⟨eleven spaces⟩ the evidence".
+/// Without the backslash the second line's indentation moves **inside** the literal, and
+/// the message reads "because ⟨eleven spaces⟩ the evidence". No lint or formatter sees
+/// it.
 ///
-/// Nothing catches it. `clippy` has no lint, `rustfmt` does not touch literal
-/// contents, and the tests that read these strings all match on substrings that
-/// do not span the join. Six of them had accumulated across five crates before
-/// anything looked, in exactly the places a defect hurts most: the text of a
-/// refusal, which is the only thing a person sees when the platform says no
-/// (D234).
-///
-/// # The rule, and why it has no false positives
-///
-/// A run of **three or more** spaces, **interior** to a string literal — between
-/// two non-space characters — in a line that is not a comment. Interior is what
-/// makes it precise: a literal that *starts* with spaces is testing
-/// indentation, and there is one of those in this file. Comments are excluded
-/// because a doc example's alignment is code formatting rather than prose.
+/// Refused is a run of **three or more** spaces between two non-space characters of a
+/// string literal, in a line that is not a comment. A literal that *starts* with spaces
+/// is left alone.
 fn check_prose(root: &Path) -> Result<()> {
     let mut problems = Vec::new();
     let mut scanned = 0;
@@ -2343,13 +2007,8 @@ fn check_prose(root: &Path) -> Result<()> {
         let text = std::fs::read_to_string(&file)
             .with_context(|| format!("reading {}", file.display()))?;
         scanned += 1;
-        // The literals this is about are the ones a **person** reads — a
-        // refusal, a note, a diagnostic — and those live in a crate's own
-        // source. A test's literals are fixtures: `"   "` is the blank id a
-        // constructor has to refuse, not a sentence with a hole in it, and
-        // failing the build over one teaches a reader to reach for the allow.
-        // `check-reach` and `check-constructors` cut at the same line, for the
-        // same reason.
+        // Only a crate's own source: a test's literals are fixtures, such as the blank id
+        // a constructor has to refuse.
         let text = text
             .split_once("\n#[cfg(test)]")
             .map_or(text.as_str(), |(head, _)| head);
@@ -2386,11 +2045,8 @@ fn check_prose(root: &Path) -> Result<()> {
 
 /// The contents of each double-quoted literal on a line.
 ///
-/// Deliberately not a Rust lexer: it handles the escape that matters (`\"`) and
-/// treats anything else as content, which is enough to find a run of spaces and
-/// cannot produce a false positive on its own — the worst it does on an oddity
-/// like a raw string is split one literal into two, and a run of spaces is still
-/// a run of spaces in whichever half it lands.
+/// Not a Rust lexer: it handles `\"` and treats anything else as content. A raw string
+/// may be split in two, which does not hide a run of spaces.
 fn string_literals(line: &str) -> Vec<&str> {
     let bytes = line.as_bytes();
     let mut out = Vec::new();
@@ -2437,13 +2093,8 @@ fn lost_continuation(literal: &str) -> Option<&str> {
     None
 }
 
-/// Names this guard does not ask about, because the answer is never
-/// interesting.
-///
-/// Trait methods reached through a trait — `Display::fmt`, `FromStr::from_str`,
-/// `Default::default` — and the constructors every type has. Each is called
-/// through the trait or through inference, so the textual search below cannot
-/// see the caller and the finding would be noise a reader learns to skip.
+/// Names this guard does not ask about: trait methods and constructors, called through
+/// the trait or through inference, where the textual search cannot see the caller.
 const REACHED_BY_INFERENCE: &[&str] = &[
     "new",
     "default",
@@ -2469,37 +2120,12 @@ const REACHED_BY_INFERENCE: &[&str] = &[
 ];
 
 /// Every `pub fn` a domain crate exports is named somewhere other than its own
-/// definition.
+/// definition. The compiler does not report an unused `pub fn`, and one that states a
+/// rule and has no caller is a rule nobody enforces.
 ///
-/// # The half of rule 1 nothing looked for
-///
-/// *"A field that is parsed and never consulted is a rule that is not
-/// enforced."* Three separate audit passes in this workspace each found the same
-/// shape — a specification semantic modelled faithfully and no caller — and each
-/// found it by reading. `cargo tree --invert` finds an unused crate and `dead_code`
-/// finds an unused private item; **neither sees a `pub fn`**, because `pub` is a
-/// promise to a downstream that may not exist yet, and the compiler takes the
-/// promise at face value.
-///
-/// Here it should not be taken at face value. Every crate in this workspace is
-/// consumed inside it, and a method nothing calls is a rule nothing enforces
-/// however carefully its documentation states the rule. `Chargeable::untransferred_seconds`
-/// was the finding that motivated this: it named a real distinction — OCPI defines
-/// `total_parking_time` on energy transfer and the priced `PARKING_TIME` dimension
-/// on the vehicle's demand — carried the sentence that says so, and had no caller
-/// anywhere, while `emob-roam` computed the same figure from the same predicate
-/// in its own loop. Two spellings of one rule, one of them enforced (D261).
-///
-/// A textual search rather than a call graph: it over-approximates reachability,
-/// so it can only ever *miss* a dead function, never invent one. Doc comments and
-/// Markdown count as references, deliberately — a function named only in prose is
-/// documented API, which is a different conversation from a function named
-/// nowhere at all.
-///
-/// The prose it reads is the **tracked** prose. `concepts/` is gitignored and CI
-/// builds a clone, so reading it would make this guard stricter where a change
-/// merges than where it was written — D228's failure with the sign flipped, and
-/// just as hard to act on.
+/// A textual search: it can miss a dead function and never invents one. Doc comments and
+/// Markdown count as references. Only the **tracked** prose is read, because CI builds a
+/// clone without `concepts/`.
 fn check_reach(root: &Path) -> Result<()> {
     let sources = rust_sources(root)?;
     let mut haystack = String::new();
@@ -2516,18 +2142,7 @@ fn check_reach(root: &Path) -> Result<()> {
             }
         }
     }
-    // The **tracked** prose only, and only the part of it that is quoting code.
-    //
-    // Tracked, because `concepts/` is gitignored and CI builds a clone: reading
-    // it would make the guard stricter where a change merges than where it was
-    // written — D228's failure with the sign flipped.
-    //
-    // Backticked, because a function name is also an English word. The partner
-    // registry's version setter had no caller anywhere and passed this check on
-    // an unrelated doc comment that happened to use its name as a verb — so a
-    // registry recorded which OCPI version a peer speaks and nothing read it
-    // (D265). A reference to an API in this workspace's prose is written in
-    // backticks; a bare word is prose.
+    // Only the prose in backticks: a function name is also an English word.
     for file in prose_sources(root)? {
         if file.starts_with(root.join("concepts")) {
             continue;
@@ -2583,13 +2198,12 @@ fn check_reach(root: &Path) -> Result<()> {
 }
 // ── check-docs ──────────────────────────────────────────────────────────────
 
-/// What the public documents promise about the running system (spec 012).
+/// What the public documents promise about the running system: a route a reader `curl`s
+/// and a release they install.
 ///
-/// Two claims a reader acts on and nothing type-checks: a route they `curl`,
-/// and a release they install. A route is served when some router declares a
-/// path some code string names — a route, a constant, a `format!` pattern —
-/// where `{param}` matches one segment; a release is real when
-/// `git tag` lists `v<number>`. `concepts/` is internal and not read.
+/// A route is served when some router declares a path some code string names (a route, a
+/// constant, a `format!` pattern) where `{param}` matches one segment. A release is real
+/// when `git tag` lists `v<number>`. `concepts/` is not read.
 fn check_docs(root: &Path) -> Result<()> {
     let mut routes = Vec::new();
     for file in rust_sources(root)? {
@@ -2800,38 +2414,13 @@ fn library_row(line: &str) -> Option<(String, String)> {
     Some((name.to_owned(), version.to_owned()))
 }
 
-/// Every API the published prose names is one this workspace has.
+/// Every API the published prose names is one this workspace has: the root README, the
+/// crate and service READMEs, and the site.
 ///
-/// # The mirror of `check-reach`, and the half that was missing
-///
-/// `check-reach` asks of every public function whether anything names it, and
-/// catches a rule stated and never enforced. This asks the other direction: does
-/// every name the documentation *teaches* still exist? A function that is
-/// deleted or renamed takes its callers with it — the compiler sees to that —
-/// and leaves every page that explained it standing, because no compiler reads a
-/// Markdown file.
-///
-/// Both were live on the published site. The Eichrecht page taught
-/// `transparency::to_xml_with_transaction_id`, which left with the format when
-/// `ocmf` took over the container and started deriving the id itself (D184); and
-/// it asserted `ChainFinding::PaginationBreak` in a code block, a variant that
-/// became `ChainFinding::Sequence(Finding::PaginationBroken { .. })` when the
-/// sequence rules moved upstream. Both are what a reader copies first (D292).
-///
-/// # What is checked, and why it is not everything
-///
-/// A path `A::B` counts when `A` is a type, enum, trait or module **this
-/// workspace declares** — so `ocmf::verify` and `Vec::new` are somebody else's
-/// promise and are left alone, while `Evidence::billable_energy` is ours. `B`
-/// then has to appear in the workspace's own source as a whole word. A textual
-/// search, deliberately, and in the same direction `check-reach` errs: it
-/// over-approximates existence, so it can miss a stale name and can never invent
-/// one.
-///
-/// The **published** prose only — the root README, the crate and service
-/// READMEs, the site. `concepts/` is skipped for D228's reason and for one of
-/// its own: the decision log and the thirteen rules are *about* what a name used
-/// to be, and `Tariff::uniform_vat` is in them precisely because it is gone.
+/// A path `A::B` counts when `A` is a type, enum, trait or module **this workspace
+/// declares**, so `Vec::new` is left alone. `B` then has to appear in the workspace's own
+/// source as a whole word. A textual search: it can miss a stale name and never invents
+/// one. `concepts/` is not read; it also names what is gone.
 fn check_api(root: &Path) -> Result<()> {
     let sources = rust_sources(root)?;
     let mut haystack = String::new();
@@ -2843,11 +2432,7 @@ fn check_api(root: &Path) -> Result<()> {
                 declared.insert(name.to_owned());
             }
         }
-        // Code only. A comment naming an API does not make it exist, and three
-        // of them named `PaginationBreak` for a year after the variant became
-        // `Sequence(Finding::PaginationBroken { .. })` — so a haystack that
-        // included comments answered "yes, the workspace has one" out of the
-        // very prose the guard is auditing.
+        // Code only: a comment naming an API does not make it exist.
         haystack.push_str(&code_only(&text));
         haystack.push('\n');
     }
@@ -2889,9 +2474,6 @@ fn check_api(root: &Path) -> Result<()> {
 }
 
 /// The name a line declares, when it declares a public type, trait or module.
-///
-/// The **left** half of a path is what this is for: `ChainFinding::…` is worth
-/// checking because `ChainFinding` is ours, and `Duration::…` is not.
 fn declared_type_name(line: &str) -> Option<&str> {
     let rest = line.trim_start().strip_prefix("pub ")?;
     let rest = rest
@@ -2903,11 +2485,8 @@ fn declared_type_name(line: &str) -> Option<&str> {
     (end > 0).then(|| &rest[..end])
 }
 
-/// Every `Owner::name` in a document whose owner this workspace declares.
-///
-/// Read from the whole document rather than from backticked spans alone, because
-/// the reference that had gone stale longest was inside a fenced ```rust block —
-/// the one part of a page a reader runs rather than reads.
+/// Every `Owner::name` in a document whose owner this workspace declares, fenced code
+/// blocks included.
 fn workspace_paths(text: &str, declared: &BTreeSet<String>) -> Vec<(String, String)> {
     let bytes = text.as_bytes();
     let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
@@ -2941,12 +2520,8 @@ fn workspace_paths(text: &str, declared: &BTreeSet<String>) -> Vec<(String, Stri
     out
 }
 
-/// Rust source with every comment removed.
-///
-/// What is left is what the compiler compiles, which is the only thing that can
-/// answer *does this workspace have such an item*. [`code_and_quoted`] is the
-/// other reduction and answers the other question — *does anything refer to this
-/// item* — for which a comment counts.
+/// Rust source with every comment removed: what [`check_api`] asks whether an item
+/// exists. [`code_and_quoted`] is for whether anything refers to it.
 fn code_only(src: &str) -> String {
     let mut out = String::with_capacity(src.len());
     for line in src.lines() {
@@ -2956,12 +2531,8 @@ fn code_only(src: &str) -> String {
     out
 }
 
-/// Rust source with its comments reduced to the parts that quote code.
-///
-/// A name in running prose is an English word; a name in backticks or an
-/// intra-doc link is a reference. The partner registry's version setter passed
-/// this guard on an unrelated doc comment that used its name as an ordinary
-/// verb, while having no caller at all (D265).
+/// Rust source with its comments reduced to the parts that quote code: a name in
+/// backticks or an intra-doc link is a reference, one in running prose an English word.
 fn code_and_quoted(src: &str) -> String {
     let mut out = String::with_capacity(src.len());
     for line in src.lines() {
@@ -3019,35 +2590,15 @@ const fn is_word_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_'
 }
 
-/// The constructors that state a rule are the constructors the **wire** goes
-/// through.
+/// A type with a fallible constructor does not **derive** `Deserialize`.
 ///
-/// # A validating constructor beside a derived `Deserialize` is a rule with a
-/// door around it
+/// `Energy::from_kwh` refuses a negative and `TokenRef::new` anything that is not a keyed
+/// digest. A derived `Deserialize` restores the value without asking, and that is how
+/// values arrive from a store, an outbox or a partner's document. It may still derive
+/// `Serialize`.
 ///
-/// `Energy::from_kwh` refuses a negative, because a magnitude and a `Direction`
-/// are two fields precisely so a V2G discharge can never cancel a draw.
-/// `TokenRef::new` refuses anything that is not a keyed digest, because storing
-/// a raw RFID UID is a privacy incident. `PartyId::new` upper-cases, because
-/// `DE*ABC` and `deabc` becoming two entries in one routing table is the failure
-/// its own documentation names. Every one of them was derived past: a
-/// `#[serde(transparent)]` or a field-by-field derive restores the value without
-/// asking the type anything, and **that is the path values actually arrive by**
-/// — a store, an outbox, a partner's document.
-///
-/// A charge detail record carrying a period of `-10.000` kWh deserialised,
-/// conserved, and validated as settleable (D264). The workspace had already
-/// learned this three times — `Currency`, `ClockResolution` and `QuarterHour`
-/// each carry a hand-written pair with a comment saying why — and had not
-/// generalised it.
-///
-/// So: a type with a fallible `new`/`parse` may not **derive** `Deserialize`.
-/// It may still derive `Serialize`, which asserts nothing.
-///
-/// The search is textual and deliberately narrow — a derive attribute
-/// immediately above a `pub struct`/`pub enum`, and a brace-matched `impl` block
-/// for that name holding a `pub fn new(..) -> Result`. It cannot invent a
-/// finding: both halves have to be there in the same file.
+/// The search is textual: a derive attribute above a `pub struct`/`pub enum`, and an
+/// `impl` block for that name with a constructor that returns `Result`, in the same file.
 fn check_constructors(root: &Path) -> Result<()> {
     let mut problems = Vec::new();
     let mut checked = 0usize;
@@ -3067,10 +2618,8 @@ fn check_constructors(root: &Path) -> Result<()> {
             .map_or(text.as_str(), |(head, _)| head);
         for name in derived_deserialize_types(head) {
             checked += 1;
-            // A type whose fields are all public can be built field by field
-            // anyway, so a validating deserialiser would be a check the caller
-            // walks around — which is not a check (rule 3). The rule is about
-            // the types whose constructor is the **only** door.
+            // A type whose fields are all public can be built field by field, so a
+            // validating deserialiser would protect nothing.
             if has_private_field(head, &name) && has_fallible_constructor(head, &name) {
                 problems.push(format!(
                     "{relative}: `{name}` has a fallible constructor and **derives** \
@@ -3093,18 +2642,12 @@ fn check_constructors(root: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Every type whose `Deserialize` is derived rather than written.
-///
-/// A derive attribute and the item it applies to, with only further attributes
-/// and comments between them — anything else means the attribute belongs to
-/// something the search is not looking at.
+/// Every type whose `Deserialize` is derived rather than written: a derive attribute and
+/// the item it applies to, with only further attributes and comments between them.
 fn derived_deserialize_types(src: &str) -> Vec<String> {
     let mut out = Vec::new();
     for (index, line) in src.lines().enumerate() {
-        // A comment that *names* the thing this looks for is prose, not an
-        // attribute — and a type whose documentation explains why it does not
-        // derive `Deserialize` was reported for deriving it, which is the same
-        // shape as a guard that has to exempt its own source (D312).
+        // A comment that names the attribute is prose.
         if line.trim_start().starts_with("//") {
             continue;
         }
@@ -3134,13 +2677,8 @@ fn derived_deserialize_types(src: &str) -> Vec<String> {
     out
 }
 
-/// Whether a type declares a field the outside cannot set.
-///
-/// The test that separates a value with an invariant from a bag of fields. A
-/// tuple struct's field is private unless it says otherwise; a named field is
-/// private unless it opens with `pub`. Where every field is public the
-/// constructor is one door among many, and a rule enforced at one of several
-/// doors is not enforced.
+/// Whether a type declares a field the outside cannot set. A tuple struct's field is
+/// private unless it says otherwise; a named field is private unless it opens with `pub`.
 fn has_private_field(src: &str, name: &str) -> bool {
     for opener in [
         format!("pub struct {name} {{"),
@@ -3172,14 +2710,8 @@ fn has_private_field(src: &str, name: &str) -> bool {
     false
 }
 
-/// Whether a type's own `impl` block states a constructor that can refuse.
-///
-/// A **constructor** is an associated function that does not take `self`; one
-/// that can **refuse** returns `Result`. Named by shape rather than by a list of
-/// names, because the list is what a guard gets wrong: `Energy`'s is
-/// `from_kwh`, `ClockResolution`'s is `stated`, and a search for `new` and
-/// `parse` walks past both — which it did, on the type this whole check was
-/// written for.
+/// Whether a type's own `impl` block states a constructor that can refuse: an associated
+/// function without `self` that returns `Result`, whatever its name.
 fn has_fallible_constructor(src: &str, name: &str) -> bool {
     for body in impl_bodies(src, name) {
         for (at, _) in body.match_indices("pub ") {
@@ -3190,11 +2722,8 @@ fn has_fallible_constructor(src: &str, name: &str) -> bool {
             let Some(open) = after_fn.find('(') else {
                 continue;
             };
-            // A method, not a constructor. Read past the borrow, the **named
-            // lifetime** and the `mut`, because `&'a self` is a receiver
-            // spelled three characters longer — and reading it as a parameter
-            // made `validate_in` look like a fallible constructor and reported
-            // a type whose rules the wire does not walk past (D312).
+            // A method, not a constructor. Read past the borrow, the **named lifetime**
+            // and the `mut`: `&'a self` is a receiver too.
             if takes_self(&after_fn[open + 1..]) {
                 continue;
             }
@@ -3212,11 +2741,8 @@ fn has_fallible_constructor(src: &str, name: &str) -> bool {
     false
 }
 
-/// Whether a parameter list begins with a receiver.
-///
-/// `self`, `&self`, `&mut self`, `mut self`, and every spelling with a named
-/// lifetime: `&'a self`, `&'a mut self`. Anything that is not a receiver makes
-/// the function a constructor for the purposes of this guard.
+/// Whether a parameter list begins with a receiver: `self`, `&self`, `&mut self`,
+/// `mut self`, and every spelling with a named lifetime.
 fn takes_self(params: &str) -> bool {
     let mut rest = params.trim_start();
     rest = rest.strip_prefix('&').unwrap_or(rest).trim_start();
@@ -3334,8 +2860,8 @@ fn check_graph(root: &Path) -> Result<()> {
 /// (RUSTSEC-2023-0071) and `openidconnect` brings it in.
 const NEVER_LINKED: [&str; 2] = ["rsa", "openidconnect"];
 
-/// What a dependency tree with one name per line says against SR-446.
-/// `released` holds the normal and build edges, `tested` the dev edges too.
+/// What is wrong in a dependency tree with one name per line. `released` holds the normal
+/// and build edges, `tested` the dev edges too.
 fn tree_problems(released: &str, tested: &str) -> Vec<String> {
     let names = |tree: &str| -> BTreeSet<String> {
         tree.lines()
@@ -3356,18 +2882,18 @@ fn tree_problems(released: &str, tested: &str) -> Vec<String> {
     problems
 }
 
-/// Whether `cargo tree -e normal -f '{p} {f}'` shows `portald` with its
-/// local identity provider (SR-444).
+/// Whether `cargo tree -e normal -f '{p} {f}'` shows `emob-service` with its local
+/// identity provider.
 fn local_idp_is_released(features: &str) -> bool {
     features.lines().any(|line| {
         let mut words = line.split_whitespace();
-        words.next() == Some("portald")
+        words.next() == Some("emob-service")
             && words.any(|word| word.split(',').any(|f| f == "local-idp"))
     })
 }
 
 /// The one build that may carry the local identity provider: the estate tools,
-/// whose demo signs its customers in there.
+/// whose demo signs everybody in there.
 const TOOLS_BUILD: &str = "cargo build --release --locked -p xtask --features local-idp";
 
 /// Whether the image's daemons are built in the default feature graph, which
@@ -3408,7 +2934,7 @@ fn check_tree(root: &Path) -> Result<()> {
     );
     if local_idp_is_released(&tree(&["--edges", "normal", "--format", "{p} {f}"])?) {
         problems.push(
-            "`portald` is built with `local-idp` by default: only xtask's own feature may turn it on"
+            "`emob-service` is built with `local-idp` by default: only xtask's own feature may turn it on"
                 .into(),
         );
     }
@@ -3484,10 +3010,8 @@ fn check_manifests(root: &Path) -> Result<()> {
             }
         }
 
-        // The registry's own limits on `keywords` and `categories`. A field
-        // that merely *exists* still fails the upload if its contents break a
-        // rule, and it fails at the far end — after the version has been spent
-        // on every crate published ahead of this one in the same run.
+        // The registry's own limits on `keywords` and `categories`: a field that breaks
+        // one fails the upload, after the crates before it are published.
         let where_ = manifest.strip_prefix(root).unwrap_or(&manifest).display();
         if let Some(keywords) = array_field(&text, "keywords") {
             if keywords.len() > MAX_KEYWORDS {
@@ -3527,15 +3051,8 @@ fn check_manifests(root: &Path) -> Result<()> {
         }
     }
 
-    // …and that the release actually publishes every one of them.
-    //
-    // The workflow is one step per crate on purpose — a run that stops halfway
-    // has to be resumable, and `cargo publish --workspace` refuses that state
-    // outright — so the list is hand-maintained, and a hand-maintained list
-    // drifts. Six publishable crates were missing from it for four milestones
-    // and nothing said so, because a release that uploads nine of fifteen
-    // crates **succeeds**: the version is spent, the tag exists, and the six
-    // that never went out look exactly like six that were never written (D317).
+    // The release workflow publishes every one of them. It has one step per crate, so
+    // that a run that stops halfway can be resumed; the list is kept by hand.
     let release = root.join(".github/workflows/release.yml");
     if let Ok(workflow) = std::fs::read_to_string(&release) {
         for name in &publishable {
@@ -3607,13 +3124,13 @@ mod tests {
         );
 
         assert!(!local_idp_is_released(
-            "portald v0.18.0 (/src/services/portald) \nxtask v0.18.0 (/src/xtask) local-idp\n"
+            "emob-service v0.18.0 (/src/crates/emob-service) \nxtask v0.18.0 (/src/xtask) local-idp\n"
         ));
         assert!(local_idp_is_released(
-            "portald v0.18.0 (/src/services/portald) default,local-idp\n"
+            "emob-service v0.18.0 (/src/crates/emob-service) default,local-idp\n"
         ));
         assert!(local_idp_is_released(
-            "portald v0.18.0 (/src/services/portald) local-idp (*)\n"
+            "emob-service v0.18.0 (/src/crates/emob-service) local-idp (*)\n"
         ));
 
         let daemons = "RUN cargo build --release --locked --workspace --bins \\\n \
@@ -3652,11 +3169,7 @@ mod tests {
         assert!(find_type_token("(f64, f64)", "f64").is_some());
         assert!(find_type_token("Decimal::from_f64(x)", "f64").is_some());
 
-        // …and the shape the token search cannot see at all: `try_from` takes
-        // an `f64`, so a value laundered out of a dependency's float field
-        // reaches an exact type without the word appearing in this workspace.
-        // Checked by name in `no_floats` rather than here, because there is no
-        // type to look at.
+        // `try_from` takes an `f64` without naming it, so `no_floats` checks it by name.
         assert!(find_type_token("Decimal::try_from(x)", "f64").is_none());
         assert!(find_type_token("Decimal::try_from(value)", "Decimal::try_from").is_some());
         assert!(
@@ -3750,9 +3263,7 @@ mod tests {
 
     #[test]
     fn a_section_intro_is_not_an_entry() {
-        // `**D34–D40 came from …**` introduces a run; `**D34 — …**` is one of
-        // them. Counting the first as an entry would report the log holding
-        // more than it does, and the em dash after the number is the difference.
+        // `**D34–D40 came from …**` introduces a run; `**D34 — …**` is one of them.
         let text = "\
 **D34–D40 came from running a record this workspace did not write.** Every test
 **D34 — secp192r1 is not a legacy curiosity.** The reference
@@ -3790,30 +3301,9 @@ Some prose.
     }
 
     #[test]
-    fn only_the_numbered_rows_of_the_property_index_are_counted() {
-        // The index is a table now, so the header and the delimiter row are the
-        // shapes that must not count — and neither must a table further down the
-        // document. A row counts when it opens with its own number, which is how
-        // a reader counts the list and therefore how the guard has to.
-        let readme = "\n## The three properties that decide quality\n\n\
-                      | # | Property | Where |\n\
-                      |---|---|---|\n\
-                      | 1 | One | [Eichrecht](x) |\n\
-                      | 2 | Two | [Tariffs](y) |\n\
-                      | 3 | Three | [Roaming](z) |\n\
-                      \n## Layout\n| 9 | Not counted | here |\n";
-        assert_eq!(property_count(readme), (Some(3), 3));
-        assert_eq!(property_count("no heading here"), (None, 0));
-    }
-
-    #[test]
     fn a_constructor_is_told_apart_from_a_method_by_its_first_parameter() {
-        // The distinction the whole check turns on: a function that takes
-        // `self` cannot be the door a value arrives through, and one that
-        // returns `Result` without taking `self` is exactly that door — whatever
-        // it is called. Naming it by shape rather than by a list of names is why
-        // this finds `Energy::from_kwh` and `ClockResolution::stated`, neither
-        // of which is called `new`.
+        // Named by shape, not by a list of names: `Energy::from_kwh` and
+        // `ClockResolution::stated` are constructors that can refuse.
         let src = "\
 impl Energy {
     pub fn from_kwh(kwh: Decimal) -> Result<Self, QuantityError> { }
@@ -3838,10 +3328,8 @@ impl Plain {
 
     #[test]
     fn a_bag_of_public_fields_has_no_door_to_guard() {
-        // A type anybody can build field by field gains nothing from a
-        // validating deserialiser, because the caller walks around it — which is
-        // not a check (rule 3). So the guard asks only about types whose
-        // constructor is the only way in.
+        // A type anybody can build field by field gains nothing from a validating
+        // deserialiser.
         let src = "\
 pub struct Energy(Decimal);
 pub struct Wrapper(pub Decimal);
@@ -3929,10 +3417,8 @@ fn not_an_item() {}
 
     #[test]
     fn a_rows_verdict_is_read_only_where_it_opens_with_a_count() {
-        // The prose after the figure says how the tests divide, which is worth
-        // reading and is not a claim a guard can hold — so only the leading
-        // count is taken, and a row that does not state one is a finding rather
-        // than a silent pass.
+        // Only the leading count is taken, and a row that does not state one is a
+        // finding.
         assert_eq!(
             stated_row_count("127 tests — 124 in the crate, 3 more"),
             Some(127)
@@ -3953,12 +3439,7 @@ fn not_an_item() {}
         // — `f32`/`f64`, `a|b` — and one escaped in prose.
         assert_eq!(table_cells("| `a|b` | c |").len(), 2);
         assert_eq!(table_cells(r"| a \| b | c |").len(), 2);
-        // …and a backslash **inside** a code span is content rather than an
-        // escape: Markdown does not process escapes there, so honouring one
-        // swallows the closing backtick, leaves the parser inside a code span
-        // for the rest of the line and reports the row as short. The guard
-        // found that on itself, on the first table row that mentioned an
-        // escape.
+        // A backslash **inside** a code span is content, not an escape.
         assert_eq!(table_cells(r"| `\` | the escape | a cell |").len(), 3);
         // And the shape the guard exists for: a cell that belongs to the row
         // above, which Markdown renders by dropping it.

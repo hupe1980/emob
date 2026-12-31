@@ -10,8 +10,7 @@ on:
       - ".github/workflows/site.yml"
   workflow_dispatch:
 
-# Only the deploy job can write to Pages; the build — which runs a downloaded
-# zola over the tree — gets a read token.
+# Only the deploy job can write to Pages; the build runs a downloaded zola with a read token.
 permissions:
   contents: read
 
@@ -31,10 +30,9 @@ jobs:
       - uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
         with:
           tool: zola
-      # The estate's and the events' JSON Schemas, at the `$id` they name
-      # (spec 012): https://hupe1980.github.io/emob/schemas/…
+      # The estate's and the events' JSON Schemas, at the `$id` they name.
       - run: mkdir -p site/static/schemas && cp -R schemas/. site/static/schemas/
-      # Spec 017: the receipt's own verifier, on the public verify page.
+      # The receipt's own verifier, for the public verify page.
       - run: mkdir -p site/static/verify && cp services/csmsd/assets/emob_verify.wasm site/static/verify/
       - run: cd site && zola build
       - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0

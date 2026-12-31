@@ -1,36 +1,16 @@
-//! Four properties of [`rate`] over the two tariff shapes
-//! `the_price_is_a_function_of_the_session.rs` cannot generate: a
-//! **`step_size`**, and components sitting in **different VAT categories**.
+//! Four properties of [`rate`] over tariffs with a `step_size` and with components in several
+//! VAT categories. Both pass through a step function, where a tiny difference can become a
+//! large one.
 //!
-//! Both are places where the arithmetic passes through a step function — a
-//! ceiling, and a rounding to the currency's minor unit — and a step function
-//! is where an arbitrarily small difference becomes an arbitrarily large one.
-//! The older property file generates neither, so every one of its four thousand
-//! cases ran on the smooth part of the curve.
+//! 1. The price does not depend on how finely the session was sliced.
+//! 2. The tariff's limits are answered together: a total is never lifted above the maximum nor
+//!    cut below the minimum, and a contradiction between them is a note.
+//! 3. A session never costs less than nothing.
+//! 4. Gross is net plus tax, and every line reproduces its own amount.
 //!
-//! 1. **The price still does not depend on how finely the session was sliced.**
-//!    The same statement that file makes, over the shapes it cannot build.
-//!    Rating the same physical session as one period per stretch, as sevenths
-//!    and as thirty-sevenths gives one total (D245, D246).
-//! 2. **The tariff's own limits are answered together.** A total is never
-//!    lifted above a maximum the tariff publishes, nor cut below a minimum it
-//!    states — and where the two leave no room, the contradiction is a note
-//!    rather than whichever bound was consulted first (D247).
-//! 3. **A session never costs less than nothing**, whatever a maximum asks for.
-//! 4. **The breakdown adds up**: gross is net plus tax, in every basis, and
-//!    every line reproduces its own amount.
-//!
-//! # The tolerance, and why the bounds get one and the total does not
-//!
-//! The total is compared to a nanocent, because two slicings of one session
-//! differ only by `Decimal`'s own last place and no price can see that.
-//!
-//! The bounds are compared to a **minor unit**, because they bind on the exact
-//! total and are read back off [`Rated::net`] and [`Rated::gross`], which state
-//! one figure per VAT category and round each — the divergence
-//! [`Rated::total`] documents. Chasing that last cent would mean deciding the
-//! adjustment from rounded category sums, which is D245 exactly: the bound
-//! would become a function of the session's slicing again.
+//! Totals are compared to a nanocent. Bounds are compared to a minor unit, because they bind on
+//! the exact total and are read from [`Rated::net`] and [`Rated::gross`], which round each VAT
+//! category.
 
 use emob_core::{Activity, Currency, Energy, TimeZone};
 use emob_tariff::{
@@ -40,13 +20,8 @@ use emob_tariff::{
 use rust_decimal::Decimal;
 use time::macros::datetime;
 
-/// How far apart two slicings of one session may state its exact total.
-///
-/// A **tolerance**, compared against a difference, for the reason the sibling
-/// file states: rounding both figures first is a step function, and two totals
-/// a few units in `Decimal`'s last place apart can straddle a half at the ninth
-/// decimal and round to different figures — the failure this whole file is
-/// about, in the assertion written to catch it (D286).
+/// How far apart two slicings of one session may state its exact total. It is compared with the
+/// difference, because rounding both totals first is itself a step function.
 const TOLERANCE: Decimal = Decimal::from_parts(1, 0, 0, false, 9);
 
 /// Whether two exact totals agree to within [`TOLERANCE`].
@@ -54,8 +29,7 @@ fn agree(left: Decimal, right: Decimal) -> bool {
     (left - right).abs() <= TOLERANCE
 }
 
-/// A seeded `SplitMix64`, as the sibling property file uses: the workspace
-/// takes no `rand`, and a replayable property test wants a pure sequence.
+/// SplitMix64: a seeded sequence, so the test can be replayed without a `rand` dependency.
 struct Rng(u64);
 
 impl Rng {
@@ -80,14 +54,10 @@ fn dec(units: u64, scale: u32) -> Decimal {
     Decimal::new(i64::try_from(units).unwrap_or(i64::MAX), scale)
 }
 
-/// A component priced between `low` and `high` cents, with a VAT rate drawn
-/// from the four answers that matter — none stated, the German standard rate,
-/// the reduced rate, and an explicit zero — and a block size a third of the
-/// time.
+/// A component priced between `low` and `high` cents, with one of four VAT rates (none,
+/// standard, reduced, zero) and a block size a third of the time.
 ///
-/// The four rates are the point: one rate across a tariff makes the net and the
-/// gross total proportional, and every question this file asks becomes the same
-/// question asked twice.
+/// Several rates matter: with one, the net and the gross total are proportional.
 fn component(rng: &mut Rng, dimension: Dimension, low: u64, high: u64) -> PriceComponent {
     let mut component = PriceComponent::new(dimension, dec(rng.between(low, high), 2));
     match rng.between(0, 3) {
@@ -170,6 +140,7 @@ fn tariff(rng: &mut Rng) -> Tariff {
         },
         valid_from: None,
         valid_until: None,
+        feed_back: None,
     }
 }
 
@@ -187,9 +158,8 @@ fn session(rng: &mut Rng) -> Vec<Stretch> {
             let charging = rng.chance(75);
             Stretch {
                 seconds: rng.between(60, 5400),
-                // Whole watt-hours, the resolution a meter states — which is
-                // also what puts a `step_size` boundary exactly on a total,
-                // where the ceiling is at its most brittle.
+                // Whole watt-hours, as a meter states them, so that a total can land exactly on a
+                // `step_size` boundary.
                 energy: if charging {
                     dec(rng.between(0, 40_000), 3)
                 } else {
@@ -201,12 +171,8 @@ fn session(rng: &mut Rng) -> Vec<Stretch> {
         .collect()
 }
 
-/// The stretches as periods, each cut into `pieces` equal slices — the same
-/// physical session at a different resolution.
-///
-/// The energy is divided by *cumulative difference*, so the pieces telescope
-/// back to the stretch's own energy however many there are: the test must not
-/// itself introduce the discrepancy it would then attribute to the engine.
+/// The stretches as periods, each cut into `pieces` equal slices. The energy is divided by
+/// *cumulative difference*, so the pieces add up to the stretch exactly.
 fn sliced(stretches: &[Stretch], start: time::OffsetDateTime, pieces: u64) -> Chargeable {
     let mut periods = Vec::new();
     let mut at = start;
@@ -242,13 +208,8 @@ fn sliced(stretches: &[Stretch], start: time::OffsetDateTime, pieces: u64) -> Ch
 /// the German winter, as the sibling property file uses.
 const ANCHOR: time::OffsetDateTime = datetime!(2026-01-03 21:30 +1);
 
-/// A start instant for one case, drawn across the whole week and the whole
-/// clock.
-///
-/// The same correction as the sibling file's, for the same reason: a fixed
-/// Saturday evening puts every generated session inside Saturday and Sunday, so
-/// a weekend restriction never changes its answer mid-session and two thirds of
-/// the clock is never covered at all (D285).
+/// A start instant for one case, drawn across the whole week and the whole clock, so that
+/// weekend and time-of-day restrictions change inside a session.
 fn start_at(rng: &mut Rng) -> time::OffsetDateTime {
     let day = i64::try_from(rng.between(0, 6)).expect("in range");
     let minute = i64::try_from(rng.between(0, 24 * 60 - 1)).expect("in range");
@@ -260,15 +221,8 @@ fn start_at(rng: &mut Rng) -> time::OffsetDateTime {
 /// How many cases each property runs per seed.
 const CASES: u32 = 2_000;
 
-/// The seeds each property is run from.
-///
-/// More than one, and the reason is the shape of what is being looked for. Both
-/// failures this file exists to keep out are **knife edges** — a quantity
-/// landing exactly on a block boundary, a category total landing exactly on a
-/// half cent — so a generator meets them at a rate that depends on its seed
-/// rather than on its case count. Each of the four below was checked against
-/// the code as it stood before the fix: between them they catch both, and
-/// neither is caught by all four.
+/// The seeds each property is run from. A quantity exactly on a block boundary, or a category
+/// total exactly on a half cent, is rare, and one seed can miss it.
 const SEEDS: [u64; 5] = [0xA5A5_1234, 1, 2, 3, 9];
 
 /// Whether the tariff's own limits left no room on this session, in which case
@@ -358,10 +312,7 @@ fn neither_bound_is_broken_by_the_one_that_was_answered_first() {
 
 #[test]
 fn a_session_never_costs_less_than_nothing_and_the_breakdown_adds_up() {
-    // The shapes this file exists for, counted. A property asserted over a
-    // space that cannot break it is not a property: the generated-month suite
-    // added exactly this statement and passed it over **zero** cases, because
-    // its own ceiling floor put the shape out of reach (D285).
+    // The shapes this file is about, counted, so that the properties cannot pass over zero cases.
     let mut bounds_bound = 0usize;
     let mut bounds_spread = 0usize;
     let mut blocks_rounded = 0usize;
@@ -389,14 +340,8 @@ fn a_session_never_costs_less_than_nothing_and_the_breakdown_adds_up() {
                     "case {case}/{pieces}: the VAT breakdown does not add up"
                 );
 
-                // **No VAT category is owed a negative amount.** A bound is
-                // attributed to one category and can be deeper than that
-                // category holds; expressed as one allowance the document then
-                // states a negative BT-116, which reconciles, which all 317 of
-                // EN 16931's own rules accept, and which no tax office does
-                // (D283). Stated here rather than only on the invoice, because
-                // the breakdown crosses a roaming wire too — a partner was
-                // being sent the negative as well.
+                // No VAT category is owed a negative amount. A bound deeper than its category would
+                // state a negative BT-116, on an invoice and to a roaming partner.
                 for line in rated.tax_summary() {
                     assert!(
                         !line.net.is_sign_negative(),

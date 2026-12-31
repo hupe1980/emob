@@ -12,7 +12,7 @@ import type {
 import { utc } from "../format.ts";
 import { hand, useHanded } from "../navigation";
 import { Page } from "../Shell";
-import { useSession } from "../session";
+import { useSession, useWho } from "../session";
 import {
   Button,
   Empty,
@@ -24,6 +24,7 @@ import {
   Panel,
   Reference,
   Refusal,
+  Revise,
   Row,
   refusedAt,
   Select,
@@ -124,7 +125,7 @@ function Decide({ agreement, done }: { agreement: string; done: () => void }) {
           >
             {t.withdrawal.confirm}
           </Submit>
-          <Button onClick={review.reset}>{t.common.change}</Button>
+          <Revise review={review} confirm={confirm} />
         </Row>
         <Refusal act={confirm} check={{ words: t.withdrawal.check, go: done }} />
       </Panel>
@@ -175,6 +176,7 @@ function Decide({ agreement, done }: { agreement: string; done: () => void }) {
 }
 
 function Case({ view, again }: { view: WithdrawalCase; again: () => void }) {
+  const who = useWho();
   const { finance } = useSession();
   const { decision } = view;
   const decided = view.stage === "approved" || view.stage === "declined";
@@ -216,7 +218,7 @@ function Case({ view, again }: { view: WithdrawalCase; again: () => void }) {
               [t.withdrawal.evidence, decision.evidence_ref],
               [t.withdrawal.billing, t.withdrawal.billings[decision.billing]],
               [t.withdrawal.decidedAt, <Time key="at" at={decision.at} />],
-              [t.withdrawal.decidedBy, decision.actor],
+              [t.withdrawal.decidedBy, who(decision.actor)],
             ]}
           />
         </Panel>

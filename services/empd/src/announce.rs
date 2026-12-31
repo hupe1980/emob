@@ -187,32 +187,6 @@ impl Announcer {
         )
     }
 
-    /// `de.emob.card.changed` alone: a card's first use.
-    pub(crate) fn first_use(
-        &self,
-        key: &DataKey,
-        agreement: &str,
-        card: &str,
-        at: OffsetDateTime,
-    ) -> Vec<Owed> {
-        let data = json!({
-            "card": card, "agreement": agreement, "state": "first-used", "at": instant(at),
-        });
-        self.owe(
-            key,
-            Out {
-                about: &format!("agreement/{agreement}/first-use"),
-                entry: &events::card::CHANGED,
-                id: format!("card/{agreement}/first-used"),
-                subject: format!("agreement/{agreement}"),
-                cause: &Cause::by(&Actor::Timer),
-                at,
-                data,
-                to: &self.cards,
-            },
-        )
-    }
-
     /// `order@1` for one order's state, to its sender's own subscription.
     pub(crate) fn order(
         &self,

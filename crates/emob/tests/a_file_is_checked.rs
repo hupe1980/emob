@@ -1,6 +1,5 @@
-//! `emob verify <file>` over a transparency file `emob-eichrecht` wrote — the
-//! one a receipt page hands out — and over the same file with one digit
-//! changed (SR-068).
+//! `emob verify <file>` over a transparency file `emob-eichrecht` wrote, and over the
+//! same file with one digit changed (SR-068).
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -153,4 +152,13 @@ public_url = "https://receipts.example.org/"
     let (code, out) = emob(&["security-txt", undated.to_str().unwrap()]);
     assert_eq!(code, 66, "{out}");
     assert!(out.contains("contact and expires"), "{out}");
+}
+
+#[test]
+fn a_person_in_a_journal_is_found_by_issuer_and_sub() {
+    let (code, id) = emob(&["subject", "https://id.example", "ada"]);
+    assert_eq!(code, 0);
+    assert_eq!(id.trim().len(), 43, "{id}");
+    let (_, elsewhere) = emob(&["subject", "https://id.example/", "ada"]);
+    assert_ne!(id, elsewhere, "another issuer is another person");
 }

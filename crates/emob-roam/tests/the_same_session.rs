@@ -1,14 +1,11 @@
 //! One session, two ways out, and the same money on each.
 //!
-//! The property M4 exists to prove: a session settles **identically** whether
-//! it stays inside one company or goes to a partner on OCPI 2.3.0 (the 2.2.1
-//! crossing is `roamd`'s, tested there). Going multi-party changes the transport and nothing
-//! about the arithmetic — and where it *does* change something, the record
-//! says so rather than the two sides finding out from a reconciliation report.
+//! A session settles identically whether it stays inside one company or goes to a partner on
+//! OCPI 2.3.0 (the 2.2.1 crossing is tested in `roamd`). Where the wire loses something, the
+//! record says so.
 //!
-//! Every fixture is signed for real: the OCMF records are produced with a
-//! private key at test time and verified through the same code path a station
-//! would go through, so this proves the path rather than a constant.
+//! The OCMF records are signed with a private key at test time and verified through the
+//! ordinary code path.
 
 use emob_cdr::{CdrBuilder, EvidenceRef};
 use emob_core::{Currency, Direction, Energy, PartyId};
@@ -164,8 +161,7 @@ fn tariff() -> Tariff {
 }
 
 fn evidence() -> Evidence {
-    // The texts have to outlive the records: a `Record` borrows the bytes its
-    // signature covers, which is the format's central rule.
+    // The texts have to outlive the records: a `Record` borrows the bytes its signature covers.
     let texts = raw_records();
     let records = texts
         .iter()
@@ -266,7 +262,7 @@ fn one_session_settles_at_the_same_money_on_every_wire() {
     let context = context(&token, payloads());
     let partner = Partner::emsp(PartyId::new("NL", "TNM").unwrap()).on_signed_data();
 
-    // ── The 2.3.0 leg ────────────────────────────────────────────────────
+    // The 2.3.0 leg
     let crossing = to_ocpi(&cdr, &partner, &context).expect("a rated import CDR crosses");
     let wire = &crossing.value;
 
@@ -288,14 +284,14 @@ fn one_session_settles_at_the_same_money_on_every_wire() {
         "a crossing that loses a kilowatt-hour is a crossing that loses money"
     );
 
-    // …and the document is one OCPI itself accepts.
+    // The document is one OCPI itself accepts.
     assert!(
         wire.validate().is_ok(),
         "{:?}",
         wire.validate().unwrap_err().iter().collect::<Vec<_>>()
     );
 
-    // ── Self-roaming ─────────────────────────────────────────────────────
+    // Self-roaming
     // The same path with this operator as its own provider. Nothing about the
     // arithmetic may depend on who is on the other end.
     let myself = Partner::emsp(PartyId::new("DE", "ABC").unwrap());
@@ -307,11 +303,8 @@ fn one_session_settles_at_the_same_money_on_every_wire() {
 
 #[test]
 fn the_record_comes_back_as_the_record_that_went_out() {
-    // The other half of M4. A CDR that crosses to a partner has to be readable
-    // by the party that receives it, and the only way to know that is to read
-    // it back: same key, same session window, same periods, same energy — and
-    // every place OCPI could not carry what the canonical model holds named
-    // rather than quietly restored.
+    // The receiver has to be able to read the record: same key, session window, periods and
+    // energy, and a note for every place OCPI could not carry what the canonical model holds.
     let evidence = evidence();
     let original = cdr(&evidence);
     let token = token();
@@ -322,7 +315,7 @@ fn the_record_comes_back_as_the_record_that_went_out() {
         .expect("a rated import CDR crosses")
         .into_value_discarding_notes();
 
-    // The receiver verifies the payloads against **its own** registry — never
+    // The receiver verifies the payloads against its own registry — never
     // the key in the document — and only then reads the record in.
     let payloads = emob_roam::ocpi::cdr::inbound_payloads(&wire);
     assert_eq!(payloads.len(), 3, "the signed records arrived verbatim");
@@ -392,8 +385,7 @@ fn the_record_comes_back_as_the_record_that_went_out() {
          would make `validate` check this crate's arithmetic instead of the partner's"
     );
 
-    // What the wire could not carry is on the record of the crossing rather
-    // than silently restored.
+    // What the wire could not carry is noted.
     let reasons: Vec<String> = back.reasons().collect();
     assert!(
         reasons.iter().any(|r| r.contains("interpolated")),
@@ -406,7 +398,7 @@ fn the_record_comes_back_as_the_record_that_went_out() {
         "and the weaker answer is the one on the record"
     );
 
-    // …and the record the far end holds is one its own pre-flight settles.
+    // The record the far end holds is one its own pre-flight settles.
     let report = emob_cdr::validate(read);
     assert!(
         report.is_settleable(),
@@ -472,10 +464,8 @@ fn a_partner_that_settles_on_signed_data_does_not_get_a_record_without_it() {
 
 #[test]
 fn a_v2g_discharge_is_refused_rather_than_settled_backwards() {
-    // OCPI's ENERGY_EXPORT is Session-only and `total_energy` has no sign, so
-    // an export CDR arrives at the provider as an ordinary draw. Import and
-    // export never net; a translation that re-signed one as the other would
-    // break that at the last possible moment, on our side.
+    // ENERGY_EXPORT is Session-only and `total_energy` has no sign, so an export CDR would arrive
+    // as an ordinary draw.
     let evidence = evidence();
     let mut export = cdr(&evidence);
     export.direction = Direction::Export;
@@ -556,9 +546,8 @@ fn the_signed_records_reach_the_partner_verbatim() {
         assert_eq!(&back.signed_data, sent, "a byte moved");
     }
 
-    // And they verify at the far end, against a registry the receiver holds —
-    // never against the key the document carries, which is the artefact under
-    // examination.
+    // They verify at the far end against the receiver's own registry, never against the key in the
+    // document.
     let records = received
         .iter()
         .map(|p| ocmf::Record::parse(&p.signed_data))
@@ -583,8 +572,7 @@ fn the_signed_records_reach_the_partner_verbatim() {
 
 #[test]
 fn the_total_is_broken_out_per_dimension_so_the_partner_can_check_a_part_of_it() {
-    // Most implementations fill `total_cost` alone, which leaves the receiver
-    // able to disagree with the whole number and with no part of it.
+    // The costs per dimension are filled, so the receiver can check each one.
     let evidence = evidence();
     let cdr = cdr(&evidence);
     let token = token();
@@ -609,11 +597,9 @@ fn the_total_is_broken_out_per_dimension_so_the_partner_can_check_a_part_of_it()
 
 #[test]
 fn the_cable_loss_the_meter_compensated_reaches_the_partner() {
-    // `[OCMF Tab. 7, CL]` states how much of the register is cable rather than
-    // vehicle. OCPI has no field for it, the compensation is already inside
-    // `total_energy` so nothing is adjusted — and a partner disputing the
-    // energy will ask exactly this. `[REA 6-A §3.2]` makes telling the
-    // affected party what is inside a measured value a duty, not a courtesy.
+    // `[OCMF Tab. 7, CL]` states how much of the register is cable. It is already inside
+    // `total_energy`, and OCPI has no field for it, but the affected party has to be told
+    // `[REA 6-A §3.2]`.
     let evidence = evidence();
     let mut cdr = cdr(&evidence);
     cdr.evidence.as_mut().unwrap().compensated_loss = Some(Energy::from_kwh(dec("0.150")).unwrap());
@@ -630,7 +616,7 @@ fn the_cable_loss_the_meter_compensated_reaches_the_partner() {
             .any(|note| note.contains("cable loss") && note.contains("0.150")),
         "{notes:?}"
     );
-    // …and the energy on the wire is untouched: the compensation is inside it.
+    // The energy on the wire is unchanged: the compensation is inside it.
     assert_eq!(
         crossing.value.total_energy.get(),
         cdr.total_energy.kwh(),
@@ -640,13 +626,9 @@ fn the_cable_loss_the_meter_compensated_reaches_the_partner() {
 
 #[test]
 fn a_correction_crosses_as_a_credit_cdr_and_a_replacement_that_names_nothing() {
-    // OCPI corrects a record in two documents [OCPI 2.3.0 §mod_cdrs_cdr_object]:
-    // a Credit CDR — `credit = true`, `credit_reference_id` naming the
-    // original, `total_cost` negated and nothing else — and then a new CDR
-    // "with the fields `credit` and `credit_reference_id` omitted". The
-    // replacement used to name the original in `credit_reference_id`, which is
-    // the reversal's field and which `ocpi-kit`'s own validator refuses on a
-    // record that is not one.
+    // OCPI corrects a record in two documents `[OCPI 2.3.0 §mod_cdrs_cdr_object]`: a Credit CDR
+    // with `credit = true`, `credit_reference_id` naming the original and `total_cost` negated,
+    // and then a new CDR "with the fields `credit` and `credit_reference_id` omitted".
     let evidence = evidence();
     let original = cdr(&evidence);
     let token = token();
@@ -686,9 +668,8 @@ fn a_correction_crosses_as_a_credit_cdr_and_a_replacement_that_names_nothing() {
         "{err}"
     );
 
-    // The replacement names nothing — the pairing is the ledger's — and the
-    // crossing says so rather than putting the original's id in a field that
-    // would make the document claim to be the reversal.
+    // The replacement does not name the original: that field would make it the reversal. The
+    // crossing notes it, and the ledger pairs the two.
     let replacement = CdrBuilder::from_session(&session(), Direction::Import)
         .unwrap()
         .key(PartyId::new("DE", "ABC").unwrap(), "cdr-2".parse().unwrap())
@@ -716,17 +697,10 @@ fn a_correction_crosses_as_a_credit_cdr_and_a_replacement_that_names_nothing() {
     assert_eq!(back.value.cdr.supersedes, None);
 }
 
-/// The sum a receiver checks `total_cost` against has **five** terms.
+/// The five costs on the wire add up to `total_cost`, as a receiver checks it.
 ///
-/// `total_reservation_cost` is one of the per-dimension fields OCPI's own
-/// pre-flight adds up `[OCPI 2.3.0 §mod_cdrs_cdr_object]`, and `total_cost` is
-/// the session and the reservation together. The crossing's own reconciliation
-/// summed four of the five and compared them against the **session's** total —
-/// self-consistent, and therefore silent, and therefore incapable of noticing
-/// anything about the fifth. It also meant the note it would have printed
-/// quoted a `total_cost` the document does not state (D250).
-///
-/// What is asserted here is the receiver's own arithmetic, on the wire record.
+/// `total_reservation_cost` is one of them, and `total_cost` is the session and the reservation
+/// together `[OCPI 2.3.0 §mod_cdrs_cdr_object]`.
 #[test]
 fn the_five_costs_on_the_wire_sum_to_the_total_it_states() {
     let evidence = evidence();
@@ -770,8 +744,7 @@ fn the_five_costs_on_the_wire_sum_to_the_total_it_states() {
         "the wire states what the record says is owed"
     );
 
-    // …and the five per-dimension fields add up to it, which is the sum a
-    // receiving pre-flight performs.
+    // The five per-dimension fields add up to it, as a receiving pre-flight checks.
     let parts: rust_decimal::Decimal = [
         record.total_energy_cost.as_ref(),
         record.total_time_cost.as_ref(),

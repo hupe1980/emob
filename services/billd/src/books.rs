@@ -1,33 +1,24 @@
-//! The fifth thing `billd` decides: that what it decided outlives the process.
+//! [`Billd`] with a journal under it, so that what it decided survives a
+//! restart.
 //!
-//! Every rule in [`crate::Billd`] is about a **pair** — what was true before a
-//! call and what may be true after — which is why they are here rather than in
-//! `emob-billing`. A number is spent *once*; a period closes *once*; a
-//! correction is a reversal *then* a replacement; a document is booked *after*
-//! the recipient took it. Each is a fact about the past, and a counter that
-//! starts again at one hands a second document the number the first carries,
-//! which `[UStG §14(4) Nr. 4]` forbids by name.
+//! A number is spent once, a record is billed once, and a document is booked
+//! after the recipient took it. Each is a fact about the past: a counter that
+//! starts again at one would give a second document the number of the first,
+//! which `[UStG §14(4) Nr. 4]` forbids.
 //!
-//! [`Books`] is [`Billd`] with an [`emob_service::journal::Journal`] under it:
-//! every decision is written down as a fact — `issued`, `submitted`, `booked` —
-//! and the service on the way up is the fold of those facts. Facts and not
-//! commands, because a command log re-decides at replay, and a platform whose
-//! invoice numbers move when a tariff is corrected is not one anybody can keep
-//! books with.
+//! [`Books`] writes every decision into an [`emob_service::journal::Journal`]
+//! and folds those facts at start. It records facts and not commands, because
+//! replaying a command would decide again, under a tariff that may have changed
+//! since.
 //!
-//! # The two windows
-//!
-//! The record is written **after** the decision and before the caller is told.
-//! Killed between the two, both are lost: the state that decided died with it,
-//! so the next start replays a journal that does not mention a document nobody
-//! received. That is the safe direction.
-//!
-//! A journal that **refuses** a write is the other one. The state has advanced
-//! and the record has not, so the service **halts** — [`BooksError::Halted`] on
-//! every later call — because a platform that keeps issuing invoices it cannot
-//! account for is worse than one that stops and says so.
+//! A fact is written after the decision and before the caller is told, so a
+//! crash between the two loses both and nobody received the document. When the
+//! journal refuses a write, the state is ahead of it, and every later call
+//! answers [`BooksError::Halted`].
 
-use emob_billing::invoice::Invoice;
+use std::collections::BTreeMap;
+
+use emob_billing::invoice::{Cancelled, DocumentNote, Invoice};
 use emob_service::Actor;
 use emob_service::journal::{Folded, Journal, JournalError, Kinded, Personal};
 
@@ -35,36 +26,64 @@ use crate::{Billd, ChartOfAccounts, ClosingError, Issued, Numbering, Recorded, S
 
 /// One fact `billd` decided.
 ///
-/// Serialised into the journal, and folded back on the way up. Every variant
-/// carries everything the fold needs: an [`Event::Issued`] holds the document
-/// itself, because an invoice rebuilt at replay from records that have since
-/// been re-rated is a different invoice under the same number.
+/// A variant carries everything the fold needs. [`Event::Issued`] holds the
+/// document itself, because one rebuilt from records rated again since would
+/// differ under the same number.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "fact", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum Event {
     /// A document was numbered and built.
     Issued {
-        /// The period it closes, where it closes one. A *Stornorechnung*
-        /// closes none.
-        period: Option<String>,
+        /// The period it closes, `<period>/<n>` for its n-th document.
+        period: String,
         /// The number `[UStG §14(4) Nr. 4]` spends once.
         number: String,
         /// The document.
         invoice: Box<Invoice>,
-        /// What it reverses, for a credit note.
-        cancels: Option<String>,
-        /// What it replaces, for the second half of a re-billing.
-        replaces: Option<String>,
-        /// The specification it was issued in (spec 010); a journal written
-        /// before 0.3 holds none and reads as the EN 16931 core.
-        #[serde(default = "core")]
+        /// The keys of the records it bills, those without a line among them.
+        records: Vec<String>,
+        /// The specification it was issued in.
         specification: emob_billing::Specification,
         /// The XML syntax chosen at issue, including after configuration changes.
         delivery_syntax: emob_billing::Syntax,
         /// The subscribers its `de.emob.invoice.issued` event is owed to.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         owed_to: Vec<String>,
+        /// Its handover to the account system, where that is due at once.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        due: Option<crate::handover::Due>,
+    },
+    /// An invoice was cancelled in full, and the one in its place issued.
+    Cancelled(Box<crate::cancel::Cancellation>),
+    /// An agent prepared a cancellation; nothing is issued.
+    CancellationProposed {
+        /// The invoice.
+        number: String,
+        /// What it prepared.
+        prepared: crate::cancel::Prepared,
+        /// The agent's own signature over it.
+        signed: crate::cancel::agent::Signed,
+    },
+    /// An agent asked for what it may not do; nothing was kept of it but this.
+    AgentRefused {
+        /// The invoice its path named, 64 characters of it.
+        number: String,
+        /// `signature_missing`, `signature_invalid`, `signature_expired`,
+        /// `not_granted`, `manifest_changed` or `paused`.
+        reason: String,
+        /// The body as sent.
+        sent: String,
+        /// When.
+        #[serde(with = "time::serde::rfc3339")]
+        at: time::OffsetDateTime,
+    },
+    /// A person put a proposed cancellation aside.
+    ProposalDismissed {
+        /// The invoice.
+        number: String,
+        /// The proposal, by its id.
+        proposal: String,
     },
     /// The recipient's platform answered.
     Submitted {
@@ -72,6 +91,9 @@ pub enum Event {
         number: String,
         /// What the platform said.
         submission: Submission,
+        /// Its handover to the account system, now that the partner has it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        due: Option<crate::handover::Due>,
     },
     /// A subscriber answered a document's `de.emob.invoice.issued` event.
     Announced {
@@ -139,26 +161,41 @@ pub enum Event {
     },
     /// A rated record arrived from `csmsd`, owed by `partner` for `period`.
     Received {
-        /// Authorization binding supplied only to the private billing receiver.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        retail: Option<crate::retail::Binding>,
-        /// The record, whole: the invoice line is built from this value.
+        /// The record: the invoice line is built from this value. Its
+        /// authorization reference is with the driver.
         cdr: Box<emob_cdr::Cdr>,
-        /// Who pays it — the issuer of the contract it was charged under.
+        /// Whose charge it was, for the voucher's retention.
+        driver: Personal<Driver>,
+        /// Who pays it: the issuer of the contract it was charged under.
         partner: emob_core::PartyId,
         /// The closing it belongs to, `<CC*PID>/<YYYY-MM>`.
         period: String,
-        /// The driver's receipt link, which the invoice line carries (spec 003).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        receipt: Option<String>,
-        /// A partner CPO's record, as `roamd` handed it over (spec 043).
+        /// A partner CPO's record, as `roamd` handed it over.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         roamed: Option<crate::Roamed>,
-        /// The partner's signed values that verified, for the driver's history.
-        /// They carry the card's identification, so they name the driver.
+        /// What the driver is paid, for energy fed back.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        signed_values: Option<Personal<Vec<crate::SignedValue>>>,
+        feed_back: Option<emob_cdr::FeedBackCredit>,
     },
+}
+
+/// What a received record says of its driver: all of it leaves the books when
+/// the record's retention ends, and the record stays.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct Driver {
+    /// Authorization binding supplied only to the private billing receiver.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retail: Option<crate::retail::Binding>,
+    /// The record's own reference to the card or agreement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reference: Option<String>,
+    /// The driver's receipt link, which the invoice line carries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    receipt: Option<String>,
+    /// A partner's signed values that verified, for the driver's history: they
+    /// carry the card's identification.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    signed_values: Vec<crate::SignedValue>,
 }
 
 impl Kinded for Event {
@@ -174,6 +211,10 @@ impl Kinded for Event {
             Self::FeedIgnored(_) => "feed_ignored",
             Self::FeedRead { .. } => "feed_read",
             Self::Issued { .. } => "issued",
+            Self::Cancelled(_) => "cancelled",
+            Self::CancellationProposed { .. } => "cancellation_proposed",
+            Self::AgentRefused { .. } => "agent_refused",
+            Self::ProposalDismissed { .. } => "proposal_dismissed",
             Self::Submitted { .. } => "submitted",
             Self::Announced { .. } => "announced",
             Self::Booked { .. } => "booked",
@@ -182,21 +223,15 @@ impl Kinded for Event {
     }
 }
 
-const fn core() -> emob_billing::Specification {
-    emob_billing::Specification::Core
-}
-
 /// What went wrong that was not about a document.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum BooksError {
-    /// The same CDR key arrived with different commercial or measured facts.
+    /// The same CDR key arrived with other commercial or measured facts.
     #[error("conflicting delivery for a retained record")]
     ConflictingDelivery,
-    /// The closing itself was refused.
-    ///
-    /// Boxed because it is the large half of a small enum, and every call here
-    /// returns this type.
+    /// The closing itself was refused. Boxed, because it is much larger than
+    /// the other variants.
     #[error(transparent)]
     Closing(Box<ClosingError>),
 
@@ -209,12 +244,8 @@ pub enum BooksError {
         source: JournalError,
     },
 
-    /// The service has stopped, because its state is ahead of its journal.
-    ///
-    /// Not a transient failure and deliberately not retryable here: the process
-    /// holds decisions it cannot account for, and the answer is to fix the disk
-    /// and restart, which replays the journal and rebuilds a state that matches
-    /// it exactly.
+    /// The service has stopped, because its state is ahead of its journal. A
+    /// retry does not help: a restart rebuilds the state from the journal.
     #[error(
         "billd has halted: {why} — the service decided something its journal could not record, \
          so it holds state no replay can reproduce. Restarting rebuilds from the journal, which \
@@ -234,14 +265,25 @@ impl From<ClosingError> for BooksError {
 
 /// [`Billd`], folded from a journal and extended by appending to it.
 ///
-/// Every method that writes a fact takes `by` first: the record names who
-/// caused it, so a document in the books answers "on whose word" as well as
-/// "what" — and the caller says so, because only the caller knows whether a
-/// month closed by the calendar or by an operator's hand.
+/// Every method that writes a fact takes `by` first: only the caller knows
+/// whether a month was closed by the calendar or by a person.
 pub struct Books<J: Journal> {
     folded: Folded<Billd, Event, J>,
     halted: Option<String>,
     subscribers: Vec<String>,
+    collecting: Option<Collecting>,
+}
+
+/// The partners whose invoices the account system collects.
+#[derive(Clone)]
+pub struct Collecting {
+    /// Each partner's account and contract there.
+    pub accounts: BTreeMap<emob_core::PartyId, emob_service::estate::PartnerAccount>,
+    /// Whether an invoice is due there when it is issued; otherwise when its
+    /// recipient has accepted it.
+    pub at_issue: bool,
+    /// When a handover becomes due.
+    pub clock: emob_service::Clock,
 }
 
 impl<J: Journal> core::fmt::Debug for Books<J> {
@@ -256,30 +298,26 @@ impl<J: Journal> core::fmt::Debug for Books<J> {
 impl<J: Journal> Books<J> {
     /// Rebuild the service from its journal.
     ///
-    /// The chart of accounts is configuration rather than a fact, and is
-    /// supplied here rather than replayed: it decides which account a role
-    /// lands in and an operator that changes it means the change to apply.
-    /// Every posting the journal already holds keeps the account it was written
-    /// to, because [`doubleentry`] is append-only and a replay of `booked` is
-    /// idempotent on the invoice number.
+    /// The chart of accounts is configuration and not a fact: a changed chart
+    /// applies to later postings, and each posting made keeps its account.
     ///
     /// # Errors
     ///
     /// [`JournalError::Broken`] when the journal does not chain, and
     /// [`JournalError::Encoding`] when it holds a fact this build cannot read.
-    /// Both refuse to start, which is the only answer available: a service that
-    /// began from a journal it could not read would be inventing the past.
     pub fn open(
         ledger: &str,
+        zone: emob_core::TimeZone,
         numbering: Numbering,
         chart: ChartOfAccounts,
         journal: J,
     ) -> Result<Self, JournalError> {
-        let empty = Billd::new(ledger, numbering).posting_to(chart);
+        let empty = Billd::new(ledger, zone, numbering).posting_to(chart);
         Ok(Self {
             folded: Folded::open(empty, journal, Billd::apply)?,
             halted: None,
             subscribers: Vec::new(),
+            collecting: None,
         })
     }
 
@@ -287,6 +325,16 @@ impl<J: Journal> Books<J> {
     #[must_use]
     pub const fn state(&self) -> &Billd {
         self.folded.state()
+    }
+
+    /// Erase what names a person and passed its retention on `today`; how many
+    /// entries.
+    ///
+    /// # Errors
+    ///
+    /// Whatever the journal could not do.
+    pub fn sweep(&self, today: time::Date) -> Result<usize, JournalError> {
+        self.journal().sweep(today, &Actor::Timer)
     }
 
     /// The journal under it.
@@ -308,8 +356,7 @@ impl<J: Journal> Books<J> {
         }
     }
 
-    /// Record a fact as `by`'s, halting the service if the journal will not
-    /// take it.
+    /// Record a fact as `by`'s, and halt the service if the journal refuses it.
     fn commit(&mut self, by: &Actor, event: &Event, number: &str) -> Result<(), BooksError> {
         match self.folded.note(by, event) {
             Ok(_) => Ok(()),
@@ -323,128 +370,61 @@ impl<J: Journal> Books<J> {
         }
     }
 
-    /// Issue the invoice that closes a period, and write down that it was.
+    /// Issue the invoice that closes a period, and record it.
     ///
     /// # Errors
     ///
     /// [`BooksError::Closing`] for a period already closed, and
-    /// [`BooksError::Journal`] where the decision could not be recorded — after
+    /// [`BooksError::Journal`] where the decision could not be recorded, after
     /// which the service is halted.
     pub fn issue(
         &mut self,
         by: &Actor,
         period: &str,
+        issued_on: time::Date,
         invoice: impl FnOnce(String) -> Result<Invoice, emob_billing::BillingError>,
     ) -> Result<String, BooksError> {
-        self.issue_as(by, period, emob_billing::Specification::Core, invoice)
+        let core = emob_billing::Specification::Core;
+        self.issue_as(by, period, issued_on, core, Vec::new(), invoice)
     }
 
-    /// [`Self::issue`], in a stated EN 16931 specification.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::issue`].
-    pub fn issue_as(
+    /// [`Self::issue`], in a stated EN 16931 specification, billing `records`.
+    fn issue_as(
         &mut self,
         by: &Actor,
         period: &str,
+        issued_on: time::Date,
         specification: emob_billing::Specification,
+        records: Vec<String>,
         invoice: impl FnOnce(String) -> Result<Invoice, emob_billing::BillingError>,
     ) -> Result<String, BooksError> {
         self.guard()?;
-        let issued = self
-            .folded
-            .state_mut()
-            .issue_as(period, specification, invoice)?;
+        let state = self.folded.state_mut();
+        let issued = state.issue_as(period, issued_on, specification, records.clone(), invoice)?;
         let delivery_syntax = issued.delivery_syntax;
         let number = issued.invoice.number.clone();
         let invoice = Box::new(issued.invoice.clone());
-        self.folded.state_mut().owe(&number, &self.subscribers);
+        state.owe(&number, &self.subscribers);
+        let due = self
+            .state()
+            .issued(&number)
+            .filter(|_| self.collects_at_issue())
+            .and_then(|document| self.receivable(document));
+        if let Some(due) = &due {
+            self.folded.state_mut().retail.due(due.clone());
+        }
         let event = Event::Issued {
-            period: Some(period.to_owned()),
+            period: period.to_owned(),
             number: number.clone(),
             invoice,
-            cancels: None,
-            replaces: None,
+            records,
             specification,
             delivery_syntax,
             owed_to: self.subscribers.clone(),
+            due,
         };
         self.commit(by, &event, &number)?;
         Ok(number)
-    }
-
-    /// Cancel a document and re-bill the period it closed.
-    ///
-    /// Two facts, in the order the correction has: the reversal, then the
-    /// replacement. A journal that held the second without the first would
-    /// replay a month with a replacement standing beside an original nothing
-    /// reversed, which is the failure D307 names.
-    ///
-    /// # Errors
-    ///
-    /// [`BooksError::Closing`] for a document that was never issued, already
-    /// cancelled, or is itself a credit note; [`BooksError::Journal`] otherwise.
-    pub fn rebill(
-        &mut self,
-        by: &Actor,
-        number: &str,
-        cancelled_on: time::Date,
-        reason: impl Into<String>,
-        replacement: impl FnOnce(String) -> Result<Invoice, emob_billing::BillingError>,
-    ) -> Result<(String, String), BooksError> {
-        self.guard()?;
-        let (credit, replaced) =
-            self.folded
-                .state_mut()
-                .rebill(number, cancelled_on, reason, replacement)?;
-        let period = self.folded.state().period_closed_by(&replaced);
-        let (credit_doc, replacement_doc) = {
-            let state = self.folded.state();
-            (
-                state
-                    .issued(&credit)
-                    .map(|d| (d.invoice.clone(), d.specification, d.delivery_syntax)),
-                state
-                    .issued(&replaced)
-                    .map(|d| (d.invoice.clone(), d.specification, d.delivery_syntax)),
-            )
-        };
-        self.folded.state_mut().owe(&credit, &self.subscribers);
-        self.folded.state_mut().owe(&replaced, &self.subscribers);
-        if let Some((invoice, specification, delivery_syntax)) = credit_doc {
-            self.commit(
-                by,
-                &Event::Issued {
-                    period: None,
-                    number: credit.clone(),
-                    invoice: Box::new(invoice),
-                    cancels: Some(number.to_owned()),
-                    replaces: None,
-                    specification,
-                    delivery_syntax,
-                    owed_to: self.subscribers.clone(),
-                },
-                &credit,
-            )?;
-        }
-        if let Some((invoice, specification, delivery_syntax)) = replacement_doc {
-            self.commit(
-                by,
-                &Event::Issued {
-                    period,
-                    number: replaced.clone(),
-                    invoice: Box::new(invoice),
-                    cancels: None,
-                    replaces: Some(number.to_owned()),
-                    specification,
-                    delivery_syntax,
-                    owed_to: self.subscribers.clone(),
-                },
-                &replaced,
-            )?;
-        }
-        Ok((credit, replaced))
     }
 
     /// Owe every document issued from now on to these subscribers as well.
@@ -453,6 +433,96 @@ impl<J: Journal> Books<J> {
         self.folded.state_mut().delivery_syntax = syntax;
         self.subscribers = subscribers;
         self
+    }
+
+    /// Hand every invoice of these partners to the account system.
+    #[must_use]
+    pub fn collected_by(mut self, collecting: Option<Collecting>) -> Self {
+        self.collecting = collecting;
+        self
+    }
+
+    pub(crate) fn subscribers(&self) -> &[String] {
+        &self.subscribers
+    }
+
+    pub(crate) fn collects_at_issue(&self) -> bool {
+        self.collecting.as_ref().is_some_and(|c| c.at_issue)
+    }
+
+    /// The handover of a document to the account system: nothing where the
+    /// partner has no account there, nothing is owed, or, for a cancellation,
+    /// the original did not go there.
+    pub(crate) fn receivable(&self, document: &Issued) -> Option<crate::handover::Due> {
+        let collecting = self.collecting.as_ref()?;
+        let invoice = &document.invoice;
+        if invoice.payable_total().is_zero() {
+            return None;
+        }
+        let (account, contract) = if let Some(cancels) = &invoice.cancels {
+            let original = self
+                .state()
+                .retail
+                .handovers
+                .get(&crate::handover::invoice_reference(&cancels.number))
+                .filter(|h| h.state != crate::handover::State::Superseded)?;
+            let contract = original.due.receivable.as_ref()?.contract.clone();
+            (original.due.account.clone(), contract)
+        } else {
+            let (partner, _) = document.closes()?;
+            let at = collecting.accounts.get(&partner)?;
+            (at.account.clone(), at.contract.clone())
+        };
+        let file = crate::invoice_page::file(document, document.delivery_syntax).ok()?;
+        Some(crate::handover::Due::receivable(
+            invoice,
+            account,
+            contract,
+            &file,
+            (collecting.clock)(),
+        ))
+    }
+
+    /// Where a document stands with the account system; nothing without one.
+    pub(crate) fn collection(&self, document: &Issued) -> Option<crate::cancel::http::Collection> {
+        use crate::cancel::http::Collection;
+        let collecting = self.collecting.as_ref()?;
+        let reference = crate::handover::invoice_reference(&document.invoice.number);
+        if let Some(handover) = self.state().retail.handovers.get(&reference) {
+            return Some(Collection {
+                state: handover.state.as_str(),
+                reason: handover.reason.clone(),
+            });
+        }
+        let without_account = document
+            .closes()
+            .is_some_and(|(partner, _)| !collecting.accounts.contains_key(&partner));
+        Some(Collection {
+            state: if without_account {
+                "no_account"
+            } else {
+                "not_due"
+            },
+            reason: None,
+        })
+    }
+
+    /// The handover of `number`, taken back, where the account system refused it.
+    pub(crate) fn refused_handover(&self, number: &str) -> Option<crate::handover::Answered> {
+        let handover = self
+            .state()
+            .retail
+            .handovers
+            .get(&crate::handover::invoice_reference(number))
+            .filter(|h| h.state == crate::handover::State::Refused)?;
+        Some(crate::handover::Answered {
+            reference: handover.due.reference.clone(),
+            state: crate::handover::State::Superseded,
+            status: handover.status,
+            reason: handover.reason.clone(),
+            usage: None,
+            at: (self.collecting.as_ref()?.clock)(),
+        })
     }
 
     /// Record a subscriber's answer to a document's event.
@@ -496,11 +566,20 @@ impl<J: Journal> Books<J> {
         self.folded
             .state_mut()
             .accepted(number, at, reference.clone())?;
+        let due = self
+            .state()
+            .issued(number)
+            .filter(|_| !self.collects_at_issue())
+            .and_then(|document| self.receivable(document));
+        if let Some(due) = &due {
+            self.folded.state_mut().retail.due(due.clone());
+        }
         self.commit(
             by,
             &Event::Submitted {
                 number: number.to_owned(),
                 submission: Submission::Accepted { at, reference },
+                due,
             },
             number,
         )
@@ -528,6 +607,7 @@ impl<J: Journal> Books<J> {
             &Event::Submitted {
                 number: number.to_owned(),
                 submission: Submission::Rejected { at, reason },
+                due: None,
             },
             number,
         )
@@ -551,14 +631,34 @@ impl<J: Journal> Books<J> {
         )?;
         Ok(recorded)
     }
+
+    /// Post every document its recipient took that is in no account yet: a
+    /// process killed between the two facts leaves one. A cancellation of an
+    /// invoice that was never posted reverses nothing. Returns how many.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::book`], for the first one that could not be posted.
+    pub fn book_accepted(&mut self, by: &Actor) -> Result<usize, BooksError> {
+        let left: Vec<String> = self
+            .state()
+            .documents()
+            .filter(|d| d.submission.is_accepted() && !d.booked)
+            .filter(|d| self.state().reverses_something(&d.invoice))
+            .map(|d| d.invoice.number.clone())
+            .collect();
+        for number in &left {
+            self.book(by, number)?;
+        }
+        Ok(left.len())
+    }
 }
 
 impl<J: Journal> Books<J> {
     /// Take a record `csmsd` delivered, once.
     ///
-    /// Returns `false` for a record already held — the delivery id is the
-    /// record's key, so a retry changes nothing and is answered as a
-    /// duplicate (SR-030).
+    /// Returns `false` for a record already held: the delivery id is the
+    /// record's key, so a retry is answered as a duplicate.
     ///
     /// # Errors
     ///
@@ -571,7 +671,7 @@ impl<J: Journal> Books<J> {
         partner: emob_core::PartyId,
         receipt: Option<String>,
     ) -> Result<bool, BooksError> {
-        self.receive_bound(by, cdr, partner, receipt, None)
+        self.receive_bound(by, cdr, partner, receipt, None, None)
     }
 
     pub(crate) fn receive_bound(
@@ -581,12 +681,18 @@ impl<J: Journal> Books<J> {
         partner: emob_core::PartyId,
         receipt: Option<String>,
         retail: Option<crate::retail::Binding>,
+        feed_back: Option<emob_cdr::FeedBackCredit>,
     ) -> Result<bool, BooksError> {
-        self.receive_record(by, cdr, partner, receipt, retail, None)
+        let driver = Driver {
+            retail,
+            receipt,
+            ..Driver::default()
+        };
+        self.receive_record(by, cdr, partner, driver, (None, feed_back))
     }
 
     /// Take a partner CPO's record of this provider's driver's charge, as
-    /// `roamd` handed it over (spec 043): once, like a `csmsd` record.
+    /// `roamd` handed it over: once, like a `csmsd` record.
     ///
     /// # Errors
     ///
@@ -601,60 +707,57 @@ impl<J: Journal> Books<J> {
         roamed: crate::Roamed,
         signed_values: Vec<crate::SignedValue>,
     ) -> Result<bool, BooksError> {
-        self.receive_record(
-            by,
-            cdr,
-            partner,
-            None,
-            Some(retail),
-            Some((roamed, signed_values)),
-        )
+        let driver = Driver {
+            retail: Some(retail),
+            signed_values,
+            ..Driver::default()
+        };
+        self.receive_record(by, cdr, partner, driver, (Some(roamed), None))
     }
 
     fn receive_record(
         &mut self,
         by: &Actor,
-        cdr: emob_cdr::Cdr,
+        mut cdr: emob_cdr::Cdr,
         partner: emob_core::PartyId,
-        receipt: Option<String>,
-        retail: Option<crate::retail::Binding>,
-        roamed: Option<(crate::Roamed, Vec<crate::SignedValue>)>,
+        mut driver: Driver,
+        (roamed, feed_back): (Option<crate::Roamed>, Option<emob_cdr::FeedBackCredit>),
     ) -> Result<bool, BooksError> {
         self.guard()?;
-        let (roamed, signed) = roamed.unzip();
-        // The signed values carry the card's identification: the driver's.
-        let signed_values = signed
-            .filter(|values| !values.is_empty())
-            .zip(retail.as_ref())
-            .map(|(values, binding)| Personal::new(binding.emaid.clone(), values));
         let key = cdr.key.to_string();
         if let Some(prior) = self.state().received.get(&key) {
             if prior.cdr != cdr
                 || prior.partner != partner
-                || prior.retail != retail
+                || prior.retail != driver.retail
                 || prior.roamed != roamed
+                || prior.feed_back != feed_back
             {
                 return Err(BooksError::ConflictingDelivery);
             }
             return Ok(false);
         }
-        let period = crate::period_of(&partner, cdr.ended_at);
+        let period = crate::period_of(&partner, cdr.ended_at, self.state().zone());
+        let subject = driver
+            .retail
+            .as_ref()
+            .map_or(&key, |binding| &binding.emaid)
+            .clone();
+        driver.reference = cdr.authorization_reference.take();
         let event = Event::Received {
+            driver: Personal::new(subject, driver),
             cdr: Box::new(cdr),
-            retail,
             partner,
             period,
-            receipt,
             roamed,
-            signed_values,
+            feed_back,
         };
         self.commit(by, &event, &key)?;
         self.folded.state_mut().apply(event);
         Ok(true)
     }
 
-    /// Record a retail fact and fold it.
-    pub(crate) fn retail(&mut self, by: &Actor, event: Event, key: &str) -> Result<(), BooksError> {
+    /// Record a fact and fold it.
+    pub(crate) fn record(&mut self, by: &Actor, event: Event, key: &str) -> Result<(), BooksError> {
         self.guard()?;
         self.commit(by, &event, key)?;
         self.folded.state_mut().apply(event);
@@ -678,7 +781,7 @@ impl<J: Journal> Books<J> {
             sections: Personal::new(account, sections),
             due,
         };
-        self.retail(by, event, &key)
+        self.record(by, event, &key)
     }
 
     pub(crate) fn credit(
@@ -695,84 +798,152 @@ impl<J: Journal> Books<J> {
         } else {
             Event::LineCredited { credit, due }
         };
-        self.retail(actor, event, &key)
+        self.record(actor, event, &key)
     }
 
-    /// Close one partner's month from the records received for it.
+    /// Bill the records of one partner's month that no document bills yet.
     ///
-    /// `None` when nothing was received for the period — a month with no
-    /// sessions is not an invoice of zero.
+    /// The first call closes the month. What arrives later goes on a
+    /// supplement, a further invoice for that month, because an invoice states
+    /// when its supply was made `[UStG §14(4) Nr. 6]`. A month gets at most one
+    /// supplement per calendar month.
+    ///
+    /// `None` when there is nothing to bill: no record left, only free ones, or
+    /// a supplement that waits for the next month.
     ///
     /// # Errors
     ///
-    /// [`BooksError::Closing`] for a period already closed or a document
-    /// `emob-billing` refuses, [`BooksError::Journal`] otherwise.
+    /// [`BooksError::Closing`] for a document `emob-billing` refuses,
+    /// [`BooksError::Journal`] otherwise.
     pub fn close(
         &mut self,
         by: &Actor,
         closing: &crate::Closing,
     ) -> Result<Option<String>, BooksError> {
+        let state = self.state();
         let period = crate::period_key(&closing.partner, closing.year, closing.month);
-        let mut ledger = emob_cdr::CdrLedger::new();
-        let mut receipts = std::collections::BTreeMap::new();
-        for received in self
-            .state()
-            .received
-            .values()
-            .filter(|r| r.period == period)
+        let (key, before) = state.next_closing(&period);
+        // The invoices that closed the month; one issued in place of a
+        // cancelled one is not a supplement.
+        let month = |on: time::Date| (on.year(), u8::from(on.month()));
+        if before
+            .iter()
+            .filter(|d| d.invoice.replaces.is_none())
+            .any(|d| month(d.invoice.issued_on) >= month(closing.issued_on))
         {
-            let _ = ledger.accept(received.cdr.clone());
-            if let Some(receipt) = &received.receipt {
-                receipts.insert(received.cdr.key.clone(), receipt.clone());
-            }
-        }
-        if ledger.is_empty() {
             return Ok(None);
         }
-        let first =
-            time::Date::from_calendar_date(closing.year, closing.month, 1).map_err(|error| {
-                BooksError::Halted {
-                    why: error.to_string(),
-                }
-            })?;
-        let last = first
-            .replace_day(closing.month.length(closing.year))
-            .map_err(|error| BooksError::Halted {
-                why: error.to_string(),
-            })?;
-        let specification = closing.specification;
-        let syntax = self.state().delivery_syntax;
-        let number = self.issue_as(by, &period, specification, |number| {
-            let mut builder = emob_billing::InvoiceBuilder::new(
-                number,
-                closing.issued_on,
-                (first, last),
-                closing.seller.clone(),
-                closing.buyer.clone(),
+        let supplements = before.iter().rfind(|d| d.cancelled_by.is_none()).map(|d| {
+            format!(
+                "Nachberechnung zu Rechnung {}: danach eingegangene Ladevorgänge",
+                d.invoice.number
             )
-            .supplied_from(closing.seller.country.clone(), closing.vat_rate)
-            .ledger(&ledger)
-            .receipts(receipts)
-            .due_on(closing.issued_on + time::Duration::days(14));
-            if let Some(payment) = &closing.payment {
-                builder = builder.paid_by(payment.clone());
-            }
-            if let Some(reference) = &closing.buyer_reference {
-                builder = builder.buyer_reference(reference.clone());
-            }
-            let invoice = builder.build()?.value;
-            // SR-122: a document its recipient's specification rejects is
-            // refused here, while it is only a spent number — not served on a
-            // page and posted to an access point that hands it back. The
-            // profile's own proof, the one the files are written through.
-            emob_billing::en16931::write(&invoice, specification, syntax)?;
+        });
+        let records: Vec<String> = state
+            .unbilled(&period)
+            .map(|received| received.cdr.key.to_string())
+            .collect();
+        if records.is_empty() {
+            return Ok(None);
+        }
+        let issued_on = closing.issued_on;
+        let number = state.numbering.upcoming(issued_on.year(), 0);
+        let invoice = match state.document(&number, closing, &records, None, supplements) {
+            Ok(invoice) => invoice,
+            // Only free sessions so far: they stay open and are billed with the
+            // next.
+            Err(emob_billing::BillingError::NoLines) => return Ok(None),
+            Err(error) => return Err(ClosingError::from(error).into()),
+        };
+        self.issue_as(by, &key, issued_on, closing.specification, records, |_| {
             Ok(invoice)
-        })?;
-        Ok(Some(number))
+        })
+        .map(Some)
     }
 }
 
 impl Billd {
+    /// Whether a document can go to the operator system: a cancellation only
+    /// once the invoice it names was answered for.
+    pub(crate) fn may_be_sent(&self, document: &Issued) -> bool {
+        self.original(document)
+            .is_none_or(|d| d.submission != Submission::Issued)
+    }
+
+    /// Whether a document's event can go to a subscriber: a cancellation only
+    /// once the subscriber answered for the invoice it names.
+    pub(crate) fn may_be_told(&self, document: &Issued, to: &str) -> bool {
+        self.original(document)
+            .is_none_or(|d| d.unannounced().all(|name| name != to))
+    }
+
+    fn original(&self, document: &Issued) -> Option<&Issued> {
+        self.issued(&document.invoice.cancels.as_ref()?.number)
+    }
+
+    /// Whether a document's booking has something to stand on: always for an
+    /// invoice, for a cancellation once its original is in the books.
+    pub(crate) fn reverses_something(&self, invoice: &Invoice) -> bool {
+        invoice
+            .cancels
+            .as_ref()
+            .is_none_or(|c| self.issued(&c.number).is_some_and(|d| d.booked))
+    }
+
+    /// The invoice `closing` makes of `records`, in its partner's
+    /// specification. One its recipient would refuse is refused here, before
+    /// anybody holds it.
+    pub(crate) fn document(
+        &self,
+        number: &str,
+        closing: &crate::Closing,
+        records: &[String],
+        replaces: Option<Cancelled>,
+        note: Option<String>,
+    ) -> Result<Invoice, emob_billing::BillingError> {
+        let mut ledger = emob_cdr::CdrLedger::new();
+        let mut receipts = BTreeMap::new();
+        for received in records.iter().filter_map(|key| self.received.get(key)) {
+            let cdr = &received.cdr;
+            let _ = ledger.accept(cdr.clone());
+            if let Some(receipt) = &received.receipt {
+                receipts.insert(cdr.key.clone(), receipt.clone());
+            }
+        }
+        let first = time::Date::from_calendar_date(closing.year, closing.month, 1)
+            .unwrap_or(closing.issued_on);
+        let last = first
+            .replace_day(closing.month.length(closing.year))
+            .unwrap_or(first);
+        let mut builder = emob_billing::InvoiceBuilder::new(
+            number,
+            closing.issued_on,
+            (first, last),
+            self.zone().clone(),
+            closing.seller.clone(),
+            closing.buyer.clone(),
+        )
+        .supplied_from(closing.seller.country.clone(), closing.vat_rate)
+        .ledger(&ledger)
+        .receipts(receipts)
+        .due_on(closing.issued_on + time::Duration::days(14));
+        if let Some(payment) = &closing.payment {
+            builder = builder.paid_by(payment.clone());
+        }
+        if let Some(reference) = &closing.buyer_reference {
+            builder = builder.buyer_reference(reference.clone());
+        }
+        if let Some(original) = replaces {
+            builder = builder.replacing(original);
+        }
+        let mut invoice = builder.build()?.value;
+        if let Some(note) = note {
+            invoice.notes.insert(0, DocumentNote::on_the_document(note));
+        }
+        emob_billing::en16931::write(&invoice, closing.specification, self.delivery_syntax)?;
+        Ok(invoice)
+    }
+
     /// Handovers that need a person: refused ones, and those open since before `since`.
     #[must_use]
     pub fn handovers_needing(
@@ -791,14 +962,9 @@ impl Billd {
             .map(|(at, h)| (at, crate::handover::Item::of(h, queue)))
     }
 
-    /// Fold one recorded fact back in.
-    ///
-    /// Total by construction: a fact that was decided once is not re-decided,
-    /// so there is nothing here that can refuse. The two variants that go
-    /// through the deciding methods do so because those are deterministic given
-    /// the state the previous facts rebuilt — and a refusal there would mean
-    /// the journal disagrees with itself, which [`Folded::open`] has already
-    /// ruled out by checking the chain.
+    /// Fold one recorded fact back in. It cannot fail: what goes through a
+    /// deciding method again is decided the same way, given the state the
+    /// earlier facts rebuilt.
     pub(crate) fn apply(&mut self, event: Event) {
         match event {
             // Past its retention a month is erased, and folds to nothing; the
@@ -834,52 +1000,50 @@ impl Billd {
             Event::PaymentReported(payment) => self.retail.handovers.paid(&payment),
             Event::FeedIgnored(ignored) => self.retail.handovers.ignored(&ignored),
             Event::FeedRead { after } => self.retail.handovers.read_to(after),
+            Event::Cancelled(cancellation) => self.cancelled(*cancellation),
+            Event::CancellationProposed {
+                number, prepared, ..
+            } => self.proposed(number, prepared),
+            Event::AgentRefused { .. } => {}
+            Event::ProposalDismissed { number, proposal } => self.dismissed(number, proposal),
             Event::Issued {
                 period,
                 number,
                 invoice,
-                cancels,
-                replaces,
+                records,
                 specification,
                 delivery_syntax,
                 owed_to,
+                due,
             } => {
-                self.numbering.resume_past(&number);
-                if let Some(period) = period {
-                    self.closed.insert(period, number.clone());
+                let mut document =
+                    Issued::new(*invoice, specification, delivery_syntax, period, records);
+                document.owed_to = owed_to;
+                self.enter(&number, document);
+                if let Some(due) = due {
+                    self.retail.due(due);
                 }
-                if let Some(cancelled) = &cancels {
-                    self.cancelled_by.insert(cancelled.clone(), number.clone());
-                }
-                self.issued.insert(
-                    number,
-                    Issued {
-                        invoice: *invoice,
-                        submission: Submission::Issued,
-                        cancels,
-                        replaces,
-                        booked: false,
-                        specification,
-                        delivery_syntax,
-                        owed_to,
-                        answered: std::collections::BTreeMap::new(),
-                    },
-                );
             }
             Event::Announced {
                 number,
                 to,
                 refused,
             } => self.answer(&number, &to, refused),
-            Event::Submitted { number, submission } => {
+            Event::Submitted {
+                number,
+                submission,
+                due,
+            } => {
                 if let Some(document) = self.issued.get_mut(&number) {
                     document.submission = submission;
                 }
+                if let Some(due) = due {
+                    self.retail.due(due);
+                }
             }
-            // Deterministic: the postings are a function of the document, the
-            // account of the role and the chart, and `doubleentry` keys the
-            // entry on the invoice number — so a replay records once and
-            // returns what it recorded.
+            // The postings follow from the document and the chart, and
+            // `doubleentry` keys the entry on the invoice number, so a replay
+            // records it once.
             Event::Booked { number } => {
                 let _ = self.book(&number);
             }
@@ -890,25 +1054,31 @@ impl Billd {
     /// Folds a received record, indexing it for the history that may show it.
     fn fold_received(&mut self, event: Event) {
         let Event::Received {
-            cdr,
-            retail,
+            mut cdr,
+            driver,
             partner,
             period,
-            receipt,
             roamed,
-            signed_values,
+            feed_back,
         } = event
         else {
             return;
         };
+        let Driver {
+            retail,
+            reference,
+            receipt,
+            signed_values,
+        } = driver.into_value().unwrap_or_default();
+        cdr.authorization_reference = reference;
         let key = cdr.key.to_string();
         let billable = cdr
             .evidence
             .as_ref()
             .is_some_and(|e| e.energy_billable && !e.payload_digests.is_empty())
             && emob_cdr::validate(&cdr).is_settleable();
-        // A partner's record is the driver's under the reference emob
-        // gave the partner for the agreement (spec 043).
+        // A partner's record names the agreement by the reference emob gave the
+        // partner.
         if roamed.is_some()
             && billable
             && let Some(reference) = cdr.authorization_reference.as_deref()
@@ -917,34 +1087,31 @@ impl Billd {
                 .index_roamed(reference, cdr.ended_at, key.clone());
         }
         if let Some(binding) = retail.as_ref().filter(|b| !b.agreement.is_empty())
-            && receipt.is_some()
+            && (receipt.is_some() || feed_back.is_some())
             && billable
         {
             self.retail
                 .index_receipt(binding, cdr.ended_at, key.clone());
         }
+        let corrects = cdr.supersedes.as_ref().map(ToString::to_string);
+        let fed_back = feed_back.is_some();
         self.received.insert(
-            key,
+            key.clone(),
             crate::Received {
                 cdr: *cdr,
                 retail,
                 roamed,
+                feed_back,
                 partner,
                 period,
                 receipt,
-                signed_values: signed_values
-                    .and_then(Personal::into_value)
-                    .unwrap_or_default(),
+                signed_values,
             },
         );
-    }
-
-    /// Which period this document closes, if any.
-    #[must_use]
-    pub fn period_closed_by(&self, number: &str) -> Option<String> {
-        self.closed
-            .iter()
-            .find(|(_, by)| by.as_str() == number)
-            .map(|(period, _)| period.clone())
+        // Fed-back energy is a credit of the retail month and never open for a
+        // partner's invoice.
+        if !fed_back {
+            self.placed(&key, corrects.as_deref());
+        }
     }
 }

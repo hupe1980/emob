@@ -1,25 +1,11 @@
-//! The property the two halves of this crate owe each other, over generated
-//! sessions rather than over one fixture.
+//! `CdrBuilder` and `validate` agree, over generated sessions: a charge, a suspension, a wait
+//! before the charge, a meter series narrower than the session, a session that never charged.
 //!
-//! `CdrBuilder` refuses what does not add up; `validate` refuses what a partner
-//! sent that does not add up. A builder that emits a record its own validator
-//! blocks is **two rules about one record**, and which of the two a settlement
-//! sees then depends on which side of the wire it stands on.
-//!
-//! Three statements, over sessions shaped the way real ones are — a charge, a
-//! suspension, a wait before the charge begins, a series narrower than the
-//! session window, a session that never charged at all:
-//!
-//! 1. **A record that builds is a record that validates.** The one blocking
-//!    finding permitted is `EnergyNotBillable`, which is a fact about the
-//!    *evidence* rather than about the arithmetic: nothing here is signed, and
-//!    `[MessEG §33]` is what that finding states.
-//! 2. **The periods partition the record.** They begin at the session's start,
-//!    end at its end, and leave no gap and no overlap — so no second of a
-//!    session is priced twice or not at all.
-//! 3. **The price is the record's own.** `Cdr::total_cost` is what rating the
-//!    record's own periods produces, so a partner re-deriving it from the
-//!    periods reaches the figure the record states.
+//! 1. A record that builds also validates. The one blocking finding allowed is
+//!    `EnergyNotBillable`, because nothing here is signed `[MessEG §33]`.
+//! 2. The periods partition the record: they begin at the session's start, end at its end, and
+//!    leave no gap and no overlap.
+//! 3. `Cdr::total_cost` is what rating the record's own periods produces.
 
 use emob_cdr::{CdrBuilder, Finding, validate};
 use emob_core::{CdrId, ClockResolution, Currency, Direction, Energy, PartyId, TimeZone};
@@ -80,14 +66,8 @@ fn tariff(rng: &mut Rng) -> Tariff {
     if rng.chance(50) {
         t.min_price = Some(PriceLimit::gross(dec(rng.between(0, 400), 2)));
     }
-    // A tariff whose energy price is **conditional**, and a block size on the
-    // occupancy fee. Both are shapes an operator writes on purpose — a
-    // promotional first tier, a fee billed in whole minutes — and neither was
-    // reachable: every generated tariff priced energy unconditionally, in one
-    // step, so the two lawful ways a billed quantity differs from a measured one
-    // were the one region this property never entered. Ten per cent of the
-    // records built from a generator that could reach them were records the
-    // builder emitted and the validator blocked (D258).
+    // A conditional energy price and a block size on the occupancy fee: the two lawful ways in
+    // which a billed quantity differs from a measured one.
     if rng.chance(35) {
         t.elements.insert(
             0,
@@ -102,8 +82,7 @@ fn tariff(rng: &mut Rng) -> Tariff {
                 },
             },
         );
-        // …and half the time nothing behind it, so the first kilowatt-hours are
-        // charged by nothing at all rather than by a cheaper tier.
+        // Half the time nothing prices the first kilowatt-hours.
         if rng.chance(50) {
             t.elements.retain(|e| {
                 e.component(Dimension::Energy).is_none() || e.restrictions.min_kwh.is_some()
@@ -119,9 +98,9 @@ fn tariff(rng: &mut Rng) -> Tariff {
     {
         *component = component.clone().with_step_size(60 * 15);
     }
-    // A reservation element, so a generated record can carry the **second**
+    // A reservation element, so a generated record can carry the second
     // rating a CDR holds. Without it the property below said nothing about the
-    // half of `Cost` that `validate` had never read (D250).
+    // half of `Cost` that `validate` had never read.
     if rng.chance(40) {
         t.elements.push(emob_tariff::TariffElement {
             components: vec![
@@ -218,9 +197,8 @@ fn a_record_that_builds_is_a_record_that_validates() {
     for case in 0..1000 {
         let t = tariff(&mut rng);
         let session = session(&mut rng);
-        // Held for a while before the cable went in, some of the time. The
-        // window ends where the session begins, which is what `RESERVATION`
-        // means `[OCPI 2.3.0 §mod_tariffs_tariffrestrictions_class]`.
+        // Held for a while before the cable went in, some of the time. The window ends where the
+        // session begins `[OCPI 2.3.0 §mod_tariffs_tariffrestrictions_class]`.
         let held = rng.chance(45).then(|| {
             emob_tariff::Reservation::honoured(START - minutes(rng.between(1, 90)), START)
         });
@@ -244,8 +222,7 @@ fn a_record_that_builds_is_a_record_that_validates() {
         };
         built += 1;
 
-        // 1. The builder emits nothing its own validator blocks — except the
-        //    one finding that is about evidence rather than arithmetic, and
+        // 1. The builder emits nothing its validator blocks, except for the missing evidence:
         //    nothing here is signed.
         if let Some(cost) = &cdr.cost {
             if !cost
@@ -293,8 +270,8 @@ fn a_record_that_builds_is_a_record_that_validates() {
         assert!(cdr.conserves(), "case {case}: the periods lost energy");
 
         // 3. The price is what rating the record's own periods produces — and
-        //    where a reservation preceded the session, **both** ratings, because
-        //    `total_cost` is both and an invoice bills both (D250).
+        //    where a reservation preceded the session, both ratings, because
+        //    `total_cost` is both and an invoice bills both.
         if let Some(total) = cdr.total_cost() {
             let chargeable: Chargeable = cdr.chargeable().expect("its own periods");
             let session_price = rate(&t, &chargeable).gross();
@@ -342,11 +319,8 @@ fn a_record_that_builds_is_a_record_that_validates() {
 
 #[test]
 fn a_record_replays_at_its_own_clock_rather_than_at_the_callers() {
-    // The resolution a duration is judged against decides a price
-    // `[REA 6-A §3.1]`, and it is a fact about the *station's* type approval.
-    // A record that did not carry it could only be re-priced by a caller who
-    // remembered it — and a caller who can be told it can be told the wrong
-    // one, which is the whole of what a two-year-old dispute turns on.
+    // The clock resolution decides a price `[REA 6-A §3.1]` and comes from the station's type
+    // approval. The record carries it, so a re-rating does not depend on the caller.
     let t = Tariff::simple(
         "occupancy".parse().unwrap(),
         Currency::EUR,
@@ -418,7 +392,7 @@ fn a_record_replays_at_its_own_clock_rather_than_at_the_callers() {
     assert_eq!(record.clock, precise);
     assert_eq!(record.total_cost().unwrap().to_string(), "7.40 EUR");
 
-    // …and re-pricing it reaches the same number without being told anything.
+    // Re-pricing it reaches the same number without further input.
     assert_eq!(
         record.rerated_with(&t).unwrap().total_cost(),
         record.total_cost(),

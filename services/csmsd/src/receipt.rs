@@ -1,31 +1,25 @@
-//! `/r/{token}` — the receipt a driver can check (spec 003).
+//! `/r/{token}`: the receipt a driver can check.
 //!
-//! `[MessEG §33]` lets an operator bill only off a measured value the customer
-//! can verify. This is where that sentence reaches the customer: one page per
-//! settled or refused transaction, unauthenticated, opened by a link that
-//! arrives on the invoice line. It leads with the verdict, then the energy the
-//! signed readings state, the price the CDR carries, where and when — then the
-//! meter's key, the S.A.F.E. transparency file, and a button that checks every
-//! signed value **on the driver's device** with a WebAssembly build of `ocmf`
-//! (`emob-verify`), so nothing on this server has to be trusted.
+//! An operator may bill only a measured value the customer can verify `[MessEG §33]`. There is
+//! one page per settled or refused transaction, without a sign-in, opened by a link on the
+//! invoice line. It shows the verdict, the energy the signed readings state, the price the CDR
+//! carries, where and when, the meter's key, the S.A.F.E. transparency file, and a button that
+//! checks every signed value on the driver's device with a WebAssembly build of `ocmf`
+//! (`emob-verify`).
 //!
 //! # The page computes nothing that decides
 //!
-//! The verdict is the journalled one; the figures are the CDR's (`Rated` lines,
-//! `tax_summary`, `Cost::gross` — the functions the invoice reads). The
-//! transparency file is the journalled records replayed through
-//! `Evidence::assemble` at the session's instant — the replay principle III
-//! exists for, not a second opinion.
+//! The verdict is the journalled one; the figures are the CDR's (`Rated` lines, `tax_summary`,
+//! `Cost::gross`), as on the invoice. The transparency file is the journalled records replayed
+//! through `Evidence::assemble` at the session's instant.
 //!
-//! # The token (SR-060..SR-063)
+//! # The token
 //!
 //! `base64url(HMAC-SHA256(receipt.key, "emob-receipt\0" ‖ station ‖ "\0" ‖
-//! transaction)[..16])` — 128 bits, 22 characters. The key is 32 bytes from the
-//! OS CSPRNG in `receipt.key` beside the journal, never in it; the journal holds
-//! only `hex(SHA-256(token))`. Deterministic, so the link can be printed again
-//! on a later invoice and linked from the desk, as mako 088 FR-003 decided. An
-//! unknown, malformed or undecided token is the shell's own 404, and nothing
-//! here logs a path.
+//! transaction)[..16])`: 128 bits, 22 characters. The key is 32 bytes from the OS CSPRNG in
+//! `receipt.key` beside the journal, never in it; the journal holds only `hex(SHA-256(token))`.
+//! The token is deterministic, so the link can be printed again. An unknown, malformed or
+//! undecided token is the shell's own 404, and nothing here logs a path.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -40,7 +34,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use base64::Engine as _;
 use emob_cdr::Cdr;
-use emob_core::{EvseId, TimeZone};
+use emob_core::{Direction, EvseId, TimeZone};
 use emob_eichrecht::{Evidence, FindingKind, PublicKey, Record};
 use emob_service::journal::Journal;
 use emob_service::ui::{self, Lang, Shell, Status, escape};
@@ -67,7 +61,7 @@ pub const VERIFIER_PATH: &str = "/r/verify.wasm";
 /// …and the script.
 pub const SCRIPT_PATH: &str = "/r/verify.js";
 
-/// How many requests per second `/r/` takes before it answers 429 (SR-067).
+/// How many requests per second `/r/` takes before it answers 429.
 pub const PER_SECOND: u32 = 60;
 
 /// A token is 16 bytes, base64url without padding.
@@ -89,7 +83,7 @@ impl core::fmt::Debug for Receipts {
 
 impl Receipts {
     /// The key in `dir/receipt.key`, created from the OS CSPRNG with mode 0600
-    /// the first time (SR-060, SR-062).
+    /// the first time.
     ///
     /// # Errors
     ///
@@ -114,8 +108,8 @@ impl Receipts {
         Ok(Self::with_key(key, public_url))
     }
 
-    /// A key drawn now and kept nowhere — for a CSMS whose links need not
-    /// outlive the process (tests).
+    /// A key drawn now and kept nowhere, for a CSMS whose links need not outlive the process, as in
+    /// tests.
     ///
     /// # Errors
     ///
@@ -255,7 +249,7 @@ pub fn sites(stations: &[emob_service::estate::Station]) -> BTreeMap<EvseId, Sit
 
 // ── The window ──────────────────────────────────────────────────────────────
 
-/// One global fixed window (SR-067). The 128-bit token is what stops
+/// One global fixed window. The 128-bit token is what stops
 /// enumeration; this bounds what a flood costs a CSMS that also serves stations.
 #[derive(Debug)]
 pub(crate) struct Window {
@@ -320,7 +314,7 @@ struct LangQuery {
     lang: Option<String>,
 }
 
-/// The shell's own answer for a path it does not serve (SR-061).
+/// The shell's own answer for a path it does not serve.
 fn not_found() -> Response {
     // Built the way the router's own fallback builds it — an empty body and no
     // header at all — so not even a `content-length` tells the two apart.
@@ -337,7 +331,7 @@ fn too_many() -> Response {
     response
 }
 
-/// The headers every receipt answer carries beyond [`ui::hardened`] (SR-066).
+/// The headers every receipt answer carries beyond [`ui::hardened`].
 fn private(mut response: Response, csp: &'static str) -> Response {
     response = ui::hardened(response, csp);
     response.headers_mut().insert(
@@ -358,7 +352,9 @@ struct Found {
     issued: Issued,
     verdict: Verdict,
     cdr: Option<Cdr>,
-    /// What the station's terminal charged the card (spec 053).
+    /// What the car fed back.
+    fed_back: Option<crate::feed_back::receipt::Back>,
+    /// What the station's terminal charged the card.
     paid: Option<crate::journal::Payment>,
 }
 
@@ -375,11 +371,13 @@ fn find<J: Journal>(shared: &Shared<J>, token: &str) -> Option<Found> {
             Verdict::Refused { .. } => None,
         };
         let paid = state.paid_for(&issued.key).cloned();
+        let fed_back = crate::feed_back::receipt::of(&state.feed_back, &issued.key);
         Some(Found {
             token: token.to_owned(),
             issued,
             verdict,
             cdr,
+            fed_back,
             paid,
         })
     })
@@ -405,7 +403,7 @@ async fn page<J: Journal>(
     );
     let evidence = evidence(&shared.csmsd, &found.issued.receipt);
     let key = registered_key(&shared.csmsd, &found.issued.receipt);
-    // The registry first (spec 021): a station registered after start has a
+    // The registry first: a station registered after start has a
     // site too; the start-time map stays for a test that has no registry.
     let registered = shared.csmsd.with_registry(|registry, _| {
         registry
@@ -483,17 +481,19 @@ async fn script() -> Response {
 }
 
 /// The journalled records, replayed against the registry at the session's
-/// instant (SR-069).
+/// instant.
 fn evidence<J: Journal>(csmsd: &Csmsd<J>, receipt: &Receipt) -> Evidence {
     let records: Vec<Record<'_>> = receipt
         .signed
         .iter()
         .filter_map(|text| Record::parse(text).ok())
         .collect();
-    Evidence::assemble(
+    // What was fed back rests on the same records and has its own part.
+    Evidence::assemble_for(
         &records,
         csmsd.registry(),
         receipt.at.unwrap_or(time::OffsetDateTime::UNIX_EPOCH),
+        Direction::Import,
     )
 }
 
@@ -643,22 +643,39 @@ fn dimension(d: Dimension, lang: Lang) -> &'static str {
 /// One signed value, as the server reads it — the device reads it again.
 struct Value<'a> {
     text: &'a str,
-    /// `(marker, "RV RU")` for every reading the record states.
-    readings: Vec<(char, String)>,
+    /// `(marker, direction, "RV RU")` for every reading the record states.
+    readings: Vec<(char, Direction, String)>,
 }
 
 fn values(receipt: &Receipt) -> Vec<Value<'_>> {
     receipt
         .signed
         .iter()
-        .map(|text| Value {
-            text,
-            // Parsed only, for the label: the verdict is the device's to give.
-            readings: emob_verify::check(text, "")
-                .readings
-                .into_iter()
-                .map(|r| (r.marker, format!("{} {}", r.value, r.unit)))
-                .collect(),
+        .map(|text| {
+            let record = Record::parse(text).ok();
+            let direction = |index: usize| {
+                record
+                    .as_ref()
+                    .and_then(|record| record.payload().readings().get(index)?.obis())
+                    .and_then(emob_eichrecht::chain::direction_of)
+                    .unwrap_or(Direction::Import)
+            };
+            Value {
+                text,
+                // Parsed only, for the label: the verdict is the device's to give.
+                readings: emob_verify::check(text, "")
+                    .readings
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, r)| {
+                        (
+                            r.marker,
+                            direction(index),
+                            format!("{} {}", r.value, r.unit),
+                        )
+                    })
+                    .collect(),
+            }
         })
         .collect()
 }
@@ -723,8 +740,7 @@ fn render(
                     (lang.pick(de, en).to_owned(), f.kind.citation())
                 },
             );
-            // The finding's own paragraph, and `[MessEG §33]` — why a value
-            // nobody can check is not billed — once, even where they are one.
+            // The finding's own paragraph and `[MessEG §33]`, once even where they are one.
             let cites = if cite == "[MessEG §33]" {
                 format!("<span class=\"cite\">{}</span>", escape(cite))
             } else {
@@ -777,6 +793,9 @@ fn render(
                 escape(&money(cost.gross().amount(), cost.rated.currency, lang)),
             );
         }
+    }
+    if let Some(back) = &found.fed_back {
+        b.push_str(&back.stat(lang));
     }
     let _ = write!(b, "</div><dl class=\"kv\">");
     if let Some(cdr) = &found.cdr {
@@ -879,9 +898,8 @@ fn render(
             lang.pick("Gesamt", "Total"),
             escape(&money(cost.gross().amount(), currency, lang)),
         );
-        // Spec 053: what the card was charged, beside what was rated. A
-        // terminal that pre-authorised and settled a different figure shows
-        // both, so the driver sees the difference rather than one number.
+        // What the card was charged, beside what was rated. A terminal that pre-authorised and
+        // settled a different figure shows both.
         if let Some(paid) = &found.paid {
             let differs =
                 money(paid.amount, currency, lang) != money(cost.gross().amount(), currency, lang);
@@ -904,7 +922,7 @@ fn render(
             );
         }
         // The version that rated this session, by the code the price page and
-        // the station's display showed before it started (spec 015).
+        // the station's display showed before it started.
         let _ = write!(
             b,
             "<p class=\"preisstand\"><span class=\"muted\">Preisstand</span> <strong>{code}</strong> · \
@@ -913,6 +931,11 @@ fn render(
             page = escape(&crate::price::path(&found.issued.receipt.evse)),
             link = lang.pick("Preis dieses Ladepunkts", "This charge point's price"),
         );
+    }
+
+    // What the car fed back: a line of its own, never taken off the price.
+    if let Some(back) = &found.fed_back {
+        b.push_str(&back.section(lang));
     }
 
     // 4. The signed values, each with a slot the self-check fills.
@@ -937,9 +960,13 @@ fn render(
             let readings = value
                 .readings
                 .iter()
-                .map(|(marker, reading)| {
+                .map(|(marker, direction, reading)| {
+                    let back = match direction {
+                        Direction::Import => "",
+                        Direction::Export => lang.pick(" (zurückgespeist)", " (fed back)"),
+                    };
                     format!(
-                        "<span class=\"reading\"><span class=\"what\">{}</span> <span class=\"num\">{}</span></span>",
+                        "<span class=\"reading\"><span class=\"what\">{}{back}</span> <span class=\"num\">{}</span></span>",
                         marker_words(*marker, lang),
                         escape(&number(reading, lang))
                     )
@@ -1115,6 +1142,7 @@ mod tests {
                 findings: Vec::new(),
             },
             cdr: None,
+            fed_back: None,
             paid: None,
         }
     }

@@ -1,31 +1,16 @@
-//! Whether a tariff is one a public charge point is allowed to charge.
+//! Whether a tariff is one a public charge point may charge.
 //!
-//! The obligation calendar in `emob-core` asks whether a *point* is compliant.
-//! This asks the narrower question the calendar cannot: whether the *tariff*
-//! itself satisfies `[AFIR Art. 5(4)]` at the power it will be charged at.
+//! `emob-core`'s obligation calendar judges a *point*. This judges the *tariff* at the power it
+//! will be charged at `[AFIR Art. 5(4)]`:
 //!
-//! The rule almost nothing checks:
+//! > At publicly accessible recharging points with a power output equal to or more than 50 kW,
+//! > the ad hoc price charged by the operator shall be based on the price per kWh for the
+//! > electricity delivered. In addition, the operators of those recharging points can charge an
+//! > occupancy fee as a price per minute to discourage long occupancy.
 //!
-//! > At publicly accessible recharging points with a power output equal to or
-//! > more than 50 kW, the ad hoc price charged by the operator **shall be based
-//! > on the price per kWh** for the electricity delivered. In addition, the
-//! > operators of those recharging points **can charge an occupancy fee as a
-//! > price per minute** to discourage long occupancy.
-//!
-//! A per-minute-only tariff on a 150 kW charger is unlawful. So is one that
-//! charges for charging *time* rather than for occupancy — the article permits
-//! a fee for sitting there once charging has finished, not a rate for the
-//! energy transfer dressed up as time. Both are ordinary commercial tariffs
-//! elsewhere in the world and neither may be offered ad-hoc on a European fast
-//! charger.
-//!
-//! **And neither may a per-session fee.** That one is easy to miss, because the
-//! article does list "price per session" — in its *third* subparagraph, which
-//! governs points **below** 50 kW. At 50 kW and above the operator "shall …
-//! show the ad hoc price per kWh and any possible occupancy fee expressed in
-//! price per minute", and a fee outside those two cannot be displayed. A
-//! charge the driver could not have been shown before starting defeats the
-//! comparison the whole article exists to enable.
+//! At 50 kW and above, three ad-hoc tariffs are therefore refused: one priced by the minute
+//! only, one that charges for charging *time* instead of occupancy, and one with a fee per
+//! session. The article lists "price per session" only for points below 50 kW.
 
 use rust_decimal::Decimal;
 
@@ -37,20 +22,13 @@ use crate::tariff::{Dimension, Tariff, TariffKind, TaxIncluded};
 pub enum Objection {
     /// At 50 kW and above the ad-hoc price must be based on a price per kWh.
     NotEnergyBased,
-    /// At 50 kW and above, time may only be charged as an occupancy fee — a
-    /// price per minute for *not* charging — and not as a price for the
-    /// charging time itself.
+    /// At 50 kW and above, time may only be charged as an occupancy fee, a price per minute for
+    /// *not* charging.
     ChargesForChargingTime,
-    /// At 50 kW and above, a per-session fee is a component the article does
-    /// not admit.
+    /// At 50 kW and above, a per-session fee is a component the article does not admit.
     ///
-    /// The second subparagraph enumerates what must be shown at the station:
-    /// "the ad hoc price per kWh **and any possible occupancy fee** expressed
-    /// in price per minute". Two components, named. A per-session fee is not
-    /// one of them, so it could not lawfully be displayed — and the third
-    /// subparagraph, which *does* list "price per session", governs points
-    /// **below** 50 kW. A charge that cannot be shown before the session
-    /// defeats the comparison the article exists to enable.
+    /// The station must show "the ad hoc price per kWh and any possible occupancy fee expressed in
+    /// price per minute". "Price per session" is listed only for points below 50 kW.
     ChargesPerSession,
     /// An element prices nothing at all.
     EmptyElement {
@@ -67,33 +45,22 @@ pub enum Objection {
         /// The maximum.
         maximum: Decimal,
     },
-    /// A time price is quoted per hour and cannot be written exactly as a price
-    /// per minute.
+    /// A time price is quoted per hour and cannot be written exactly as a price per minute, which
+    /// `[AFIR Art. 5(4)]` asks for.
     ///
-    /// `[AFIR Art. 5(4)]` asks for a **price per minute** — in the second
-    /// subparagraph for the occupancy fee at 50 kW and above, and in the third
-    /// for the component list below it. OCPI carries time prices per hour, so
-    /// the display divides by sixty, and sixty has a factor of three: an
-    /// ordinary occupancy fee of `2.50` an hour is `0.041666…` a minute, which
-    /// has no exact decimal spelling at all.
-    ///
-    /// A platform that rounds it shows a price it does not charge, which is the
-    /// `[PAngV]` failure the display module exists to make unrepresentable; one that
-    /// does not shows a driver twenty-eight digits. Neither is a price "known to
-    /// end users before they initiate a recharging session", so the tariff has
-    /// to be quoted differently — and an hourly rate divisible by three is.
+    /// An occupancy fee of `2.50` an hour is `0.041666…` a minute. Rounding it would show a price
+    /// that is not charged `[PAngV]`, so the tariff has to be quoted differently. An hourly rate
+    /// divisible by three works.
     NotShowablePerMinute {
         /// Which time dimension.
         dimension: Dimension,
         /// The price per hour that has no exact per-minute spelling.
         per_hour: Decimal,
     },
-    /// A component carries a VAT rate no net-and-tax split can be computed
-    /// from.
+    /// A component carries a VAT rate no net-and-tax split can be computed from.
     ///
-    /// A gross amount is `net × (1 + rate/100)`, so at exactly −100 % the
-    /// factor is zero and no net grosses up to it. An invoice under such a
-    /// tariff would state a taxable amount it cannot justify `[UStG §14]`.
+    /// A gross amount is `net × (1 + rate/100)`. At −100 % the factor is zero, and an invoice could
+    /// not justify its taxable amount `[UStG §14]`.
     ImpossibleVatRate {
         /// Which dimension carried it.
         dimension: Dimension,
@@ -102,26 +69,19 @@ pub enum Objection {
     },
     /// An element carries a restriction this build cannot evaluate.
     ///
-    /// For an ad-hoc tariff this is a breach rather than a nuisance: the price
-    /// has to be known to the driver before the session `[AFIR Art. 5(4)]`, and
-    /// a price whose conditions cannot be checked cannot be shown correctly.
+    /// For an ad-hoc tariff this is a breach: the price has to be known before the session
+    /// `[AFIR Art. 5(4)]`, and one whose conditions cannot be checked cannot be shown correctly.
     CannotBeEvaluated {
         /// Which element, by position.
         index: usize,
         /// The restrictions that could not be judged.
         restrictions: Vec<String>,
     },
-    /// Every dimension an element prices is already priced unconditionally by
-    /// an earlier element, so none of its components can ever apply.
+    /// Every dimension an element prices is already priced unconditionally by an earlier element,
+    /// so it never applies. Lawful, and almost always a mistake.
     ///
-    /// Lawful and almost always a mistake: the prices in it will never be
-    /// charged, and somebody believes they will.
-    ///
-    /// Shadowing is judged **per dimension** `[OCPI 2.3.0 §Tariff]`. An
-    /// unrestricted element pricing only a session fee shadows nothing but the
-    /// session fee, and the specification advises writing a tariff as one
-    /// unrestricted default per dimension — so an element behind one of those
-    /// is ordinarily perfectly reachable.
+    /// Judged per dimension `[OCPI 2.3.0 §Tariff]`: an unrestricted element with only a session fee
+    /// hides nothing but later session fees.
     UnreachableElement {
         /// Which element, by position.
         index: usize,
@@ -132,37 +92,25 @@ pub enum Objection {
     },
     /// An ad-hoc tariff states no price per kilowatt-hour at all.
     ///
-    /// `[PAngV §14(2)]` obliges an operator offering ad-hoc charging at a
-    /// publicly accessible point to state *"den für den jeweiligen Ladepunkt
-    /// geltenden **Arbeitspreis**"*, and `[PAngV §14(4)]` fixes its unit at one
-    /// kilowatt-hour. A tariff with no energy component has no such price, so
-    /// there is nothing lawful to indicate — and `[PAngV §14(3)]` confirms the
-    /// reading by calling every other price *"zusätzlich"*.
+    /// A publicly accessible point must state "den für den jeweiligen Ladepunkt geltenden
+    /// Arbeitspreis" `[PAngV §14(2)]`, per kilowatt-hour `[PAngV §14(4)]`. Every other price is
+    /// "zusätzlich" `[PAngV §14(3)]`.
     ///
-    /// # This is where German law is stricter than European
-    ///
-    /// [`Objection::NotEnergyBased`] says the same thing under
-    /// `[AFIR Art. 5(4)]` and says it **only at 50 kW and above**. This one has
-    /// no power limb: a 22 kW post priced by the minute alone is lawful in the
-    /// Regulation and an Ordnungswidrigkeit here `[PAngV §20]`. Every stack
-    /// that models Article 5 and stops reports it as compliant.
+    /// Unlike [`Objection::NotEnergyBased`] `[AFIR Art. 5(4)]`, this has no power limit: a 22 kW
+    /// post priced by the minute alone is lawful under the Regulation and an Ordnungswidrigkeit in
+    /// Germany `[PAngV §20]`.
     NoArbeitspreis,
     /// A component of a consumer-facing tariff has no gross figure.
     ///
-    /// `[PAngV §3(1)]` obliges an operator to state *Gesamtpreise*, and
-    /// `[PAngV §2 Nr. 1]` defines the Arbeitspreis as a price *"einschließlich
-    /// der Umsatzsteuer"*. A tariff quoted net whose component states no rate
-    /// cannot be turned into one — see [`crate::describe_gross`], which is the
-    /// same refusal at the moment of display.
+    /// An operator must state Gesamtpreise `[PAngV §3(1)]`, and the Arbeitspreis is "einschließlich
+    /// der Umsatzsteuer" `[PAngV §2 Nr. 1]`. A net component without a rate cannot be turned into
+    /// one; see [`crate::describe_gross`].
     NoGesamtpreis {
         /// Which component.
         dimension: Dimension,
     },
-    /// A component would round a quantity up against the customer.
-    ///
-    /// Lawful, and worth saying: OCPI 3.0 removes `step_size` and advises
-    /// setting it to 1, so a tariff relying on it is one that will have to
-    /// change.
+    /// A component would round a quantity up against the customer. Lawful; OCPI 3.0 has no
+    /// `step_size` and advises setting it to 1.
     RoundsAgainstTheCustomer {
         /// Which dimension.
         dimension: Dimension,
@@ -285,14 +233,10 @@ impl Conformance {
     }
 }
 
-/// A minimum above the maximum, compared **limb by limb**.
+/// A minimum above the maximum, compared before taxes and after taxes separately.
 ///
-/// Bounding a session into an empty range is a tariff nobody can charge under,
-/// and `[OCPI 2.3.0 §mod_tariffs_pricelimit_class]` gives each bound two
-/// figures that bind separately — so a tariff with two VAT rates can do it
-/// before taxes and not after, or the other way round. Comparing one derived
-/// figure against another would miss whichever of the two the author actually
-/// wrote down.
+/// Both figures of a bound bind `[OCPI 2.3.0 §mod_tariffs_pricelimit_class]`, and with two VAT
+/// rates only one of the two pairs may be inverted.
 fn incoherent_bounds(tariff: &Tariff) -> Option<Objection> {
     let (minimum, maximum) = (tariff.min_price?, tariff.max_price?);
     [
@@ -342,13 +286,8 @@ pub fn check_afir(tariff: &Tariff, rated_power_kw: Decimal) -> Conformance {
     }
     objections.extend(incoherent_bounds(tariff));
 
-    // Which dimensions an earlier unrestricted element already prices, and
-    // which element did it. Shadowing is **per dimension** because selection
-    // is `[OCPI 2.3.0 §Tariff]` — an unrestricted `{FLAT}` element does not
-    // shadow the `{ENERGY}` element behind it, and the specification's own
-    // advice is to write a tariff exactly that way: "always add a 'default'
-    // Price Component per dimension". Objecting to it would push an operator
-    // off the shape the specification recommends.
+    // Which dimensions an earlier unrestricted element already prices, and which element did it.
+    // Per dimension, as selection is `[OCPI 2.3.0 §Tariff]`.
     let mut covered: Vec<(Dimension, usize)> = Vec::new();
     for (index, element) in tariff.elements.iter().enumerate() {
         if element.components.is_empty() {
@@ -361,12 +300,8 @@ pub fn check_afir(tariff: &Tariff, rated_power_kw: Decimal) -> Conformance {
             });
         }
 
-        // Shadowing is per **population**. An element that prices a
-        // reservation and one that prices a session are never alternatives to
-        // each other — `matches_restrictions` refuses to cross them — so
-        // neither can make the other unreachable, and a reservation element
-        // sitting behind an unrestricted `{TIME}` session element is not a
-        // dead element (D243).
+        // An element for reservations and one for sessions never compete, so neither can make the
+        // other unreachable.
         if element.restrictions.reservation.is_some() {
             continue;
         }
@@ -379,9 +314,8 @@ pub fn check_afir(tariff: &Tariff, rated_power_kw: Decimal) -> Conformance {
                 None => reachable = true,
             }
         }
-        // Reported only when *every* dimension the element prices is already
-        // answered unconditionally: an element half of whose prices can still
-        // apply is not unreachable, and saying so would be noise.
+        // Reported only when *every* dimension the element prices is already priced
+        // unconditionally.
         if !reachable && let Some(&(_, shadowed_by)) = shadowed.first() {
             let mut dimensions: Vec<Dimension> = shadowed.iter().map(|(d, _)| *d).collect();
             dimensions.sort_unstable();
@@ -402,17 +336,12 @@ pub fn check_afir(tariff: &Tariff, rated_power_kw: Decimal) -> Conformance {
         }
     }
 
-    // The article regulates the *ad-hoc* price. A contract tariff between a
-    // provider and its own customer is governed by Art. 5(5) instead, which is
-    // a disclosure duty rather than a shape duty.
+    // The article regulates the *ad-hoc* price. A contract tariff falls under Art. 5(5), a duty to
+    // disclose.
     let is_fast = rated_power_kw >= Decimal::from(50);
 
-    // The article regulates "the ad hoc price … for the electricity delivered".
-    // A reservation is a different service, priced over a window that has
-    // already run before any electricity moves, and `[OCPI 2.3.0]` gives it its
-    // own restriction and its own CDR field. Judging the ad-hoc *shape* against
-    // it reports a fast charger that offers reservations as charging per
-    // session and per minute, which the article does not say (D243).
+    // The article regulates the price "for the electricity delivered". A reservation is another
+    // service, so its elements are not judged here.
     let session_dimensions: Vec<Dimension> = tariff
         .elements
         .iter()
@@ -425,10 +354,7 @@ pub fn check_afir(tariff: &Tariff, rated_power_kw: Decimal) -> Conformance {
         if !session_prices_energy {
             objections.push(Objection::NotEnergyBased);
         }
-        // The article grants exactly one addition to the kWh price — "an
-        // occupancy fee as a price per minute" — and the display duty beside
-        // it names exactly two components. Everything else is a charge the
-        // driver could not have been shown before starting.
+        // The article adds one thing to the kWh price: "an occupancy fee as a price per minute".
         if session_dimensions.contains(&Dimension::Time) {
             objections.push(Objection::ChargesForChargingTime);
         }
@@ -445,10 +371,7 @@ pub fn check_afir(tariff: &Tariff, rated_power_kw: Decimal) -> Conformance {
                     step_size: component.step_size,
                 });
             }
-            // The article asks for a price per **minute**; OCPI carries one per
-            // hour. Sixty has a factor of three, so an ordinary 2.50 an hour has
-            // no exact per-minute spelling — and only the ad-hoc price is one a
-            // driver has to be shown before starting.
+            // Only the ad-hoc price has to be shown per minute before the session starts.
             if tariff.kind == TariffKind::AdHoc
                 && matches!(
                     component.dimension,
@@ -476,35 +399,23 @@ pub fn check_afir(tariff: &Tariff, rated_power_kw: Decimal) -> Conformance {
     Conformance { objections }
 }
 
-/// Check a tariff against the **German** price-indication rules `[PAngV §14]`.
+/// Check a tariff against the German price-indication rules `[PAngV §14]`.
 ///
-/// # Why this is not part of [`check_afir`]
+/// They are separate from [`check_afir`] because their scope differs. `[PAngV §14(2)]` binds
+/// every publicly accessible point taking an ad-hoc payment, at any power, since 28.05.2022.
+/// The first two subparagraphs of `[AFIR Art. 5(4)]` reach points deployed from 13.04.2024 at
+/// 50 kW and above. The German rule is enforced by a Landesordnungsbehörde `[PAngV §20]`.
 ///
-/// They are different documents with different scopes and different dates, and
-/// folding them together would lose the fact that matters most about them: the
-/// German one is **older and wider**. `[PAngV §14(2)]` has bound every publicly
-/// accessible point taking an ad-hoc payment since 28.05.2022, at any power;
-/// `[AFIR Art. 5(4)]`'s first two subparagraphs reach points deployed from
-/// 13.04.2024 and only at 50 kW and above. An operator asking "may I offer this
-/// tariff" needs both answers and needs to know which is which — the AFIR
-/// objection travels to a European regulator and this one to a
-/// Landesordnungsbehörde `[PAngV §20]`.
-///
-/// A tariff that is not [`TariffKind::AdHoc`] is outside it: `[PAngV §1(1)]`
-/// governs prices stated *"gegenüber Verbrauchern"*, and a contract tariff
-/// between a provider and its customer is `[AFIR Art. 5(5)]`'s disclosure duty
-/// instead.
+/// A tariff that is not [`TariffKind::AdHoc`] is outside it: `[PAngV §1(1)]` governs prices
+/// stated "gegenüber Verbrauchern", and a contract tariff falls under `[AFIR Art. 5(5)]`.
 ///
 /// # What it checks
 ///
-/// - **There is an Arbeitspreis.** A price per kilowatt-hour, at any power
-///   `[PAngV §14(2)]`, in the unit `[PAngV §14(4)]` fixes.
-/// - **Every price has a Gesamtpreis.** A net tariff whose component states no
-///   VAT rate cannot be shown to a consumer at all `[PAngV §3(1)]`.
+/// - There is an Arbeitspreis, a price per kilowatt-hour `[PAngV §14(2)]` `[PAngV §14(4)]`.
+/// - Every price has a Gesamtpreis: a net component states its VAT rate `[PAngV §3(1)]`.
 ///
-/// What it does *not* check is where the figure is indicated and by which
-/// medium — that is a fact about the post rather than about the price list, and
-/// it is `emob_core::obligation`'s three `[PAngV §14]` rows.
+/// Where and how the post shows the price is judged by the `[PAngV §14]` rows of
+/// `emob_core::obligation`.
 ///
 /// ```
 /// use emob_tariff::{Dimension, PriceComponent, Tariff, TariffKind};
@@ -547,10 +458,8 @@ pub fn check_pangv(tariff: &Tariff) -> Conformance {
         objections.push(Objection::NoArbeitspreis);
     }
 
-    // `[PAngV §2 Nr. 1]`'s Arbeitspreis is tax-inclusive, so a net tariff owes
-    // a rate per component before it can be shown at all. A gross tariff
-    // already states the figure payable, and outside a tax regime there is
-    // nothing to add — the same three answers `describe_gross` acts on.
+    // The Arbeitspreis includes tax `[PAngV §2 Nr. 1]`, so a net tariff needs a rate per
+    // component.
     if tariff.tax_included == TaxIncluded::No {
         let mut named: Vec<Dimension> = Vec::new();
         for component in tariff.elements.iter().flat_map(|e| e.components.iter()) {
@@ -565,6 +474,34 @@ pub fn check_pangv(tariff: &Tariff) -> Conformance {
 
     objections.sort_by_key(|o| !o.is_breach());
     Conformance { objections }
+}
+
+/// Check `tariff` where it is offered: at a point of `power_kw` in `country`
+/// (ISO 3166-1 alpha-2). [`check_afir`] everywhere in the Union, and
+/// [`check_pangv`] in Germany.
+///
+/// ```
+/// use emob_core::{Currency, TimeZone};
+/// use emob_tariff::{Dimension, PriceComponent, Tariff, TariffKind, check_at};
+///
+/// let by_the_minute = Tariff::simple(
+///     "t".parse()?,
+///     Currency::EUR,
+///     TariffKind::AdHoc,
+///     TimeZone::new("Europe/Berlin")?,
+///     vec![PriceComponent::new(Dimension::Time, "6.00".parse()?)],
+/// );
+/// assert!(check_at(&by_the_minute, "22".parse()?, "AT").is_lawful());
+/// assert!(!check_at(&by_the_minute, "22".parse()?, "DE").is_lawful());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[must_use]
+pub fn check_at(tariff: &Tariff, power_kw: Decimal, country: &str) -> Conformance {
+    let mut found = check_afir(tariff, power_kw);
+    if country == "DE" {
+        found.objections.extend(check_pangv(tariff).objections);
+    }
+    found
 }
 
 #[cfg(test)]
@@ -646,10 +583,7 @@ mod tests {
 
     #[test]
     fn a_session_fee_is_refused_on_a_fast_charger_and_permitted_below_it() {
-        // The trap: the article *does* list "price per session" — in the
-        // subparagraph that governs points below 50 kW. At 50 kW and above the
-        // station must show the price per kWh and any occupancy fee, and a fee
-        // outside those two could not lawfully be displayed.
+        // The article lists "price per session" only for points below 50 kW.
         let t = ad_hoc(vec![
             PriceComponent::new(Dimension::Energy, dec("0.49")),
             PriceComponent::new(Dimension::Flat, dec("0.50")),
@@ -660,15 +594,13 @@ mod tests {
         assert!(fast.objections.contains(&Objection::ChargesPerSession));
         assert!(fast.reasons().any(|r| r.contains("cannot be displayed")));
 
-        // Below 50 kW the third subparagraph names it explicitly, so it
-        // stands — and `describe` shows it in the prescribed order.
+        // Below 50 kW the third subparagraph lists it, so it is lawful.
         assert!(check_afir(&t, dec("22")).is_lawful());
     }
 
     #[test]
     fn the_only_addition_a_fast_charger_may_make_is_the_occupancy_fee() {
-        // The property behind the two refusals: at 50 kW and above the lawful
-        // component set is exactly {kWh} or {kWh, occupancy}.
+        // At 50 kW and above the lawful component set is {kWh} or {kWh, occupancy}.
         for extra in [Dimension::Time, Dimension::Flat] {
             let t = ad_hoc(vec![
                 PriceComponent::new(Dimension::Energy, dec("0.49")),
@@ -688,10 +620,7 @@ mod tests {
 
     #[test]
     fn an_hourly_price_with_no_exact_per_minute_spelling_cannot_be_shown() {
-        // The article asks for a price per minute and OCPI carries one per
-        // hour. Sixty has a factor of three, so an ordinary occupancy fee of
-        // 2.50 an hour is 0.041666… a minute — and a driver at the station was
-        // being shown twenty-eight digits of it.
+        // 2.50 an hour is 0.041666… a minute, which has no exact decimal.
         let awkward = ad_hoc(vec![
             PriceComponent::new(Dimension::Energy, dec("0.49")),
             PriceComponent::new(Dimension::ParkingTime, dec("2.50")),
@@ -726,10 +655,8 @@ mod tests {
 
     #[test]
     fn a_vat_rate_that_admits_no_taxable_amount_is_refused() {
-        // `net × (1 + rate/100)` is the gross, so at exactly −100 % there is no
-        // net at all. An invoice under this tariff could not state a taxable
-        // amount `[UStG §14]`, and the rating engine had to divide by zero to
-        // find that out.
+        // At −100 % the gross is zero for every net, so an invoice could state no taxable amount
+        // `[UStG §14]`.
         let t = ad_hoc(vec![
             PriceComponent::new(Dimension::Energy, dec("0.49")).with_vat(dec("-100")),
         ]);
@@ -796,6 +723,7 @@ mod tests {
             max_price: None,
             valid_from: None,
             valid_until: None,
+            feed_back: None,
         };
         assert!(!check_afir(&t, dec("22")).is_lawful());
         assert!(
@@ -841,6 +769,7 @@ mod tests {
             max_price: None,
             valid_from: None,
             valid_until: None,
+            feed_back: None,
         };
         assert!(!check_afir(&t, dec("22")).is_lawful());
 
@@ -877,6 +806,7 @@ mod tests {
             max_price: None,
             valid_from: None,
             valid_until: None,
+            feed_back: None,
         };
         let c = check_afir(&t, dec("22"));
         assert!(c.is_lawful(), "lawful, and almost certainly a mistake");
@@ -896,11 +826,9 @@ mod tests {
 
     #[test]
     fn the_shape_ocpi_recommends_is_not_an_objection() {
-        // "It is advised to always add a 'default' Price Component per
-        // dimension" `[OCPI 2.3.0 §Tariff]` — which produces several
-        // unrestricted elements in a row. Flagging them as unreachable pushes
-        // an operator off the recommended shape, and the shape is recommended
-        // because selection is per dimension.
+        // "It is advised to always add a 'default' Price Component per dimension"
+        // `[OCPI 2.3.0 §Tariff]`, which gives several unrestricted elements in a row. All are
+        // reachable.
         let t = Tariff {
             id: "t".parse().unwrap(),
             currency: Currency::EUR,
@@ -928,6 +856,7 @@ mod tests {
             max_price: None,
             valid_from: None,
             valid_until: None,
+            feed_back: None,
         };
         let c = check_afir(&t, dec("22"));
         assert!(
@@ -938,8 +867,8 @@ mod tests {
             c.objections
         );
 
-        // …and a fourth element pricing only energy *is* unreachable, because
-        // element 1 already prices energy unconditionally.
+        // A fourth element pricing only energy *is* unreachable: element 1 prices energy
+        // unconditionally.
         let mut shadowed = t;
         shadowed
             .elements
@@ -975,15 +904,15 @@ mod tests {
             max_price: None,
             valid_from: None,
             valid_until: None,
+            feed_back: None,
         };
         assert!(!check_afir(&t, dec("22")).is_lawful());
     }
 
     #[test]
     fn the_german_rule_reaches_the_slow_post_the_regulation_does_not() {
-        // The whole reason `check_pangv` is a second entry point rather than a
-        // branch inside `check_afir`: the two disagree about a 22 kW post, and
-        // both are right about their own document.
+        // `check_pangv` and `check_afir` disagree about a 22 kW post, and both are right about
+        // their own law.
         let by_the_minute = ad_hoc(vec![PriceComponent::new(Dimension::Time, dec("6.00"))]);
 
         assert!(
@@ -994,8 +923,7 @@ mod tests {
         assert!(!german.is_lawful());
         assert!(german.objections.contains(&Objection::NoArbeitspreis));
 
-        // …and at 150 kW both documents object, for two different reasons that
-        // an operator has to answer to two different authorities.
+        // At 150 kW both object, for two reasons and two authorities.
         assert!(
             check_afir(&by_the_minute, dec("150"))
                 .objections
@@ -1009,10 +937,7 @@ mod tests {
 
     #[test]
     fn a_net_ad_hoc_price_is_not_a_gesamtpreis() {
-        // `[PAngV §2 Nr. 1]` defines the Arbeitspreis tax-inclusive and
-        // `[PAngV §3(1)]` wants Gesamtpreise. A tariff quoted net that states
-        // no rate cannot be turned into one — and until now the only place that
-        // was noticed was a wire crossing, never the screen the driver reads.
+        // A net tariff that states no rate has no Gesamtpreis `[PAngV §2 Nr. 1]` `[PAngV §3(1)]`.
         let mut net = ad_hoc(vec![PriceComponent::new(Dimension::Energy, dec("0.49"))]);
         net.tax_included = TaxIncluded::No;
 

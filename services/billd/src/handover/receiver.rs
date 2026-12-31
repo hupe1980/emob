@@ -101,6 +101,18 @@ impl Receiver {
         Self::read(sent, ANSWER).await
     }
 
+    /// `POST receivables`: the number in it is its key. `None`: no answer.
+    pub(crate) async fn receivable(&self, body: &Value) -> Option<Reply> {
+        let sent = self
+            .client
+            .post(self.url(&["receivables"]))
+            .bearer_auth(self.credentials.token.expose())
+            .json(body)
+            .send()
+            .await;
+        Self::read(sent, ANSWER).await
+    }
+
     /// `POST events`: one signed batch under `id`. `None`: no answer.
     pub(crate) async fn events(
         &self,

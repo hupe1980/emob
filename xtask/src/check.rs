@@ -1,15 +1,13 @@
-//! `cargo xtask check` — an estate refused before a daemon reads it (spec 012).
+//! `cargo xtask check`: an estate refused before a daemon reads it.
 //!
-//! First the whole file against [`Estate`], which knows every section and
-//! refuses one no daemon reads; a refusal is reported the way `rustc` reports
-//! one — what, where, the line, and what would be valid. Then each daemon's
-//! own checks, the functions it runs at start, on the same text. Secrets are
-//! named, never printed (SR-141): without `--secrets` every `*_env` reads as a
-//! placeholder so the checks that need a value still run; with it, each
-//! variable must be set in this environment.
+//! First the whole file against [`Estate`], which knows every section and refuses one no
+//! daemon reads, reported with the place, the line and what would be valid. Then each
+//! daemon's own checks, the functions it runs at start, on the same text. Secrets are
+//! named, never printed: without `--secrets` every `*_env` reads as a placeholder so the
+//! checks that need a value still run; with it, each variable must be set in this
+//! environment.
 //!
-//! Exit status: `0` every daemon would start · `1` refused · `2` unreadable or
-//! usage.
+//! Exit status: `0` every daemon would start · `1` refused · `2` unreadable or usage.
 
 use std::io::Write;
 use std::path::Path;
@@ -74,15 +72,15 @@ pub fn main(args: &[String], out: &mut impl Write, err: &mut impl Write) -> u8 {
             }
             let _ = writeln!(
                 out,
-                "✓ {path}: {stations} {s_word}, {tariffs} {t_word}, {partners} {p_word}, {operators} {o_word} — every daemon would start{secrets}",
+                "✓ {path}: {stations} {s_word}, {tariffs} {t_word}, {partners} {p_word}, {agents} {a_word} — every daemon would start{secrets}",
                 stations = whole.stations.len(),
                 s_word = plural(whole.stations.len(), "station", "stations"),
                 tariffs = whole.tariffs.len(),
                 t_word = plural(whole.tariffs.len(), "tariff", "tariffs"),
                 partners = whole.partners.len(),
                 p_word = plural(whole.partners.len(), "partner", "partners"),
-                operators = whole.operators.len(),
-                o_word = plural(whole.operators.len(), "operator", "operators"),
+                agents = whole.agents.len(),
+                a_word = plural(whole.agents.len(), "agent", "agents"),
                 secrets = if secrets {
                     ", and every secret is set"
                 } else {
@@ -138,10 +136,11 @@ pub fn check(text: &str, path: &str, env: &Env) -> Result<Estate, EstateError> {
     // csmsd: the fleet, the keys, the zone, the displays.
     if !whole.stations.is_empty() {
         let view: csmsd::estate::Estate = estate::from_str_at(text, path)?;
-        csmsd::estate::provisioning(&view)?;
+        csmsd::estate::fleet(&view)?;
         csmsd::estate::registry(&view.meter_keys)?;
         csmsd::estate::zone(&view)?;
-        csmsd::display::Display::from_estate(&view.stations)?;
+        csmsd::display::check(&view.stations)?;
+        csmsd::quota::Terms::of(&view)?;
         for (index, station) in view.stations.iter().enumerate() {
             if let Some(day) = &station.commissioned {
                 time::Date::parse(day, &time::format_description::well_known::Iso8601::DATE)
@@ -175,9 +174,15 @@ pub fn check(text: &str, path: &str, env: &Env) -> Result<Estate, EstateError> {
             }
         }
     }
-    // Everyone: the operators are actors, the subscribers are reachable and
+    // Everyone: the staff's provider is one, the subscribers are reachable and
     // subscribe to something that is emitted, the secrets are named.
-    let operators = estate::operator_tokens(&whole.operators, env)?;
+    if let Some(staff) = &whole.staff {
+        emob_service::Operators::of(Some(staff), emob_service::system_clock())?;
+        staff.sign_in.client_secret("staff.sign_in", env)?;
+        if let Some(portal) = &whole.portal {
+            staff.apart_from(&portal.sign_in)?;
+        }
+    }
     let subscribers = estate::subscriptions(&whole.subscribers, env)?;
     estate::check_types(&subscribers, &empd::roles::every())?;
     empd::roles::senders(&whole.senders, &subscribers, env)?;
@@ -189,11 +194,9 @@ pub fn check(text: &str, path: &str, env: &Env) -> Result<Estate, EstateError> {
     if let Some(key) = &internal {
         estate::separate_subscriber_keys(&subscribers, key)?;
     }
-    let service = whole
-        .services
-        .as_ref()
-        .map(|services| estate::service_credential(services, env, &operators))
-        .transpose()?;
+    if let Some(services) = &whole.services {
+        estate::service_credential(services, env)?;
+    }
     for (index, partner) in whole.partners.iter().enumerate() {
         partner
             .token_a_env
@@ -202,31 +205,53 @@ pub fn check(text: &str, path: &str, env: &Env) -> Result<Estate, EstateError> {
     if let Some(delivery) = whole.billing.as_ref().and_then(|b| b.delivery.as_ref()) {
         delivery.signing_key(env, &subscribers, internal.as_ref())?;
     }
+    for account in whole
+        .partners
+        .iter()
+        .filter_map(|p| p.account_system.as_ref())
+    {
+        account.validate()?;
+    }
     // billd: the account system's secrets are named, set, and its own.
     if let Some(system) = &whole.account_system {
         system.credentials(env, &subscribers, internal.as_ref())?;
     }
     if let Some(portal) = &whole.portal {
         // portald and empd: the identity provider is named, its secret by variable.
-        portal.sign_in.client_secret(env)?;
+        portal.sign_in.client_secret("portal.sign_in", env)?;
         let portal: portald::Estate = estate::from_str_at(text, path)?;
         portal.validate().map_err(|error| EstateError::Invalid {
             key: "portal".into(),
             reason: error.to_string(),
         })?;
     }
-    if let Some(desk) = &whole.desk {
-        estate::desk_read_credential(desk, env, &operators)?;
+    // csmsd, sited and deskd: each site fits its stations, and its token is its own.
+    let sites = estate::sites(&whole.sites, &whole.stations)?;
+    if let Some(services) = &whole.services {
+        csmsd::site::Sites::of(sites, services, env, emob_service::Shutdown::new())?;
     }
-    // csmsd: each agent's token, key and manifest, by the loader csmsd starts with.
-    csmsd::agent::configured(
+    // deskd: where the provider sends the staff back to.
+    if let Some(public) = whole.desk.as_ref().and_then(|d| d.public_url.as_deref()) {
+        deskd::public_origin(public)?;
+    }
+    // csmsd: each agent's client and manifest, by the loader csmsd starts with.
+    let agents = csmsd::agent::configured(
         &whole.agents,
-        whole.csms.as_ref(),
         Path::new(path).parent().unwrap_or_else(|| Path::new("")),
-        env,
-        &operators,
-        service.as_ref(),
     )?;
+    csmsd::agent::signed_in(&agents, whole.staff.as_ref(), emob_service::system_clock())?;
+    // billd and agentd: the same manifests, by their own rules.
+    for (index, agent) in agents.iter().enumerate() {
+        let (credential, invalid) = (&agent.credential, |reason| EstateError::Invalid {
+            key: format!("agents[{index}].manifest"),
+            reason,
+        });
+        let path = credential.manifest.as_deref();
+        billd::cancel::agent::manifest(&credential.name, path).map_err(invalid)?;
+        if credential.client_secret_env.is_some() {
+            agentd::manifest::load(&credential.name, path).map_err(invalid)?;
+        }
+    }
     Ok(whole)
 }
 
@@ -245,12 +270,17 @@ fn report(error: &EstateError, path: &str) -> String {
     }
 }
 
-/// Whether `path` names an estate this checks cleanly — for the demo's own
-/// tests.
-#[must_use]
-pub fn passes(path: &Path) -> bool {
-    std::fs::read_to_string(path)
-        .is_ok_and(|text| check(&text, &path.display().to_string(), &placeholders()).is_ok())
+/// Check the estate at `path`, for the demo's own.
+///
+/// # Errors
+///
+/// What a person would be told.
+pub fn passes(path: &Path) -> Result<(), String> {
+    let shown = path.display().to_string();
+    let text = std::fs::read_to_string(path).map_err(|error| format!("{shown}: {error}"))?;
+    check(&text, &shown, &placeholders())
+        .map(drop)
+        .map_err(|error| report(&error, &shown))
 }
 
 #[cfg(test)]
@@ -296,20 +326,33 @@ mod tests {
     }
 
     #[test]
+    fn a_site_that_does_not_fit_is_refused_by_name() {
+        let text = example().replace(r#"{ identity = "DEPOT-1" }"#, r#"{ identity = "DEPOT-9" }"#);
+        let (status, _, error) = run(&text, false);
+        assert_eq!(status, 1);
+        assert!(
+            error.contains("DEPOT-9") && error.contains("sites[0]"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn the_example_estate_passes() {
         let (code, out, err) = run(&example(), false);
         assert_eq!(code, 0, "{err}");
         assert!(out.contains("every daemon would start"), "{out}");
 
         let text = example();
-        let (before, desk) = text.split_once("[desk]").unwrap();
-        let privileged_desk = format!(
-            "{before}[desk]{}",
-            desk.replacen("EMOB_DESK_READ_TOKEN", "EMOB_OPERATOR_TOKEN", 1)
+        // A customer's token would open the desk.
+        let customers = text.replace(
+            "https://emob.example/staff",
+            "https://emob.example/customer",
         );
-        let (status, _, diagnostic) = run(&privileged_desk, false);
+        assert_ne!(customers, text);
+        let shared = customers.replace("realms/betreiber", "realms/kunden");
+        let (status, _, diagnostic) = run(&shared, false);
         assert_eq!(status, 1);
-        assert!(diagnostic.contains("desk.token_env"), "{diagnostic}");
+        assert!(diagnostic.contains("staff.sign_in"), "{diagnostic}");
     }
 
     #[test]
@@ -344,22 +387,38 @@ mod tests {
         assert!(error.contains("consented_on"), "{error}");
     }
 
-    /// The example estate with the agent `support`, its key and `manifest`
+    // 070-invoice-cancel-and-zone/SR-484, SR-491
+    #[test]
+    fn sr_484_an_unknown_billing_zone_and_a_partners_foreign_contract_are_refused() {
+        for (was, now, named) in [
+            (
+                "time_zone = \"Europe/Berlin\"   # of months",
+                "time_zone = \"Mars/Base\"   # of months",
+                "Mars/Base",
+            ),
+            (
+                "\"emob:partner/DE-MSP\"",
+                "\"mako:partner/DE-MSP\"",
+                "contract",
+            ),
+        ] {
+            assert!(example().contains(was), "{was}");
+            let (status, _, error) = run(&example().replacen(was, now, 1), false);
+            assert_eq!(status, 1, "{was}");
+            assert!(error.contains(named), "{error}");
+        }
+    }
+
+    /// The example estate with the agent `support` and its `manifest`
     /// beside it; the check's exit code and what it printed.
     fn with_an_agent(manifest: &str) -> (u8, String) {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("emob-check-agent-{}-{n}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let seed = [7u8; 32];
-        std::fs::write(dir.join("support.key"), hex::encode(seed)).unwrap();
         std::fs::write(dir.join("support.yaml"), manifest).unwrap();
-        let text = example().replace("[csms]\n", "[csms]\nagent_store = \"agents.redb\"\n")
-            + &format!(
-                "\n[[agents]]\nname = \"support\"\nparty = \"DE*ABC\"\ntoken_env = \"EMOB_AGENT_SUPPORT_TOKEN\"\nkey_file = \"support.key\"\npublic_key = \"{}\"\nmanifest = \"support.yaml\"\n",
-                estate::agent_public_key(&seed).unwrap()
-            );
-        assert!(text.contains("agent_store"));
+        let text = example()
+            + "\n[[agents]]\nname = \"support\"\nparty = \"DE*ABC\"\nclient_id = \"support\"\nmanifest = \"support.yaml\"\npublic_key = \"11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=\"\n";
         let path = dir.join("estate.toml");
         std::fs::write(&path, text).unwrap();
         let (mut out, mut err) = (Vec::new(), Vec::new());
@@ -394,7 +453,7 @@ mod tests {
         assert!(err.contains("^^^^^^^"), "{err}");
     }
 
-    /// FR-011: a sender of `erasure@1` needs a subscriber of its own name for
+    /// A sender of `erasure@1` needs a subscriber of its own name for
     /// its answers, and its own key.
     #[test]
     fn a_sender_without_its_own_subscription_is_refused_by_name() {
@@ -421,15 +480,15 @@ mod tests {
 
     #[test]
     fn sr_141_a_secret_is_named_and_never_printed() {
-        // Only the operator token is set, to a value the output must not hold.
+        // Only the service credential is set, to a value the output must not hold.
         let text = example();
         let dir = std::env::temp_dir().join(format!("emob-check-secret-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("estate.toml");
         std::fs::write(&path, &text).unwrap();
-        let value = "a-very-secret-operator-token-0123456789";
+        let value = "a-very-secret-service-token-0123456789";
         let env: Env =
-            Arc::new(move |name| (name == "EMOB_OPERATOR_TOKEN").then(|| value.to_owned()));
+            Arc::new(move |name| (name == "EMOB_SERVICE_TOKEN").then(|| value.to_owned()));
         let error = check(&text, &path.display().to_string(), &env).unwrap_err();
         let printed = report(&error, "estate.toml");
         assert!(!printed.contains(value), "{printed}");

@@ -14,6 +14,42 @@ export const useAddress = () => new URL(useSyncExternalStore(subscribe, () => wi
 
 export const toContent = () => document.getElementById("workspace")?.focus();
 
+/** The id a fragment names; one that decodes to nothing is taken as it stands. */
+function fragment(href: string) {
+  const { hash } = new URL(href);
+  try {
+    return decodeURIComponent(hash.slice(1));
+  } catch {
+    return hash.slice(1);
+  }
+}
+/**
+ * Goes to the item the address names as soon as its view has it. What the person does first wins:
+ * an item that comes late takes neither the place nor the focus.
+ */
+export function followFragment(href: string) {
+  const id = fragment(href);
+  // The browser itself skips to the content.
+  if (!id || id === "workspace") return;
+  const over = new AbortController();
+  const stop = () => over.abort();
+  const seek = new MutationObserver(look);
+  function look() {
+    const item = !over.signal.aborted && document.getElementById(id);
+    if (!item) return;
+    stop();
+    item.scrollIntoView({ block: "center" });
+    item.focus({ preventScroll: true });
+  }
+  over.signal.addEventListener("abort", () => seek.disconnect());
+  for (const act of ["pointerdown", "keydown", "wheel"])
+    window.addEventListener(act, stop, { signal: over.signal, passive: true });
+  seek.observe(document.body, { childList: true, subtree: true });
+  // After `navigate` is done with the place and the focus.
+  queueMicrotask(look);
+  return stop;
+}
+
 export function navigate(href: string, replace = false) {
   const from = window.location.pathname;
   const go = () => {
@@ -68,6 +104,9 @@ export type Handed =
   | { to: "credit"; agreement: string; account: string }
   | { to: "subject"; subject: string };
 let handed: Handed | undefined;
+export function forget() {
+  handed = undefined;
+}
 
 export function hand(what: Handed, href: string) {
   handed = what;

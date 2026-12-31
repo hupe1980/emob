@@ -1,21 +1,8 @@
 //! Checking a CDR somebody else built.
 //!
-//! A CDR this workspace constructs cannot fail its own arithmetic — the builder
-//! refuses. A CDR that arrives from a roaming partner was built by somebody
-//! else's code, and the assumptions do not transfer.
-//!
-//! # Report, do not reject
-//!
-//! [`validate`] returns every problem it finds rather than the first, and it
-//! separates the ones that block settlement from the ones worth knowing about.
-//! The reason is the same as everywhere else in this workspace: a partner
-//! integration is debugged by seeing all of what is wrong at once, and a
-//! validator that stops at the first fault turns one afternoon into six
-//! round trips.
-//!
-//! It also never mutates. A CDR whose periods do not sum to its total is not
-//! quietly fixed to sum — that would be inventing a number, on behalf of
-//! somebody who will be invoiced for it.
+//! The builder refuses a record that does not add up; a record from a roaming partner was built
+//! by other code. [`validate`] returns every problem at once, separates those that block
+//! settlement from those worth knowing, and never changes the record.
 
 use emob_core::{Activity, Energy, IdentificationStrength};
 use emob_tariff::{Dimension, Rated};
@@ -63,18 +50,11 @@ pub enum Finding {
         /// The repeated start.
         start: time::OffsetDateTime,
     },
-    /// A period begins before the previous one ended, so the same minute is in
-    /// two periods.
+    /// A period begins before the previous one ended, so the same minute is in two periods.
     ///
-    /// Distinct from [`Self::PeriodsOutOfOrder`], and invisible to it: two
-    /// periods `10:00–10:30` and `10:15–10:45` have ascending starts, sit inside
-    /// the session, and can still sum to the record's own total. What they
-    /// cannot do is be billed — `[AFIR Art. 5(4)]` prices a minute of occupancy
-    /// per minute, and this record contains fifteen of them twice.
-    ///
-    /// `Chargeable::new` refuses the same shape on the way into the rating
-    /// engine, which catches it for a record this side prices; a record that
-    /// arrives **already rated** never passes through that door.
+    /// [`Self::PeriodsOutOfOrder`] does not see it: `10:00–10:30` and `10:15–10:45` have ascending
+    /// starts and can still sum to the total. An occupancy fee would charge fifteen minutes twice
+    /// `[AFIR Art. 5(4)]`.
     PeriodsOverlap {
         /// Where the overlap begins.
         start: time::OffsetDateTime,
@@ -85,10 +65,8 @@ pub enum Finding {
     NoEvidence,
     /// The record carries evidence that says its own energy is not billable.
     ///
-    /// Worse than [`Self::NoEvidence`], and blocking where that is a warning: a
-    /// record with no evidence may be lawful settlement outside Germany, while
-    /// one whose evidence is present and **failed** is a claim its own
-    /// attachments contradict.
+    /// This blocks, while [`Self::NoEvidence`] is a warning: a record without evidence can be
+    /// lawful outside Germany, one whose evidence failed contradicts itself.
     EnergyNotBillable,
     /// Some periods were interpolated rather than measured.
     Interpolated {
@@ -99,12 +77,8 @@ pub enum Finding {
     NoDuration,
     /// A period moved energy while claiming the session was not charging.
     ///
-    /// The two fields are a claim about one interval, and they can be made to
-    /// disagree — by a partner's exporter, or by a translation that inferred
-    /// `charging` from something other than the session. It matters because
-    /// `[AFIR Art. 5(4)]` prices the two differently: an occupancy fee is a
-    /// price for *not* charging, so a period like this is billed at the wrong
-    /// rate whichever field the reader believes.
+    /// The two are priced differently `[AFIR Art. 5(4)]`: an occupancy fee is a price for *not*
+    /// charging. Whichever field is right, the period is billed at the wrong rate.
     EnergyWhileNotCharging {
         /// Which period.
         start: time::OffsetDateTime,
@@ -119,36 +93,24 @@ pub enum Finding {
         /// What the evidence claims.
         signed: IdentificationStrength,
     },
-    /// The price was computed for a different amount of energy than the record
-    /// claims.
+    /// The price was computed for a different amount of energy than the record claims.
     ///
-    /// Only raised when the price actually **charges** for energy. A tariff
-    /// with no energy component charges nothing per kWh and prices no
-    /// kilowatt-hours, which is not a mismatch — see [`Self::EnergyNotPriced`].
-    ///
-    /// Nor is a difference the rating already **accounts for**: a `step_size`
-    /// bills up to a block more than was delivered and a dimension nothing
-    /// matched is charged nothing at all, and both are stated on the record.
-    /// `accounted` is the billed quantity with those two put back, and it is
-    /// what has to equal `total`. See
-    /// [`emob_tariff::Rated::accounted_quantity_for`].
+    /// Only raised when the price charges for energy; see [`Self::EnergyNotPriced`]. `accounted` is
+    /// the billed quantity without any declared block rounding and with the quantity reported as
+    /// unpriced. It has to equal `total`. See [`emob_tariff::Rated::accounted_quantity_for`].
     CostEnergyMismatch {
         /// The energy the price was computed for, in kWh.
         priced: Decimal,
-        /// …and the same figure with the block rounding taken back off and the
-        /// unpriced quantity added on: what the price says was delivered.
+        /// The billed figure without the block rounding and with the unpriced quantity: what the
+        /// price says was delivered.
         accounted: Decimal,
         /// The energy the record claims.
         total: Energy,
     },
     /// The record moved energy and its price charges nothing per kWh.
     ///
-    /// Lawful below 50 kW: `[AFIR Art. 5(4)]` only requires the ad-hoc price to
-    /// be based on a price per kWh at 50 kW and above, and a per-minute tariff
-    /// on a 22 kW post is an ordinary product. So this is a warning, not a
-    /// breach — but it is also the shape a **dropped energy line** takes, and
-    /// the two are indistinguishable from the record alone, so a receiving
-    /// party is told rather than left to notice.
+    /// Lawful below 50 kW `[AFIR Art. 5(4)]`, so this is a warning. A dropped energy line looks the
+    /// same, so the receiving party is told.
     EnergyNotPriced {
         /// The energy the record claims.
         total: Energy,
@@ -160,15 +122,11 @@ pub enum Finding {
         /// What the signed register says.
         signed: emob_core::Direction,
     },
-    /// The record's own signed evidence marks a tariff change inside the
-    /// session it prices with one version.
+    /// The record's own signed evidence marks a tariff change inside the session it prices with one
+    /// version `[OCMF Tab. 7, TX=T]`.
     ///
-    /// `[OCMF Tab. 7, TX=T]` is the station's own record of where its price
-    /// changed, and `[AFIR Art. 5(4)]` makes the governing version the one in
-    /// force when the session started — so a change signed *inside* the session
-    /// is the meter saying two prices applied to a record that states one. The
-    /// builder refuses to emit it; this is the same question asked of a record
-    /// somebody else built.
+    /// The version in force when the session started governs it `[AFIR Art. 5(4)]`, so the meter
+    /// contradicts the price. The builder refuses such a record too.
     SignedTariffChangeInsideSession {
         /// When the meter says the price changed.
         at: time::OffsetDateTime,
@@ -182,47 +140,26 @@ pub enum Finding {
         /// Which time dimension the price charges for.
         dimension: Dimension,
     },
-    /// The price charges for more time than the record's own periods account
-    /// for.
+    /// The price charges for more time than the record's own periods account for.
     ///
-    /// The duration counterpart of [`Self::CostEnergyMismatch`], and it is
-    /// deliberately one-sided. Charging for **less** time than the record spans
-    /// is the ordinary shape of a lawful tariff — an occupancy fee that begins
-    /// after four hours prices nothing on a thirty-minute session, and a
-    /// dimension no element matched costs nothing at all
-    /// `[OCPI 2.3.0 §Tariff]` — so a shortfall is not a fault and refusing it
-    /// would refuse revenue nobody was charged.
-    ///
-    /// Charging for **more** is the fault. `[AFIR Art. 5(4)]` prices occupancy
-    /// per minute, so a record billing ninety minutes of a sixty-minute session
-    /// is thirty minutes the payer is asked to accept on the sender's word. A
-    /// block rounding legitimately bills up to one block more and says so in a
-    /// note — so the block it declares is **subtracted**, exactly, rather than
-    /// excusing whatever excess happens to sit beside it (D258).
+    /// Charging for less is lawful: an occupancy fee that begins after four hours, or a dimension
+    /// no element matched, costs nothing `[OCPI 2.3.0 §Tariff]`. A block rounding declared in a
+    /// note is subtracted before the comparison.
     CostDurationExceedsRecord {
         /// Which time dimension.
         dimension: Dimension,
         /// The seconds the price charged for.
         priced_seconds: Decimal,
-        /// …with the block it declared taken back off and the seconds it
-        /// reported unpriced added on: what the price says was there.
+        /// The billed seconds without the declared block and with the unpriced seconds.
         accounted_seconds: Decimal,
         /// The seconds the record's own periods account for.
         record_seconds: Decimal,
     },
-    /// A priced line does not reproduce its own amount from its own numbers.
+    /// A priced line does not reproduce its own amount: `base_quantity × unit_price /
+    /// base_units_per_unit == amount`.
     ///
-    /// The identity is `base_quantity × unit_price / base_units_per_unit ==
-    /// amount`, and it holds by construction for a rating this crate performed.
-    /// A `Rated` arriving inside a partner's CDR was computed by somebody else,
-    /// and **nothing else in this report looks at an amount at all**:
-    /// [`Self::CostEnergyMismatch`] compares the priced *quantity* against the
-    /// record's energy, so a line stating 10 kWh at 0.49 and an amount of 9.80
-    /// passes every other check here and doubles the bill.
-    ///
-    /// `Rated::lines_reconcile` was written for exactly this and had no caller
-    /// outside its own tests, which is the shape this workspace keeps
-    /// re-learning: a check nothing runs is a check that is not made.
+    /// [`Self::CostEnergyMismatch`] compares quantities only. A partner's line of 10 kWh at 0.49
+    /// with an amount of 9.80 is caught here.
     LineDoesNotReconcile {
         /// Which dimension the line prices.
         dimension: Dimension,
@@ -237,30 +174,17 @@ pub enum Finding {
     },
     /// A session fee was charged more than once on one record.
     ///
-    /// `[OCPI 2.3.0 §mod_tariffs_tariffdimensiontype_enum]` defines `FLAT` as
-    /// *"fixed amount for the whole charging session"* — one session, one fee.
-    /// [`emob_tariff::rate`] charges it once by construction and no `step_size`
-    /// applies to it, so any quantity but one is a partner's exporter billing a
-    /// session fee per period.
-    ///
-    /// It is the one dimension nothing else here could catch. The energy check
-    /// compares against the record's kilowatt-hours and the time checks against
-    /// its seconds; a flat fee is charged against **the session itself**, and a
-    /// line stating a quantity of ninety-six reconciles perfectly against its
-    /// own price (D251).
+    /// `FLAT` is a "fixed amount for the whole charging session"
+    /// `[OCPI 2.3.0 §mod_tariffs_tariffdimensiontype_enum]`, so its quantity is one. The energy and
+    /// time checks do not see this dimension.
     FlatChargedMoreThanOnce {
         /// Which part of the record charged it.
         part: CostPart,
         /// How many times.
         quantity: Decimal,
     },
-    /// The record's two ratings are quoted in different currencies.
-    ///
-    /// A session priced in one and its reservation in another is a record with
-    /// no total: the two amounts cannot be added, and the sum a receiving party
-    /// computes is whichever one its own arithmetic happened not to drop
-    /// (D250). Both are produced from one [`emob_tariff::Tariff`] on this side,
-    /// so this can only reach a ledger from somebody else's exporter.
+    /// The record's two ratings are quoted in different currencies, so they cannot be added. A
+    /// record built here has one [`emob_tariff::Tariff`] and one currency.
     CostCurrencyMismatch {
         /// What the session was priced in.
         session: emob_core::Currency,
@@ -269,28 +193,20 @@ pub enum Finding {
     },
     /// A reservation was priced and the record does not say when it ran.
     ///
-    /// `[OCPI 2.3.0 §mod_tariffs_tariffrestrictions_class]` prices a
-    /// reservation over a window that *"starts when the reservation is made,
-    /// and ends when the driver starts charging"* — a window no meter measured
-    /// and nothing else on the record implies. Without it the amount cannot be
-    /// checked against anything, cannot be re-rated, and cannot be given the
-    /// dates an invoice line states.
+    /// The window "starts when the reservation is made, and ends when the driver starts charging"
+    /// `[OCPI 2.3.0 §mod_tariffs_tariffrestrictions_class]`. Without it the amount can be neither
+    /// checked nor re-rated, and an invoice line has no dates.
     ReservationWithoutWindow,
-    /// The reservation was priced for more time than its own window ran.
-    ///
-    /// The reservation's counterpart to [`Self::CostDurationExceedsRecord`],
-    /// and one-sided for the same reason: a reservation element that only bites
-    /// after an hour prices nothing on a ten-minute hold.
+    /// The reservation was priced for more time than its own window ran. Pricing less is lawful, as
+    /// in [`Self::CostDurationExceedsRecord`].
     ReservationDurationExceedsWindow {
         /// The seconds the price charged for.
         priced_seconds: Decimal,
         /// The seconds the reservation window ran.
         window_seconds: Decimal,
     },
-    /// The record has been rated, and the rating had something to report.
-    ///
-    /// A note is not a fault — a block rounding is lawful — but it is a term of
-    /// the price that the receiving party has to see rather than discover.
+    /// The rating had something to report. A note is not a fault, but the receiving party has to
+    /// see it.
     RatingNote {
         /// Which part of the record the rating was of.
         part: CostPart,
@@ -299,11 +215,8 @@ pub enum Finding {
     },
 }
 
-/// Which of a record's two priced parts a finding is about.
-///
-/// A CDR carries two ratings — the session, and the reservation that preceded
-/// it `[OCPI 2.3.0 §mod_cdrs_cdr_object]` — and a finding that does not say
-/// which one it came from sends the reader to the wrong half of the document.
+/// Which of a record's two priced parts a finding is about: the session, or the reservation
+/// that preceded it `[OCPI 2.3.0 §mod_cdrs_cdr_object]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
@@ -338,29 +251,25 @@ impl Finding {
             | Self::DuplicatePeriod { .. }
             // The same minute in two periods is the same minute billed twice.
             | Self::PeriodsOverlap { .. }
-            // A line whose own numbers do not produce its own amount is money
-            // nobody can check, and it is the one number the payer pays.
+            // The payer pays this amount, and its own line does not produce it.
             | Self::LineDoesNotReconcile { .. }
             | Self::NoDuration
             | Self::EnergyNotBillable
             | Self::EnergyWhileNotCharging { .. }
             | Self::AuthStrengthOverstated { .. }
-            // Money that was computed for a different quantity than the record
-            // states is the settlement fault that costs the most to unwind.
+            // The price was computed for a different quantity than the record states.
             | Self::CostEnergyMismatch { .. }
-            // …and a duration priced off a clock the signed record does not
-            // vouch for is a number the payer cannot be asked to accept.
+            // The signed record does not vouch for the clock behind this duration.
             | Self::DurationNotBillable { .. }
             // A price the record's own evidence contradicts is not one either
             // party can settle against.
             | Self::SignedTariffChangeInsideSession { .. }
-            // …as is one the record's own periods do not account for.
+            // As is one the record's own periods do not account for.
             | Self::CostDurationExceedsRecord { .. }
             // Import billed as export is the fault that reverses the sign of a
             // settlement, and `[A6 §IV.1]` will not accept either side of it.
             | Self::DirectionMismatch { .. }
-            // One session, one session fee. A record charging it per period
-            // reconciles line by line and bills a multiple of what was quoted.
+            // One session, one session fee.
             | Self::FlatChargedMoreThanOnce { .. }
             // Two currencies on one record is a record with no total.
             | Self::CostCurrencyMismatch { .. }
@@ -369,15 +278,11 @@ impl Finding {
             | Self::ReservationWithoutWindow
             | Self::ReservationDurationExceedsWindow { .. } => Severity::Blocking,
 
-            // Missing evidence is blocking for a German energy invoice
-            // `[MessEG §33]` and merely notable elsewhere, so the *finding* is
-            // a warning and the decision belongs to the billing layer that
-            // knows which regime applies. Reporting it as blocking here would
-            // make this crate refuse perfectly lawful settlement outside
-            // Germany.
-            // A tariff that charges nothing per kWh is lawful below 50 kW, so
-            // this cannot block; it is reported because the same record shape
-            // is what a dropped energy line looks like.
+            // Missing evidence blocks a German energy invoice `[MessEG §33]` and is lawful
+            // elsewhere, so it is a warning here and the billing layer decides.
+            //
+            // A tariff that charges nothing per kWh is lawful below 50 kW, so this is a warning
+            // too.
             Self::NoEvidence
             | Self::Interpolated { .. }
             | Self::EnergyNotPriced { .. }
@@ -633,42 +538,18 @@ pub fn validate(cdr: &Cdr) -> Report {
 }
 
 /// The money on the record, checked against the record and against itself.
-///
-/// Split out of [`validate`] because the two halves ask different questions: up
-/// there the record is checked for being a coherent account of a session, and
-/// here the price is checked for being a coherent account of the record.
 fn check_cost(cdr: &Cdr, cost: &crate::cdr::Cost, findings: &mut Vec<Finding>) {
-    // The price and the quantity have to be about the same session — but
-    // only where the price is *about* energy at all. `quantity_for` sums
-    // the lines of a dimension and returns zero for a dimension with none,
-    // so comparing it unconditionally read "this tariff charges nothing per
-    // kWh" as "this price was computed for 0 kWh" and refused every lawful
-    // per-minute tariff below 50 kW as a blocking arithmetic fault.
+    // Only where the price charges for energy: a tariff without an energy price is lawful below 50
+    // kW.
     //
-    // # What stands lawfully between a billed quantity and a measured one
+    // Two things may stand between a billed and a measured quantity, and the rating states both:
     //
-    // Two things, and the rating states both on the record:
+    // - a `step_size` bills up to one block more `[OCPI 2.3.0 §mod_cdrs_step_size]`;
+    // - a dimension no element matched has "no costs for that Tariff Dimension"
+    //   `[OCPI 2.3.0 §Tariff]`, as in "the first 10 kWh are free".
     //
-    // - a `step_size` bills up to one block **more** than was delivered
-    //   `[OCPI 2.3.0 §mod_cdrs_step_size]`;
-    // - a dimension no element matched is charged **nothing** — *"there will be
-    //   no costs for that Tariff Dimension"* `[OCPI 2.3.0 §Tariff]` — which is
-    //   how a promotional first tier and a night-only energy price are written.
-    //
-    // Comparing the billed figure against the record read the second as an
-    // arithmetic fault: a lawful "the first 10 kWh are free" tariff priced 20 of
-    // a 30 kWh session, and this **blocked the record** — so the builder emitted
-    // a document its own validator refused, `emob-billing` declined to invoice a
-    // session that had been delivered and charged for, and the whole month
-    // stopped. The first excuse was the mirror image: any block note at all
-    // waved through *any* excess, so a partner declaring a `step_size` could
-    // over-bill without bound (D258).
-    //
-    // So the comparison is against the rating's own account of what was
-    // delivered — `emob_tariff::Rated::accounted_quantity_for`, which is the
-    // billed quantity less the block it declared plus the quantity it reported
-    // unpriced. Exact, and what is left over is a price computed for a different
-    // session, which is the one thing this finding is for.
+    // `emob_tariff::Rated::accounted_quantity_for` takes both into account exactly. Any difference
+    // left means that the price was computed for another session.
     match cost.rated.amount_for(Dimension::Energy) {
         Some(_) => {
             let accounted = cost.rated.accounted_quantity_for(Dimension::Energy);
@@ -715,36 +596,19 @@ fn check_cost(cdr: &Cdr, cost: &crate::cdr::Cost, findings: &mut Vec<Finding>) {
         }
     }
 
-    // …and the quantity the time was charged against, which nothing checked:
-    // the energy on a record is compared with the record's own periods and the
-    // minutes were not. `[AFIR Art. 5(4)]` prices occupancy per minute, so the
-    // minutes are the half of a roaming settlement most often disputed.
+    // The minutes too: occupancy is priced per minute `[AFIR Art. 5(4)]`.
     //
-    // Read in whole seconds — the unit `base_quantity_for` reports and the one
-    // the amount was computed from — because a duration in hours is not
-    // generally a decimal at all. Subdividing a period at a tariff threshold
-    // conserves whole seconds exactly (every cut lands on one and the last
-    // piece absorbs the remainder), so this is an exact comparison rather than
-    // an approximate one.
+    // Compared in whole seconds, which is exact. A duration in hours often has no exact decimal.
     for dimension in [Dimension::Time, Dimension::ParkingTime] {
-        // The same account the energy check reads, and for the same reason: a
-        // block rounding is an excess the rating declares, so it is subtracted
-        // rather than treated as a blanket excuse. A per-record excuse is the
-        // mere *presence* of a note, which let a partner declaring a `step_size`
-        // bill any number of minutes it liked (D258).
+        // A declared block is subtracted. The mere presence of a rounding note excuses nothing.
         let accounted_by_the_price = cost.rated.accounted_quantity_for(dimension);
-        // Which activity a dimension may be charged against — and the third
-        // one, which may be charged against neither `[OCPI 2.3.0
-        // §mod_cdrs_chargingperiod_class]`. A partner pricing occupancy over
-        // the minutes its own record says *it* withheld power is over-charging,
-        // and this is where it is caught.
+        // Which activity a dimension may be charged against
+        // `[OCPI 2.3.0 §mod_cdrs_chargingperiod_class]`. Minutes in which the operator withheld
+        // power belong to neither.
         let accounted = seconds_of(cdr, |activity| {
             Dimension::pricing(activity) == Some(dimension)
         });
-        // One-sided. Charging for fewer minutes than the record accounts for is
-        // the payer's gain and the specification's own answer to a dimension
-        // nothing matched; charging for more is money the record does not
-        // support.
+        // Only an excess is a fault: charging for fewer minutes is lawful.
         if accounted_by_the_price > accounted {
             findings.push(Finding::CostDurationExceedsRecord {
                 dimension,
@@ -758,19 +622,12 @@ fn check_cost(cdr: &Cdr, cost: &crate::cdr::Cost, findings: &mut Vec<Finding>) {
     check_rating(&cost.rated, CostPart::Session, findings);
 }
 
-/// The reservation half of the money, checked the way the session half is.
+/// The reservation's price, checked like the session's: lines reproduce their amounts, a fee is
+/// charged once, notes travel.
 ///
-/// A reservation is a second [`emob_tariff::Rated`] on the same record, priced
-/// over a window that ran **before** any energy moved
-/// `[OCPI 2.3.0 §mod_tariffs_tariffrestrictions_class]`, and stated on the wire
-/// in its own `total_reservation_cost`. Everything [`check_cost`] asks of the
-/// session applies to it — a line has to reproduce its own amount, a session fee
-/// is charged once, a note has to travel — and none of it was asked, so a
-/// partner's reservation cost was money no check in this report ever read
-/// (D250).
-///
-/// What is *not* asked of it is the energy: a reservation has no meter series,
-/// which is the whole reason `[OCPI 2.3.0]` gives it a separate field.
+/// A reservation is a second [`emob_tariff::Rated`] with its own `total_reservation_cost`
+/// `[OCPI 2.3.0 §mod_tariffs_tariffrestrictions_class]`. Its energy is not checked, because it
+/// has no meter series.
 fn check_reservation_cost(cdr: &Cdr, cost: &crate::cdr::Cost, findings: &mut Vec<Finding>) {
     let Some(rated) = &cost.reservation else {
         return;
@@ -808,16 +665,9 @@ fn check_reservation_cost(cdr: &Cdr, cost: &crate::cdr::Cost, findings: &mut Vec
     check_rating(rated, CostPart::Reservation, findings);
 }
 
-/// What is asked of **any** rating on a record, whichever part it prices.
-///
-/// One function because the questions are one set of questions. Asking them of
-/// the session and not of the reservation is how a partner's `total_reservation_cost`
-/// became the one amount on a CDR that nothing in this report looked at.
+/// What is asked of any rating on a record, whichever part it prices.
 fn check_rating(rated: &Rated, part: CostPart, findings: &mut Vec<Finding>) {
-    // Every line has to reproduce its own amount. Nothing else in this
-    // report reads an amount at all, so without this a partner can state
-    // any total it likes beside a quantity and a price that do not produce
-    // it — see `Finding::LineDoesNotReconcile`.
+    // The only check that reads an amount; see `Finding::LineDoesNotReconcile`.
     for line in &rated.lines {
         if !line.reconciles() {
             let per_unit = emob_tariff::Line::base_units_per_unit(line.dimension);
@@ -831,12 +681,8 @@ fn check_rating(rated: &Rated, part: CostPart, findings: &mut Vec<Finding>) {
         }
     }
 
-    // `FLAT` is *"fixed amount for the whole charging session"*
-    // `[OCPI 2.3.0 §mod_tariffs_tariffdimensiontype_enum]`, and it is the one
-    // dimension no other check here reaches: the energy check compares against
-    // the record's kilowatt-hours and the two time checks against its seconds,
-    // while a session fee is charged against the session itself. A line stating
-    // ninety-six of them reconciles against its own price exactly.
+    // `FLAT` is a "fixed amount for the whole charging session"
+    // `[OCPI 2.3.0 §mod_tariffs_tariffdimensiontype_enum]`. No other check reads it.
     let flat = rated.base_quantity_for(Dimension::Flat);
     if flat > Decimal::ONE {
         findings.push(Finding::FlatChargedMoreThanOnce {
@@ -853,12 +699,8 @@ fn check_rating(rated: &Rated, part: CostPart, findings: &mut Vec<Finding>) {
     }
 }
 
-/// The whole seconds the record's own periods spend in activities `keep`
-/// admits.
-///
-/// The same partition [`Cdr::chargeable`] hands the rating engine, read
-/// straight off the periods so a record whose periods are malformed still gets
-/// a number rather than an error — the malformation is already its own finding.
+/// The whole seconds the record's own periods spend in activities `keep` admits. Read off the
+/// periods and not through [`Cdr::chargeable`], so that malformed periods still give a number.
 fn seconds_of(cdr: &Cdr, keep: impl Fn(Activity) -> bool) -> Decimal {
     let seconds: i64 = cdr
         .periods
@@ -869,11 +711,8 @@ fn seconds_of(cdr: &Cdr, keep: impl Fn(Activity) -> bool) -> Decimal {
     Decimal::from(seconds)
 }
 
-/// The periods, checked against each other and against the session window.
-///
-/// A period's window is the part of its settlement slot the meter series
-/// actually covered, so it must sit inside the session window exactly — no
-/// clamping, no allowance — and it must not contradict its own activity.
+/// The periods, checked against each other and against the session window. A period must lie
+/// inside the session window exactly and must not contradict its own activity.
 fn check_periods(cdr: &Cdr, findings: &mut Vec<Finding>) {
     let mut previous: Option<(time::OffsetDateTime, time::OffsetDateTime)> = None;
     for period in &cdr.periods {
@@ -887,8 +726,7 @@ fn check_periods(cdr: &Cdr, findings: &mut Vec<Finding>) {
                     start: period.start,
                 });
             } else if period.start < prev_end {
-                // Ascending starts, inside the session, summing to the total —
-                // and fifteen minutes of it counted twice.
+                // Ascending starts, inside the session, and fifteen minutes counted twice.
                 findings.push(Finding::PeriodsOverlap {
                     start: period.start,
                     previous_end: prev_end,
@@ -981,11 +819,8 @@ mod tests {
         Cost {
             tariff_id: tariff.id.clone(),
             tariff_fingerprint: tariff.fingerprint(),
-            // Deliberately **not** through `Cdr::rerated_with`: these fixtures
-            // are documents a partner built, and several of them are shapes
-            // this side refuses to build at all — which is the whole point of
-            // a validator. Pricing them through the gated door would refuse
-            // the fixture and test nothing.
+            // Not through `Cdr::rerated_with`: these fixtures are a partner's documents, and some
+            // have shapes that function refuses.
             rated: emob_tariff::rate(tariff, &cdr.chargeable().unwrap()),
             reservation: None,
         }
@@ -1004,8 +839,7 @@ mod tests {
         )
     }
 
-    /// A rating a partner's exporter produced, assembled line by line rather
-    /// than computed — which is the only way these shapes exist.
+    /// A partner's rating, assembled line by line, because `rate` never makes these shapes.
     fn partner_rating(lines: Vec<emob_tariff::Line>) -> emob_tariff::Rated {
         emob_tariff::Rated {
             lines,
@@ -1031,10 +865,8 @@ mod tests {
 
     #[test]
     fn a_session_fee_charged_once_per_period_is_blocked() {
-        // Every line reconciles: 96 × 0.50 is exactly 48.00. The energy matches
-        // the record, the minutes match the record, and the driver is billed
-        // ninety-six session fees for one session. Nothing else in this report
-        // reaches the `FLAT` dimension, so without this check it settles.
+        // 96 × 0.50 is 48.00, so the line reconciles, and energy and minutes match. Only the `FLAT`
+        // check sees ninety-six session fees.
         let mut cdr = good_cdr();
         let tariff = energy_tariff("0.49");
         let mut cost = rated(&cdr, &tariff);
@@ -1053,7 +885,7 @@ mod tests {
             report.findings
         );
 
-        // …and one fee, charged once, is the ordinary record.
+        // One fee, charged once, is the ordinary record.
         let mut ok = good_cdr();
         let mut cost = rated(&ok, &tariff);
         cost.rated.lines.push(flat_line("1", "0.50"));
@@ -1063,9 +895,7 @@ mod tests {
 
     #[test]
     fn a_reservation_cost_is_checked_the_way_the_session_cost_is() {
-        // A reservation line that does not reproduce its own amount. It rode on
-        // the record beside the session, reached `Cost::gross`, crossed OCPI as
-        // `total_reservation_cost` — and no check in this report read it.
+        // A reservation line that does not reproduce its own amount.
         let mut cdr = good_cdr();
         cdr.reservation = Some(emob_tariff::Reservation::honoured(at(-30), at(0)));
         let tariff = energy_tariff("0.49");
@@ -1099,7 +929,7 @@ mod tests {
         cdr.reservation = Some(emob_tariff::Reservation::honoured(at(-30), at(0)));
         let tariff = energy_tariff("0.49");
         let mut cost = rated(&cdr, &tariff);
-        // …and billed for two.
+        // Billed for two.
         cost.reservation = Some(partner_rating(vec![emob_tariff::Line {
             dimension: Dimension::Time,
             quantity: dec("2"),
@@ -1119,10 +949,7 @@ mod tests {
 
     #[test]
     fn a_priced_reservation_with_no_window_is_blocked() {
-        // The shape a partner's record takes: OCPI carries
-        // `total_reservation_cost` and nothing that says when the reservation
-        // ran. An amount nothing places in time cannot be checked or re-rated,
-        // and has no dates to state on an invoice line.
+        // OCPI carries `total_reservation_cost` and no field for when the reservation ran.
         let mut cdr = good_cdr();
         let tariff = energy_tariff("0.49");
         let mut cost = rated(&cdr, &tariff);
@@ -1152,7 +979,7 @@ mod tests {
                 .blocking()
                 .any(|f| matches!(f, Finding::CostCurrencyMismatch { .. }))
         );
-        // …and the total the record states is the one that cannot be trusted.
+        // The total the record states is the one that cannot be trusted.
         assert!(!report.is_settleable());
     }
 
@@ -1165,10 +992,8 @@ mod tests {
 
     #[test]
     fn overlapping_periods_bill_a_minute_twice_and_are_blocked() {
-        // Ascending starts, inside the session, and the energy still sums to
-        // the record's own total — so every other check here passes. What the
-        // record contains is fifteen minutes in two periods, which an occupancy
-        // fee `[AFIR Art. 5(4)]` charges for twice.
+        // Ascending starts, inside the session, and the energy sums to the total; but fifteen
+        // minutes are in two periods, and an occupancy fee charges them twice `[AFIR Art. 5(4)]`.
         let mut cdr = good_cdr();
         cdr.periods = vec![period(0, 30, "10.000"), period(15, 30, "8.000")];
 
@@ -1195,9 +1020,8 @@ mod tests {
 
     #[test]
     fn a_line_that_does_not_explain_its_own_amount_is_blocked() {
-        // The one number the payer pays, and until now nothing in this report
-        // read it: `CostEnergyMismatch` compares the priced *quantity* against
-        // the record's energy, so an amount can be anything at all.
+        // `CostEnergyMismatch` compares the priced *quantity* only, so the amount needs a check of
+        // its own.
         let mut cdr = good_cdr();
         let tariff = energy_tariff("0.49");
         let mut cost = rated(&cdr, &tariff);
@@ -1219,8 +1043,7 @@ mod tests {
         assert!(!report.is_settleable());
         assert!(report.reasons().any(|r| r.contains("come to 8.82")));
 
-        // …and the untouched rating reconciles, so this cannot fire on a record
-        // this crate priced.
+        // A rating made here reconciles.
         let mut honest = good_cdr();
         honest.cost = Some(rated(&honest, &tariff));
         assert!(
@@ -1360,10 +1183,8 @@ mod tests {
 
     #[test]
     fn a_session_starting_mid_slot_reports_the_slot_and_the_window_separately() {
-        // The first period belongs to the quarter hour beginning 10:00 and runs
-        // from 10:07, because that is when the session began. Both facts are
-        // true; a record that states only the first has a period starting
-        // before its own session.
+        // The first period belongs to the quarter hour beginning 10:00 and runs from 10:07, when
+        // the session began.
         let cdr = Cdr {
             started_at: at(7),
             ended_at: at(23),
@@ -1404,8 +1225,7 @@ mod tests {
 
     #[test]
     fn a_price_computed_for_a_different_quantity_blocks_settlement() {
-        // The settlement fault that costs the most to unwind: euros that were
-        // computed from a session other than the one the record describes.
+        // A price computed from another session than the one the record describes.
         let mut cdr = good_cdr();
         cdr.cost = Some(rated(&cdr, &energy_tariff("0.49")));
         assert!(validate(&cdr).is_settleable());
@@ -1427,18 +1247,9 @@ mod tests {
 
     #[test]
     fn a_quantity_the_rating_gave_away_is_not_a_quantity_it_got_wrong() {
-        // "The first 10 kWh are free, then 0.49" — written the way `[OCPI 2.3.0
-        // §Tariff]`'s per-dimension rule invites, with the energy element
-        // restricted and nothing behind it. The specification answers a
-        // dimension nothing matched with *"there will be no costs for that
-        // Tariff Dimension"*, so this is a price, not a fault.
-        //
-        // Comparing the billed quantity against the record read it as one and
-        // **blocked** the record. `CdrBuilder` has no such gate, so the builder
-        // emitted a document its own validator refused — and `emob-billing`
-        // refuses to invoice what `validate` blocks, so a delivered, charged
-        // session stopped a whole month's billing over a promotional tariff
-        // (D258).
+        // "The first 10 kWh are free, then 0.49": nothing matches the first ten, and "there will be
+        // no costs for that Tariff Dimension" `[OCPI 2.3.0 §Tariff]`. That is a price and not a
+        // fault.
         let mut cdr = good_cdr();
         let mut promo = energy_tariff("0.49");
         promo.elements[0].restrictions.min_kwh = Some(dec("10"));
@@ -1454,8 +1265,7 @@ mod tests {
             "a promotional first tier is a price: {:?}",
             report.reasons().collect::<Vec<_>>()
         );
-        // …and the quantity nobody was charged for still travels, as the
-        // warning it is.
+        // The quantity nobody was charged for is still a warning.
         assert!(report.warnings().any(|f| matches!(
             f,
             Finding::RatingNote { note, .. } if note.contains("10.000 kWh was not charged")
@@ -1464,12 +1274,8 @@ mod tests {
 
     #[test]
     fn a_declared_block_excuses_the_block_and_not_whatever_sits_beside_it() {
-        // The mirror of the case above. A `step_size` bills up to one block
-        // more than was delivered, lawfully — and a per-record excuse is the
-        // mere *presence* of the note, so a partner declaring a block on the
-        // dimension could over-bill it without bound. The block a rating
-        // declares is now subtracted, exactly, and the remainder is the fault
-        // (D258).
+        // A `step_size` may bill up to one block more than was delivered. Only the declared block
+        // is excused.
         let mut cdr = good_cdr();
         let mut tariff = energy_tariff("0.49");
         tariff.elements[0]
@@ -1528,11 +1334,8 @@ mod tests {
 
     #[test]
     fn a_lawful_per_minute_tariff_settles_and_says_it_priced_no_energy() {
-        // `quantity_for` sums the lines of a dimension and returns zero for a
-        // dimension with none, so comparing it unconditionally read "this
-        // tariff charges nothing per kWh" as "this price was computed for
-        // 0 kWh" — and refused every per-minute tariff below 50 kW, which
-        // `[AFIR Art. 5(4)]` permits, as a blocking arithmetic fault.
+        // A tariff per minute has no energy line. It is lawful below 50 kW `[AFIR Art. 5(4)]` and
+        // must not read as "priced for 0 kWh".
         let mut cdr = good_cdr();
         let by_the_minute = Tariff::simple(
             "t".parse().unwrap(),
@@ -1552,8 +1355,7 @@ mod tests {
             "a 22 kW post priced per minute is an ordinary product: {:?}",
             report.blocking().collect::<Vec<_>>()
         );
-        // …and the fact is still reported, because a dropped energy line looks
-        // exactly like this and the record alone cannot tell them apart.
+        // Still reported, because a dropped energy line looks the same.
         assert!(
             report
                 .warnings()
@@ -1570,11 +1372,8 @@ mod tests {
 
     #[test]
     fn a_price_charging_for_more_minutes_than_the_record_spans_is_blocked() {
-        // The duration counterpart of `CostEnergyMismatch`, and the half that
-        // nothing checked: the energy on a record was compared with its own
-        // periods and the minutes were not. `[AFIR Art. 5(4)]` prices occupancy
-        // per minute, which is the half of a roaming settlement most often
-        // disputed.
+        // The duration counterpart of `CostEnergyMismatch`: occupancy is priced per minute
+        // `[AFIR Art. 5(4)]`.
         let mut cdr = good_cdr();
         let per_hour = Tariff::simple(
             "t".parse().unwrap(),
@@ -1617,11 +1416,8 @@ mod tests {
 
     #[test]
     fn a_price_charging_for_fewer_minutes_than_the_record_spans_is_not_a_fault() {
-        // The one-sidedness is the point. An occupancy fee that begins after
-        // four hours prices nothing on a thirty-minute session, and a dimension
-        // no element matched costs nothing at all `[OCPI 2.3.0 §Tariff]` — so a
-        // shortfall is the ordinary shape of a lawful tariff, and refusing it
-        // would refuse revenue nobody was charged.
+        // An occupancy fee that begins after four hours prices nothing on a thirty-minute session,
+        // and a dimension no element matched costs nothing `[OCPI 2.3.0 §Tariff]`.
         let mut cdr = good_cdr();
         let late_fee = Tariff {
             elements: vec![emob_tariff::TariffElement {
@@ -1733,18 +1529,15 @@ mod tests {
 
     #[test]
     fn a_block_on_the_occupancy_fee_does_not_excuse_the_kilowatt_hours() {
-        // The excuse above is per dimension rather than per record, because any
-        // `RoundedToBlock` note anywhere suppressed `CostEnergyMismatch`, which
-        // is the one blocking finding here that catches a partner pricing a
-        // different session's energy. A tariff with a block on its occupancy fee
-        // — a perfectly ordinary shape — switched that check off.
+        // The rounding note counts per dimension: a block on the occupancy fee does not excuse a
+        // mismatch of the energy.
         let mut cdr = good_cdr();
         let mut tariff = energy_tariff("0.49");
         // A time block that will round, on a dimension this record does charge.
         tariff.elements[0]
             .components
             .push(PriceComponent::new(Dimension::ParkingTime, dec("6.00")).with_step_size(3600));
-        // …and a period the tariff will price as occupancy, so the note fires.
+        // A period the tariff will price as occupancy, so the note fires.
         cdr.periods.push(ChargingPeriod {
             quarter_hour: QuarterHour::containing(at(30)),
             start: at(30),
@@ -1789,10 +1582,8 @@ mod tests {
 
     #[test]
     fn a_period_that_moved_energy_while_not_charging_contradicts_itself() {
-        // The two fields are a claim about one interval. A partner whose
-        // exporter marks a period as occupancy while reporting energy across it
-        // has produced a record that is billed at the wrong rate whichever
-        // field the reader believes.
+        // A partner that marks a period as occupancy and reports energy across it bills the wrong
+        // rate, whichever field is right.
         let mut cdr = good_cdr();
         cdr.periods[1].activity = Activity::Parked;
 

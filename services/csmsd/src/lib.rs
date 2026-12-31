@@ -1,38 +1,19 @@
 //! The CSMS: what a charging station connects to.
 //!
-//! # Two ledgers, side by side, doing different jobs
+//! # Two questions about the same traffic
 //!
-//! A CSMS has to answer two questions about the same traffic, and conflating
-//! them is how a platform bills a number nothing signed.
+//! - Did the traffic arrive? A transaction in the journal keeps the `seqNo`s it has seen, so
+//!   gaps and retries are recognised, also after a restart.
+//! - What may be billed? The signed OCMF register, in exact decimal, through `emob-ocpp`,
+//!   `emob-eichrecht` and `emob-cdr`. [`emob_ocpp::TransactionEvent`] has no field for a float.
 //!
-//! **Did the traffic arrive?** — every event accounted for, the sequence
-//! complete, a retry recognised as a retry. That is `ocpp-kit`'s
-//! [`ocpp_kit::csms::ledger::Ledger`], fed from its version-neutral
-//! [`ocpp_kit::csms::events`] view. It carries meter values as `f64`,
-//! which is exactly right for the question it answers.
+//! # What is here
 //!
-//! **What may be billed?** — the signed OCMF register, in exact decimal,
-//! through the Eichrecht chain. That is `emob-ocpp` into `emob-eichrecht` into
-//! `emob-cdr`.
+//! Sockets, routing and bookkeeping. The rules that read OCPP (where 1.6 puts the signed data,
+//! what a `chargingState` means, when a reading is clock-aligned) are in `emob-ocpp`.
 //!
-//! The two run **beside** each other here, never one instead of the other, and
-//! the type system keeps them apart: nothing in the billing path can see an
-//! `f64`, because [`emob_ocpp::TransactionEvent`] has no field for one.
-//!
-//! # What is thin, and why that is the point
-//!
-//! Everything below is sockets, routing and bookkeeping. The parts that could
-//! be *wrong* — which field holds the signed data in 1.6, whether a reading is
-//! clock-aligned, what a `chargingState` means, whether a retry is a second
-//! reading — are in `emob-ocpp` and under test there. A daemon is the worst
-//! place to keep a rule, because CI does not run it.
-//!
-//! # The one piece of protocol the daemon owns
-//!
-//! OCPP 1.6 assigns a transaction id in the **response** to `StartTransaction`,
-//! not in the request — so the CSMS allocates it, and every later message
-//! carries it back. 2.x has the station allocate it instead. That asymmetry has
-//! to live somewhere with state, which is here.
+//! OCPP 1.6 assigns a transaction id in the response to `StartTransaction`, so the CSMS
+//! allocates it here, and every later message carries it. In 2.x the station allocates it.
 
 #![forbid(unsafe_code)]
 use core::future::Future;
@@ -47,7 +28,6 @@ use emob_ocpp::{Transaction, TransactionEvent};
 use emob_service::Actor;
 use emob_service::journal::{Folded, Journal, JournalError};
 use ocpp_kit::csms::events::{Observed, WarningKind, observe_v16, observe_v21, observe_v201};
-use ocpp_kit::csms::ledger::{Ingested, Ledger};
 use ocpp_kit::engine::IncomingRequest;
 use ocpp_kit::rpc::CallError;
 use ocpp_kit::transport::{BoxFuture, Ctx, Handler};
@@ -58,10 +38,12 @@ use tracing::Instrument as _;
 pub mod agent;
 pub mod authorize;
 pub mod carrier;
+pub mod certificates;
 pub mod daemon;
 pub mod display;
 pub mod edge;
 pub mod estate;
+pub mod feed_back;
 mod investigation;
 pub mod journal;
 pub mod ocsp;
@@ -69,7 +51,8 @@ pub mod outbox;
 pub mod pnc;
 pub mod price;
 pub mod provider_price;
-pub mod provisioning;
+pub mod queue;
+pub mod quota;
 pub mod read;
 pub mod receipt;
 pub mod registry;
@@ -77,11 +60,13 @@ pub mod reliability;
 pub mod remote;
 pub mod reservation;
 mod roaming;
+pub mod site;
 pub mod station;
 
 pub use authorize::{Answer, Authorize, Status};
 pub use journal::{Delivery, DeliveryState, Event, Key, Open, Presented, State, Target};
-pub use provisioning::{ChargePoint, Provisioning};
+pub use registry::ChargePoint;
+pub use roaming::AGENTD_TAKES;
 
 /// What became of one transaction.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -93,30 +78,20 @@ pub enum Outcome {
         key: String,
         /// How much it billed.
         energy: String,
-        /// How many duplicate records the transport delivered on the way.
-        ///
-        /// Zero on a quiet link. A retry is how OCPP guarantees delivery and is
-        /// not a fault — but a link that retries constantly is one an operator
-        /// wants to know about, and the number is invisible once the duplicates
-        /// are dropped.
+        /// How many duplicate records the transport delivered on the way. A retry is normal in
+        /// OCPP; a high number points to a bad link.
         retries: usize,
-        /// `seqNo`s the station never delivered, when the link lost some, as
-        /// inclusive ranges.
+        /// `seqNo`s the station never delivered, as inclusive ranges; empty on a complete
+        /// transaction.
         ///
-        /// Empty on a complete transaction. The record still settles and its
-        /// energy is still the signed register's — a gap that swallowed a
-        /// signed value would have broken the chain's own pagination and been
-        /// refused — but the transaction's **shape** has a hole in it, and the
-        /// occupancy `[AFIR Art. 5(4)]` prices per minute is read off that
-        /// shape. An operator holding a disputed occupancy fee needs to know
-        /// this record is one of these.
+        /// The record still settles: its energy is the signed register's, and a lost signed value
+        /// would have broken the chain's own pagination. The transaction's shape has a hole, and
+        /// the occupancy fee per minute is read off that shape `[AFIR Art. 5(4)]`, which matters
+        /// when a driver disputes it.
         gap: Vec<[i32; 2]>,
     },
-    /// The transaction reached no billable record, and why.
-    ///
-    /// Never a silent drop: the fleet simulator's rule applies to the daemon
-    /// too — every kilowatt-hour a meter moved either reaches a settled record
-    /// or is refused with a reason somebody can act on.
+    /// The transaction reached no billable record, and why. Every kilowatt-hour a meter moved
+    /// either settles or is refused with a reason.
     Refused {
         /// Which station.
         identity: String,
@@ -124,21 +99,15 @@ pub enum Outcome {
         transaction: String,
         /// What the chain said, in the order it said it.
         reasons: Vec<String>,
-        /// The evidence chain's findings, typed and cited — empty when the
-        /// refusal came from somewhere other than the evidence (a tariff the
-        /// point may not offer, a transaction with no id, a ledger conflict).
-        /// What an operator page words as *"warum?"*.
+        /// The evidence chain's findings, typed and cited. Empty when the refusal came from
+        /// elsewhere, such as a tariff the point may not offer, a transaction without an id, or a
+        /// ledger conflict.
         findings: Vec<emob_eichrecht::Finding>,
     },
-    /// The ledger already held this record, so nothing changed and nothing is
-    /// billed twice.
+    /// The ledger already held this record, so nothing changed and nothing is billed twice.
     ///
-    /// A **success**, and reported apart from [`Self::Settled`] rather than
-    /// folded into it: the money was recognised at the first offer, so counting
-    /// this one would double it, and reporting it as a refusal would put a
-    /// settled session in the operator's failure queue. OCPP guarantees
-    /// delivery by retrying, so this is the ordinary shape of a flaky link
-    /// rather than a fault.
+    /// Separate from [`Self::Settled`], which would count the money twice, and from a refusal,
+    /// because the session did settle. This is what a retry on a flaky link looks like.
     AlreadySettled {
         /// Which record.
         key: String,
@@ -147,12 +116,9 @@ pub enum Outcome {
     },
     /// A station is signing with a key it was not provisioned with.
     ///
-    /// Not a refusal on its own — the chain will refuse the session anyway, by
-    /// its own rules and against the registry. It is reported separately
-    /// because it has a **different fix**: a meter was swapped and nobody told
-    /// the registry, and every session from this station will be unbillable
-    /// until somebody does. Catching that on the first signed value rather than
-    /// after a week of them is the difference between an alert and an audit.
+    /// The chain refuses the session against the registry anyway. It is reported separately because
+    /// its fix is another: a meter was swapped and the registry was not told, and until it is, no
+    /// session of this station can be billed.
     KeyMismatch {
         /// Which station.
         identity: String,
@@ -161,35 +127,20 @@ pub enum Outcome {
     },
     /// A billable event arrived for a transaction that had already ended.
     ///
-    /// The operational ledger answers this — `[ocpp_kit::csms::Ingested]`'s
-    /// `AfterEnd` — and the answer has to be **read**: dropped, a straggler
-    /// re-opens a transaction that had already settled and the chain builds a
-    /// second record from whatever that one message carried. On 1.6 that is a
-    /// **refusal** naming a metrology fault that does not exist; on 2.x it is a
-    /// restated total, which is the one outcome that needs a human (D306).
-    ///
-    /// Reported rather than dropped, because the signed value it carries is
-    /// energy that is **not** on the record that settled: a station that keeps
-    /// sending after its own `Ended` is one whose sessions are being billed
-    /// short, and the fix is at the station rather than here.
+    /// It opens no second transaction. It is reported, because the signed value it carries is not
+    /// on the record that settled: a station that keeps sending after its own `Ended` is billed
+    /// short, and the fix is at the station.
     AfterTheEnd {
         /// Which station.
         identity: String,
         /// Which transaction.
         transaction: String,
     },
-    /// A station sent a public key beside its signed value and the key does not
-    /// decode.
+    /// A station sent a public key beside its signed value and the key does not decode.
     ///
-    /// Not fatal to billing on its own: the key that decides anything comes
-    /// from the registry, out of band `[OCMF §Relation of Serial Numbers]`, and
-    /// the chain verifies against that. It is reported because it has its own
-    /// fix — a station whose claimed key is unreadable is one whose provisioning
-    /// nobody can **check** against the cabinet, so the comparison D186 exists
-    /// for silently stops happening and a swapped meter stops being noticed.
-    ///
-    /// Skipping it is the shape this workspace keeps finding: the rule written
-    /// down on the error variant, and the code going `continue` past it.
+    /// Billing goes on: the key that decides comes from the registry, out of band
+    /// `[OCMF §Relation of Serial Numbers]`. It is reported because the claimed key cannot be
+    /// compared with the registry, so a swapped meter would go unnoticed.
     UnreadableClaimedKey {
         /// Which station.
         identity: String,
@@ -206,6 +157,10 @@ pub struct CdrDelivery<'a> {
     pub cdr: &'a Cdr,
     /// Whom it bills.
     pub token: &'a Presented,
+    /// What the driver is owed for it, where the record is energy the car fed
+    /// back. A record without one is a draw.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub feed_back: Option<&'a emob_cdr::FeedBackCredit>,
     /// The signed OCMF records it rests on, as the station sent them.
     pub signed: Vec<String>,
     /// Present only on the private billing delivery for a native agreement.
@@ -213,12 +168,12 @@ pub struct CdrDelivery<'a> {
     pub retail: Option<&'a RetailAuthorization>,
     /// The station that ran it.
     pub station: &'a str,
-    /// The point and its place, from the registry (spec 021).
+    /// The point and its place, from the registry.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub point: Option<CdrPoint>,
 }
 
-/// What a CDR's location is built from (spec 021).
+/// What a CDR's location is built from.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct CdrPoint {
     /// The EVSE id.
@@ -231,62 +186,90 @@ pub struct CdrPoint {
     pub location: emob_service::estate::Location,
 }
 
-/// The heartbeat interval every `BootNotificationResponse` hands a station, in
-/// seconds — and the silence after which the operator page calls it silent.
+impl CdrPoint {
+    /// The point of a station as it was registered.
+    #[must_use]
+    pub fn of(station: &emob_service::estate::Station) -> Self {
+        Self {
+            evse: station.evse.clone(),
+            connector: station.connector,
+            rated_power_kw: station.rated_power_kw,
+            location: station.location.clone(),
+        }
+    }
+}
+
+/// The heartbeat interval every `BootNotificationResponse` hands a station, in seconds.
 pub const HEARTBEAT_SECS: i32 = 300;
+
+/// How long a station may be silent before it counts as offline: two
+/// heartbeats, so one that comes a second late does not.
+pub const OFFLINE_AFTER: time::Duration = time::Duration::seconds(2 * HEARTBEAT_SECS as i64);
+
+/// How long a charge the station left open may still end after it started the
+/// next one.
+const SUPERSEDED_FOR: time::Duration = time::Duration::days(1);
 
 /// The CSMS.
 pub struct Csmsd<J: Journal> {
     public_plans: provider_price::PlansByPoint,
-    /// Partner CPOs' points a plan is offered at, by EVSE id (spec 043).
+    /// Partner CPOs' points a plan is offered at, by EVSE id.
     external_points: std::collections::BTreeMap<String, emob_service::estate::ExternalPoint>,
     party: PartyId,
     registry: KeyRegistry,
     authority: Arc<dyn Authorize>,
-    /// The operational view: arrival, sequence, retries. Meter values as `f64`,
-    /// which is right for the question it answers and never leaves this field.
-    operational: Mutex<Ledger>,
     /// Everything else, folded from the journal.
     pub(crate) folded: Mutex<Folded<State, Event, J>>,
-    /// When each station was last heard from — about the link. Only the
-    /// *transitions* are journalled (`Online`, `Offline`, spec 012); a
-    /// heartbeat a minute is not a fact.
+    /// When each station was last heard from, for the link. Only the *transitions* are journalled
+    /// (`Online`, `Offline`), not each heartbeat.
     presence: Mutex<std::collections::BTreeMap<String, time::OffsetDateTime>>,
     /// When this process started; nothing heard before it is known.
     started: time::OffsetDateTime,
     /// Earliest trusted connector source time in the configured publication clock domain.
     publication_since: time::OffsetDateTime,
-    /// The key receipts are minted under (spec 003). `None` is a CSMS that
+    /// The key receipts are minted under. `None` is a CSMS that
     /// issues none — a test that does not look at them; the daemon always
     /// sets one.
     receipts: Option<receipt::Receipts>,
-    /// The Plug & Charge pools whose contracts this CSMS accepts (spec 053).
+    /// The Plug & Charge pools whose contracts this CSMS accepts.
     pools: emob_pnc::PoolRegistry,
     responders: ocsp::Responders,
     /// The stations that show their receipt link, and the CSMS that reaches
-    /// them (spec 011). Set once the CSMS is built, after this value is.
-    display: std::sync::OnceLock<(display::Display, ocpp_kit::transport::CsmsHandle)>,
-    /// Where `at` on the facts that end an attempt comes from (spec 007).
+    /// them. Set once the CSMS is built, after this value is.
+    handle: std::sync::OnceLock<ocpp_kit::transport::CsmsHandle>,
+    /// Stations a reservation is being asked of now.
+    reserving: Mutex<std::collections::BTreeSet<String>>,
+    /// Where `at` on the facts that end an attempt comes from.
     clock: emob_service::Clock,
     /// The `[[subscribers]]` that take `de.emob.cdr.issued`, by name.
     subscribers: Vec<String>,
     /// What every record is emitted as: this deployment's `csmsd`.
     emitter: emob_service::cloudevent::Emitter,
-    /// The estate's tariffs, which a registered station names (spec 021).
+    /// The estate's tariffs, which a registered station names.
     tariffs: std::collections::BTreeMap<String, emob_tariff::TariffHistory>,
     /// The provider `empd` runs: a card it did not issue is a roaming
-    /// partner's, and its sessions are announced (spec 051). `None` announces
+    /// partner's, and its sessions are announced. `None` announces
     /// none.
     provider: Option<PartyId>,
     /// `[[subscribers]]` by name, with the types they take, for the live
     /// updates beside `roamd`.
     announcing: Vec<(String, Vec<String>)>,
+    /// The announcements the THG-Quote is calculated with.
+    quota: quota::Terms,
+    /// Whether the estate runs emob's agents, who are told as well.
+    agents_told: bool,
     /// The status last announced per station.
-    statuses: Mutex<std::collections::BTreeMap<String, String>>,
+    statuses: Mutex<std::collections::BTreeMap<String, (String, Option<String>)>>,
     /// When each partner session was last announced.
     paced: Mutex<std::collections::BTreeMap<Key, time::OffsetDateTime>>,
-    /// The grid operator's feeders and the stations on each (spec 060).
+    /// The CA stations' certificate requests are signed with.
+    station_ca: Option<certificates::StationCa>,
+    /// The grid operator's feeders and the stations on each.
     feeders: Vec<(emob_smart::Feeder, std::collections::BTreeSet<String>)>,
+    /// The § 14a sites this CSMS sends limits for.
+    pub(crate) sites: site::Sites,
+    /// The sites where cars may feed energy back.
+    pub(crate) feed_back: feed_back::Sites,
 }
 
 impl<J: Journal> core::fmt::Debug for Csmsd<J> {
@@ -298,15 +281,12 @@ impl<J: Journal> core::fmt::Debug for Csmsd<J> {
 }
 
 impl<J: Journal> Csmsd<J> {
-    /// A CSMS whose state is what `journal` says it is.
+    /// A CSMS whose state is what `journal` says it is. Each attempt is counted on its day in
+    /// `zone`, the estate's `[desk] time_zone`.
     ///
     /// # Errors
     ///
-    /// [`JournalError`] when the journal does not chain or holds a fact this
-    /// build cannot read — a CSMS that started anyway would be billing from a
-    /// ledger nobody can account for.
-    /// Each attempt is counted on its day in `zone` — the estate's `[desk]
-    /// time_zone`.
+    /// [`JournalError`] when the journal does not chain or holds a fact this build cannot read.
     pub fn open(
         party: PartyId,
         registry: KeyRegistry,
@@ -321,7 +301,6 @@ impl<J: Journal> Csmsd<J> {
             party,
             registry,
             authority,
-            operational: Mutex::new(Ledger::default()),
             folded: Mutex::new(Folded::open(State::new(zone), journal, journal::apply)?),
             presence: Mutex::new(std::collections::BTreeMap::new()),
             started,
@@ -329,27 +308,47 @@ impl<J: Journal> Csmsd<J> {
             receipts: None,
             pools: emob_pnc::PoolRegistry::new(),
             responders: ocsp::Responders::default(),
-            display: std::sync::OnceLock::new(),
+            handle: std::sync::OnceLock::new(),
+            reserving: Mutex::new(std::collections::BTreeSet::new()),
             clock: emob_service::system_clock(),
             subscribers: Vec::new(),
             public_plans: std::collections::BTreeMap::new(),
             external_points: std::collections::BTreeMap::new(),
             tariffs: std::collections::BTreeMap::new(),
             feeders: Vec::new(),
+            sites: site::Sites::default(),
+            feed_back: feed_back::Sites::default(),
+            station_ca: None,
             provider: None,
             announcing: Vec::new(),
+            quota: quota::Terms::default(),
+            agents_told: false,
             statuses: Mutex::new(std::collections::BTreeMap::new()),
             paced: Mutex::new(std::collections::BTreeMap::new()),
         })
     }
 
-    /// Announce partner sessions and point status (spec 051): `provider` is
+    /// Announce partner sessions and point status: `provider` is
     /// the party whose cards stay here, and `subscribers` names each
     /// `[[subscribers]]` entry with the type patterns it takes.
     #[must_use]
     pub fn roaming(mut self, provider: PartyId, subscribers: Vec<(String, Vec<String>)>) -> Self {
         self.provider = Some(provider);
         self.announcing = subscribers;
+        self
+    }
+
+    /// Calculate the THG-Quote with `terms`.
+    #[must_use]
+    pub fn claiming(mut self, terms: quota::Terms) -> Self {
+        self.quota = terms;
+        self
+    }
+
+    /// Tell `agentd` of a point that changed and a session that was refused.
+    #[must_use]
+    pub const fn telling_agentd(mut self, told: bool) -> Self {
+        self.agents_told = told;
         self
     }
 
@@ -377,7 +376,7 @@ impl<J: Journal> Csmsd<J> {
     }
 
     /// Issue a receipt for every transaction that settles or is refused at
-    /// settlement, under `receipts` (spec 003).
+    /// settlement, under `receipts`.
     #[must_use]
     pub fn issuing_receipts(mut self, receipts: receipt::Receipts) -> Self {
         self.receipts = Some(receipts);
@@ -385,7 +384,7 @@ impl<J: Journal> Csmsd<J> {
     }
 
     /// Accept Plug & Charge contracts that reach a root one of `pools`
-    /// publishes `[V2G2-925]` (spec 053). Without it, a forwarded contract
+    /// publishes `[V2G2-925]`. Without it, a forwarded contract
     /// certificate is refused, and the reason says that no pool is configured.
     #[must_use]
     pub fn trusting(mut self, pools: emob_pnc::PoolRegistry) -> Self {
@@ -393,8 +392,107 @@ impl<J: Journal> Csmsd<J> {
         self
     }
 
+    /// Sign stations' certificate requests with `ca`.
+    #[must_use]
+    pub fn signing_for_stations(mut self, ca: Option<certificates::StationCa>) -> Self {
+        self.station_ca = ca;
+        self
+    }
+
+    /// Answer a station's `SignCertificate`: whether its request is signed. A
+    /// signed certificate is journalled, then sent once this answer is out.
+    fn sign_certificate(
+        &self,
+        by: &Actor,
+        identity: &Identity,
+        action: &str,
+        csr: &str,
+        reply: certificates::Reply,
+    ) -> Result<bool, CallError> {
+        let Some(ca) = &self.station_ca else {
+            return Err(CallError::not_supported(action));
+        };
+        let known = self.known(identity.as_str()).unwrap_or_default();
+        let now = self.now();
+        let today = known
+            .signed
+            .iter()
+            .filter(|(at, _)| now - *at < time::Duration::days(1))
+            .count();
+        let serial = known
+            .identity
+            .as_ref()
+            .and_then(|(said, _)| said.serial.as_deref());
+        // A certificate is valid in real time, whatever clock prices a charge.
+        let signed = if today < certificates::PER_DAY {
+            ca.sign(
+                identity.as_str(),
+                serial,
+                csr,
+                emob_service::system_clock()(),
+            )
+        } else {
+            Err(format!(
+                "{today} certificates were signed for it within a day"
+            ))
+        };
+        let signed = match signed {
+            Ok(signed) => signed,
+            Err(why) => {
+                tracing::warn!(station = %identity, "a certificate request was refused: {why}");
+                self.reported(
+                    by,
+                    identity,
+                    station::security("CertificateRequestRefused", Some(&why)),
+                )?;
+                return Ok(false);
+            }
+        };
+        self.record(
+            by,
+            Event::CertificateSigned {
+                station: identity.to_string(),
+                certificate: signed.certificate,
+                at: now,
+            },
+        )?;
+        let session = self
+            .handle
+            .get()
+            .and_then(|handle| handle.session(identity));
+        if let Some(session) = session {
+            let station = identity.clone();
+            tokio::spawn(async move {
+                // After the `SignCertificateResponse`.
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                let status = certificates::send(&session, reply, signed.chain).await;
+                tracing::info!(%station, ?status, "sent a signed certificate");
+            });
+        }
+        Ok(true)
+    }
+
+    /// Ask a connected station to request a new certificate; its word, or
+    /// `None` when it is not connected.
+    pub async fn ask_for_certificate_request(
+        &self,
+        station: &emob_service::estate::Station,
+    ) -> Option<Result<String, String>> {
+        let session = self
+            .handle
+            .get()?
+            .session(&Identity::new(&station.identity).ok()?)?;
+        Some(certificates::ask(&session, station.ocpp).await)
+    }
+
+    /// Whether this CSMS signs station certificates.
+    #[must_use]
+    pub const fn signs_certificates(&self) -> bool {
+        self.station_ca.is_some()
+    }
+
     /// Relay a station's `GetCertificateStatus` to `responders`, and to no
-    /// other (spec 054). Without it, the request is answered `Failed`.
+    /// other. Without it, the request is answered `Failed`.
     #[must_use]
     pub fn relaying_ocsp(mut self, responders: ocsp::Responders) -> Self {
         self.responders = responders;
@@ -402,7 +500,7 @@ impl<J: Journal> Csmsd<J> {
     }
 
     /// The OCSP response a station asked for, base64, at most `max_len`
-    /// characters (spec 054).
+    /// characters.
     async fn certificate_status(
         &self,
         identity: &Identity,
@@ -430,22 +528,32 @@ impl<J: Journal> Csmsd<J> {
         outcome
     }
 
-    /// Show each receipt link on the stations `display` names, through
-    /// `handle` (spec 011). A second call is ignored.
-    pub fn showing_receipts(
-        &self,
-        display: display::Display,
-        handle: ocpp_kit::transport::CsmsHandle,
-    ) {
-        let _ = self.display.set((display, handle));
+    /// Reach the connected stations through `handle`: to show a receipt, start a
+    /// charge, or end the session of a station whose credential changed. A
+    /// second call is ignored.
+    pub fn reaching(&self, handle: ocpp_kit::transport::CsmsHandle) {
+        let _ = self.handle.set(handle);
     }
 
-    /// The price on a booted station's own display, when the estate asks for
-    /// it (spec 015): every tariff version still to come, over its window, on
-    /// its own task after the boot is answered — a courtesy like the receipt
-    /// link, never journalled, logged with the station and the outcome only.
+    /// End a station's live session, so it connects again under what the
+    /// registry says now.
+    fn disconnect(&self, identity: &str) {
+        let Some(session) = self
+            .handle
+            .get()
+            .zip(Identity::new(identity).ok())
+            .and_then(|(handle, target)| handle.session(&target))
+        else {
+            return;
+        };
+        tokio::spawn(async move { session.shutdown(std::time::Duration::from_secs(2)).await });
+    }
+
+    /// The price on a booted station's own display, when the estate asks for it: every tariff
+    /// version still to come, over its window. Sent on its own task after the boot is answered,
+    /// never journalled, and logged with the station and the outcome only.
     fn show_price(&self, identity: &Identity) {
-        let (Some((_, handle)), Some(public)) = (self.display.get(), self.public_url()) else {
+        let (Some(handle), Some(public)) = (self.handle.get(), self.public_url()) else {
             return;
         };
         let Some(station) = self.registered(identity.as_str()) else {
@@ -460,6 +568,7 @@ impl<J: Journal> Csmsd<J> {
         let url = format!("{public}{}", price::path(&station.evse));
         let (handle, target, now) = (handle.clone(), identity.clone(), self.now());
         let ocpp = station.ocpp;
+        let pays = self.pays_feed_back(identity.as_str());
         tokio::spawn(async move {
             // After the `BootNotificationResponse`: a station takes no call
             // before it is accepted.
@@ -477,7 +586,7 @@ impl<J: Journal> Csmsd<J> {
                     }
                 }
                 emob_service::estate::Ocpp::V2_1 => {
-                    for request in price::messages_v21(target.as_str(), &history, &url, now) {
+                    for request in price::messages_v21(target.as_str(), &history, pays, &url, now) {
                         statuses.push(display_status(
                             tokio::time::timeout(display::TIMEOUT, handle.call(&target, request))
                                 .await
@@ -511,9 +620,15 @@ impl<J: Journal> Csmsd<J> {
     #[must_use]
     pub fn receipt_url_for_record(&self, cdr: &str) -> Option<String> {
         let receipts = self.receipts.as_ref()?;
-        // By key, never by a search over every receipt issued (FR-003).
-        let path =
-            self.with_state(|state| self.filed_receipt_path(state, state.receipt_for.get(cdr)?))?;
+        // By key, never by a search over every receipt issued.
+        // A discharge has its session's receipt.
+        let path = self.with_state(|state| {
+            let key = state
+                .receipt_for
+                .get(cdr)
+                .or_else(|| state.feed_back.of_record(cdr))?;
+            self.filed_receipt_path(state, key)
+        })?;
         Some(format!("{}{path}", receipts.public_url()))
     }
 
@@ -537,15 +652,12 @@ impl<J: Journal> Csmsd<J> {
     }
 
     /// The receipt link of `key` on its own station's display, when it
-    /// shows one (SR-128, SR-129).
+    /// shows one.
     fn show_receipt(&self, key: &Key) {
-        let (Some((display, handle)), Some(receipts)) = (self.display.get(), &self.receipts) else {
-            return;
-        };
-        if display.shows(&key.0) {
-            display.send(handle, &key.0, &key.1, receipts.url(key));
-        } else if let Some(station) = self.registered(&key.0) {
-            display::Display::send_registered(handle, &station, &key.1, receipts.url(key));
+        if let (Some(handle), Some(receipts), Some(station)) =
+            (self.handle.get(), &self.receipts, self.registered(&key.0))
+        {
+            display::send(handle, &station, &key.1, receipts.url(key));
         }
     }
 
@@ -554,11 +666,13 @@ impl<J: Journal> Csmsd<J> {
         by: &Actor,
         identity: &Identity,
         status: String,
+        fault: Option<String>,
         at: Option<time::OffsetDateTime>,
     ) -> Result<(), CallError> {
         if at.is_some_and(|source| source <= self.publication_since) {
             return Ok(());
         }
+        let fault = fault.filter(|_| status == "Faulted");
         self.record(
             by,
             Event::ConnectorObserved {
@@ -566,23 +680,20 @@ impl<J: Journal> Csmsd<J> {
                 received_at: Some(self.now()),
                 observation: at
                     .map(|at| emob_service::publication::ConnectorObservation { status, at }),
+                fault,
             },
         )?;
         self.point_changed(by, identity.as_str())
     }
 
     /// A station was heard from now — and, when the fold holds it offline or
-    /// has never seen it, that is a fact (spec 012, SR-138).
+    /// has never seen it, that is a fact.
     fn heard(&self, by: &Actor, identity: &Identity) -> Result<(), CallError> {
         let station = identity.to_string();
         let now = self.now();
         lock(&self.presence).insert(station.clone(), now);
-        let online = lock(&self.folded)
-            .state()
-            .stations
-            .get(&station)
-            .is_some_and(|known| matches!(known.presence, Some(journal::Presence::Online(_))));
-        if online {
+        let presence = self.with_state(|state| state.stations.get(&station)?.presence);
+        if matches!(presence, Some(journal::Presence::Online(_))) {
             return Ok(());
         }
         self.record(
@@ -592,20 +703,66 @@ impl<J: Journal> Csmsd<J> {
                 at: now,
             },
         )?;
-        self.point_changed(by, &station)
+        self.point_changed(by, &station)?;
+        if presence.is_some() {
+            self.ask_status(identity);
+        }
+        Ok(())
     }
 
-    /// Every station heard from and silent past the heartbeat interval becomes
-    /// `Offline` — once, by the transition (spec 012, SR-138). A station the
-    /// fold holds online that this process has not heard from is measured from
-    /// the later of its last fact and this process's start.
+    /// Ask a station that is back for its connector's status, because what it said before the
+    /// silence may have changed. A station that does not know the request says so, and its next
+    /// report decides.
+    fn ask_status(&self, identity: &Identity) {
+        let Some(session) = self
+            .handle
+            .get()
+            .and_then(|handle| handle.session(identity))
+        else {
+            return;
+        };
+        tokio::spawn(async move {
+            // After the answer to the message that brought it back.
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            queue::ask_status(&session).await;
+        });
+    }
+
+    /// When an undated 1.6 report was sent: now, on a connection whose queue is
+    /// empty. Before that nobody can tell, and the station is asked once it is
+    /// quiet ([`queue`]).
+    fn undated(&self, ctx: &Ctx) -> Option<time::OffsetDateTime> {
+        let queue = &ctx.session::<registry::Admitted>()?.queue;
+        if queue.empty() {
+            return Some(self.now());
+        }
+        if queue.wait() {
+            let (queue, session) = (Arc::clone(queue), ctx.handle());
+            tokio::spawn(async move {
+                while let Some(wait) = queue.until_quiet(std::time::Instant::now()) {
+                    // A connection that ended is never asked.
+                    tokio::select! {
+                        () = tokio::time::sleep(wait) => {}
+                        _ = session.closed() => return,
+                    }
+                }
+                if !queue::ask_status(&session).await {
+                    queue.unanswered();
+                }
+            });
+        }
+        None
+    }
+
+    /// Every station heard from and silent past [`OFFLINE_AFTER`] becomes `Offline`, once. A
+    /// station the fold holds online that this process has not heard from is measured from the
+    /// later of its last fact and this process's start.
     ///
     /// # Errors
     ///
     /// When the journal refuses the fact.
     pub fn sweep(&self) -> Result<usize, CallError> {
         let now = self.now();
-        let threshold = time::Duration::seconds(i64::from(HEARTBEAT_SECS));
         let heard = lock(&self.presence).clone();
         let silent: Vec<(String, time::OffsetDateTime)> = lock(&self.folded)
             .state()
@@ -617,7 +774,7 @@ impl<J: Journal> Csmsd<J> {
                         .get(station)
                         .copied()
                         .unwrap_or_else(|| since.max(self.started));
-                    (now - last > threshold).then(|| (station.clone(), last))
+                    (now - last > OFFLINE_AFTER).then(|| (station.clone(), last))
                 }
                 _ => None,
             })
@@ -633,10 +790,25 @@ impl<J: Journal> Csmsd<J> {
             )?;
             self.point_changed(&Actor::Timer, station)?;
         }
+        let abandoned: Vec<Key> = self.with_state(|state| {
+            state
+                .inflight
+                .iter()
+                .filter(|(_, open)| open.superseded.is_some_and(|at| now - at > SUPERSEDED_FOR))
+                .map(|(key, _)| key.clone())
+                .collect()
+        });
+        for key in abandoned {
+            self.abandon(
+                &Actor::Timer,
+                key,
+                "the station started another charge and never sent the end of this one",
+            )?;
+        }
         Ok(silent.len())
     }
 
-    /// Journal a boot (spec 012).
+    /// Journal a boot.
     fn booted(
         &self,
         by: &Actor,
@@ -655,7 +827,7 @@ impl<J: Journal> Csmsd<J> {
         )
     }
 
-    /// Journal a station's own report (spec 012, SR-140).
+    /// Journal a station's own report.
     fn reported(
         &self,
         by: &Actor,
@@ -672,7 +844,7 @@ impl<J: Journal> Csmsd<J> {
         )
     }
 
-    /// The feeders a remote start is admitted on (spec 060).
+    /// The feeders a remote start is admitted on.
     #[must_use]
     pub fn on_feeders(
         mut self,
@@ -682,7 +854,7 @@ impl<J: Journal> Csmsd<J> {
         self
     }
 
-    /// The tariffs a registered station may name (spec 021).
+    /// The tariffs a registered station may name.
     #[must_use]
     pub fn pricing(
         mut self,
@@ -705,7 +877,7 @@ impl<J: Journal> Csmsd<J> {
     }
 
     /// Read the registry under one lock — what a search over ten thousand
-    /// stations does, rather than a lock per row (spec 021).
+    /// stations does, rather than a lock per row.
     pub fn with_registry<T>(
         &self,
         f: impl FnOnce(
@@ -718,44 +890,56 @@ impl<J: Journal> Csmsd<J> {
         f(&state.registry, state)
     }
 
-    /// Register every estate station the registry does not hold, as the
-    /// estate (spec 021). The estate seeds; afterwards the registry rules.
+    /// Register every estate station the registry does not hold, as the estate. Afterwards the
+    /// registry rules.
     ///
     /// # Errors
     ///
     /// When the journal refuses, or a seed fails the registry's own checks.
     pub fn seed(&self, stations: &[emob_service::estate::Station]) -> Result<usize, String> {
-        let mut seeded = 0;
+        let mut folded = lock(&self.folded);
+        let state = folded.state();
+        let mut listed = std::collections::BTreeSet::new();
+        let mut events = Vec::new();
         for station in stations {
-            if self.with_registry(|_, state| {
-                state
-                    .stations
-                    .get(&station.identity)
-                    .is_some_and(|known| known.registered_at.is_some())
-            }) {
+            if state
+                .stations
+                .get(&station.identity)
+                .is_some_and(|known| known.registered_at.is_some())
+            {
                 continue;
             }
-            {
-                let folded = lock(&self.folded);
-                registry::check(station, &folded.state().registry, &self.tariffs, None)
-                    .map_err(|e| e.to_string())?;
-            }
-            self.record(
-                &Actor::Estate,
-                Event::StationRegistered {
-                    offers: self.snapshots_for(station),
-                    station: Box::new(station.clone()),
-                    at: self.now(),
-                },
+            registry::check(
+                station,
+                &state.registry,
+                &state.evse_registry,
+                &self.tariffs,
+                None,
+                self.now(),
             )
-            .map_err(|e| format!("{e:?}"))?;
-            seeded += 1;
+            .map_err(|e| e.to_string())?;
+            if !listed.insert(station.identity.clone()) || !listed.insert(station.evse.to_string())
+            {
+                return Err(format!(
+                    "{}: its identity or its point {} is listed twice",
+                    station.identity, station.evse
+                ));
+            }
+            events.push(Event::StationRegistered {
+                offers: self.snapshots_for(station),
+                station: Box::new(station.clone()),
+                at: self.now(),
+            });
         }
+        let seeded = events.len();
+        folded
+            .record_all(&Actor::Estate, events)
+            .map_err(|e| e.to_string())?;
         Ok(seeded)
     }
 
     /// Register a new station for `by`, minting its password when its profile
-    /// uses one. The password is returned here and nowhere else (SR-144).
+    /// uses one. The password is returned here and nowhere else.
     ///
     /// # Errors
     ///
@@ -776,22 +960,34 @@ impl<J: Journal> Csmsd<J> {
             station.password_hash = Some(hash);
             Some(password)
         };
-        {
-            let folded = lock(&self.folded);
-            registry::check(&station, &folded.state().registry, &self.tariffs, None)?;
-        }
-        self.record(
-            by,
-            Event::StationRegistered {
-                offers: self.snapshots_for(&station),
-                station: Box::new(station),
-                at: self.now(),
-            },
-        )
-        .map_err(|_| registry::Refusal {
-            field: "journal".to_owned(),
-            reason: "the journal refused the fact; nothing was registered".to_owned(),
-        })?;
+        let offers = self.snapshots_for(&station);
+        // Checked and recorded under one lock: of two registrations of one
+        // point, only the first is a fact.
+        let mut folded = lock(&self.folded);
+        registry::check(
+            &station,
+            &folded.state().registry,
+            &folded.state().evse_registry,
+            &self.tariffs,
+            None,
+            self.now(),
+        )?;
+        folded
+            .record(
+                by,
+                Event::StationRegistered {
+                    offers,
+                    station: Box::new(station),
+                    at: self.now(),
+                },
+            )
+            .map_err(|error| {
+                tracing::error!(%error, "the journal refused a station registration");
+                registry::Refusal {
+                    field: "journal".to_owned(),
+                    reason: "the journal refused the fact; nothing was registered".to_owned(),
+                }
+            })?;
         Ok(password)
     }
 
@@ -866,9 +1062,16 @@ impl<J: Journal> Csmsd<J> {
         registry::check(
             &station,
             &folded.state().registry,
+            &folded.state().evse_registry,
             &self.tariffs,
             Some(held.identity.as_str()),
+            self.now(),
         )?;
+        // What the edge admitted the station on. A tariff or an address applies
+        // to the next charge without a new connection.
+        let admission_changed = station.password_hash != held.password_hash
+            || station.security_profile != held.security_profile
+            || station.ocpp != held.ocpp;
         folded
             .record(
                 by,
@@ -886,10 +1089,15 @@ impl<J: Journal> Csmsd<J> {
                     reason: "the journal refused the fact; nothing changed".to_owned(),
                 }
             })?;
+        drop(folded);
+        if admission_changed {
+            self.disconnect(&held.identity);
+        }
         Ok(password)
     }
 
-    /// Retire a station: its next connection is refused (SR-146).
+    /// Retire a station: its session ends, its next connection is refused, and a charge still open
+    /// there is closed with that reason.
     ///
     /// # Errors
     ///
@@ -923,19 +1131,43 @@ impl<J: Journal> Csmsd<J> {
         .map_err(|_| registry::Refusal {
             field: "journal".to_owned(),
             reason: "the journal refused the fact; the station is still registered".to_owned(),
-        })
+        })?;
+        self.disconnect(identity);
+        let open: Vec<Key> = self.with_state(|state| {
+            state
+                .open_at(identity)
+                .map(|(key, _)| key.clone())
+                .collect()
+        });
+        for key in open {
+            self.abandon(by, key, "the station was retired before the charge ended")
+                .map_err(|_| registry::Refusal {
+                    field: "journal".to_owned(),
+                    reason: "the station is retired; the journal refused to close its charge"
+                        .to_owned(),
+                })?;
+        }
+        Ok(())
     }
 
-    /// Write a note on a registered station under `by` (spec 023); its
-    /// number on that station.
-    ///
-    /// # Errors
-    ///
-    /// A [`registry::Refusal`] naming `identity` for a station not registered,
-    /// `text` for an empty or overlong note (SR-154), `journal` when the
-    /// journal refuses.
-    /// The reservation holding `identity`, when one is open and its time is
-    /// ahead (spec 025).
+    /// Close a transaction that will never end, with the reason it bills nothing.
+    fn abandon(&self, by: &Actor, key: Key, reason: &str) -> Result<(), CallError> {
+        self.record(
+            by,
+            Event::Noted {
+                at: self.now(),
+                outcome: Outcome::Refused {
+                    identity: key.0.clone(),
+                    transaction: key.1.clone(),
+                    reasons: vec![reason.to_owned()],
+                    findings: Vec::new(),
+                },
+                closes: Some(key),
+            },
+        )
+    }
+
+    /// The reservation holding `identity`, when one is open and its time is ahead.
     #[must_use]
     pub fn reservation(&self, identity: &str) -> Option<journal::Reservation> {
         let now = self.now();
@@ -958,7 +1190,7 @@ impl<J: Journal> Csmsd<J> {
         reservation::wall_clock(&zone, until)
     }
 
-    /// The provider's answer, held to the station's reservation (SR-178):
+    /// The provider's answer, held to the station's reservation:
     /// the reserved card charges and, at its start, ends the reservation
     /// honoured; every other card is `Invalid`, whatever the station decided.
     fn held(
@@ -995,9 +1227,9 @@ impl<J: Journal> Csmsd<J> {
         )))
     }
 
-    /// Hold `identity` for the card `uid` for `minutes` (spec 025): the
+    /// Hold `identity` for the card `uid` for `minutes`: the
     /// provider must accept the card, the station must accept `ReserveNow`,
-    /// and only then is the reservation a fact (SR-177).
+    /// and only then is the reservation a fact.
     ///
     /// # Errors
     ///
@@ -1036,6 +1268,13 @@ impl<J: Journal> Csmsd<J> {
                 ),
             ));
         }
+        // Two people asking at once would both be given the same number.
+        let Some(_asking) = Reserving::of(self, identity) else {
+            return Err(refuse(
+                "reservation",
+                format!("{identity} is being reserved by somebody else"),
+            ));
+        };
         let answer = self.ask_at(identity, uid.trim()).await;
         let reference = match (answer.status, answer.reference) {
             (Status::Accepted, Some(reference)) => reference,
@@ -1052,7 +1291,7 @@ impl<J: Journal> Csmsd<J> {
                 ));
             }
         };
-        let Some((_, handle)) = self.display.get() else {
+        let Some(handle) = self.handle.get() else {
             return Err(refuse(
                 "station",
                 "this CSMS is not listening for stations".to_owned(),
@@ -1092,9 +1331,8 @@ impl<J: Journal> Csmsd<J> {
         Ok((number, until))
     }
 
-    /// Cancel reservation `number` on `identity`: `CancelReservation` to the
-    /// station, best effort, and the end as a fact either way — the hold is
-    /// csmsd's to release.
+    /// Cancel reservation `number` on `identity`: `CancelReservation` to the station, best effort,
+    /// and the end as a fact whatever the station answers.
     ///
     /// # Errors
     ///
@@ -1113,8 +1351,8 @@ impl<J: Journal> Csmsd<J> {
             .reservation(identity)
             .filter(|held| held.number == number)
             .ok_or_else(|| refuse(format!("{identity} has no open reservation {number}")))?;
-        if let (Some((_, handle)), Some(station), Ok(target), Ok(id)) = (
-            self.display.get(),
+        if let (Some(handle), Some(station), Ok(target), Ok(id)) = (
+            self.handle.get(),
             self.registered(identity),
             Identity::new(identity),
             i32::try_from(held.number),
@@ -1190,6 +1428,12 @@ impl<J: Journal> Csmsd<J> {
         self.end_reservation(by, identity.as_str(), held.number, how)
     }
 
+    /// Write a note on a registered station under `by`; its number on that station.
+    ///
+    /// # Errors
+    ///
+    /// A [`registry::Refusal`] naming `identity` for a station not registered, `text` for an empty
+    /// or overlong note, `journal` when the journal refuses.
     pub fn note(&self, by: &Actor, identity: &str, text: &str) -> Result<u64, registry::Refusal> {
         if self.registered(identity).is_none() {
             return Err(registry::Refusal {
@@ -1264,7 +1508,7 @@ impl<J: Journal> Csmsd<J> {
         Ok(true)
     }
 
-    /// Every version of a tariff, by its id (spec 015).
+    /// Every version of a tariff, by its id.
     #[must_use]
     pub fn tariff(&self, id: &str) -> Option<&emob_tariff::TariffHistory> {
         self.tariffs.get(id)
@@ -1277,7 +1521,7 @@ impl<J: Journal> Csmsd<J> {
         self.receipts.as_ref().map(receipt::Receipts::public_url)
     }
 
-    /// What the facts say about one station (spec 012).
+    /// What the facts say about one station.
     #[must_use]
     pub fn known(&self, identity: &str) -> Option<journal::Known> {
         lock(&self.folded).state().stations.get(identity).cloned()
@@ -1329,19 +1573,25 @@ impl<J: Journal> Csmsd<J> {
 
     /// Append a fact and fold it.
     ///
-    /// A journal that refuses is a decision not made: the station is answered
-    /// with an error, so it retries, rather than with an acceptance nothing
-    /// recorded. `by` is who caused it: the station whose authenticated
-    /// socket sent the message, the receiver whose answer ended a delivery, or
-    /// this daemon's own loop — never what a message says about itself.
+    /// When the journal refuses, the station is answered with an error and retries. `by` is who
+    /// caused the fact: the station whose authenticated socket sent the message, the receiver whose
+    /// answer ended a delivery, or this daemon's own loop; never what a message says about itself.
     pub(crate) fn record(&self, by: &Actor, event: Event) -> Result<(), CallError> {
+        let refused = match &event {
+            Event::Noted {
+                outcome: Outcome::Refused { identity, .. },
+                ..
+            } => Some(identity.clone()),
+            _ => None,
+        };
         lock(&self.folded)
             .record(by, event)
             .map(|_| ())
             .map_err(|error| {
                 tracing::error!(%error, "the journal refused a fact; the station will retry");
                 CallError::internal(format!("this CSMS could not record the message: {error}"))
-            })
+            })?;
+        refused.map_or(Ok(()), |station| self.session_refused(by, &station))
     }
 
     /// A native agreement covers one point and one immutable retail offer. Check the
@@ -1400,15 +1650,14 @@ impl<J: Journal> Csmsd<J> {
         .await
     }
 
-    /// Authorise an OCPP 2.x token by its type and what came with it
-    /// (spec 053), and say what the station hears about a certificate.
+    /// Authorise an OCPP 2.x token by its type and what came with it, and say what the station
+    /// hears about a certificate.
     ///
-    /// - `DirectPayment` and `NoAuthorization`: the station took the payment,
-    ///   or needs none. No provider is asked `[AFIR Art. 5(1)]`.
-    /// - A forwarded contract chain: checked in the trusted pools under both
-    ///   generations `[DA-656 Anh. 2.1.2]`, then the provider is asked about
-    ///   the contract the leaf names.
-    /// - Anything else: the provider is asked, as before.
+    /// - `DirectPayment` and `NoAuthorization`: the station took the payment, or needs none. No
+    ///   provider is asked `[AFIR Art. 5(1)]`.
+    /// - A forwarded contract chain: checked in the trusted pools under both generations
+    ///   `[DA-656 Anh. 2.1.2]`, then the provider is asked about the contract the leaf names.
+    /// - Anything else: the provider is asked.
     async fn authorize_token(
         &self,
         by: &Actor,
@@ -1463,7 +1712,7 @@ impl<J: Journal> Csmsd<J> {
 
     /// Journal a card payment once per PSP reference, and return the receipt
     /// link the station shows when the payment settled for a transaction
-    /// this CSMS knows (spec 053).
+    /// this CSMS knows.
     fn payment(
         &self,
         by: &Actor,
@@ -1569,43 +1818,29 @@ impl<J: Journal> Csmsd<J> {
         Ok(answer)
     }
 
-    /// Route one billable event into its transaction, settling it when the
-    /// station says the transaction is over.
+    /// Route one billable event into its transaction, settling it when the station says the
+    /// transaction is over.
     ///
-    /// # The operational ledger's answer is a rule, not telemetry
+    /// `seq` is the message's `seqNo`. A message the journal holds already opens no transaction,
+    /// appends to none and closes none, also after a restart. The one exception is an end whose
+    /// settlement was cut off: sending it again settles it.
     ///
-    /// `ingested` is what [`Ledger::ingest`] said about this message, and the
-    /// only thing here that knows it has been seen before.
-    /// `Ingested::Duplicate`'s own documentation states the rule — *"the station
-    /// retried; do not bill it twice"* — so a duplicate opens no transaction,
-    /// appends to none and closes none (D306). `AppliedWithGap` is bound and
-    /// its `missing` list travels with the transaction, because a verdict swept
-    /// into a catch-all is the one no attribute catches (D327).
-    ///
-    /// # The fact before the answer
-    ///
-    /// Every accepted event is journalled before the station hears back, so a
-    /// transaction open across a restart settles after it.
+    /// Every accepted event is journalled before the station hears back, so an open transaction
+    /// survives a restart, and a message the journal refused is new when the station sends it
+    /// again.
     fn accept(
         &self,
         by: &Actor,
         ctx: &Ctx,
         transaction_id: &str,
         event: TransactionEvent,
-        ingested: Option<Ingested>,
+        seq: Option<i32>,
     ) -> Result<(), CallError> {
         let identity = ctx.identity();
-        // The charge point this station was provisioned as, hung on the session
-        // by the authenticator. A connection that reached a handler without one
-        // is a deployment that skipped the binding, and it must not produce a
-        // session attributed to a point nobody named.
-        let Some(point) = ctx.session::<ChargePoint>() else {
-            return Ok(());
-        };
         let closing = event.kind == emob_ocpp::EventKind::Ended;
 
         // A transaction the station did not name. The record it would settle is
-        // one nothing can be traced back to (D249).
+        // one nothing can be traced back to.
         if transaction_id.parse::<emob_core::SessionId>().is_err() {
             return self.record(
                 by,
@@ -1634,20 +1869,35 @@ impl<J: Journal> Csmsd<J> {
             return Ok(());
         }
 
-        let missing = match ingested {
-            Some(Ingested::Duplicate) => {
-                if lock(&self.folded).state().inflight.contains_key(&key) {
-                    return self.record(
-                        by,
-                        Event::Retried {
-                            station: key.0,
-                            transaction: key.1,
-                        },
-                    );
-                }
-                return Ok(());
+        let (arrival, evse) = self.with_state(|state| {
+            (
+                state.arrival(&key, seq, &event),
+                state
+                    .inflight
+                    .get(&key)
+                    .map(|open| open.transaction.evse_id.clone())
+                    .or_else(|| Some(state.registry.get(&key.0)?.evse.clone())),
+            )
+        });
+        match arrival {
+            journal::Arrival::Repeated => {
+                let Some(open) = self.with_state(|state| state.inflight.get(&key).cloned()) else {
+                    return Ok(());
+                };
+                self.record(
+                    by,
+                    Event::Retried {
+                        station: key.0.clone(),
+                        transaction: key.1.clone(),
+                    },
+                )?;
+                return if closing {
+                    self.close(by, ctx, &key, &open)
+                } else {
+                    Ok(())
+                };
             }
-            Some(Ingested::AfterEnd) => {
+            journal::Arrival::AfterEnd => {
                 return self.record(
                     by,
                     Event::Noted {
@@ -1660,51 +1910,76 @@ impl<J: Journal> Csmsd<J> {
                     },
                 );
             }
-            Some(Ingested::AppliedWithGap { missing }) => missing
-                .into_iter()
-                .map(|gap| [*gap.start(), *gap.end()])
-                .collect(),
-            // `Applied`, no ledger event, or a verdict a later `ocpp-kit` adds
-            // (`#[non_exhaustive]`): a fresh delivery, with `CdrLedger`'s
-            // idempotence as the backstop against a double settlement.
-            _ => Vec::new(),
+            journal::Arrival::New => {}
+        }
+        // The registry says which point this is. A station that is not in it was
+        // retired while its last messages were on the way.
+        let Some(evse) = evse else {
+            return Ok(());
         };
-
         self.record(
             by,
             Event::Observed {
                 station: key.0.clone(),
                 transaction: key.1.clone(),
-                evse: point.evse_id.clone(),
+                evse,
                 event,
-                missing,
+                seq,
             },
         )?;
         // Before the settlement below takes the transaction out of the fold.
         self.session_changed(by, &key, closing)?;
-
-        if closing {
-            let open = lock(&self.folded).state().inflight.get(&key).cloned();
-            if let Some(open) = open {
-                let settled = self.settle(identity, transaction_id, point, &open);
-                let receipted = settled
-                    .iter()
-                    .any(|event| matches!(event, Event::Receipted { .. }));
-                for event in settled {
-                    self.record(by, event)?;
-                }
-                // After the receipt and the verdict are journalled, and never
-                // waited for (SR-131).
-                if receipted {
-                    self.show_receipt(&key);
-                }
-            }
+        if closing && let Some(open) = self.with_state(|state| state.inflight.get(&key).cloned()) {
+            self.close(by, ctx, &key, &open)?;
         }
         Ok(())
     }
 
-    /// The chain, exactly as `emob-sim` drives it: assemble, verify, price,
-    /// accept — returned as the facts to record.
+    /// Settle a transaction the station has ended, and show its receipt.
+    fn close(&self, by: &Actor, ctx: &Ctx, key: &Key, open: &Open) -> Result<(), CallError> {
+        // The point as it was when the transaction opened: the tariff the driver
+        // was shown is the one that rates `[AFIR Art. 5(4)]`.
+        let Some(point) = open
+            .station
+            .as_deref()
+            .and_then(|station| registry::charge_point(station, &self.tariffs))
+        else {
+            return self.record(
+                by,
+                Event::Noted {
+                    at: self.now(),
+                    closes: Some(key.clone()),
+                    outcome: Outcome::Refused {
+                        identity: key.0.clone(),
+                        transaction: key.1.clone(),
+                        reasons: vec![
+                            "the station's tariff is not one this estate publishes".to_owned(),
+                        ],
+                        findings: Vec::new(),
+                    },
+                },
+            );
+        };
+        // What the car fed back first: the draw's fact closes the transaction.
+        if let Some(event) = self.fed_back(ctx.identity(), key, &point, open) {
+            self.record(by, event)?;
+        }
+        let settled = self.settle(ctx.identity(), &key.1, &point, open);
+        let receipted = settled
+            .iter()
+            .any(|event| matches!(event, Event::Receipted { .. }));
+        for event in settled {
+            self.record(by, event)?;
+        }
+        // After the receipt and the verdict are journalled, and never waited
+        // for.
+        if receipted {
+            self.show_receipt(key);
+        }
+        Ok(())
+    }
+
+    /// The chain: assemble, verify, price, accept. Returned as the facts to record.
     fn settle(
         &self,
         identity: &Identity,
@@ -1728,7 +2003,7 @@ impl<J: Journal> Csmsd<J> {
 
         // The CDR and receipt both use a station-scoped transaction ID.
         // In particular a prior refusal has no CDR for the ledger to detect.
-        if self.with_state(|state| state.closed_refusals.contains(&key)) {
+        if self.with_state(|state| state.closed_refused(&key)) {
             return vec![refuse(vec!["the station reused the ID of a closed refused transaction; a new charge needs a fresh transaction ID".to_owned()], Vec::new())];
         }
 
@@ -1743,10 +2018,9 @@ impl<J: Journal> Csmsd<J> {
             }
         };
 
-        // The version in force when the session started is the one the driver
-        // was shown, so it is the one that rates `[AFIR Art. 5(4)]` (spec 015)
-        // — and a tariff the point may not offer is refused before it prices
-        // anything.
+        // The version in force when the session started is the one the driver was shown, so it is
+        // the one that rates `[AFIR Art. 5(4)]`. A tariff the point may not offer is refused before
+        // it prices anything.
         let started = assembled.session.started_at;
         let Some(tariff) = point.tariff.in_force_at(started) else {
             let receipt = self.receipted(&key, point, None, Vec::new());
@@ -1793,17 +2067,22 @@ impl<J: Journal> Csmsd<J> {
             });
         }
 
-        // Against the **registry**, never against the key the station sent
+        // Against the registry, never against the key the station sent
         // beside the record.
         let borrowed: Vec<ocmf::Record<'_>> = assembled
             .records
             .iter()
             .filter_map(|r| r.record().ok())
             .collect();
-        let evidence = Evidence::assemble(&borrowed, &self.registry, assembled.session.started_at);
+        let evidence = Evidence::assemble_for(
+            &borrowed,
+            &self.registry,
+            assembled.session.started_at,
+            Direction::Import,
+        );
 
         // The record's identity is the station's and the transaction's, and it
-        // has to stay **unique** (D249).
+        // has to stay unique.
         let Ok(id) = record_id(identity.as_str(), transaction_id).parse() else {
             facts.push(refuse(
                 vec![
@@ -1866,7 +2145,7 @@ impl<J: Journal> Csmsd<J> {
 
         // What the meter signed about itself, from a record that just
         // billed — so its signature verified against the registry — and only
-        // when it differs from what the fold holds for this point (SR-136).
+        // when it differs from what the fold holds for this point.
         if matches!(acceptance, Acceptance::Stored)
             && let Some(record) = borrowed.first()
             && let Some(mut meter) = station::MeterIdentity::of(record.payload())
@@ -1897,37 +2176,16 @@ impl<J: Journal> Csmsd<J> {
                     cdr: &cdr,
                     token: &token,
                     retail: None,
+                    feed_back: None,
                     signed: assembled
                         .records
                         .iter()
                         .map(|record| record.as_str().to_owned())
                         .collect(),
                     station: &key.0,
-                    point: self.registered(&key.0).map(|station| CdrPoint {
-                        evse: station.evse,
-                        connector: station.connector,
-                        rated_power_kw: station.rated_power_kw,
-                        location: station.location,
-                    }),
+                    point: open.station.as_deref().map(CdrPoint::of),
                 };
-                let event = self
-                    .emitter
-                    .event(
-                        record_key.clone(),
-                        &emob_events::cdr::ISSUED,
-                        format!("session/{record_key}"),
-                        &emob_events::envelope::Cause::by(
-                            &emob_service::Actor::station(identity.as_str())
-                                .unwrap_or(emob_service::Actor::Timer),
-                        ),
-                        self.now(),
-                        data,
-                    )
-                    .map(|event| event.about(format!("cdr/{record_key}")));
-                match event.map_err(|error| error.to_string()).and_then(|event| {
-                    encode_deliveries(event, retail.as_ref(), &self.subscribers)
-                        .map_err(|error| error.to_string())
-                }) {
+                match self.issue(data, retail.as_ref()) {
                     Ok(deliveries) => deliveries,
                     Err(error) => {
                         facts.push(refuse(
@@ -1961,6 +2219,30 @@ impl<J: Journal> Csmsd<J> {
         facts
     }
 
+    /// A record as the deliveries it owes.
+    pub(crate) fn issue<'a>(
+        &self,
+        data: CdrDelivery<'a>,
+        retail: Option<&'a RetailAuthorization>,
+    ) -> Result<Vec<Delivery>, String> {
+        let key = data.cdr.key.to_string();
+        let by = emob_service::Actor::station(data.station).unwrap_or(emob_service::Actor::Timer);
+        let cause = emob_events::envelope::Cause::by(&by);
+        let event = self
+            .emitter
+            .event(
+                key.clone(),
+                &emob_events::cdr::ISSUED,
+                format!("session/{key}"),
+                &cause,
+                self.now(),
+                data,
+            )
+            .map_err(|error| error.to_string())?
+            .about(format!("cdr/{key}"));
+        encode_deliveries(event, retail, &self.subscribers).map_err(|error| error.to_string())
+    }
+
     /// Read both identities from the transaction's recorded authorization.
     fn payer_for(&self, key: &Key) -> Option<(Presented, Option<RetailAuthorization>)> {
         let folded = lock(&self.folded);
@@ -1978,12 +2260,10 @@ impl<J: Journal> Csmsd<J> {
 
     /// Compare every claimed key against the registry, and report a mismatch.
     ///
-    /// `[OCA SMV §3.2.2]` has a station send its own public key beside each
-    /// signed value, and `[OCMF §Relation of Serial Numbers]` says the binding
-    /// travels out of band — so the claim decides nothing. It is still worth
-    /// reading: the two agreeing narrows a dispute to the numbers, and the two
-    /// disagreeing names a meter that was swapped without the registry hearing
-    /// about it.
+    /// A station sends its own public key beside each signed value `[OCA SMV §3.2.2]`, and the
+    /// binding that counts travels out of band `[OCMF §Relation of Serial Numbers]`, so the claim
+    /// decides nothing. A difference names a meter that was swapped without the registry being
+    /// told.
     fn check_claimed_keys(
         &self,
         identity: &Identity,
@@ -2003,8 +2283,7 @@ impl<J: Journal> Csmsd<J> {
             for reading in &event.signed {
                 let claimed = match reading.value.public_key() {
                     Some(Ok(claimed)) => claimed,
-                    // The station sent no key at all, which is what most of the
-                    // fleet does and says nothing.
+                    // The station sent no key, as most stations do.
                     None => continue,
                     Some(Err(error)) => {
                         return Some(Outcome::UnreadableClaimedKey {
@@ -2013,12 +2292,9 @@ impl<J: Journal> Csmsd<J> {
                         });
                     }
                 };
-                // Compared as **keys**, not as bytes. A station may send the
-                // same point as a bare SEC1 encoding, wrapped in a
-                // `SubjectPublicKeyInfo`, or inside the OCA's
-                // `oca:base16:asn1:` envelope — three spellings of one key, and
-                // a byte comparison calls two of them a mismatch and sends an
-                // operator after a meter nobody swapped.
+                // Compared as keys, not as bytes. The same point can arrive as a bare SEC1
+                // encoding, in a `SubjectPublicKeyInfo`, or inside the OCA's `oca:base16:asn1:`
+                // envelope.
                 let claimed = match ocmf::PublicKey::from_bytes(
                     &claimed.bytes,
                     registered.as_ref().map(ocmf::PublicKey::curve),
@@ -2043,24 +2319,20 @@ impl<J: Journal> Csmsd<J> {
         None
     }
 
-    /// The billing half, for all three versions at once.
+    /// The billing half, for all three versions at once: [`observe_v16`], [`observe_v201`] and
+    /// [`observe_v21`] produce the same [`Observed`], and `emob-ocpp` reads the billable event out
+    /// of it.
     ///
-    /// One funnel: [`observe_v16`], [`observe_v201`] and [`observe_v21`] all
-    /// produce the same [`Observed`], and `emob-ocpp` reads the billable event
-    /// out of it.
-    ///
-    /// A [`WarningKind::UnreadableSignedData`] is refused before anything else
-    /// looks at the event: a station that declares `format: SignedData` and
-    /// sends a document that does not parse is otherwise **indistinguishable
-    /// from one sending no signed data at all**. The message is still
-    /// answered — refusing the RPC would only make the station retry.
+    /// A [`WarningKind::UnreadableSignedData`] is refused first: a station that declares
+    /// `format: SignedData` and sends an unreadable document otherwise looks like one that sends no
+    /// signed data. The message is still answered, because an error would only make the station
+    /// retry.
     fn bill(
         &self,
         by: &Actor,
         ctx: &Ctx,
         transaction: &str,
         observed: &Observed,
-        ingested: Option<Ingested>,
     ) -> Result<(), CallError> {
         let identity = ctx.identity();
         let unreadable: Vec<String> = observed
@@ -2085,34 +2357,78 @@ impl<J: Journal> Csmsd<J> {
             )?;
         }
 
+        self.hear_soc(identity.as_str(), transaction, &observed.event);
         if let Some(event) = emob_ocpp::kit::event_from(&observed.event) {
-            self.accept(by, ctx, transaction, event, ingested)?;
+            let seq = observed.event.transaction().and_then(|said| said.seq_no);
+            self.accept(by, ctx, transaction, event, seq)?;
         }
         Ok(())
     }
 
-    /// The operational half: arrival, sequence, retries.
-    fn record_operational(&self, identity: &Identity, observed: &Observed) -> Option<Ingested> {
-        let event = ocpp_kit::csms::events::to_ledger_event(identity, observed)?;
-        let mut ledger = lock(&self.operational);
-        Some(if observed.version == Version::V1_6 {
-            ledger.ingest_unsequenced(&event)
-        } else {
-            ledger.ingest(&event)
-        })
+    /// What a 1.6 `StatusNotification` says about the charge under way: the
+    /// vehicle or the point suspended it, or it goes on `[OCPP 1.6 §4.9]`. The
+    /// occupancy fee `[AFIR Art. 5(4)]` needs it, and 1.6 says it nowhere else.
+    fn said_1_6(
+        &self,
+        by: &Actor,
+        ctx: &Ctx,
+        note: &v1_6::StatusNotificationRequest,
+    ) -> Result<(), CallError> {
+        let status = v1_6::CsRequest::StatusNotification(note.clone());
+        let observed = observe_v16(&status).event;
+        let Some(activity) = observed
+            .charging_state()
+            .and_then(emob_ocpp::kit::activity_from)
+        else {
+            return Ok(());
+        };
+        let at = note
+            .timestamp
+            .map_or_else(|| self.now(), emob_ocpp::kit::instant);
+        let transaction = self.with_state(|state| {
+            let (key, open) = state
+                .open_at(ctx.identity().as_str())
+                .find(|(_, open)| open.superseded.is_none())?;
+            let events = &open.transaction.events;
+            let said = events.iter().rev().find_map(|event| event.activity);
+            let since = events.first()?.at;
+            (at >= since && said.unwrap_or(emob_core::Activity::Charging) != activity)
+                .then(|| key.1.clone())
+        });
+        let Some(transaction) = transaction else {
+            return Ok(());
+        };
+        let mut event = TransactionEvent::updated(at, Vec::new());
+        event.activity = Some(activity);
+        self.accept(by, ctx, &transaction, event, None)
     }
 
-    /// The next transaction id for a 1.6 station, journalled before it is
-    /// handed out — a counter a restart rewound would give the next station an
-    /// id an earlier transaction already carries.
-    fn allocate_1_6_transaction(&self, by: &Actor) -> Result<i32, CallError> {
+    /// The next transaction id for a 1.6 station, journalled before it is handed out, so that no id
+    /// is given twice. A start the station sends again, because the answer never reached it, gets
+    /// the id it was given.
+    fn allocate_1_6_transaction(
+        &self,
+        by: &Actor,
+        station: &str,
+        start: journal::Start,
+    ) -> Result<i32, CallError> {
         let mut folded = lock(&self.folded);
+        if let Some(id) = folded.state().allocated(station, &start) {
+            return Ok(id);
+        }
         let id = folded.state().next_1_6;
         if id == i32::MAX {
             return Err(CallError::internal("the transaction ID range is exhausted"));
         }
         folded
-            .record(by, Event::Allocated { id })
+            .record(
+                by,
+                Event::Allocated {
+                    id,
+                    station: station.to_owned(),
+                    start,
+                },
+            )
             .map_err(|error| {
                 CallError::internal(format!("could not allocate a transaction ID: {error}"))
             })?;
@@ -2127,6 +2443,9 @@ fn encode_deliveries<'a>(
     subscribers: &[String],
 ) -> Result<Vec<Delivery>, serde_json::Error> {
     event.data.retail = None;
+    // A partner's bill has no place for energy fed back
+    // `[OCPI 2.3.0 mod_cdrs_cdrdimensiontype_enum]`.
+    let fed_back = event.data.feed_back.is_some();
     let common = serde_json::to_string(&event)?;
     let billing = if retail.is_some() {
         event.data.retail = retail;
@@ -2136,6 +2455,7 @@ fn encode_deliveries<'a>(
     };
     Ok(Target::ESTATE
         .into_iter()
+        .filter(|to| !fed_back || *to == Target::Billd)
         .chain(subscribers.iter().cloned().map(Target::Subscriber))
         .map(|to| Delivery {
             id: event.id.clone(),
@@ -2156,12 +2476,9 @@ fn encode_deliveries<'a>(
 /// beyond 36 are kept for a credit's suffix.
 const OCPI_CDR_ID: usize = 36;
 
-/// A record's id: `<station>-<transaction>`, unique because a station never
-/// reuses a transaction id (D249) — and, when that is longer than an OCPI CDR
-/// id may be, `R` and the first 35 hex digits of its SHA-256, still unique and
-/// still one id per session. An OCPP 2.x station's UUID transaction id is 36
-/// characters on its own, and a record a partner cannot be sent is one it
-/// never settles.
+/// A record's id: `<station>-<transaction>`, unique because a station never reuses a
+/// transaction id. When that is longer than an OCPI CDR id may be, it is `R` and the first 35
+/// hex digits of its SHA-256. An OCPP 2.x UUID transaction id alone has 36 characters.
 #[must_use]
 pub fn record_id(identity: &str, transaction: &str) -> String {
     use sha2::{Digest as _, Sha256};
@@ -2185,16 +2502,8 @@ struct Accepted<'a> {
 
 /// What the ledger's answer means for the operator queue.
 ///
-/// Three answers, three different facts, and collapsing them into "the ledger
-/// did not store it" reports a **retry** — the case OCPP guarantees delivery
-/// with, and the case [`CdrLedger`] is idempotent for — as a refused session.
-/// That is the opposite of what happened: the record is settled, and has been
-/// since the first offer. An operator queue that shows it as a failure sends
-/// somebody to investigate a success, and any reconciliation built on the
-/// queue counts the energy twice.
-///
-/// A pure function so the mapping is tested rather than exercised: a daemon is
-/// the worst place to keep a rule, because CI does not run it.
+/// A duplicate is a retry of a record that has settled. It is not a refusal, and counting it as
+/// settled again would count its energy twice.
 fn outcome_of(acceptance: &Acceptance, record: Accepted<'_>) -> Outcome {
     let refused = |reason: String| Outcome::Refused {
         identity: record.identity.to_owned(),
@@ -2244,10 +2553,9 @@ impl<J: Journal> Handler for Shared<J> {
         ctx: Ctx,
         request: IncomingRequest,
     ) -> BoxFuture<'_, Result<Box<RawValue>, CallError>> {
-        // Who every fact this message causes is journalled under: the identity
-        // the edge authenticated the socket as, never a field of the message.
-        // One outside the actor alphabet is refused, not defaulted — the
-        // estate refuses such a station at start, so this is the backstop.
+        // Who every fact this message causes is journalled under: the identity the edge
+        // authenticated the socket as, never a field of the message. One outside the actor alphabet
+        // is refused; the estate already refuses such a station at start.
         let by = Actor::station(&ctx.identity().to_string());
         let span = match &by {
             Ok(actor) => tracing::info_span!("station", actor = %actor),
@@ -2256,12 +2564,24 @@ impl<J: Journal> Handler for Shared<J> {
         Box::pin(
             async move {
                 let by = by.map_err(|error| CallError::security(error.to_string()))?;
+                let queue = ctx
+                    .session::<registry::Admitted>()
+                    .map(|admitted| Arc::clone(&admitted.queue))
+                    .filter(|_| request.action.as_str() != "Heartbeat");
+                if let Some(queue) = &queue {
+                    queue.heard(std::time::Instant::now());
+                }
                 self.0.heard(&by, ctx.identity())?;
-                match ctx.version() {
+                let answer = match ctx.version() {
                     Version::V1_6 => self.0.on_v1_6(&by, &ctx, &request).await,
                     Version::V2_0_1 => self.0.on_v2_0_1(&by, &ctx, &request).await,
                     _ => self.0.on_v2_1(&by, &ctx, &request).await,
+                };
+                if let Some(queue) = &queue {
+                    queue.answered(answer.is_ok(), std::time::Instant::now());
                 }
+                self.0.sites.nudge();
+                answer
             }
             .instrument(span),
         )
@@ -2284,8 +2604,12 @@ impl<J: Journal> Csmsd<J> {
                     by,
                     ctx.identity(),
                     station::word(&note.status),
-                    note.timestamp.map(emob_ocpp::kit::instant),
+                    Some(station::word(&note.error_code)).filter(|code| code != "NoError"),
+                    note.timestamp
+                        .map(emob_ocpp::kit::instant)
+                        .or_else(|| self.undated(ctx)),
                 )?;
+                self.said_1_6(by, ctx, note)?;
                 return ctx.reply(&v1_6::StatusNotificationResponse::new());
             }
             v1_6::CsRequest::BootNotification(boot) => {
@@ -2295,6 +2619,20 @@ impl<J: Journal> Csmsd<J> {
                     "PowerUp".to_owned(),
                     station::of_v1_6(boot),
                 )?;
+            }
+            v1_6::CsRequest::SignCertificate(asked) => {
+                let signed = self.sign_certificate(
+                    by,
+                    ctx.identity(),
+                    &request.action,
+                    &asked.csr,
+                    certificates::Reply::V1_6,
+                )?;
+                return ctx.reply(&v1_6::SignCertificateResponse::new(if signed {
+                    v1_6::GenericStatus::Accepted
+                } else {
+                    v1_6::GenericStatus::Rejected
+                }));
             }
             v1_6::CsRequest::FirmwareStatusNotification(note) => {
                 self.reported(
@@ -2337,14 +2675,22 @@ impl<J: Journal> Csmsd<J> {
             }
             v1_6::CsRequest::StartTransaction(start) => {
                 // 1.6 assigns the id in the *response*, so the CSMS owns it.
-                let id = self.allocate_1_6_transaction(by)?;
+                let id = self.allocate_1_6_transaction(
+                    by,
+                    ctx.identity().as_str(),
+                    journal::Start::new(
+                        start.connector_id,
+                        i64::from(start.meter_start),
+                        emob_ocpp::kit::instant(start.timestamp),
+                        &start.id_tag,
+                    ),
+                )?;
                 let answer = self
                     .authorize(by, ctx.identity(), Some(id.to_string()), &start.id_tag)
                     .await?;
-                let observed = observe_v16(&typed);
-                let ingested = self.record_operational(ctx.identity(), &observed);
                 if answer.is_accepted() {
-                    self.bill(by, ctx, &id.to_string(), &observed, ingested)?;
+                    let observed = observe_v16(&typed);
+                    self.bill(by, ctx, &id.to_string(), &observed)?;
                 }
                 return ctx.reply(&v1_6::StartTransactionResponse::new(
                     v1_6::IdTagInfo::new(authorize::v1_6(answer.status)),
@@ -2355,14 +2701,13 @@ impl<J: Journal> Csmsd<J> {
         }
 
         let observed = observe_v16(&typed);
-        let ingested = self.record_operational(ctx.identity(), &observed);
         let transaction_id = match &typed {
             v1_6::CsRequest::MeterValues(values) => values.transaction_id,
             v1_6::CsRequest::StopTransaction(stop) => Some(stop.transaction_id),
             _ => None,
         };
         if let Some(id) = transaction_id {
-            self.bill(by, ctx, &id.to_string(), &observed, ingested)?;
+            self.bill(by, ctx, &id.to_string(), &observed)?;
         }
         answer_v1_6(ctx, &typed, self.now())
     }
@@ -2384,6 +2729,7 @@ impl<J: Journal> Csmsd<J> {
                     by,
                     ctx.identity(),
                     station::word(&note.connector_status),
+                    None,
                     Some(emob_ocpp::kit::instant(note.timestamp)),
                 )?;
                 ctx.reply(&v2_0_1::StatusNotificationResponse::new())
@@ -2397,6 +2743,26 @@ impl<J: Journal> Csmsd<J> {
                 )?;
                 self.show_price(ctx.identity());
                 answer_v2_0_1(ctx, &typed, self.now())
+            }
+            // Only the station's own certificate: a vehicle's or a V2G one
+            // comes from its Plug & Charge pool.
+            v2_0_1::CsRequest::SignCertificate(asked)
+                if asked.certificate_type.as_ref().is_none_or(|kind| {
+                    *kind == v2_0_1::CertificateSigningUse::ChargingStationCertificate
+                }) =>
+            {
+                let signed = self.sign_certificate(
+                    by,
+                    ctx.identity(),
+                    &request.action,
+                    &asked.csr,
+                    certificates::Reply::V2_0_1,
+                )?;
+                ctx.reply(&v2_0_1::SignCertificateResponse::new(if signed {
+                    v2_0_1::GenericStatus::Accepted
+                } else {
+                    v2_0_1::GenericStatus::Rejected
+                }))
             }
             v2_0_1::CsRequest::FirmwareStatusNotification(note) => {
                 self.reported(
@@ -2472,8 +2838,7 @@ impl<J: Journal> Csmsd<J> {
                     _ => None,
                 };
                 let observed = observe_v201(&typed);
-                let ingested = self.record_operational(ctx.identity(), &observed);
-                self.bill(by, ctx, &transaction, &observed, ingested)?;
+                self.bill(by, ctx, &transaction, &observed)?;
                 let mut response = v2_0_1::TransactionEventResponse::new();
                 if let Some(answer) = asked {
                     response = response.with_id_token_info(v2_0_1::IdTokenInfo::new(
@@ -2532,6 +2897,7 @@ impl<J: Journal> Csmsd<J> {
                     by,
                     ctx.identity(),
                     station::word(&note.connector_status),
+                    None,
                     Some(emob_ocpp::kit::instant(note.timestamp)),
                 )?;
                 ctx.reply(&v2_1::StatusNotificationResponse::new())
@@ -2545,6 +2911,26 @@ impl<J: Journal> Csmsd<J> {
                 )?;
                 self.show_price(ctx.identity());
                 answer_v2_1(ctx, &typed, self.now())
+            }
+            // Only the station's own certificate: a vehicle's or a V2G one
+            // comes from its Plug & Charge pool.
+            v2_1::CsRequest::SignCertificate(asked)
+                if asked.certificate_type.as_ref().is_none_or(|kind| {
+                    *kind == v2_1::CertificateSigningUse::ChargingStationCertificate
+                }) =>
+            {
+                let signed = self.sign_certificate(
+                    by,
+                    ctx.identity(),
+                    &request.action,
+                    &asked.csr,
+                    certificates::Reply::V2_1(asked.request_id),
+                )?;
+                ctx.reply(&v2_1::SignCertificateResponse::new(if signed {
+                    v2_1::GenericStatus::Accepted
+                } else {
+                    v2_1::GenericStatus::Rejected
+                }))
             }
             v2_1::CsRequest::FirmwareStatusNotification(note) => {
                 self.reported(
@@ -2588,10 +2974,22 @@ impl<J: Journal> Csmsd<J> {
                 let mut response = v2_1::AuthorizeResponse::new(v2_1::IdTokenInfo::new(
                     authorize::v2_1(answer.status),
                 ));
+                if self.feed_back.at(ctx.identity().as_str()).is_some() {
+                    response = response
+                        .with_allowed_energy_transfer(emob_ocpp::feed_back::allowed_transfer());
+                }
                 if let Some(status) = certificate {
                     response = response.with_certificate_status(status.v2_1());
                 }
                 ctx.reply(&response)
+            }
+            v2_1::CsRequest::NotifyEVChargingNeeds(note) => {
+                self.car_needs(by, ctx.identity().as_str(), &note.charging_needs)?;
+                // The car charges as it likes; an order to feed back comes when
+                // somebody planned one.
+                ctx.reply(&v2_1::NotifyEVChargingNeedsResponse::new(
+                    v2_1::NotifyEVChargingNeedsStatus::NoChargingProfile,
+                ))
             }
             v2_1::CsRequest::NotifySettlement(note) => {
                 let receipt = self.payment(by, ctx.identity(), note)?;
@@ -2628,8 +3026,7 @@ impl<J: Journal> Csmsd<J> {
                     _ => None,
                 };
                 let observed = observe_v21(&typed);
-                let ingested = self.record_operational(ctx.identity(), &observed);
-                self.bill(by, ctx, &transaction, &observed, ingested)?;
+                self.bill(by, ctx, &transaction, &observed)?;
                 let mut response = v2_1::TransactionEventResponse::new();
                 if let Some(answer) = asked {
                     response = response
@@ -2671,6 +3068,30 @@ impl<J: Journal> Csmsd<J> {
     }
 }
 
+/// Holds a station's place in [`Csmsd::reserving`] until the reservation is a
+/// fact or a refusal.
+struct Reserving<'a> {
+    asked: &'a Mutex<std::collections::BTreeSet<String>>,
+    station: String,
+}
+
+impl<'a> Reserving<'a> {
+    fn of<J: Journal>(csmsd: &'a Csmsd<J>, station: &str) -> Option<Self> {
+        lock(&csmsd.reserving)
+            .insert(station.to_owned())
+            .then(|| Self {
+                asked: &csmsd.reserving,
+                station: station.to_owned(),
+            })
+    }
+}
+
+impl Drop for Reserving<'_> {
+    fn drop(&mut self) {
+        lock(self.asked).remove(&self.station);
+    }
+}
+
 /// An OCPP 2.x token as the station presented it.
 #[derive(Clone, Copy)]
 struct Token<'a> {
@@ -2695,7 +3116,9 @@ fn prior_authorization(state: &State, key: &Key, uid: &str) -> Option<Answer> {
         });
     }
     if let Some(position) = state.refused.get(key) {
-        return Some(state.answers[*position].1.clone());
+        let first = &state.answers[*position].1;
+        // Nobody answered: that refused this message, not the card.
+        return (!first.unanswered).then(|| first.clone());
     }
     state
         .investigations
@@ -2708,12 +3131,8 @@ fn hex_of(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02X}")).collect()
 }
 
-/// The instant a station is told in `BootNotification` and `Heartbeat`.
-///
-/// A station sets its own clock from this field, and every timestamp it then
-/// puts on a transaction and a meter value follows from it — so it is this
-/// CSMS's clock, never a constant: a simulated station ignores a wrong one and
-/// a real one obeys it.
+/// The instant a station is told in `BootNotification` and `Heartbeat`: this CSMS's clock. A
+/// station sets its own clock from it, and its transactions and meter values are dated by that.
 fn current_time(now: time::OffsetDateTime) -> DateTime {
     now.to_offset(time::UtcOffset::UTC)
         .replace_nanosecond(0)
@@ -2775,7 +3194,7 @@ fn answer_v2_0_1(
         // readings arrive in `TransactionEvent` — but the station is owed its
         // answer `[OCPP 2.0.1 Part 2 §J01]`, or it retries the message.
         v2_0_1::CsRequest::MeterValues(_) => ctx.reply(&v2_0_1::MeterValuesResponse::new()),
-        // Spec 053: a defined `Failed`, not a protocol error, so the station
+        // A defined `Failed`, not a protocol error, so the station
         // falls back to what it holds.
         v2_0_1::CsRequest::Get15118EVCertificate(_) => ctx.reply(
             &v2_0_1::Get15118EVCertificateResponse::new(
@@ -2813,7 +3232,7 @@ fn answer_v2_1(
         // readings arrive in `TransactionEvent` — but the station is owed its
         // answer `[OCPP 2.0.1 Part 2 §J01]`, or it retries the message.
         v2_1::CsRequest::MeterValues(_) => ctx.reply(&v2_1::MeterValuesResponse::new()),
-        // Spec 053: a defined `Failed`, not a protocol error, so the station
+        // A defined `Failed`, not a protocol error, so the station
         // falls back to what it holds.
         v2_1::CsRequest::Get15118EVCertificate(_) => ctx.reply(
             &v2_1::Get15118EVCertificateResponse::new(
@@ -2845,6 +3264,32 @@ impl<J: Journal> edge::Registry for Csmsd<J> {
         let station = self.registered(identity)?;
         let point = registry::charge_point(&station, &self.tariffs)?;
         Some((point, station))
+    }
+
+    fn presented(&self, identity: &str, certificate: certificates::StationCertificate) {
+        if self
+            .with_state(|state| state.stations.get(identity)?.certificate.clone())
+            .is_some_and(|(last, _)| last == certificate)
+        {
+            return;
+        }
+        // The handshake holds, whether or not the journal takes the note.
+        if let Err(error) = Actor::station(identity)
+            .map_err(|error| error.to_string())
+            .and_then(|by| {
+                self.record(
+                    &by,
+                    Event::CertificatePresented {
+                        station: identity.to_owned(),
+                        certificate,
+                        at: self.now(),
+                    },
+                )
+                .map_err(|error| error.to_string())
+            })
+        {
+            tracing::error!(station = identity, %error, "a station's certificate is not recorded");
+        }
     }
 }
 
@@ -2880,10 +3325,7 @@ mod tests {
 
     #[test]
     fn a_retry_is_a_settled_record_rather_than_a_refused_session() {
-        // OCPP guarantees delivery by retrying, so a record the ledger already
-        // holds is the ordinary shape of a flaky link. Reporting it as a
-        // refusal sends somebody to investigate a success — and doubles the
-        // energy in any reconciliation built on this queue.
+        // A record the ledger already holds is a retry on a flaky link, not a refusal.
         let outcome = outcome_of(&Acceptance::Duplicate, record());
         assert!(
             matches!(
@@ -2904,16 +3346,11 @@ mod tests {
         );
     }
 
-    /// The verdict `[ocpp_kit::csms::Ingested]` says a consumer must not
-    /// discard, and the reason it is not a refusal.
+    /// A lost message is reported, and the record still settles.
     ///
-    /// *"A consumer that discards it bills a transaction with a hole in it."*
-    /// The hole is not in the **energy** — that is the signed register's, and a
-    /// gap that swallowed a signed value breaks the chain's own pagination and
-    /// is refused long before here. It is in the transaction's **shape**: a
-    /// `SuspendedEV` nobody received is occupancy `[AFIR Art. 5(4)]` prices per
-    /// minute and this side never knew about. So the record settles and the
-    /// gap travels with it.
+    /// The energy is the signed register's; a gap that swallowed a signed value breaks the chain's
+    /// pagination. A lost `SuspendedEV` is occupancy this side never knew about `[AFIR Art. 5(4)]`,
+    /// so the gap travels with the record.
     #[test]
     fn a_transaction_with_a_hole_in_it_still_settles_and_says_where_the_hole_is() {
         let outcome = outcome_of(
@@ -2953,7 +3390,7 @@ mod tests {
     }
 }
 
-/// Spec 053: what a station's token type and forwarded certificate decide.
+/// What a station's token type and forwarded certificate decide.
 #[cfg(test)]
 mod afir_2027 {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -3000,6 +3437,7 @@ mod afir_2027 {
                     // A provider cannot claim either; `from_provider` drops them.
                     contract: None,
                     paid_at_station: true,
+                    unanswered: false,
                 }
             })
         }

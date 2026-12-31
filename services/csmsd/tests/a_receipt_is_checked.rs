@@ -1,10 +1,11 @@
-//! Spec 003: a receipt the driver can check.
+//! A receipt the driver can check.
 //!
-//! A real station settles a real session — the Open Charge Alliance's DZG
-//! record, signed on secp256k1 — and the receipt `csmsd` serves for it is read
-//! the way a driver's phone reads it: through the shell's router, with the
-//! token from the operator read model. A second station signs against a key
-//! the registry does not hold, and its receipt says why it was not billed.
+//! A station settles a session with the Open Charge Alliance's DZG record, signed on secp256k1.
+//! Its receipt is read as a driver's phone reads it: through the shell's router, with the token
+//! from the operator read model. A second station signs with a key the registry does not hold,
+//! and its receipt says why it was not billed.
+
+mod support;
 
 use std::collections::BTreeMap;
 use std::io::Write as _;
@@ -15,36 +16,21 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use csmsd::receipt::{self, Receipts, Site};
-use csmsd::{Answer, Authorize, ChargePoint, Csmsd, Presented, Provisioning, Shared, Status};
-use emob_core::{Currency, PartyId};
+use csmsd::{Answer, Authorize, Csmsd, Presented, Status};
+use emob_core::PartyId;
 use emob_eichrecht::registry::{ComponentRef, KeyRegistry, RegisteredKey};
 use emob_ocpp::fixtures::{OCA_1_6_SAMPLED_VALUE, OCA_KEY_HEX};
-use emob_service::journal::{Journal as _, Memory};
+use emob_service::journal::{Journal, Memory};
 use emob_service::{Identity as ShellIdentity, Readiness, Server, Shutdown};
-use emob_tariff::{Dimension, PriceComponent, Tariff, TariffKind};
 use ocmf::PublicKey;
-use ocpp_kit::transport::{
-    Admission, Auth, AuthOutcome, BasicAuthPassword, Csms, Handle, SecurityProfile, Station,
-};
-use ocpp_kit::types::{DateTime, Identity};
-use ocpp_kit::{RawValue, Version, v1_6};
-use rust_decimal::Decimal;
+use ocpp_kit::transport::{BasicAuthPassword, Handle, SecurityProfile, Station};
+use ocpp_kit::types::DateTime;
+use ocpp_kit::{Version, v1_6};
+use support::{QuietStation, seeded, serve};
 use tower_service::Service as _;
 
 const UID: &str = "HRWWBX8";
 const CONTRACT: &str = "DE-MSP-C00000001-W";
-
-struct QuietStation;
-
-impl ocpp_kit::transport::Handler for QuietStation {
-    fn on_request(
-        &self,
-        _ctx: ocpp_kit::transport::Ctx,
-        request: ocpp_kit::engine::IncomingRequest,
-    ) -> ocpp_kit::transport::BoxFuture<'_, Result<Box<RawValue>, ocpp_kit::rpc::CallError>> {
-        Box::pin(async move { Err(ocpp_kit::rpc::CallError::not_supported(&request.action)) })
-    }
-}
 
 struct Provider;
 
@@ -69,6 +55,7 @@ impl Authorize for Provider {
                 authorization_reference: None,
                 contract: None,
                 paid_at_station: false,
+                unanswered: false,
             }
         })
     }
@@ -95,7 +82,7 @@ fn csmsd(registry: KeyRegistry) -> Arc<Csmsd<Memory>> {
 }
 
 fn with_journal(registry: KeyRegistry, journal: Memory) -> Arc<Csmsd<Memory>> {
-    Arc::new(
+    seeded(
         Csmsd::open(
             PartyId::new("DE", "ABC").unwrap(),
             registry,
@@ -112,19 +99,6 @@ fn with_journal(registry: KeyRegistry, journal: Memory) -> Arc<Csmsd<Memory>> {
     )
 }
 
-fn tariff() -> Tariff {
-    Tariff::simple(
-        "ad-hoc".parse().unwrap(),
-        Currency::EUR,
-        TariffKind::AdHoc,
-        emob_core::TimeZone::new("Europe/Berlin").unwrap(),
-        vec![
-            PriceComponent::new(Dimension::Energy, Decimal::from_str_exact("0.49").unwrap())
-                .with_vat(Decimal::from(19)),
-        ],
-    )
-}
-
 fn sites() -> BTreeMap<emob_core::EvseId, Site> {
     BTreeMap::from([(
         "DE*ABC*E00001".parse().unwrap(),
@@ -134,39 +108,6 @@ fn sites() -> BTreeMap<emob_core::EvseId, Site> {
             zone: emob_core::TimeZone::new("Europe/Berlin").unwrap(),
         },
     )])
-}
-
-async fn serve(csmsd: Arc<Csmsd<Memory>>) -> (SocketAddr, tokio::task::JoinHandle<()>) {
-    let fleet = Provisioning::new().with(
-        Identity::new("CP-1").unwrap(),
-        ChargePoint {
-            evse_id: "DE*ABC*E00001".parse().unwrap(),
-            rated_power_kw: Decimal::from(150),
-            tariff: emob_tariff::TariffHistory::single(tariff()).unwrap(),
-            ocpp: Version::V1_6,
-        },
-    );
-    let csms = Csms::builder()
-        .bind("127.0.0.1:0".parse().unwrap())
-        .versions([Version::V1_6])
-        .authenticate(move |auth: Auth| {
-            let point = fleet.get(&auth.identity).cloned();
-            async move {
-                match point {
-                    Some(point) => Admission::new().context(point).into(),
-                    None => AuthOutcome::Unknown,
-                }
-            }
-        })
-        .handler(Shared(csmsd))
-        .build()
-        .expect("a CSMS");
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let task = tokio::spawn(async move {
-        let _ = csms.serve_on(listener).await;
-    });
-    (addr, task)
 }
 
 async fn one_session(csmsd: &Arc<Csmsd<Memory>>) {
@@ -348,8 +289,7 @@ async fn a_billed_session_reads_verdict_first_and_checks_on_the_device() {
     assert!(text.contains(&hex[..4]) && text.contains(&format!("{} {}", &hex[..4], &hex[4..8])));
     assert!(text.contains("am Ladepunkt aufgedruckt"));
 
-    // SR-068: what the page hands the device verifies there with the same
-    // check the WebAssembly module runs.
+    // What the page hands the device verifies there with the check the WebAssembly module runs.
     let data_key = attr(&html, "data-key").expect("the self-check carries the key");
     let records = attrs(&html, "data-ocmf");
     assert!(!records.is_empty());
@@ -363,8 +303,8 @@ async fn a_billed_session_reads_verdict_first_and_checks_on_the_device() {
         "no JS, no button"
     );
 
-    // SR-066: the policy, and nothing from another origin; the answer's nonce
-    // is the one script tag's (061-every-answer-hardened/SR-113).
+    // The policy, and nothing from another origin; the answer's nonce is the one script tag's
+    // (061-every-answer-hardened/SR-113).
     let policy = page.headers[header::CONTENT_SECURITY_POLICY]
         .to_str()
         .unwrap();
@@ -384,7 +324,7 @@ async fn a_billed_session_reads_verdict_first_and_checks_on_the_device() {
     assert_eq!(page.headers[header::X_FRAME_OPTIONS], "DENY");
     assert!(!html.contains("http://") && !html.contains("https://"));
 
-    // SR-064: no name, no card, no contract on the page.
+    // No name, no card, no contract on the page.
     assert!(!html.contains(CONTRACT));
     assert!(!text.contains(UID), "the card is not page text");
 
@@ -395,7 +335,7 @@ async fn a_billed_session_reads_verdict_first_and_checks_on_the_device() {
     let english = get(&mut router, &format!("{path}?lang=en")).await;
     assert!(visible(&english.text()).contains("Measured, signed, checked"));
 
-    // SR-069: the file is the evidence, verbatim, beside the registered key.
+    // The file is the evidence, verbatim, beside the registered key.
     let file = get(&mut router, &format!("/r/{token}/transparenz.xml")).await;
     assert_eq!(file.status, StatusCode::OK);
     assert!(
@@ -453,7 +393,7 @@ async fn sr_060_sr_062_the_journal_holds_the_digest_and_never_the_token() {
     assert!(journal.contains(&receipt::digest(&token)), "its SHA-256 is");
     assert!(!journal.contains("/r/"), "nor a link");
 
-    // SR-062: the link reaches billd at dispatch, not through the journal.
+    // The link reaches billd at dispatch, not through the journal.
     let delivery = csmsd.with_state(|state| {
         state
             .pending()
@@ -475,7 +415,7 @@ async fn sr_060_sr_062_the_journal_holds_the_digest_and_never_the_token() {
         "same bytes every attempt"
     );
 
-    // Filed under the record's key, so it is found without a search (FR-003).
+    // Filed under the record's key, so it is found without a search.
     let key = csmsd
         .with_state(|state| state.receipt_for.get(&delivery.id).cloned())
         .expect("the billed record's receipt is indexed");
@@ -631,13 +571,12 @@ async fn a_session_signed_with_a_key_nobody_registered_says_why_it_was_not_bille
     let view = csmsd::read::Today::of(&csmsd, &[], &csmsd::read::Params::default()).unwrap();
     assert_eq!(view.refused.total, 1);
     let position = view.refused.items[0].position;
-    let operators = emob_service::Operators::new(vec![(
-        emob_service::Actor::operator("desk").unwrap(),
-        emob_service::authority::Token::new("desk-test"),
-    )]);
+    let staff = emob_service::idp::shared().staff();
+    let operators =
+        emob_service::Operators::of(Some(&staff), emob_service::system_clock()).unwrap();
     let mut api = csmsd::read::router(csmsd, operators, false);
     let target = format!("/v1/csmsd/sessions/{position}");
-    // SR-030. Only an operator can follow the immutable reference.
+    // Only an operator can follow the immutable reference.
     let denied = get(&mut api, &target).await;
     assert_eq!(denied.status, StatusCode::UNAUTHORIZED);
     assert_eq!(denied.headers["cache-control"], "private, no-store");
@@ -645,7 +584,13 @@ async fn a_session_signed_with_a_key_nobody_registered_says_why_it_was_not_bille
         .call(
             Request::builder()
                 .uri(target)
-                .header("authorization", "Bearer desk-test")
+                .header(
+                    "authorization",
+                    format!(
+                        "Bearer {}",
+                        emob_service::idp::bearer("leitstelle", &["read"])
+                    ),
+                )
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -700,7 +645,13 @@ async fn search_for_occurrence(api: &mut axum::Router, transaction: &str, positi
             .uri("/v1/csmsd/sessions/search")
             .header("content-type", "application/json");
         if operator {
-            request = request.header("authorization", "Bearer desk-test");
+            request = request.header(
+                "authorization",
+                format!(
+                    "Bearer {}",
+                    emob_service::idp::bearer("leitstelle", &["read"])
+                ),
+            );
         }
         let answer = api
             .call(request.body(Body::from(input.to_string())).unwrap())
@@ -723,8 +674,8 @@ async fn search_for_occurrence(api: &mut axum::Router, transaction: &str, positi
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sr_032_a_restored_refusal_cannot_bill_another_occurrence_of_its_id() {
-    // An earlier station trial had a refusal before receipts were enabled.
-    // The station supplies complete, normally billable records after restart.
+    // A station had a refusal before receipts were enabled, and sends complete records after the
+    // restart.
     let journal = Memory::new();
     journal
         .append(
@@ -746,14 +697,25 @@ async fn sr_032_a_restored_refusal_cannot_bill_another_occurrence_of_its_id() {
     let csmsd = with_journal(registry(OCA_KEY_HEX), journal);
     one_session(&csmsd).await;
     let view = csmsd::read::Today::of(&csmsd, &[], &csmsd::read::Params::default()).unwrap();
-    assert_eq!(view.refused.total, 2, "{:?}", csmsd.outcomes());
-    assert!(view.refused.items[0].explanation.reasons[0].contains("reused"));
+    // The card is refused under the spent id, so nothing opens; the end the
+    // station sends anyway is noted as what it is.
+    assert_eq!(view.refused.total, 1, "{:?}", csmsd.outcomes());
     assert_eq!(
-        view.refused.items[1].explanation.reasons,
+        view.refused.items[0].explanation.reasons,
         ["original refusal"]
     );
+    assert!(matches!(
+        csmsd.outcomes().last(),
+        Some(csmsd::Outcome::AfterTheEnd { transaction, .. }) if transaction == "1"
+    ));
     assert_eq!(csmsd.settled(), 0);
-    assert!(csmsd.with_state(|state| state.receipts.is_empty() && state.outbox.is_empty()));
+    assert!(csmsd.with_state(|state| {
+        state.receipts.is_empty()
+            && state
+                .outbox
+                .values()
+                .all(|(delivery, _)| delivery.kind != "de.emob.cdr.issued")
+    }));
 }
 
 fn attr(html: &str, name: &str) -> Option<String> {

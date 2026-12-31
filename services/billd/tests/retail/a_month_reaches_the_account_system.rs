@@ -2,8 +2,8 @@
 //! before lines, the same bytes on every retry, and nothing past a refusal.
 use super::account_system::Konto;
 use super::{
-    DUAL, FINANCE, FLEET, KONTO_SECRET, KONTO_TOKEN, NOWHERE, Scratch, call, deliver, env,
-    estate_for, fixture, journalled, json_call, june, provider, run_estate, run_with,
+    FLEET, KONTO_SECRET, KONTO_TOKEN, NOWHERE, Scratch, call, deliver, dual, env, estate_for,
+    finance, fixture, journalled, json_call, june, provider, run_estate, run_with,
 };
 use axum::http::StatusCode;
 use rust_decimal::Decimal;
@@ -32,7 +32,7 @@ pub(super) async fn handovers(running: &billd::daemon::Running, token: &str) -> 
 pub(super) async fn until(running: &billd::daemon::Running, prefix: &str, state: &str) -> Value {
     let mut last = Value::Null;
     for _ in 0..400 {
-        last = handovers(running, FINANCE).await.json().await.unwrap();
+        last = handovers(running, finance()).await.json().await.unwrap();
         let found = last["items"].as_array().unwrap().iter().find(|item| {
             item["reference"].as_str().unwrap().starts_with(prefix) && item["state"] == state
         });
@@ -142,7 +142,7 @@ async fn the_holder_goes_first_and_a_retry_sends_the_same_bytes_under_the_same_i
     assert_eq!(batch[2]["time"], "2026-07-01T00:00:00Z");
     assert_eq!(batch[2]["data"]["product"], "FEE");
     assert_eq!(batch[2]["data"]["tax_rate"], "0.19");
-    // FR-001: a line's digest is over what it was rated from.
+    // A line's digest is over what it was rated from.
     assert_eq!(
         batch[2]["data"]["rating_evidence_digest"],
         evidence(&json!([
@@ -272,7 +272,7 @@ async fn a_refusal_stops_the_account_and_is_kept_bounded() {
         1,
         "refused is not retried, and the month waits behind it"
     );
-    let listed: Value = handovers(&running, FINANCE).await.json().await.unwrap();
+    let listed: Value = handovers(&running, finance()).await.json().await.unwrap();
     let month = &listed["items"][0];
     assert_eq!(
         (&month["kind"], &month["state"]),
@@ -281,7 +281,7 @@ async fn a_refusal_stops_the_account_and_is_kept_bounded() {
     assert_eq!(month["settled"], "0.00");
     let today: Value = reqwest::Client::new()
         .get(format!("http://{}/v1/billd/today", running.http))
-        .bearer_auth(FINANCE)
+        .bearer_auth(finance())
         .send()
         .await
         .unwrap()
@@ -303,7 +303,10 @@ async fn a_refusal_stops_the_account_and_is_kept_bounded() {
     let gone =
         json!({"title": "Konto gelöscht\u{1b}[31m", "detail": "Erika Mustermann, Musterweg 1"});
     konto.answer(404, &[], &gone.to_string());
-    assert_eq!(resend(&running, &holder, DUAL).await, StatusCode::ACCEPTED);
+    assert_eq!(
+        resend(&running, &holder, dual()).await,
+        StatusCode::ACCEPTED
+    );
     let seen = konto.takes(2).await;
     assert_eq!(
         seen[1].body, seen[0].body,
@@ -328,7 +331,10 @@ async fn a_refusal_stops_the_account_and_is_kept_bounded() {
     // A 10 MB answer is cut at its bound: the journal grows by two short facts.
     konto.answer(422, &[], &"Erika Mustermann ".repeat(600_000));
     let before = journalled(&running).len();
-    assert_eq!(resend(&running, &holder, DUAL).await, StatusCode::ACCEPTED);
+    assert_eq!(
+        resend(&running, &holder, dual()).await,
+        StatusCode::ACCEPTED
+    );
     assert_eq!(status(422).await["reason"], Value::Null);
     assert!(journalled(&running).len() - before < 1024);
     assert!(!journalled(&running).contains("Mustermann"));
@@ -348,7 +354,7 @@ async fn a_refusal_stops_the_account_and_is_kept_bounded() {
     running.kill().await;
     let running = run_with(&dir, &url, env, &konto.url, JULY).await;
     assert_eq!(
-        resend(&running, &holder, DUAL).await,
+        resend(&running, &holder, dual()).await,
         StatusCode::UNPROCESSABLE_ENTITY
     );
     let facts = journalled(&running);
@@ -381,7 +387,7 @@ async fn an_account_system_that_is_away_is_one_fact_and_the_month_stays_closed()
     let mut request = june();
     request["review"] = closed["review"].clone();
     assert_eq!(
-        call(&running, "review", super::WRITER, &june())
+        call(&running, "review", super::writer(), &june())
             .await
             .status(),
         StatusCode::OK
@@ -469,7 +475,7 @@ async fn nothing_later_goes_past_a_refused_month_and_its_refusal_quotes_nothing(
     assert_eq!(month["reason"], "Abschnitt unbekannt");
     let month = month["reference"].as_str().unwrap().to_owned();
     konto.answer(502, &[], &format!("<html>{quoted}</html>"));
-    assert_eq!(resend(&running, &month, DUAL).await, StatusCode::ACCEPTED);
+    assert_eq!(resend(&running, &month, dual()).await, StatusCode::ACCEPTED);
     konto.takes(3).await;
     konto.answer(400, &[], &format!("<html>{quoted}</html>"));
     konto.takes(4).await;
@@ -497,7 +503,7 @@ async fn nothing_later_goes_past_a_refused_month_and_its_refusal_quotes_nothing(
     assert_eq!(konto.seen().len(), 4, "nothing goes past the refused month");
     until(&running, "holder/", "due").await;
 
-    assert_eq!(resend(&running, &month, DUAL).await, StatusCode::ACCEPTED);
+    assert_eq!(resend(&running, &month, dual()).await, StatusCode::ACCEPTED);
     let seen = konto.takes(7).await;
     until(&running, "month/PAYER-FLEET/2026-06/2", "accepted").await;
     let went: Vec<&str> = seen[4..].iter().map(|s| s.id.as_str()).collect();
@@ -562,4 +568,135 @@ async fn a_plan_name_the_account_system_cannot_head_a_section_with_holds_the_mon
         "ready"
     );
     running.kill().await;
+}
+
+/// A credit outlives the close it was given on: a re-close takes back what
+/// stands, bills the item again and carries the credit onto the new line.
+// 068-audit-fixes/FR-031
+#[tokio::test]
+async fn a_month_closed_again_keeps_the_credits_given_on_it() {
+    use super::adjustment::post;
+    let (roster, offer) = fixture();
+    let url = provider(Arc::new(Mutex::new(roster))).await;
+    let konto = Konto::start().await;
+    let dir = Scratch::new("handover-credit-carried");
+    let env = env();
+    let owner = run_with(&dir, &url, Arc::clone(&env), &konto.url, JULY).await;
+    close(&owner).await;
+    let scope = json!({"account": FLEET, "period": "2026-06"});
+    let (_, found) = post(&owner, "adjustment/lookup", dual(), &scope).await;
+    let credit = async |line: &Value, amount: &str| {
+        let mut body = json!({"account": FLEET, "period": "2026-06", "line": line, "amount": amount, "reason": "goodwill"});
+        let (_, ready) = post(&owner, "adjustment/review", dual(), &body).await;
+        body["review"] = ready["review"].clone();
+        let (status, _) = post(&owner, "adjustment/confirm", dual(), &body).await;
+        assert_eq!(status, StatusCode::OK);
+    };
+    credit(&found["lines"][0]["line"], "4.00").await;
+    until(&owner, "credit/", "accepted").await;
+
+    assert_eq!(deliver(&owner, &offer, 1, true).await, StatusCode::OK);
+    // A credit given after the review is one the review did not show.
+    let mut stale = june();
+    stale["review"] = json_call(&owner, "review", &june()).await["review"].clone();
+    credit(&found["lines"][0]["line"], "1.00").await;
+    assert_eq!(
+        call(&owner, "close", super::writer(), &stale)
+            .await
+            .status(),
+        StatusCode::CONFLICT
+    );
+    let again = close(&owner).await;
+    assert_eq!(again["payable"], "30.10");
+    until(&owner, "month/PAYER-FLEET/2026-06/2", "accepted").await;
+
+    let handed: Vec<Value> = konto
+        .seen()
+        .iter()
+        .filter(|s| s.path == "events")
+        .flat_map(|s| s.json().as_array().unwrap().clone())
+        .filter(|e| e["type"] == "de.emob.charge.rated")
+        .collect();
+    let net: Decimal = handed.iter().map(gross).sum();
+    assert_eq!(net.to_string(), "25.10", "30.10 less the credits of 5.00");
+    // Every line nets to zero or more, and nothing corrects a correction.
+    for event in &handed {
+        let id = &event["id"];
+        let taken: Vec<_> = handed
+            .iter()
+            .filter(|e| &e["data"]["corrects"] == id)
+            .collect();
+        let left = gross(event) + taken.iter().map(|e| gross(e)).sum::<Decimal>();
+        if event["data"]["corrects"].is_null() {
+            assert!(left >= Decimal::ZERO, "{event}");
+        } else {
+            assert!(taken.is_empty(), "{event}");
+        }
+    }
+
+    // What is left on the new line counts the carried credit, after a restart too.
+    owner.kill().await;
+    let owner = run_with(&dir, &url, env, &konto.url, JULY).await;
+    let (_, found) = post(&owner, "adjustment/lookup", dual(), &scope).await;
+    assert_eq!(found["revision"], 2);
+    let left: Vec<_> = found["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|line| line["left"].as_str().unwrap())
+        .collect();
+    assert_eq!(left, ["6.90", "11.90", "6.30"]);
+
+    // A third close carries them once more, and once.
+    assert_eq!(deliver(&owner, &offer, 2, true).await, StatusCode::OK);
+    assert_eq!(close(&owner).await["payable"], "36.40");
+    until(&owner, "month/PAYER-FLEET/2026-06/3", "accepted").await;
+    let net: Decimal = konto
+        .seen()
+        .iter()
+        .filter(|s| s.path == "events")
+        .flat_map(|s| s.json().as_array().unwrap().clone())
+        .filter(|e| e["type"] == "de.emob.charge.rated")
+        .map(|e| gross(&e))
+        .sum();
+    assert_eq!(net.to_string(), "31.40");
+    owner.kill().await;
+}
+
+/// A credit with no line to go onto stops the re-close and is named: a person
+/// decides, and nobody loses it unseen.
+// 068-audit-fixes/FR-031
+#[tokio::test]
+async fn a_credit_a_re_close_has_no_line_for_holds_the_month() {
+    use super::adjustment::post;
+    let (roster, _) = fixture();
+    let roster = Arc::new(Mutex::new(roster));
+    let url = provider(Arc::clone(&roster)).await;
+    let dir = Scratch::new("handover-credit-held");
+    let owner = run_with(&dir, &url, env(), NOWHERE, JULY).await;
+    close(&owner).await;
+    let scope = json!({"account": FLEET, "period": "2026-06"});
+    let (_, found) = post(&owner, "adjustment/lookup", dual(), &scope).await;
+    let line = &found["lines"][0];
+    let mut body = json!({"account": FLEET, "period": "2026-06", "line": line["line"], "amount": "4.00", "reason": "goodwill"});
+    let (_, ready) = post(&owner, "adjustment/review", dual(), &body).await;
+    body["review"] = ready["review"].clone();
+    assert_eq!(
+        post(&owner, "adjustment/confirm", dual(), &body).await.0,
+        StatusCode::OK
+    );
+
+    let agreements = roster.lock().unwrap()["agreements"]
+        .as_array()
+        .unwrap()
+        .clone();
+    roster.lock().unwrap()["agreements"] = json!(agreements[1..]);
+    let review = json_call(&owner, "review", &june()).await;
+    assert_eq!(review["state"], "held", "{review}");
+    assert_eq!(
+        review["withheld"],
+        json!([{ "source": line["source"], "reason": "credit_not_carried" }])
+    );
+    assert!(review["review"].is_null(), "nothing to confirm");
+    owner.kill().await;
 }

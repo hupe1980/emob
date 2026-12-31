@@ -3,9 +3,6 @@
 #![warn(missing_docs, clippy::pedantic)]
 mod browser;
 mod client;
-#[cfg(feature = "local-idp")]
-pub mod idp;
-mod session;
 mod signin;
 mod views;
 
@@ -17,7 +14,7 @@ use emob_service::{Identity, Readiness, Server, Shutdown, serve};
 use reqwest::Url;
 use serde::Deserialize;
 
-/// The portal's three estate sections.
+/// What the portal reads of the estate.
 #[derive(Clone, Deserialize)]
 pub struct Estate {
     /// Whom to tell about a vulnerability: `/.well-known/security.txt`.
@@ -25,6 +22,9 @@ pub struct Estate {
     pub security: Option<emob_service::estate::Security>,
     /// Browser-facing origin used for form and cookie security.
     pub portal: Portal,
+    /// Where the staff sign in: a customer's token must never be one of theirs.
+    #[serde(default)]
+    pub staff: Option<emob_service::estate::Staff>,
     /// Owner addresses on the private service network.
     pub services: Services,
     /// Browser-facing origin of permitted charging receipts.
@@ -68,7 +68,10 @@ impl Estate {
             portal.scheme() == "https" || loopback,
             "portal.public_url requires HTTPS outside loopback"
         );
-        self.portal.sign_in.validate()?;
+        self.portal.sign_in.validate("portal.sign_in")?;
+        if let Some(staff) = &self.staff {
+            staff.apart_from(&self.portal.sign_in)?;
+        }
         origin(&self.services.empd).context("services.empd")?;
         origin(&self.services.billd).context("services.billd")?;
         if let Some(system) = &self.account_system {

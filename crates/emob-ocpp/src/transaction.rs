@@ -1,52 +1,23 @@
 //! An OCPP transaction, assembled into the session this workspace bills.
 //!
-//! # What comes from where
-//!
-//! Two sources describe one charging process and neither is sufficient alone:
-//!
 //! | Fact | Source | Why not the other |
 //! |---|---|---|
-//! | The register, and its scale | the **signed record** | OCPP's numeric fields are telemetry, and float by the time any ledger holds them |
-//! | When the transaction opened and closed | the **OCPP events** | OCMF's clock is often `I` — informative `[OCMF Tab. 19]` — and the CSMS knows when it authorised |
-//! | Whether the vehicle was charging or merely connected | the **OCPP events** | the meter cannot tell a taper from an occupancy, and `[AFIR Art. 5(4)]` prices them differently |
-//! | Whether a reading landed on a clock boundary | the **OCPP `ReadingContext`** | nothing in the record says why it was taken |
+//! | The register, and its scale | the signed record | OCPP's numeric fields are telemetry |
+//! | When the transaction opened and closed | the OCPP events | OCMF's clock is often `I`, informative `[OCMF Tab. 19]` |
+//! | Whether the vehicle was charging or only connected | the OCPP events | the meter cannot tell a taper from an occupancy `[AFIR Art. 5(4)]` |
+//! | Whether a reading landed on a clock boundary | the OCPP `ReadingContext` | the record does not say why it was taken |
 //!
-//! So [`Transaction::assemble`] takes the shape of the session from the
-//! protocol and every number from the signature, which is the seam rule stated
-//! as a construction rather than as a policy.
+//! # Suspensions the meter signed
 //!
-//! # …except where the signature has a second opinion
+//! `[OCMF Tab. 7, TX]` defines `S`, "Suspended = Transaction active, but currently not
+//! charging". A station may use it "optionally", so its absence says nothing. Where it is
+//! present and contradicts the protocol, [`Assembled::charging_disagreements`] reports it.
 //!
-//! One row of that table is not quite a monopoly. `[OCMF Tab. 7, TX]` defines
-//! `S` — "Suspended = Transaction active, but currently not charging" — so a
-//! signature component *can* state the occupancy interval, and some do.
+//! # Retries
 //!
-//! It does not replace the protocol's account, and the reason is in the
-//! specification: `S` is a marker a station "can be used optionally", so its
-//! absence says nothing and cannot be read as a contradiction. Most of the fleet
-//! never emits one.
-//!
-//! Where it *is* emitted and disagrees, that is worth an operator's attention
-//! rather than a silent preference for either side: `[AFIR Art. 5(4)]` prices
-//! those minutes differently, and the party that issues the invoice controls
-//! only one of the two accounts. [`Assembled::charging_disagreements`] is that
-//! comparison — the same shape as the CDR layer's check of a claimed
-//! authorisation against the identification the record actually signed.
-//!
-//! # A retry is not a reading
-//!
-//! OCPP transports retry. A `MeterValues.req` that does not get its
-//! confirmation in time is sent again, and the same signed record arrives
-//! twice — with the same pagination counter, because the meter only produced
-//! one. A CSMS that appends both hands the chain a duplicate, and the chain
-//! answers `PaginationBreak`: a transport retry reported as a missing record,
-//! on a session that is perfectly intact.
-//!
-//! Records are therefore de-duplicated by the digest of the bytes their
-//! signature covers. Two records that hash the same *are* one record — that is
-//! what the digest means — and two that differ are both kept, because a station
-//! that reused a counter for different content is exactly the fault the chain
-//! is there to find.
+//! A `MeterValues.req` without a timely confirmation is sent again, and the same record arrives
+//! twice. Records are de-duplicated by the digest of the signed bytes. Two records with the
+//! same counter and different content are both kept, so that the chain reports them.
 
 use emob_core::{Activity, Direction, Energy, EvseId, SessionId};
 use emob_session::{
@@ -58,20 +29,12 @@ use ocpp_kit::metering::SignedMeterValue;
 
 use crate::error::SeamError;
 
-/// One signed record together with the OCPP reading context it arrived under.
-///
-/// The context is the protocol's, and only the protocol has it: a record says
-/// what the meter measured, never why the station took the reading. It is what
-/// makes a settlement slot *measured* rather than interpolated, so it has to
-/// survive de-duplication and re-ordering beside the record it belongs to.
+/// One signed record together with the OCPP reading context it arrived under. The context makes
+/// a settlement slot *measured* rather than interpolated, so it stays with its record.
 type Delivered = (RecordBuf, Option<String>);
 
-/// Why a station sent a transaction event.
-///
-/// OCPP 2.x names these three `[OCPP 2.0.1 Part 2, TransactionEventEnumType]`;
-/// OCPP 1.6 spells them `StartTransaction`, `MeterValues` and
-/// `StopTransaction`. One vocabulary, because the difference between the two
-/// generations is a wire detail and this is not the wire.
+/// Why a station sent a transaction event `[OCPP 2.0.1 Part 2, TransactionEventEnumType]`. OCPP
+/// 1.6 has `StartTransaction`, `MeterValues` and `StopTransaction` for the same three.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
@@ -87,19 +50,15 @@ pub enum EventKind {
 
 /// One signed meter value, and the context the sample around it named.
 ///
-/// The same shape as [`ocpp_kit::csms::events::SignedReading`], and it exists
-/// only because that one does not implement `Serialize`/`Deserialize` while
-/// [`SignedMeterValue`] does — and a `TransactionEvent` has to survive being
-/// persisted for crash recovery or forwarded to another service. Raised
-/// upstream; when it lands this becomes a re-export.
+/// The same shape as [`ocpp_kit::csms::events::SignedReading`], which does not implement
+/// `Serialize`/`Deserialize`. A `TransactionEvent` has to be persisted for crash recovery.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SignedReading {
     /// The signed record, exactly as it arrived.
     pub value: SignedMeterValue,
-    /// The sample's `context` — `Transaction.Begin`, `Sample.Clock`, … — when
-    /// it named one. The protocol is the only thing that knows *why* a reading
-    /// was taken, and `Sample.Clock` is what makes a settlement slot measured.
+    /// The sample's `context`, such as `Transaction.Begin` or `Sample.Clock`, when it named one.
+    /// `Sample.Clock` makes a settlement slot measured.
     pub context: Option<String>,
 }
 
@@ -130,15 +89,36 @@ pub struct TransactionEvent {
     pub signed: Vec<SignedReading>,
     /// What the station reports the session was doing at this point.
     ///
-    /// OCPP 2.x states it directly as `chargingState`; 1.6 says it through
-    /// `SuspendedEV` / `SuspendedEVSE` status notifications. It is a fact about
-    /// the *session*, and the meter cannot supply it — which is why
-    /// `[AFIR Art. 5(4)]`'s occupancy fee needs the protocol and not only the
-    /// register, and why the protocol has to say **which** suspension it was.
-    /// See [`crate::kit::activity_from`].
-    pub activity: Activity,
+    /// OCPP 2.x states it as `chargingState`, 1.6 through `SuspendedEV` and `SuspendedEVSE` status
+    /// notifications. The occupancy fee needs it `[AFIR Art. 5(4)]`, and the meter does not know
+    /// it.
+    ///
+    /// `None` changes nothing: a clock-aligned reading during a suspension does not end the
+    /// suspension. A transaction that never says is one that charged throughout. See
+    /// [`crate::kit::activity_from`].
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub activity: Option<Activity>,
     /// Why the transaction stopped, on an [`EventKind::Ended`] event.
     pub stopped_because: Option<EndReason>,
+    /// The export register the protocol reported beside the signed values. Telemetry, and never
+    /// paid for: it shows a discharge that no meter signed. See [`Transaction::discharge`].
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub unsigned_export: Option<Energy>,
+}
+
+/// What a transaction fed back.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Discharge {
+    /// Nothing.
+    None,
+    /// The session of the export register the meter signed, with its records.
+    Signed(Box<Assembled>),
+    /// The protocol reports a discharge and no record signs it. Nothing may be
+    /// paid for it `[MessEG §33]`, and it may not go unseen either.
+    Unsigned(Energy),
 }
 
 impl TransactionEvent {
@@ -149,8 +129,9 @@ impl TransactionEvent {
             kind: EventKind::Started,
             at,
             signed,
-            activity: Activity::Charging,
+            activity: None,
             stopped_because: None,
+            unsigned_export: None,
         }
     }
 
@@ -161,8 +142,9 @@ impl TransactionEvent {
             kind: EventKind::Updated,
             at,
             signed,
-            activity: Activity::Charging,
+            activity: None,
             stopped_because: None,
+            unsigned_export: None,
         }
     }
 
@@ -173,26 +155,34 @@ impl TransactionEvent {
             kind: EventKind::Ended,
             at,
             signed,
-            activity: Activity::Parked,
+            activity: None,
             stopped_because: Some(reason),
+            unsigned_export: None,
         }
     }
 
-    /// The same event, with the station reporting the **vehicle** connected and
-    /// no longer asking for power — the occupancy `[AFIR Art. 5(4)]` prices.
+    /// The same event, with the station reporting that energy is flowing.
     #[must_use]
-    pub const fn suspended(mut self) -> Self {
-        self.activity = Activity::Parked;
+    pub const fn charging(mut self) -> Self {
+        self.activity = Some(Activity::Charging);
         self
     }
 
-    /// The same event, with the station reporting that **it** stopped offering
+    /// The same event, with the station reporting the vehicle connected and no longer asking for
+    /// power: the occupancy `[AFIR Art. 5(4)]` prices.
+    #[must_use]
+    pub const fn suspended(mut self) -> Self {
+        self.activity = Some(Activity::Parked);
+        self
+    }
+
+    /// The same event, with the station reporting that it stopped offering
     /// power while the vehicle was still asking — `SuspendedEVSE`.
     ///
     /// Priced by neither time dimension: see [`emob_core::Activity::Withheld`].
     #[must_use]
     pub const fn withheld(mut self) -> Self {
-        self.activity = Activity::Withheld;
+        self.activity = Some(Activity::Withheld);
         self
     }
 }
@@ -211,21 +201,12 @@ pub struct Transaction {
     pub events: Vec<TransactionEvent>,
 }
 
-/// Where the protocol and the signature tell different stories about whether
-/// the vehicle was charging.
+/// Where the protocol and the signature disagree about whether the vehicle was charging.
 ///
-/// Both sources describe one interval and only one of them is signed. OCPP's
-/// `chargingState` is the operator's own assertion; `[OCMF Tab. 7, TX]`'s `S`
-/// marker is the signature component's — "Suspended = Transaction active, but
-/// currently not charging" — and the two disagreeing is the same shape as a
-/// session claiming Plug & Charge over a record reporting a bare RFID UID.
-///
-/// It is a **note rather than a refusal**, and the reason is in the
-/// specification: `S` is documented as one a station "can be used optionally",
-/// so its absence says nothing at all and cannot be read as a contradiction. Its
-/// *presence* against a contrary protocol claim is worth an operator's attention
-/// — `[AFIR Art. 5(4)]` prices those minutes differently, and the party that
-/// issues the invoice controls only one of the two accounts.
+/// OCPP's `chargingState` is the operator's own statement; the `S` marker is the meter's:
+/// "Suspended = Transaction active, but currently not charging" `[OCMF Tab. 7, TX]`. It is a
+/// note, not a refusal. Those minutes are priced differently `[AFIR Art. 5(4)]`, so an operator
+/// should look at it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChargingDisagreement {
     /// The signed record marks the transaction suspended over an interval the
@@ -252,30 +233,19 @@ impl core::fmt::Display for ChargingDisagreement {
     }
 }
 
-/// A transaction turned into the two artefacts the rest of the workspace reads.
+/// A transaction turned into the session and the signed records.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Assembled {
     /// The session, with its meter series taken from the signed records.
     pub session: Session,
-    /// Those records, de-duplicated and in the order the meter produced them.
-    ///
-    /// Hand these to [`emob_eichrecht::Evidence::assemble`] together with a
-    /// **registry**. Nothing here has verified anything: this crate's job ends
-    /// at getting the bytes out of the transport intact.
+    /// Those records, de-duplicated and in the order the meter produced them. They are not
+    /// verified: hand them to [`emob_eichrecht::Evidence::assemble`] together with a registry.
     pub records: Vec<RecordBuf>,
-    /// How many duplicate records the transport delivered.
-    ///
-    /// Zero on a quiet link. Non-zero is not a fault — a retry is how OCPP
-    /// guarantees delivery — but a link that retries constantly is one an
-    /// operator wants to know about, and the number is otherwise invisible
-    /// once the duplicates are dropped.
+    /// How many duplicate records the transport delivered. A retry is normal in OCPP; a high number
+    /// points to a bad link.
     pub duplicates_dropped: usize,
-    /// Where the protocol and the signature disagree about whether the vehicle
-    /// was charging.
-    ///
-    /// Empty for the ordinary station, which never emits `TX=S` — the marker is
-    /// optional. Non-empty is the one case where the operator's own account of
-    /// the occupancy interval is contradicted by a signed one.
+    /// Where the protocol and the signature disagree about whether the vehicle was charging. Empty
+    /// for a station that never sends `TX=S`, which is optional.
     pub charging_disagreements: Vec<ChargingDisagreement>,
 }
 
@@ -300,10 +270,7 @@ impl Transaction {
 
     /// Each record with the OCPP context it arrived under, de-duplicated.
     fn deduplicated_records(&self) -> Result<(Vec<Delivered>, usize), SeamError> {
-        // A set rather than a list: a long session on a retrying link delivers
-        // thousands of records, and a linear scan per record makes assembling
-        // one quadratic in the number of readings — in the function that runs
-        // before anything can be billed.
+        // A set, because a long session on a retrying link delivers thousands of records.
         let mut seen: std::collections::BTreeSet<[u8; 32]> = std::collections::BTreeSet::new();
         let mut delivered: Vec<Delivered> = Vec::new();
         let mut duplicates = 0;
@@ -325,10 +292,9 @@ impl Transaction {
             }
         }
 
-        // The meter's own sequence, not the transport's. `sort_by_key` is
-        // stable, so two records a station gave the same counter keep their
-        // arrival order and reach the chain as the duplicate-counter finding
-        // they are.
+        // The meter's own sequence, not the transport's. `sort_by_key` is stable, so two records
+        // with the same counter keep their arrival order and the chain reports the duplicate
+        // counter.
         delivered.sort_by_key(|(record, _)| {
             record
                 .record()
@@ -339,21 +305,52 @@ impl Transaction {
         Ok((delivered, duplicates))
     }
 
+    /// The energy the signed readings state so far, for a session that still
+    /// runs. `None` while they state none, or no billable one.
+    #[must_use]
+    pub fn energy_so_far(&self, direction: Direction) -> Option<Energy> {
+        let (delivered, _) = self.deduplicated_records().ok()?;
+        series_from(&delivered, direction).ok()?.total().ok()
+    }
+
+    /// What the vehicle fed back: a session of its own, never part of the draw.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::assemble`]: records that state a discharge and do not make a
+    /// session of it.
+    pub fn discharge(&self) -> Result<Discharge, SeamError> {
+        let (delivered, _) = self.deduplicated_records()?;
+        let readings = readings_of(&delivered, Direction::Export)?;
+        if !readings.is_empty() {
+            let total = MeterSeries::new(Direction::Export, readings)?.total()?;
+            return Ok(if total.is_zero() {
+                Discharge::None
+            } else {
+                Discharge::Signed(Box::new(self.assemble(Direction::Export)?))
+            });
+        }
+        let reported = || self.events.iter().filter_map(|event| event.unsigned_export);
+        Ok(match (reported().min(), reported().max()) {
+            (Some(least), Some(most)) if most > least => most
+                .difference_from(least)
+                .map_or(Discharge::None, Discharge::Unsigned),
+            _ => Discharge::None,
+        })
+    }
+
     /// Assemble the session this transaction describes.
     ///
-    /// `direction` says which register's series to build — the caller knows
-    /// whether it is reading the import or the export side, and
-    /// [`emob_cdr::CdrBuilder`] cross-checks it against what the signed OBIS
-    /// code says `[OCMF Tab. 25]` rather than taking anybody's word for it.
+    /// `direction` says which register's series to build. [`emob_cdr::CdrBuilder`] checks it
+    /// against the signed OBIS code `[OCMF Tab. 25]`.
     ///
     /// [`emob_cdr::CdrBuilder`]: https://docs.rs/emob-cdr
     ///
     /// # Errors
     ///
-    /// [`SeamError::NoEvents`] for an empty transaction,
-    /// [`SeamError::NoSignedValues`] when nothing signed arrived — the seam
-    /// rule, as an error — [`SeamError::StillRunning`] when no event closed it,
-    /// and [`SeamError::Session`] when the readings do not form a session.
+    /// [`SeamError::NoEvents`] for an empty transaction, [`SeamError::NoSignedValues`] when nothing
+    /// signed arrived, [`SeamError::StillRunning`] when no event closed it, and
+    /// [`SeamError::Session`] when the readings do not form a session.
     pub fn assemble(&self, direction: Direction) -> Result<Assembled, SeamError> {
         if self.events.is_empty() {
             return Err(SeamError::NoEvents);
@@ -377,11 +374,25 @@ impl Transaction {
                     .record()
                     .ok()
                     .and_then(|r| r.payload().readings().first().and_then(ocmf::Reading::time))
-                    .and_then(instant_of)
+                    .and_then(emob_eichrecht::chain::instant_of)
                     .unwrap_or(time::OffsetDateTime::UNIX_EPOCH)
             },
             |event| event.at,
         );
+        let series = series_from(&delivered, direction)?;
+        // A meter that writes whole seconds stamps the first reading of a session
+        // begun at 10:00:00.700 with 10:00:00. That is the same second, not a
+        // reading from before the session, so the session starts with it.
+        let started_at = series
+            .readings()
+            .first()
+            .map(|reading| reading.at)
+            .filter(|at| {
+                at.nanosecond() == 0
+                    && *at < started_at
+                    && at.unix_timestamp() == started_at.unix_timestamp()
+            })
+            .unwrap_or(started_at);
         let ending = events
             .iter()
             .rev()
@@ -397,18 +408,20 @@ impl Transaction {
             started_at,
         );
 
-        // The state machine, from the protocol's own account of when energy was
-        // flowing. Only transitions are recorded, because the history is read
-        // as intervals and a repeated state is not an interval boundary.
+        // The state machine, from the protocol's own account. Only transitions are recorded,
+        // because the history is read as intervals.
         let mut state = SessionState::Pending;
         for event in &events {
             if event.kind == EventKind::Ended {
                 break;
             }
-            let next = match event.activity {
-                Activity::Charging => SessionState::Charging,
-                Activity::Parked => SessionState::SuspendedByVehicle,
-                Activity::Withheld => SessionState::SuspendedByOperator,
+            let next = match (event.activity, state) {
+                (Some(Activity::Charging), _) | (None, SessionState::Pending) => {
+                    SessionState::Charging
+                }
+                (Some(Activity::Parked), _) => SessionState::SuspendedByVehicle,
+                (Some(Activity::Withheld), _) => SessionState::SuspendedByOperator,
+                (None, unchanged) => unchanged,
             };
             if next != state {
                 session.transition_to(next, event.at)?;
@@ -416,7 +429,7 @@ impl Transaction {
             }
         }
 
-        session.attach_series(series_from(&delivered, direction)?)?;
+        session.attach_series(series)?;
         session.end(
             ending.at,
             ending.stopped_because.unwrap_or(EndReason::Other),
@@ -434,16 +447,10 @@ impl Transaction {
     }
 }
 
-/// Compare the signature component's account of the suspensions with the
-/// protocol's.
+/// Compare the meter's account of the suspensions with the protocol's.
 ///
-/// The chain is asked rather than the records directly, because a suspension is
-/// an *interval* between two markers and reading one out of a record on its own
-/// would rebuild that logic in a second place — which is the drift this
-/// workspace refuses everywhere else. Nothing here verifies a signature: the
-/// markers are read from records whose signatures `emob-eichrecht` checks
-/// against a registry one layer up, and a disagreement about the shape of the
-/// session is worth reporting either way.
+/// The chain is asked, because a suspension is an *interval* between two markers. No signature
+/// is verified here.
 fn charging_disagreements(records: &[RecordBuf], session: &Session) -> Vec<ChargingDisagreement> {
     let borrowed: Vec<Record<'_>> = records.iter().filter_map(|r| r.record().ok()).collect();
     emob_eichrecht::chain::validate(&borrowed)
@@ -454,19 +461,14 @@ fn charging_disagreements(records: &[RecordBuf], session: &Session) -> Vec<Charg
         .collect()
 }
 
-/// The OCMF record inside a signed meter value.
-///
-/// `ocpp-kit` gets the bytes out of the transport — Base64 or plain, whichever
-/// the station sent — and `emob-eichrecht` reads them. Neither step verifies
-/// anything: that is [`emob_eichrecht::Evidence::assemble`], against a registry.
+/// The OCMF record inside a signed meter value, not verified:
+/// [`emob_eichrecht::Evidence::assemble`] does that, against a registry.
 ///
 /// # Errors
 ///
-/// [`SeamError::UnknownEncodingMethod`] for a format this workspace does not
-/// read — EDL and the rest are refused by name, because a fleet configured for
-/// one needs a different verifier rather than sessions that mysteriously will
-/// not bill — [`SeamError::UndecodableSignedData`] when the transport layer is
-/// malformed, and [`SeamError::BadRecord`] when the record itself is.
+/// [`SeamError::UnknownEncodingMethod`] for a format this workspace does not read, such as EDL,
+/// [`SeamError::UndecodableSignedData`] when the transport layer is malformed, and
+/// [`SeamError::BadRecord`] when the record itself is.
 pub fn record_of(value: &SignedMeterValue) -> Result<RecordBuf, SeamError> {
     if let Some(method) = &value.encoding_method
         && !method.eq_ignore_ascii_case("OCMF")
@@ -480,9 +482,7 @@ pub fn record_of(value: &SignedMeterValue) -> Result<RecordBuf, SeamError> {
         .map_err(|source| SeamError::UndecodableSignedData {
             detail: source.to_string(),
         })?;
-    // `RecordBuf` rather than a borrowed `Record`: the text was decoded out of
-    // a base64 envelope inside this function, so nothing outside owns the bytes
-    // the signature covers.
+    // An owned `RecordBuf`: the text was decoded inside this function.
     RecordBuf::new(text, ocmf::Profile::Interop, ocmf::Limits::default()).map_err(|source| {
         SeamError::BadRecord {
             detail: source.to_string(),
@@ -490,62 +490,69 @@ pub fn record_of(value: &SignedMeterValue) -> Result<RecordBuf, SeamError> {
     })
 }
 
-/// The meter series, taken from the records rather than from the protocol.
-///
-/// Every reading is marked [`MeterReading::signed`], because every one of them
-/// came out of a data set a private key covered. That is the whole point of the
-/// seam: there is no path through this function for a number that was not
-/// signed.
+/// The meter series, taken from the signed records. Every reading is marked
+/// [`MeterReading::signed`]; no unsigned number can enter here.
 fn series_from(
     delivered: &[(RecordBuf, Option<String>)],
     direction: Direction,
 ) -> Result<MeterSeries, SeamError> {
+    Ok(MeterSeries::new(
+        direction,
+        readings_of(delivered, direction)?,
+    )?)
+}
+
+fn readings_of(
+    delivered: &[(RecordBuf, Option<String>)],
+    direction: Direction,
+) -> Result<Vec<MeterReading>, SeamError> {
     let mut readings = Vec::new();
     for (record, context) in delivered {
-        // The protocol's context describes **the value the event carried**, so
-        // it applies when the record holds one reading — the ordinary case, one
-        // signed value per `MeterValues.req`. A record holding several is the
-        // `MR` configuration `[OCMF §Best Practice]`, where one OCPP context
-        // cannot describe them all and the record's own markers are the only
-        // thing that can.
+        // The protocol's context applies when the record holds one moment, the ordinary case. A
+        // record with several moments is the `MR` configuration `[OCMF §Best Practice]`, and there
+        // only the record's own markers apply.
         //
-        // Reading it matters: `Sample.Clock` is the one context that makes a
-        // settlement slot **measured** rather than interpolated, and a seam that
-        // dropped it would silently mark every quarter hour in the fleet as an
-        // assumption.
+        // `Sample.Clock` is the one context that makes a settlement slot measured rather than
+        // interpolated.
         let record = record.record().map_err(|source| SeamError::BadRecord {
             detail: source.to_string(),
         })?;
         let payload = record.payload();
-        let single = payload.readings().len() == 1;
+        let single = payload
+            .readings()
+            .windows(2)
+            .all(|pair| pair[0].time() == pair[1].time());
         for reading in payload.readings() {
-            // A reading without a usable register value is an event marker —
-            // `[OCMF Tab. 7]` lets `RV` be omitted "if only the occurrence of an
-            // error condition of the meter is to be indicated" — and it is the
-            // chain's business rather than the series'.
+            // `RV` may be omitted "if only the occurrence of an error condition of the meter is to
+            // be indicated" `[OCMF Tab. 7]`. That concerns the chain, not the series.
             let Some(energy) = energy_of(reading) else {
                 continue;
             };
+            // `[OCMF Tab. 25]` puts the direction in the register's code. A register that states
+            // none is a draw.
+            let measured = reading
+                .obis()
+                .and_then(emob_eichrecht::chain::direction_of)
+                .unwrap_or(Direction::Import);
+            if measured != direction {
+                continue;
+            }
             let context = if single {
                 crate::kit::reading_context(context.as_deref())
             } else {
                 context_of(reading.transaction())
             };
-            let Some(at) = reading.time().and_then(instant_of) else {
+            let Some(at) = reading.time().and_then(emob_eichrecht::chain::instant_of) else {
                 continue;
             };
             readings.push(MeterReading::new(at, energy, direction, context).signed());
         }
     }
-    Ok(MeterSeries::new(direction, readings)?)
+    Ok(readings)
 }
 
-/// A reading's register value as an [`Energy`], in whichever unit `RU` states.
-///
-/// `None` for a reading with no `RV` — `[OCMF Tab. 7]` lets it be omitted "if
-/// only the occurrence of an error condition of the meter is to be indicated" —
-/// and for one whose unit is not energy at all, which is the chain's business
-/// rather than the series'.
+/// A reading's register value as an [`Energy`], in whichever unit `RU` states. `None` without
+/// an `RV`, which `[OCMF Tab. 7]` allows, and for a unit that is not energy.
 fn energy_of(reading: &ocmf::Reading<'_>) -> Option<Energy> {
     let value = reading.value()?.value();
     match reading.unit()? {
@@ -555,23 +562,9 @@ fn energy_of(reading: &ocmf::Reading<'_>) -> Option<Energy> {
     }
 }
 
-/// A `TM` as an instant, in the offset the meter wrote.
-fn instant_of(time: ocmf::OcmfTime) -> Option<time::OffsetDateTime> {
-    let offset = time::UtcOffset::from_whole_seconds(i32::from(time.offset_minutes) * 60).ok()?;
-    time::OffsetDateTime::from_unix_timestamp(time.unix_seconds())
-        .ok()
-        .map(|at| at.to_offset(offset))
-}
-
-/// The reading context a record's own transaction marker implies.
-///
-/// Only for a record holding **several** readings — the `MR` configuration,
-/// where one signed data set holds the whole transaction
-/// `[OCMF §Best Practice]` and the event's single OCPP context cannot describe
-/// them all. A marker in the middle of such a set says nothing about clock
-/// alignment, so it is `Sample.Periodic`: the honest answer, and the one that
-/// keeps a settlement slot marked interpolated rather than claiming a
-/// measurement nobody made.
+/// The reading context a record's own transaction marker implies, for a record holding several
+/// readings, the `MR` configuration `[OCMF §Best Practice]`. A marker in the middle says
+/// nothing about clock alignment, so it is `Sample.Periodic`.
 fn context_of(marker: Option<ocmf::TransactionMarker>) -> ReadingContext {
     match marker {
         Some(m) if m.is_begin() => ReadingContext::TransactionBegin,
@@ -622,14 +615,138 @@ mod tests {
         time::macros::datetime!(2023-05-19 15:00:00 +2) + time::Duration::minutes(i64::from(minute))
     }
 
+    /// One signed moment of a bidirectional meter: both registers, one record.
+    fn both(page: u32, marker: &str, drawn: &str, fed_back: &str, minute: u8) -> SignedReading {
+        SignedReading::new(
+            SignedMeterValue::new(format!(
+                r#"OCMF|{{"PG":"T{page}","MS":"SIM-1","RD":[{{"TM":"2023-05-19T15:{minute}:00,000+0200 S","TX":"{marker}","RV":{drawn},"RI":"01-00:B2.08.00*FF","RU":"kWh","EF":"","ST":"G"}},{{"TM":"2023-05-19T15:{minute}:00,000+0200 S","TX":"{marker}","RV":{fed_back},"RI":"01-00:C2.08.00*FF","RU":"kWh","EF":"","ST":"G"}}]}}|{{"SD":"00"}}"#
+            )),
+            Some("Sample.Clock".to_owned()),
+        )
+    }
+
+    fn two_way(end: SignedReading) -> Transaction {
+        Transaction::new("t-1".parse().unwrap(), evse(), Authorization::ad_hoc())
+            .with(TransactionEvent::started(
+                stamp(10),
+                vec![both(1, "B", "100.000", "7.000", 10)],
+            ))
+            .with(TransactionEvent::updated(
+                stamp(15),
+                vec![both(2, "C", "110.000", "7.000", 15)],
+            ))
+            .with(TransactionEvent::ended(
+                stamp(40),
+                vec![end],
+                EndReason::Local,
+            ))
+    }
+
+    // 074-feed-back-charging/FR-001
+    #[test]
+    fn a_car_that_fed_back_is_two_sessions_and_neither_is_netted() {
+        let transaction = two_way(both(3, "E", "110.000", "11.500", 40));
+        let draw = transaction.assemble(Direction::Import).unwrap();
+        assert_eq!(
+            draw.session
+                .split(Direction::Import)
+                .unwrap()
+                .total
+                .to_string(),
+            "10.000 kWh",
+            "what was fed back does not make the draw smaller"
+        );
+        let Discharge::Signed(back) = transaction.discharge().unwrap() else {
+            panic!("a signed discharge");
+        };
+        let split = back.session.split(Direction::Export).unwrap();
+        assert_eq!(split.total.to_string(), "4.500 kWh");
+        assert_eq!(back.records.len(), draw.records.len(), "the same evidence");
+        // Both registers of the 15:15 record were read on the clock.
+        assert!(split.slots[0].provenance.is_exact(), "{:?}", split.slots);
+    }
+
+    // 074-feed-back-charging/FR-001
+    #[test]
+    fn a_car_that_only_drew_fed_nothing_back() {
+        let transaction = two_way(both(3, "E", "120.000", "7.000", 40));
+        assert_eq!(transaction.discharge().unwrap(), Discharge::None);
+        assert_eq!(Discharge::None, {
+            let plain = Transaction::new("t-1".parse().unwrap(), evse(), Authorization::ad_hoc())
+                .with(TransactionEvent::started(
+                    stamp(10),
+                    vec![marked(1, "B", "1", 10)],
+                ))
+                .with(TransactionEvent::ended(
+                    stamp(40),
+                    vec![marked(2, "E", "2", 40)],
+                    EndReason::Local,
+                ));
+            plain.discharge().unwrap()
+        });
+    }
+
+    // 074-feed-back-charging/FR-002
+    #[test]
+    fn a_discharge_nobody_signed_is_reported_and_not_lost() {
+        let kwh = |text: &str| Some(Energy::from_kwh(text.parse().unwrap()).unwrap());
+        let mut transaction =
+            Transaction::new("t-1".parse().unwrap(), evse(), Authorization::ad_hoc())
+                .with(TransactionEvent::started(
+                    stamp(10),
+                    vec![marked(1, "B", "1", 10)],
+                ))
+                .with(TransactionEvent::ended(
+                    stamp(40),
+                    vec![marked(2, "E", "2", 40)],
+                    EndReason::Local,
+                ));
+        transaction.events[0].unsigned_export = kwh("7.000");
+        transaction.events[1].unsigned_export = kwh("9.250");
+        let Discharge::Unsigned(energy) = transaction.discharge().unwrap() else {
+            panic!("reported by the protocol alone");
+        };
+        assert_eq!(energy.to_string(), "2.250 kWh");
+    }
+
+    #[test]
+    fn a_session_that_starts_within_a_second_keeps_its_first_reading() {
+        // One meter writes whole seconds, one writes milliseconds; the station
+        // says the session began at 15:10:00.700 either way.
+        for (tm, start_ms) in [("00,000", 0), ("00,900", 700)] {
+            let reading = |page: u32, marker: &str, kwh: &str, minute: u8, seconds: &str| {
+                SignedReading::new(
+                    SignedMeterValue::new(format!(
+                        r#"OCMF|{{"PG":"T{page}","MS":"SIM-1","RD":[{{"TM":"2023-05-19T15:{minute}:{seconds}+0200 S","TX":"{marker}","RV":{kwh},"RI":"01-00:B2.08.00*FF","RU":"kWh","EF":"","ST":"G"}}]}}|{{"SD":"00"}}"#
+                    )),
+                    None,
+                )
+            };
+            let assembled =
+                Transaction::new("t-1".parse().unwrap(), evse(), Authorization::ad_hoc())
+                    .with(TransactionEvent::started(
+                        stamp(10) + time::Duration::milliseconds(700),
+                        vec![reading(1, "B", "100.000", 10, tm)],
+                    ))
+                    .with(TransactionEvent::ended(
+                        stamp(40),
+                        vec![reading(2, "E", "110.000", 40, "00,000")],
+                        EndReason::Local,
+                    ))
+                    .assemble(Direction::Import)
+                    .expect("a session");
+            assert_eq!(
+                assembled.session.started_at,
+                stamp(10) + time::Duration::milliseconds(start_ms),
+                "{tm}"
+            );
+        }
+    }
+
     #[test]
     fn a_signed_suspension_the_protocol_denies_is_reported() {
-        // `[OCMF Tab. 7, TX]`: "S – Suspended = Transaction active, but
-        // currently not charging". `[AFIR Art. 5(4)]` prices exactly those
-        // minutes, and only one of the two accounts of them is signed.
-        //
-        // Here the station's OCPP events claim it charged throughout and its
-        // own signature component says otherwise.
+        // The station's OCPP events claim it charged throughout, and its own signature component
+        // says "Suspended = Transaction active, but currently not charging" `[OCMF Tab. 7, TX]`.
         let transaction = Transaction::new("t-1".parse().unwrap(), evse(), Authorization::ad_hoc())
             .with(TransactionEvent::started(
                 stamp(10),
@@ -659,8 +776,7 @@ mod tests {
                 .contains("only one of the accounts")
         );
 
-        // …and when the protocol agrees — the same events with the update
-        // marked suspended — there is nothing to report.
+        // When the protocol agrees, there is nothing to report.
         let agreeing = Transaction::new("t-2".parse().unwrap(), evse(), Authorization::ad_hoc())
             .with(TransactionEvent::started(
                 stamp(10),
@@ -685,6 +801,35 @@ mod tests {
     }
 
     #[test]
+    fn a_reading_during_a_suspension_does_not_end_it() {
+        // A clock-aligned meter value states no `chargingState`. Read as
+        // "charging", it billed the rest of a suspension by the minute.
+        let session = Transaction::new("t-1".parse().unwrap(), evse(), Authorization::ad_hoc())
+            .with(TransactionEvent::started(
+                stamp(10),
+                vec![marked(1, "B", "100.000", 10)],
+            ))
+            .with(TransactionEvent::updated(stamp(20), vec![]).suspended())
+            .with(TransactionEvent::updated(stamp(30), vec![]))
+            .with(TransactionEvent::ended(
+                stamp(40),
+                vec![marked(2, "E", "110.000", 40)],
+                EndReason::Local,
+            ))
+            .assemble(Direction::Import)
+            .unwrap()
+            .session;
+        assert_eq!(
+            session.activity_throughout(stamp(10), stamp(20)),
+            Some(Activity::Charging)
+        );
+        assert_eq!(
+            session.activity_throughout(stamp(20), stamp(40)),
+            Some(Activity::Parked)
+        );
+    }
+
+    #[test]
     fn a_station_that_never_marks_a_suspension_reports_nothing() {
         // `S` is a marker a station "can be used optionally", so its absence
         // says nothing at all and must never read as a contradiction. Most of
@@ -695,11 +840,8 @@ mod tests {
 
     #[test]
     fn a_real_ocpp_message_becomes_a_session_whose_energy_is_the_signed_one() {
-        // The OCA's own example message. Its `meterStop` is 108814 — the
-        // *lifetime* register in watt-hours — and the transaction's signed
-        // difference is 0.636 kWh. A CSMS billing the protocol's numbers would
-        // bill a number nothing signed, off a register that is not the
-        // session's.
+        // The OCA's own example message: `meterStop` is 108814, the *lifetime* register in
+        // watt-hours, and the signed difference is 0.636 kWh.
         let assembled = oca_transaction().assemble(Direction::Import).unwrap();
 
         assert_eq!(assembled.records.len(), 1);
@@ -738,10 +880,8 @@ mod tests {
 
     #[test]
     fn a_retransmitted_record_is_one_record() {
-        // OCPP retries. The same signed record arriving twice carries the same
-        // pagination counter, because the meter produced one — so appending
-        // both hands the chain a `PaginationBreak` on a session that is
-        // perfectly intact.
+        // A retried record carries the same pagination counter. Appended twice, it would give a
+        // `PaginationBreak` on an intact session.
         let retried = Transaction::new("t-96".parse().unwrap(), evse(), Authorization::ad_hoc())
             .with(TransactionEvent::started(at(0), vec![]))
             .with(TransactionEvent::updated(
@@ -758,7 +898,7 @@ mod tests {
         assert_eq!(assembled.records.len(), 1);
         assert_eq!(assembled.duplicates_dropped, 1);
 
-        // …and the chain agrees it is a whole session.
+        // The chain agrees it is a whole session.
         let borrowed: Vec<Record<'_>> = assembled
             .records
             .iter()
@@ -843,7 +983,7 @@ mod tests {
                 )],
             ))
             .with(TransactionEvent::updated(at(1), vec![]).suspended())
-            .with(TransactionEvent::updated(at(2), vec![]))
+            .with(TransactionEvent::updated(at(2), vec![]).charging())
             .with(TransactionEvent::ended(
                 at(3),
                 vec![SignedReading::new(
@@ -885,8 +1025,7 @@ mod tests {
 
     #[test]
     fn one_bad_record_fails_the_transaction_rather_than_vanishing() {
-        // Skipping it would hide exactly what the pagination check exists to
-        // find: a session missing a record it was sent.
+        // Skipping the broken record would hide a missing one from the pagination check.
         let broken = Transaction::new("t-1".parse().unwrap(), evse(), Authorization::ad_hoc())
             .with(TransactionEvent::started(
                 at(0),
@@ -897,10 +1036,8 @@ mod tests {
             ))
             .with(TransactionEvent::ended(at(2), vec![], EndReason::Local));
 
-        // Reported as `BadRecord` rather than `UndecodableSignedData`: text that
-        // is neither Base64 nor an `OCMF|` record is handed through as-is by
-        // `decoded()`, so the OCMF parser is what names it. Either way the
-        // transaction fails rather than losing a record silently.
+        // `BadRecord` rather than `UndecodableSignedData`: `decoded()` passes on text that is
+        // neither Base64 nor an `OCMF|` record, and the OCMF parser refuses it.
         assert!(matches!(
             broken.assemble(Direction::Import),
             Err(SeamError::BadRecord { .. })
@@ -909,10 +1046,8 @@ mod tests {
 
     #[test]
     fn a_whole_transaction_in_one_data_set_is_a_session_too() {
-        // The OCA's example is the `MR` configuration: both readings in one
-        // signed set, delivered on the closing event. There is no per-reading
-        // protocol context to read, so nothing claims a clock-aligned
-        // measurement that was never made.
+        // The OCA's example is the `MR` configuration: both readings in one signed set on the
+        // closing event. Without a context per reading, nothing claims a clock-aligned measurement.
         let assembled = oca_transaction().assemble(Direction::Import).unwrap();
         let series = assembled.session.series_for(Direction::Import).unwrap();
 
