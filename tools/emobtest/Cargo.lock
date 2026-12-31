@@ -368,7 +368,7 @@ dependencies = [
 
 [[package]]
 name = "emob-cdr"
-version = "0.20.0"
+version = "0.20.1"
 dependencies = [
  "emob-core",
  "emob-eichrecht",
@@ -382,7 +382,7 @@ dependencies = [
 
 [[package]]
 name = "emob-core"
-version = "0.20.0"
+version = "0.20.1"
 dependencies = [
  "jiff",
  "metering",
@@ -394,7 +394,7 @@ dependencies = [
 
 [[package]]
 name = "emob-eichrecht"
-version = "0.20.0"
+version = "0.20.1"
 dependencies = [
  "emob-core",
  "hex",
@@ -407,7 +407,7 @@ dependencies = [
 
 [[package]]
 name = "emob-ocpp"
-version = "0.20.0"
+version = "0.20.1"
 dependencies = [
  "emob-core",
  "emob-eichrecht",
@@ -424,7 +424,7 @@ dependencies = [
 
 [[package]]
 name = "emob-session"
-version = "0.20.0"
+version = "0.20.1"
 dependencies = [
  "emob-core",
  "rust_decimal",
@@ -435,7 +435,7 @@ dependencies = [
 
 [[package]]
 name = "emob-sim"
-version = "0.20.0"
+version = "0.20.1"
 dependencies = [
  "emob-cdr",
  "emob-core",
@@ -455,7 +455,7 @@ dependencies = [
 
 [[package]]
 name = "emob-smart"
-version = "0.20.0"
+version = "0.20.1"
 dependencies = [
  "emob-core",
  "rust_decimal",
@@ -466,7 +466,7 @@ dependencies = [
 
 [[package]]
 name = "emob-tariff"
-version = "0.20.0"
+version = "0.20.1"
 dependencies = [
  "emob-core",
  "rust_decimal",
@@ -478,14 +478,14 @@ dependencies = [
 
 [[package]]
 name = "emob-verify"
-version = "0.20.0"
+version = "0.20.1"
 dependencies = [
  "ocmf",
 ]
 
 [[package]]
 name = "emobtest-native"
-version = "0.20.0"
+version = "0.20.1"
 dependencies = [
  "base64 0.23.1",
  "datex2",
@@ -1011,9 +1011,9 @@ dependencies = [
 
 [[package]]
 name = "ocpp-kit"
-version = "0.15.0"
+version = "0.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "40dec8bca31087d8ef025a4a4f6de9e7a0bf7da01db9e628840cb67b01ce371b"
+checksum = "93cdac9253e278260b77491970d9a65dc6f4a449a0bc7af13eda6e55e4143cf2"
 dependencies = [
  "base64 0.22.1",
  "bytes",

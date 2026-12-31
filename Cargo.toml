@@ -35,7 +35,7 @@ members = [
 exclude = ["tools/emobtest"]
 
 [workspace.package]
-version      = "0.20.0"
+version      = "0.20.1"
 authors      = ["hupe1980"]
 edition      = "2024"
 license      = "MIT OR Apache-2.0"
@@ -73,7 +73,7 @@ datex2     = "0.4"
 rust_decimal = { version = "1", features = ["macros", "serde-with-str"] }
 
 # Station protocol types and signed meter values for OCPP 1.6 and 2.x.
-ocpp-kit = { version = "0.15", default-features = false }
+ocpp-kit = { version = "0.16", default-features = false }
 
 # Enable explicit version conversion and exact JSON prices. The daemon adds transport.
 ocpi-kit = { version = "0.13.0", default-features = false, features = ["v2_3_0", "v2_2_1", "v2_1_1", "convert", "exact-json"] }

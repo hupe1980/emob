@@ -75,13 +75,12 @@ struct SiteOf {
     token: Token,
 }
 
-/// The sites this CSMS sends limits for, and which link each station is on.
+/// The sites this CSMS sends limits for, and which stations are ready for them.
 #[derive(Default)]
 pub struct Sites {
     sites: Vec<SiteOf>,
-    /// The open session of each station that is ready for a request, and its
-    /// number here.
-    links: Mutex<BTreeMap<String, (ocpp_kit::transport::SessionId, u64)>>,
+    /// The session on which each station was last ready for a request.
+    ready: Mutex<BTreeMap<String, ocpp_kit::transport::SessionId>>,
     /// When this process began to follow them: a link of the process before it
     /// is another link.
     since: std::sync::OnceLock<i128>,
@@ -345,7 +344,13 @@ impl<J: Journal> Csmsd<J> {
 
     /// The connection and boot a station is on.
     fn link(&self, identity: &str) -> Option<String> {
-        let (_, number) = *lock(&self.sites.links).get(identity)?;
+        let session = self
+            .handle
+            .get()?
+            .session_id(&Identity::new(identity).ok()?)?;
+        if lock(&self.sites.ready).get(identity) != Some(&session) {
+            return None;
+        }
         self.registered(identity)?;
         let boots = self.with_state(|state| {
             state
@@ -354,7 +359,7 @@ impl<J: Journal> Csmsd<J> {
                 .map_or(0, |known| known.boot_generation)
         });
         let since = self.sites.since.get()?;
-        Some(format!("{since:x}.{number}.{boots}"))
+        Some(format!("{since:x}.{session}.{boots}"))
     }
 
     fn site_view(&self, site: &ControlledSite) -> SiteView {
@@ -393,7 +398,6 @@ impl<J: Journal> Csmsd<J> {
     ) {
         let mut changed = self.sites.changed.subscribe();
         let mut tried: BTreeMap<String, (String, tokio::time::Instant)> = BTreeMap::new();
-        let mut numbered = 0_u64;
         let (ready, mut readied) = tokio::sync::mpsc::unbounded_channel();
         loop {
             tokio::select! {
@@ -407,27 +411,17 @@ impl<J: Journal> Csmsd<J> {
                             let _ = ready.send((identity.to_string(), session));
                         });
                     }
-                    Some(SessionEvent::Closed { identity, session, .. }) => {
-                        let mut links = lock(&self.sites.links);
-                        let identity = identity.to_string();
-                        if links.get(&identity).is_some_and(|(open, _)| *open == session) {
-                            links.remove(&identity);
-                        }
-                        drop(links);
-                        self.sites.nudge();
-                    }
+                    Some(SessionEvent::Closed { .. }) => self.sites.nudge(),
                     Some(_) => {}
                     None => return,
                 },
                 Some((identity, session)) = readied.recv() => {
-                    // A session that closed meanwhile is not a link.
-                    let open = Identity::new(&identity)
-                        .is_ok_and(|target| handle.session(&target).is_some());
-                    if open {
-                        numbered += 1;
-                        lock(&self.sites.links).insert(identity, (session, numbered));
-                        self.sites.nudge();
-                    }
+                    // An older session may become ready after the one that replaced it.
+                    let mut ready = lock(&self.sites.ready);
+                    let newest = ready.entry(identity).or_insert(session);
+                    *newest = (*newest).max(session);
+                    drop(ready);
+                    self.sites.nudge();
                 }
                 _ = changed.changed() => {}
                 () = tokio::time::sleep(AGAIN) => {}

@@ -7,6 +7,16 @@ breaking one. Every publishable crate carries the one workspace version.
 
 ## [Unreleased]
 
+## [0.20.1] - 2026-12-31
+
+### Changed
+
+- ocpp-kit 0.16. `emob_sim::TwoWay` signs through the kit's own wallbox.
+
+### Fixed
+
+- `csmsd` reads which connection a station is on from the connection table, not from events it could miss under load. A § 14a limit is put back on the right connection.
+
 ## [0.20.0] - 2026-12-31
 
 **Before you update:** start on empty journals; they are not migrated. Then change the estate file: name your identity provider in `[staff]`, remove `[[operators]]`, and give each `[[agents]]` entry a client. `cargo xtask check estate.toml` names every key that is wrong.
@@ -892,7 +902,8 @@ could not.
 First release: fifteen crates from the signed meter value to the ledger posting,
 and eight daemons.
 
-[Unreleased]: https://github.com/hupe1980/emob/compare/v0.20.0...HEAD
+[Unreleased]: https://github.com/hupe1980/emob/compare/v0.20.1...HEAD
+[0.20.1]: https://github.com/hupe1980/emob/compare/v0.20.0...v0.20.1
 [0.20.0]: https://github.com/hupe1980/emob/compare/v0.19.1...v0.20.0
 [0.19.1]: https://github.com/hupe1980/emob/compare/v0.19.0...v0.19.1
 [0.19.0]: https://github.com/hupe1980/emob/compare/v0.18.0...v0.19.0
