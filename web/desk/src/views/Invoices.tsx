@@ -70,7 +70,7 @@ function Line({ row }: { row: InvoiceRow }) {
   return (
     <li className="flex flex-wrap items-start gap-x-4 gap-y-1 border-b border-separator py-3 last:border-0">
       <State row={row} />
-      <div className="min-w-0 flex-1">
+      <div className="min-w-40 flex-1">
         <p>
           <Link href={invoiceUrl(row.number)} data-row className="font-semibold">
             {row.number}

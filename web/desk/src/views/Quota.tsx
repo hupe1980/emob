@@ -397,7 +397,7 @@ function Point({ of, year, again }: { of: QuotaPoint; year: number; again: () =>
     <li className="grid gap-1 border-b border-separator py-3 last:border-0">
       <div className="flex flex-wrap items-start gap-x-4 gap-y-1">
         <Status tone={TONE[of.standing]}>{t.quota.standings[of.standing] ?? of.standing}</Status>
-        <div className="min-w-0 flex-1">
+        <div className="min-w-40 flex-1">
           <p>
             {of.station ? (
               <Link
@@ -559,7 +559,7 @@ function Vehicle({ of, again }: { of: QuotaVehicle; again: () => void }) {
     <li className="grid gap-1 border-b border-separator py-3 last:border-0">
       <div className="flex flex-wrap items-start gap-x-4 gap-y-1">
         <Status tone={TONE[of.standing]}>{t.quota.standings[of.standing] ?? of.standing}</Status>
-        <p className="min-w-0 flex-1">
+        <p className="min-w-40 flex-1">
           <strong className="font-semibold">{of.reference}</strong> · {t.quota.classes[of.class] ?? of.class}
         </p>
       </div>
