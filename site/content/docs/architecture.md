@@ -95,7 +95,7 @@ A service's state is its journal: signed facts in order, folded again at every s
 | Library | Version | Used for |
 |---|---|---|
 | [`ocmf`](https://crates.io/crates/ocmf) | 0.3 | signed meter values |
-| [`ocpp-kit`](https://crates.io/crates/ocpp-kit) | 0.15 | OCPP 1.6J, 2.0.1 and 2.1 |
+| [`ocpp-kit`](https://crates.io/crates/ocpp-kit) | 0.16 | OCPP 1.6J, 2.0.1 and 2.1 |
 | [`ocpi-kit`](https://crates.io/crates/ocpi-kit) | 0.13.0 | OCPI 2.1.1, 2.2.1 and 2.3.0 |
 | [`oicp-kit`](https://crates.io/crates/oicp-kit) | 0.3 | Hubject OICP |
 | [`datex2`](https://crates.io/crates/datex2) | 0.4 | DATEX II |
