@@ -1,12 +1,7 @@
 //! emob's exact values in the scalar types `datex2` writes.
 //!
-//! `datex2` owns the profile's spelling — the `aegi`/`afac`/`loc` prefixes,
-//! the `G` suffixes, `{"value": …}` around every enumeration, `extendedG` for a
-//! literal the enumeration lacks — and refuses to write what the Mobilithek's
-//! schemas would reject. What is left here is the crossing from this
-//! workspace's types into the model's: an amount of money stays a decimal with
-//! its own digits, and the profile's `Float` members are filled from decimal
-//! text so a float exists only where the profile puts one.
+//! An amount of money stays a decimal with its own digits. The profile's `Float` members
+//! are filled from decimal text, so a float exists only where the profile has one.
 
 use std::str::FromStr;
 
@@ -14,12 +9,8 @@ use datex2::v3::afir_facilities::AmountOfMoney;
 use datex2::{Date, DateTime, MultilingualString, Time};
 use rust_decimal::Decimal;
 
-/// An amount of money, with exactly the digits the tariff states.
-///
-/// `AmountOfMoney` holds decimal text rather than a binary float, so `0.59`
-/// leaves as `0.59`. The profile allows two places after the point; an amount
-/// with more is refused by [`crate::feed::Feed::check`] before it gets here,
-/// and by `datex2`'s writer if it is built outside a feed.
+/// An amount of money, with exactly the digits the tariff states. The profile allows two
+/// places after the point; [`crate::feed::Feed::check`] refuses more.
 pub(crate) fn money(amount: Decimal) -> Option<AmountOfMoney> {
     amount.normalize().to_string().parse().ok()
 }
@@ -32,23 +23,15 @@ pub fn in_cents(amount: Decimal) -> bool {
     amount.normalize().scale() <= 2
 }
 
-/// A member the profile types as `Float`, from a decimal's own text.
-///
-/// Power, coordinates and the tax rate. Parsing the text picks the nearest
-/// value the profile's type holds, and `datex2` writes that back as the
-/// shortest text that reads as it again — `22000` stays `22000`. A coordinate
-/// keeps about seven significant digits, which is the profile's precision and
-/// well under a metre.
+/// A member the profile types as `Float` (power, coordinates, the tax rate), from a
+/// decimal's own text. `datex2` writes the shortest text that reads as the same float:
+/// `22000` stays `22000`.
 pub(crate) fn float<T: FromStr>(value: Decimal) -> Option<T> {
     value.normalize().to_string().parse().ok()
 }
 
-/// Kilowatts as the watts the profile carries.
-///
-/// `maxPowerAtSocket`, `totalMaximumPower` and `availableChargingPower` are all
-/// watts `[DATEX-II-Profil Tab. 7]`; a datasheet, a tariff and `[AFIR
-/// Art. 5(4)]`'s threshold are all kilowatts. A 150 kW charger published as
-/// `150` is a 150-watt charger.
+/// Kilowatts as the watts the profile carries in `maxPowerAtSocket`, `totalMaximumPower`
+/// and `availableChargingPower` `[DATEX-II-Profil Tab. 7]`.
 pub(crate) fn watts<T: FromStr>(kw: Decimal) -> Option<T> {
     float(kw * Decimal::from(1000))
 }
@@ -115,11 +98,10 @@ mod tests {
 
     #[test]
     fn a_coordinate_keeps_the_precision_the_profile_holds() {
-        // `Float` keeps about seven significant digits: 50.779599 is written
-        // 50.7796, 0.1 m away. 6.104507 survives whole.
+        // Six places after the point, a tenth of a metre.
         assert_eq!(
             float::<Float>(dec("50.779599")).unwrap().to_string(),
-            "50.7796"
+            "50.779599"
         );
         assert_eq!(
             float::<Float>(dec("6.104507")).unwrap().to_string(),

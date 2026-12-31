@@ -47,6 +47,21 @@
       "oneOf": [
         {
           "type": "string",
+          "const": "signed_out",
+          "description": "Nobody is signed in: the session here is over."
+        },
+        {
+          "type": "string",
+          "const": "no_role",
+          "description": "The provider gives this person no role at this desk."
+        },
+        {
+          "type": "string",
+          "const": "sign_in_unavailable",
+          "description": "The identity provider does not answer."
+        },
+        {
+          "type": "string",
           "const": "read_only",
           "description": "This account may not do that."
         },
@@ -63,12 +78,7 @@
         {
           "type": "string",
           "const": "denied",
-          "description": "The owner refused the operator's own credential."
-        },
-        {
-          "type": "string",
-          "const": "desk_denied",
-          "description": "The owner refused the desk's read credential."
+          "description": "The owner does not let this person do that."
         },
         {
           "type": "string",
@@ -124,6 +134,20 @@
     "Session": {
       "type": "object",
       "properties": {
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "What the provider calls them, when it says so."
+        },
+        "people": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "What the people who signed in since `deskd` started are called, by the\ndigest a record names them with."
+        },
         "write": {
           "type": "boolean",
           "description": "May change something."
@@ -139,15 +163,22 @@
         "zone": {
           "type": "string",
           "description": "The zone the desk tells the time in."
+        },
+        "billing_zone": {
+          "type": "string",
+          "description": "The zone billing counts its months in."
         }
       },
       "required": [
+        "name",
+        "people",
         "write",
         "finance",
         "privacy",
-        "zone"
+        "zone",
+        "billing_zone"
       ],
-      "description": "`GET /api/session`: what this operator may do, and where the desk is."
+      "description": "`GET /api/session`: who is signed in, what they may do, and where the desk is."
     },
     "Today": {
       "type": "object",
@@ -179,6 +210,24 @@
           ],
           "description": "The delivery to Mobilithek, when a publisher is configured."
         },
+        "agents": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AgentsReading"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What the agents did and leave to a person, when the estate has any."
+        },
+        "sites": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SiteToday"
+          },
+          "description": "The sites under a grid operator's limit, and those that need somebody."
+        },
         "duties": {
           "type": "array",
           "items": {
@@ -200,6 +249,8 @@
         "billd",
         "roamd",
         "publication",
+        "agents",
+        "sites",
         "duties",
         "journals"
       ],
@@ -293,6 +344,34 @@
         "agent_holds": {
           "$ref": "#/$defs/PageOfAgentHold",
           "description": "Agents' commands no station has answered."
+        },
+        "p256": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Stations whose certificate is on P-256 still."
+        },
+        "certificates": {
+          "$ref": "#/$defs/PageOfExpiringCertificate",
+          "description": "Station certificates that expire within 30 days."
+        },
+        "quota": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/QuotaReminder"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What the THG-Quote needs before its next deadline."
+        },
+        "feed_back": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/FeedBackReminder"
+          },
+          "description": "The closed feed-back months that wait for somebody, one per site."
         }
       },
       "required": [
@@ -303,7 +382,11 @@
         "refused",
         "silent",
         "networks",
-        "agent_holds"
+        "agent_holds",
+        "p256",
+        "certificates",
+        "quota",
+        "feed_back"
       ],
       "description": "What `csmsd` said."
     },
@@ -706,7 +789,7 @@
         "silent",
         "stations"
       ],
-      "description": "One mobile network with a silent station (spec 022)."
+      "description": "One mobile network with a silent station."
     },
     "PageOfAgentHold": {
       "type": "object",
@@ -769,6 +852,205 @@
       ],
       "description": "An agent's command a station has not answered: it holds the station."
     },
+    "PageOfExpiringCertificate": {
+      "type": "object",
+      "properties": {
+        "total": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "The whole list's length."
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ExpiringCertificate"
+          },
+          "description": "The rows on this page."
+        },
+        "older": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0,
+          "description": "The cursor for the next page, when there is one."
+        }
+      },
+      "required": [
+        "total",
+        "items",
+        "older"
+      ],
+      "description": "One page of a list, newest first, and the cursor for the older ones."
+    },
+    "ExpiringCertificate": {
+      "type": "object",
+      "properties": {
+        "identity": {
+          "type": "string",
+          "description": "The station."
+        },
+        "key": {
+          "type": "string",
+          "description": "The key's curve."
+        },
+        "expires": {
+          "type": "string",
+          "description": "When it expires."
+        }
+      },
+      "required": [
+        "identity",
+        "key",
+        "expires"
+      ],
+      "description": "A station whose certificate expires soon, or has."
+    },
+    "QuotaReminder": {
+      "type": "object",
+      "properties": {
+        "route": {
+          "type": "string",
+          "description": "`points` or `vehicles`."
+        },
+        "year": {
+          "type": "integer",
+          "format": "int32",
+          "description": "The obligation year."
+        },
+        "deadline": {
+          "type": "string",
+          "description": "The last day to file."
+        },
+        "days_left": {
+          "type": "integer",
+          "format": "int64",
+          "description": "Days left, the deadline's own included."
+        },
+        "unfiled": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Lines that are not filed."
+        },
+        "made": {
+          "type": "boolean",
+          "description": "A file was made and not marked as filed."
+        },
+        "forgone": {
+          "$ref": "#/$defs/Forgone",
+          "description": "What points forgo."
+        },
+        "examples": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "prefixItems": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            ],
+            "minItems": 2,
+            "maxItems": 2
+          },
+          "description": "The points that forgo the most: the EVSE-ID and what it misses."
+        }
+      },
+      "required": [
+        "route",
+        "year",
+        "deadline",
+        "days_left",
+        "unfiled",
+        "made",
+        "forgone",
+        "examples"
+      ],
+      "description": "What needs somebody before the next deadline."
+    },
+    "Forgone": {
+      "type": "object",
+      "properties": {
+        "points": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Points."
+        },
+        "mwh": {
+          "type": "string",
+          "description": "Their energy."
+        }
+      },
+      "required": [
+        "points",
+        "mwh"
+      ],
+      "description": "Energy that is signed and does not count."
+    },
+    "FeedBackReminder": {
+      "type": "object",
+      "properties": {
+        "site": {
+          "type": "string",
+          "description": "The site."
+        },
+        "name": {
+          "type": "string",
+          "description": "What people call it."
+        },
+        "month": {
+          "type": "string",
+          "description": "The oldest month that waits."
+        },
+        "standing": {
+          "$ref": "#/$defs/MonthStanding",
+          "description": "What it waits for."
+        },
+        "waiting": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "description": "How many months wait there."
+        }
+      },
+      "required": [
+        "site",
+        "name",
+        "month",
+        "standing",
+        "waiting"
+      ],
+      "description": "A closed month that waits for somebody."
+    },
+    "MonthStanding": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "grid_missing",
+          "description": "The grid operator's values are missing."
+        },
+        {
+          "type": "string",
+          "const": "ready",
+          "description": "It can be settled."
+        },
+        {
+          "type": "string",
+          "const": "settled",
+          "description": "It is settled."
+        }
+      ],
+      "description": "Where a closed month stands."
+    },
     "BilldReading": {
       "oneOf": [
         {
@@ -830,11 +1112,21 @@
             "items": [],
             "older": null
           }
+        },
+        "cancellations": {
+          "$ref": "#/$defs/PageOfProposed",
+          "description": "Invoices proposed for cancellation: a record on them was corrected, or\nan agent prepared it.",
+          "default": {
+            "total": 0,
+            "items": [],
+            "older": null
+          }
         }
       },
       "required": [
         "invoices",
-        "handovers"
+        "handovers",
+        "cancellations"
       ],
       "description": "`GET /v1/billd/today`."
     },
@@ -985,7 +1277,7 @@
         },
         "kind": {
           "type": "string",
-          "description": "`holder`, `month` or `credit`."
+          "description": "`holder`, `month`, `credit`, `invoice` or `cancellation`."
         },
         "period": {
           "type": [
@@ -1015,6 +1307,77 @@
         "reason"
       ],
       "description": "One handover to the account system."
+    },
+    "PageOfProposed": {
+      "type": "object",
+      "properties": {
+        "total": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "The whole list's length."
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Proposed"
+          },
+          "description": "The rows on this page."
+        },
+        "older": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0,
+          "description": "The cursor for the next page, when there is one."
+        }
+      },
+      "required": [
+        "total",
+        "items",
+        "older"
+      ],
+      "description": "One page of a list, newest first, and the cursor for the older ones."
+    },
+    "Proposed": {
+      "type": "object",
+      "properties": {
+        "proposal": {
+          "type": "string",
+          "description": "The proposal's id."
+        },
+        "number": {
+          "type": "string",
+          "description": "The invoice."
+        },
+        "partner": {
+          "type": "string",
+          "description": "Whose it is."
+        },
+        "corrections": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "How many of its records were corrected."
+        },
+        "prepared_by": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The agent that prepared it, `agent:<name>`."
+        }
+      },
+      "required": [
+        "proposal",
+        "number",
+        "partner",
+        "corrections",
+        "prepared_by"
+      ],
+      "description": "One invoice proposed for cancellation."
     },
     "RoamdReading": {
       "oneOf": [
@@ -1071,7 +1434,7 @@
         },
         "collisions": {
           "$ref": "#/$defs/PageOfCollision",
-          "description": "Card uids two partners hold (spec 064)."
+          "description": "Card uids two partners hold."
         }
       },
       "required": [
@@ -1414,6 +1777,519 @@
       ],
       "description": "Direct dynamic-offer receipt and cumulative delivery evidence from poid."
     },
+    "AgentsReading": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "state": {
+              "type": "string",
+              "const": "up"
+            },
+            "view": {
+              "$ref": "#/$defs/Agents",
+              "description": "Its view."
+            }
+          },
+          "required": [
+            "state",
+            "view"
+          ],
+          "description": "It answered."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "state": {
+              "type": "string",
+              "const": "down"
+            },
+            "since": {
+              "type": "string",
+              "description": "The first failure since it last answered."
+            },
+            "why": {
+              "$ref": "#/$defs/Text",
+              "description": "The class of the failure."
+            }
+          },
+          "required": [
+            "state",
+            "since",
+            "why"
+          ],
+          "description": "It did not."
+        }
+      ],
+      "description": "What one daemon said, or since when it has said nothing."
+    },
+    "Agents": {
+      "type": "object",
+      "properties": {
+        "agents": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Agent"
+          },
+          "description": "Every agent of the estate."
+        },
+        "findings": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/AgentFinding"
+          },
+          "description": "What a person has to settle, the costliest first."
+        },
+        "findings_total": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "description": "How many there are."
+        },
+        "done": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Work"
+          },
+          "description": "What the agents did, the newest first."
+        },
+        "waiting": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "description": "Stations that wait because the estate's hourly limit is reached."
+        }
+      },
+      "required": [
+        "agents",
+        "findings",
+        "findings_total",
+        "done",
+        "waiting"
+      ],
+      "description": "The agents, as Heute shows them."
+    },
+    "Agent": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Its name."
+        },
+        "title": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Text"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What it is called; none for one that runs elsewhere."
+        },
+        "purpose": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Text"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What it is for."
+        },
+        "tools": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "What its manifest grants."
+        },
+        "paused": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Pause"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Paused, and by whom."
+        },
+        "working": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "description": "How many pieces of work it is at."
+        },
+        "trouble": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Why it cannot do its work now."
+        }
+      },
+      "required": [
+        "name",
+        "title",
+        "purpose",
+        "tools",
+        "paused",
+        "working",
+        "trouble"
+      ],
+      "description": "One agent."
+    },
+    "Pause": {
+      "type": "object",
+      "properties": {
+        "by": {
+          "type": "string",
+          "description": "The operator."
+        },
+        "at": {
+          "type": "string",
+          "description": "Since when."
+        }
+      },
+      "required": [
+        "by",
+        "at"
+      ],
+      "description": "Who paused an agent, and since when."
+    },
+    "AgentFinding": {
+      "type": "object",
+      "properties": {
+        "key": {
+          "type": "string",
+          "description": "Stable for the same finding."
+        },
+        "agent": {
+          "type": "string",
+          "description": "The agent."
+        },
+        "since": {
+          "type": "string",
+          "description": "When it was first found."
+        },
+        "kind": {
+          "type": "string",
+          "description": "`station`, `evidence`, `tariff`, `duty`, `unstated` or `invoice`."
+        },
+        "subject": {
+          "type": "string",
+          "description": "The station, meter, tariff, duty or invoice."
+        },
+        "headline": {
+          "$ref": "#/$defs/Text",
+          "description": "What was found."
+        },
+        "next": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Text"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What fixes it."
+        },
+        "cite": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The rule it rests on."
+        },
+        "cause": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Text"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Why the sessions are not billed.",
+          "default": null
+        },
+        "evidence": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "The points, or the positions of the refused sessions; the first few."
+        },
+        "covers": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "description": "How many there are."
+        },
+        "energy": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The kWh that cannot be billed."
+        },
+        "tried": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Step"
+          },
+          "description": "What the agent tried first."
+        }
+      },
+      "required": [
+        "key",
+        "agent",
+        "since",
+        "kind",
+        "subject",
+        "headline",
+        "next",
+        "cite",
+        "cause",
+        "evidence",
+        "covers",
+        "energy",
+        "tried"
+      ],
+      "description": "One thing an agent found and a person has to settle."
+    },
+    "Step": {
+      "type": "object",
+      "properties": {
+        "tool": {
+          "type": "string",
+          "description": "The command."
+        },
+        "answer": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "What was answered; none while nothing was."
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Why it was refused."
+        },
+        "at": {
+          "type": "string",
+          "description": "When."
+        }
+      },
+      "required": [
+        "tool",
+        "answer",
+        "reason",
+        "at"
+      ],
+      "description": "One command and its answer."
+    },
+    "Work": {
+      "type": "object",
+      "properties": {
+        "agent": {
+          "type": "string",
+          "description": "The agent."
+        },
+        "subject": {
+          "type": "string",
+          "description": "The station or invoice."
+        },
+        "outcome": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "How it ended, as `agentd` names it; none for one command of an agent\nthat runs elsewhere."
+        },
+        "steps": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Step"
+          },
+          "description": "The commands it sent."
+        },
+        "at": {
+          "type": "string",
+          "description": "When."
+        }
+      },
+      "required": [
+        "agent",
+        "subject",
+        "outcome",
+        "steps",
+        "at"
+      ],
+      "description": "One piece of work that ended."
+    },
+    "SiteToday": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Its short name."
+        },
+        "name": {
+          "type": "string",
+          "description": "What people call it."
+        },
+        "sited": {
+          "$ref": "#/$defs/SiteBriefReading",
+          "description": "Its state, or since when its `sited` has not answered."
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "sited"
+      ],
+      "description": "A site on Heute."
+    },
+    "SiteBriefReading": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "state": {
+              "type": "string",
+              "const": "up"
+            },
+            "view": {
+              "$ref": "#/$defs/SiteBrief",
+              "description": "Its view."
+            }
+          },
+          "required": [
+            "state",
+            "view"
+          ],
+          "description": "It answered."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "state": {
+              "type": "string",
+              "const": "down"
+            },
+            "since": {
+              "type": "string",
+              "description": "The first failure since it last answered."
+            },
+            "why": {
+              "$ref": "#/$defs/Text",
+              "description": "The class of the failure."
+            }
+          },
+          "required": [
+            "state",
+            "since",
+            "why"
+          ],
+          "description": "It did not."
+        }
+      ],
+      "description": "What one daemon said, or since when it has said nothing."
+    },
+    "SiteBrief": {
+      "type": "object",
+      "properties": {
+        "state": {
+          "$ref": "#/$defs/SiteState",
+          "description": "The state."
+        },
+        "since": {
+          "type": "string",
+          "description": "Since when."
+        },
+        "ceiling_kw": {
+          "type": "string",
+          "description": "What the site keeps to, in kW."
+        },
+        "control_box": {
+          "$ref": "#/$defs/Contact",
+          "description": "The control box."
+        },
+        "disobeying": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "The stations that are connected and do not take the limit."
+        }
+      },
+      "required": [
+        "state",
+        "since",
+        "ceiling_kw",
+        "control_box",
+        "disobeying"
+      ],
+      "description": "What Heute says about a site."
+    },
+    "SiteState": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "init",
+          "description": "Started; the control box has not spoken yet."
+        },
+        {
+          "type": "string",
+          "const": "limited",
+          "description": "A limit is in force."
+        },
+        {
+          "type": "string",
+          "const": "released",
+          "description": "The control box is there and allows full power."
+        },
+        {
+          "type": "string",
+          "const": "failsafe",
+          "description": "The control box is silent: the failsafe power is held."
+        },
+        {
+          "type": "string",
+          "const": "autonomous",
+          "description": "Silent for so long that the site runs on its own."
+        }
+      ],
+      "description": "`sited`'s state, as LPC has it."
+    },
+    "Contact": {
+      "type": "object",
+      "properties": {
+        "connected": {
+          "type": "boolean",
+          "description": "Whether it is."
+        },
+        "since": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Since when; none before the first contact."
+        }
+      },
+      "required": [
+        "connected",
+        "since"
+      ],
+      "description": "Whether the other side is there, and since when."
+    },
     "Duty": {
       "type": "object",
       "properties": {
@@ -1511,7 +2387,7 @@
         "word",
         "says"
       ],
-      "description": "A head that went wrong (SR-098)."
+      "description": "A head that went wrong."
     },
     "StationList": {
       "type": "object",
@@ -1857,6 +2733,21 @@
           "description": "In service since.",
           "default": ""
         },
+        "register_id": {
+          "type": "string",
+          "description": "The Bundesnetzagentur's id for the point.",
+          "default": ""
+        },
+        "register_notified": {
+          "type": "string",
+          "description": "When its commissioning was notified there.",
+          "default": ""
+        },
+        "register_published": {
+          "type": "boolean",
+          "description": "Published there, or consented to.",
+          "default": false
+        },
         "receipt_display_minutes": {
           "type": "string",
           "description": "How long the display shows a receipt's code, in minutes.",
@@ -1891,6 +2782,9 @@
         "longitude",
         "time_zone",
         "commissioned",
+        "register_id",
+        "register_notified",
+        "register_published",
         "receipt_display_minutes",
         "reason"
       ],
@@ -2041,6 +2935,18 @@
           ],
           "description": "In service since."
         },
+        "register": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Register"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Its entry in the Bundesnetzagentur's register.",
+          "default": null
+        },
         "publicly_accessible": {
           "type": "boolean",
           "description": "The registry makes the point publicly accessible.",
@@ -2103,7 +3009,7 @@
           "items": {
             "$ref": "#/$defs/AgentHold"
           },
-          "description": "Agents' commands it has not answered (spec 064).",
+          "description": "Agents' commands it has not answered.",
           "default": []
         },
         "reservation": {
@@ -2115,7 +3021,7 @@
               "type": "null"
             }
           ],
-          "description": "The reservation holding it (spec 025).",
+          "description": "The reservation holding it.",
           "default": null
         },
         "price": {
@@ -2127,7 +3033,7 @@
               "type": "null"
             }
           ],
-          "description": "The price in force (spec 015).",
+          "description": "The price in force.",
           "default": null
         },
         "location": {
@@ -2151,6 +3057,18 @@
             }
           ],
           "description": "Online or offline."
+        },
+        "certificate": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Certificate"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Its certificate, for a station that proves itself with one.",
+          "default": null
         },
         "reported_identity": {
           "anyOf": [
@@ -2204,7 +3122,7 @@
         },
         "afir": {
           "$ref": "#/$defs/Afir",
-          "description": "What it has shown of the 2027 duties (spec 058).",
+          "description": "What it has shown of the 2027 duties.",
           "default": {
             "card": {
               "count": 0,
@@ -2232,6 +3150,7 @@
         "security_profile",
         "rated_power_kw",
         "commissioned",
+        "register",
         "publicly_accessible",
         "fully_renewable",
         "show_price",
@@ -2245,6 +3164,7 @@
         "price",
         "location",
         "presence",
+        "certificate",
         "reported_identity",
         "firmware_history",
         "meters",
@@ -2254,6 +3174,29 @@
         "afir"
       ],
       "description": "`csmsd`'s station view, as this page reads it."
+    },
+    "Register": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "The id the register gave it."
+        },
+        "notified": {
+          "type": "string",
+          "description": "The day its commissioning was notified."
+        },
+        "published": {
+          "type": "boolean",
+          "description": "Published there, or consented to."
+        }
+      },
+      "required": [
+        "id",
+        "notified",
+        "published"
+      ],
+      "description": "A point's entry in the Bundesnetzagentur's register."
     },
     "StationTariff": {
       "type": "object",
@@ -2458,6 +3401,38 @@
         "last_heard"
       ],
       "description": "Presence."
+    },
+    "Certificate": {
+      "type": "object",
+      "properties": {
+        "key": {
+          "type": "string",
+          "description": "The key's curve."
+        },
+        "expires": {
+          "type": "string",
+          "description": "When it expires."
+        },
+        "signed_unused": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "When a newer one was signed that the station does not use yet.",
+          "default": null
+        },
+        "renewable": {
+          "type": "boolean",
+          "description": "Whether csmsd can sign a new one."
+        }
+      },
+      "required": [
+        "key",
+        "expires",
+        "signed_unused",
+        "renewable"
+      ],
+      "description": "A station's certificate."
     },
     "Reported": {
       "type": "object",
@@ -2709,6 +3684,13 @@
             "null"
           ],
           "description": "The receipt: a path from `csmsd`, an address for the desk."
+        },
+        "fed_back_kwh": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "What the car fed back, in kWh."
         }
       },
       "required": [
@@ -2716,7 +3698,8 @@
         "transaction",
         "at",
         "billed",
-        "receipt"
+        "receipt",
+        "fed_back_kwh"
       ],
       "description": "A session."
     },
@@ -2756,7 +3739,7 @@
         "iso15118_2",
         "iso15118_20"
       ],
-      "description": "What a point has shown in operation of the duties binding from\n1 January 2027 (spec 058)."
+      "description": "What a point has shown in operation of the duties binding from\n1 January 2027."
     },
     "Shown": {
       "type": "object",
@@ -2803,7 +3786,7 @@
       "required": [
         "swapped"
       ],
-      "description": "Coordinates outside the station's country (spec 022): a warning and never a\nrefusal, because the outline is simplified."
+      "description": "Coordinates outside the station's country: a warning and never a\nrefusal, because the outline is simplified."
     },
     "SessionView": {
       "type": "object",
@@ -2888,6 +3871,24 @@
             "null"
           ],
           "description": "The receipt's address."
+        },
+        "drawn_kwh": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "What the station's readings say was drawn, in kWh."
+        },
+        "fed_back": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FedBack"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What the car fed back."
         }
       },
       "required": [
@@ -2904,9 +3905,108 @@
         "missing_frames",
         "complete",
         "card_reference",
-        "receipt"
+        "receipt",
+        "drawn_kwh",
+        "fed_back"
       ],
       "description": "`GET /api/sessions/{position}`: one outcome and what it stands on."
+    },
+    "FedBack": {
+      "type": "object",
+      "properties": {
+        "station": {
+          "type": "string",
+          "description": "The station."
+        },
+        "transaction": {
+          "type": "string",
+          "description": "The transaction."
+        },
+        "at": {
+          "type": "string",
+          "description": "When the session ended."
+        },
+        "kwh": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The energy in kWh, when it is known."
+        },
+        "payment": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Paid"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What became of the money; none where no signed value supports it."
+        },
+        "reasons": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "What is wrong with the signed values, in `csmsd`'s words."
+        }
+      },
+      "required": [
+        "station",
+        "transaction",
+        "at",
+        "kwh",
+        "payment",
+        "reasons"
+      ],
+      "description": "What a car fed back, or was seen to."
+    },
+    "Paid": {
+      "type": "object",
+      "properties": {
+        "credit": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Owed"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Owed to the driver."
+        },
+        "unpaid": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "`not_declared`, `no_metering_concept`, `no_price`, `no_agreement`."
+        }
+      },
+      "required": [
+        "credit",
+        "unpaid"
+      ],
+      "description": "What became of the money."
+    },
+    "Owed": {
+      "type": "object",
+      "properties": {
+        "amount": {
+          "type": "string",
+          "description": "How much."
+        },
+        "currency": {
+          "type": "string",
+          "description": "In which currency."
+        }
+      },
+      "required": [
+        "amount",
+        "currency"
+      ],
+      "description": "An amount owed to a driver."
     },
     "Matches": {
       "oneOf": [
@@ -3935,7 +5035,7 @@
         },
         "period": {
           "type": "string",
-          "description": "`YYYY-MM`, in UTC."
+          "description": "`YYYY-MM`, in the billing zone."
         },
         "state": {
           "$ref": "#/$defs/MonthState",
@@ -3981,6 +5081,14 @@
           "type": "string",
           "description": "What is to be paid."
         },
+        "fed_back": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "What the account's cars fed back earned, positive.",
+          "default": null
+        },
         "lines": {
           "type": "array",
           "items": {
@@ -4000,7 +5108,7 @@
           "items": {
             "$ref": "#/$defs/Unbilled"
           },
-          "description": "Partner records not billed this month (spec 043).",
+          "description": "Partner records not billed this month.",
           "default": []
         }
       },
@@ -4016,6 +5124,7 @@
         "gross",
         "rounding",
         "payable",
+        "fed_back",
         "lines",
         "withheld",
         "set_aside"
@@ -4123,6 +5232,11 @@
           "type": "string",
           "const": "session",
           "description": "A session."
+        },
+        {
+          "type": "string",
+          "const": "feed_back",
+          "description": "What a car fed back; its amounts are negative."
         }
       ],
       "description": "What a line bills."
@@ -4372,7 +5486,7 @@
         },
         "kind": {
           "type": "string",
-          "description": "`holder`, `month` or `credit`."
+          "description": "`holder`, `month`, `credit`, `invoice` or `cancellation`."
         },
         "period": {
           "type": [
@@ -4426,6 +5540,569 @@
         "settled"
       ],
       "description": "One handover."
+    },
+    "PageOfInvoiceRow": {
+      "type": "object",
+      "properties": {
+        "total": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "The whole list's length."
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/InvoiceRow"
+          },
+          "description": "The rows on this page."
+        },
+        "older": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0,
+          "description": "The cursor for the next page, when there is one."
+        }
+      },
+      "required": [
+        "total",
+        "items",
+        "older"
+      ],
+      "description": "One page of a list, newest first, and the cursor for the older ones."
+    },
+    "InvoiceRow": {
+      "type": "object",
+      "properties": {
+        "number": {
+          "type": "string",
+          "description": "Its number."
+        },
+        "kind": {
+          "type": "string",
+          "description": "`invoice` or `cancellation`."
+        },
+        "partner": {
+          "type": "string",
+          "description": "Whose it is."
+        },
+        "period": {
+          "type": "string",
+          "description": "`YYYY-MM`."
+        },
+        "issued_on": {
+          "type": "string",
+          "description": "`YYYY-MM-DD`."
+        },
+        "due_on": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "`YYYY-MM-DD`."
+        },
+        "total": {
+          "type": "string",
+          "description": "The gross total; negative on a cancellation."
+        },
+        "currency": {
+          "type": "string",
+          "description": "ISO 4217."
+        },
+        "submission": {
+          "$ref": "#/$defs/Submission",
+          "description": "Where it stands with its recipient."
+        },
+        "cancels": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The invoice it cancels."
+        },
+        "replaces": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The cancelled invoice it stands in place of."
+        },
+        "cancelled_by": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The document that cancelled it."
+        },
+        "replaced_by": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The invoice issued in its place."
+        },
+        "proposed": {
+          "type": "boolean",
+          "description": "A cancellation of it is proposed."
+        }
+      },
+      "required": [
+        "number",
+        "kind",
+        "partner",
+        "period",
+        "issued_on",
+        "due_on",
+        "total",
+        "currency",
+        "submission",
+        "cancels",
+        "replaces",
+        "cancelled_by",
+        "replaced_by",
+        "proposed"
+      ],
+      "description": "One document."
+    },
+    "InvoiceView": {
+      "type": "object",
+      "properties": {
+        "number": {
+          "type": "string",
+          "description": "Its number."
+        },
+        "kind": {
+          "type": "string",
+          "description": "`invoice` or `cancellation`."
+        },
+        "partner": {
+          "type": "string",
+          "description": "Whose it is."
+        },
+        "period": {
+          "type": "string",
+          "description": "`YYYY-MM`."
+        },
+        "issued_on": {
+          "type": "string",
+          "description": "`YYYY-MM-DD`."
+        },
+        "due_on": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "`YYYY-MM-DD`."
+        },
+        "total": {
+          "type": "string",
+          "description": "The gross total; negative on a cancellation."
+        },
+        "currency": {
+          "type": "string",
+          "description": "ISO 4217."
+        },
+        "submission": {
+          "$ref": "#/$defs/Submission",
+          "description": "Where it stands with its recipient."
+        },
+        "cancels": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The invoice it cancels."
+        },
+        "replaces": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The cancelled invoice it stands in place of."
+        },
+        "cancelled_by": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The document that cancelled it."
+        },
+        "replaced_by": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The invoice issued in its place."
+        },
+        "proposed": {
+          "type": "boolean",
+          "description": "A cancellation of it is proposed."
+        },
+        "net": {
+          "type": "string",
+          "description": "Net."
+        },
+        "tax": {
+          "type": "string",
+          "description": "VAT."
+        },
+        "sessions": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "How many sessions."
+        },
+        "notes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "What it says beside its lines."
+        },
+        "page": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The page its recipient reads."
+        },
+        "collection": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Collection"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Nothing without an account system."
+        },
+        "cancellable": {
+          "type": "boolean",
+          "description": "It can still be cancelled."
+        },
+        "proposal": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Proposal"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The proposal that stands."
+        }
+      },
+      "required": [
+        "number",
+        "kind",
+        "partner",
+        "period",
+        "issued_on",
+        "due_on",
+        "total",
+        "currency",
+        "submission",
+        "cancels",
+        "replaces",
+        "cancelled_by",
+        "replaced_by",
+        "proposed",
+        "net",
+        "tax",
+        "sessions",
+        "notes",
+        "page",
+        "collection",
+        "cancellable",
+        "proposal"
+      ],
+      "description": "`GET /api/invoices/{number}`."
+    },
+    "Collection": {
+      "type": "object",
+      "properties": {
+        "state": {
+          "type": "string",
+          "description": "A handover's state, `no_account` or `not_due`."
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Why it waits or was refused."
+        }
+      },
+      "required": [
+        "state",
+        "reason"
+      ],
+      "description": "Where a document stands with the account system."
+    },
+    "Proposal": {
+      "type": "object",
+      "properties": {
+        "proposal": {
+          "type": "string",
+          "description": "Its id."
+        },
+        "corrections": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Correction"
+          },
+          "description": "The records corrected since."
+        },
+        "prepared": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prepared"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What an agent prepared."
+        }
+      },
+      "required": [
+        "proposal",
+        "corrections",
+        "prepared"
+      ],
+      "description": "A standing proposal to cancel an invoice."
+    },
+    "Correction": {
+      "type": "object",
+      "properties": {
+        "record": {
+          "type": "string",
+          "description": "The record billed."
+        },
+        "by": {
+          "type": "string",
+          "description": "The one that corrects it."
+        }
+      },
+      "required": [
+        "record",
+        "by"
+      ],
+      "description": "A billed record and the one that corrects it."
+    },
+    "Prepared": {
+      "type": "object",
+      "properties": {
+        "by": {
+          "type": "string",
+          "description": "`agent:<name>`."
+        },
+        "case": {
+          "type": "string",
+          "description": "The agent's case."
+        },
+        "reason": {
+          "type": "string",
+          "description": "The reason it offers."
+        },
+        "reissue": {
+          "type": "boolean",
+          "description": "Whether it proposes a new invoice."
+        },
+        "at": {
+          "type": "string",
+          "description": "When."
+        }
+      },
+      "required": [
+        "by",
+        "case",
+        "reason",
+        "reissue",
+        "at"
+      ],
+      "description": "What an agent prepared."
+    },
+    "CancellationPreview": {
+      "type": "object",
+      "properties": {
+        "review": {
+          "type": "string",
+          "description": "What the confirmation has to carry."
+        },
+        "number": {
+          "type": "string",
+          "description": "The invoice."
+        },
+        "partner": {
+          "type": "string",
+          "description": "Whose it is."
+        },
+        "currency": {
+          "type": "string",
+          "description": "ISO 4217."
+        },
+        "reissue": {
+          "type": "boolean",
+          "description": "A new invoice is issued."
+        },
+        "issued_on": {
+          "type": "string",
+          "description": "The date of both documents."
+        },
+        "original": {
+          "$ref": "#/$defs/Sums",
+          "description": "What was invoiced."
+        },
+        "cancellation": {
+          "$ref": "#/$defs/Sums",
+          "description": "What the cancellation takes back."
+        },
+        "invoice": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Sums"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The new invoice."
+        },
+        "difference": {
+          "$ref": "#/$defs/Sums",
+          "description": "What the partner owes more, or less."
+        },
+        "changes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Change2"
+          },
+          "description": "The sessions that change."
+        },
+        "changes_omitted": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "How many more change."
+        },
+        "terms": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "What else differs on the new invoice."
+        }
+      },
+      "required": [
+        "review",
+        "number",
+        "partner",
+        "currency",
+        "reissue",
+        "issued_on",
+        "original",
+        "cancellation",
+        "invoice",
+        "difference",
+        "changes",
+        "changes_omitted",
+        "terms"
+      ],
+      "description": "`POST /api/invoices/preview`."
+    },
+    "Sums": {
+      "type": "object",
+      "properties": {
+        "net": {
+          "type": "string",
+          "description": "Net."
+        },
+        "tax": {
+          "type": "string",
+          "description": "VAT."
+        },
+        "total": {
+          "type": "string",
+          "description": "Gross."
+        },
+        "sessions": {
+          "type": "integer",
+          "format": "int64",
+          "description": "How many sessions."
+        }
+      },
+      "required": [
+        "net",
+        "tax",
+        "total",
+        "sessions"
+      ],
+      "description": "Net, tax and total as money the partner owes."
+    },
+    "Change2": {
+      "type": "object",
+      "properties": {
+        "record": {
+          "type": "string",
+          "description": "The record billed."
+        },
+        "by": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The one that corrects it."
+        },
+        "before": {
+          "type": "string",
+          "description": "Its net on the original."
+        },
+        "after": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Its net on the new invoice; nothing where that does not bill it."
+        }
+      },
+      "required": [
+        "record",
+        "by",
+        "before",
+        "after"
+      ],
+      "description": "A session whose net changes."
+    },
+    "Cancelled": {
+      "type": "object",
+      "properties": {
+        "number": {
+          "type": "string",
+          "description": "The invoice."
+        },
+        "cancellation": {
+          "type": "string",
+          "description": "The cancellation's number."
+        },
+        "invoice": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The new invoice's number."
+        }
+      },
+      "required": [
+        "number",
+        "cancellation",
+        "invoice"
+      ],
+      "description": "`POST /api/invoices/confirm`."
     },
     "Invitation": {
       "type": "object",
@@ -5218,6 +6895,1777 @@
         "page"
       ],
       "description": "The publication of a month."
+    },
+    "FeedBackView": {
+      "type": "object",
+      "properties": {
+        "sites": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/FeedBackSite"
+          },
+          "description": "The sites."
+        },
+        "discharges": {
+          "$ref": "#/$defs/PageOfFedBack",
+          "description": "What was fed back anywhere, the newest first."
+        }
+      },
+      "required": [
+        "sites",
+        "discharges"
+      ],
+      "description": "`GET /api/feed-back?discharges=`."
+    },
+    "FeedBackSite": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Its id."
+        },
+        "name": {
+          "type": "string",
+          "description": "What people call it."
+        },
+        "metering_concept": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MeteringConcept"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The approved metering concept; nobody is paid without one."
+        },
+        "plan": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Plan"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The plan."
+        },
+        "own_system": {
+          "type": "boolean",
+          "description": "A system of the site's own may set the plan as well."
+        },
+        "points": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/FeedBackPoint"
+          },
+          "description": "Its points."
+        },
+        "months": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/FeedBackMonthLine"
+          },
+          "description": "Its closed months, the newest first."
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "metering_concept",
+        "plan",
+        "own_system",
+        "points",
+        "months"
+      ],
+      "description": "One site whose cars may feed back."
+    },
+    "MeteringConcept": {
+      "type": "object",
+      "properties": {
+        "reference": {
+          "type": "string",
+          "description": "The grid operator's reference."
+        },
+        "approved_on": {
+          "type": "string",
+          "description": "The day it approved it."
+        },
+        "formelsatz": {
+          "type": "string",
+          "description": "`A2` or `A11` of `[MiSpeL Anlage 1]`."
+        },
+        "assigned_from": {
+          "type": "string",
+          "description": "From when the installation is assigned."
+        }
+      },
+      "required": [
+        "reference",
+        "approved_on",
+        "formelsatz",
+        "assigned_from"
+      ],
+      "description": "The declared metering concept of a site."
+    },
+    "Plan": {
+      "type": "object",
+      "properties": {
+        "windows": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PlanWindow"
+          },
+          "description": "Its windows, in order."
+        },
+        "min_soc": {
+          "type": "integer",
+          "format": "uint8",
+          "minimum": 0,
+          "maximum": 255,
+          "description": "No car is taken below this state of charge, in percent."
+        },
+        "by": {
+          "type": "string",
+          "description": "Who set it."
+        },
+        "at": {
+          "type": "string",
+          "description": "When."
+        }
+      },
+      "required": [
+        "windows",
+        "min_soc",
+        "by",
+        "at"
+      ],
+      "description": "When a site's cars feed back."
+    },
+    "PlanWindow": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "from": {
+          "type": "string",
+          "description": "From when."
+        },
+        "until": {
+          "type": "string",
+          "description": "Until when."
+        },
+        "kw": {
+          "type": "string",
+          "description": "The power each car feeds back, in kW."
+        },
+        "station": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "One station; every one of the site without it."
+        }
+      },
+      "required": [
+        "from",
+        "until",
+        "kw"
+      ],
+      "description": "One window of a plan."
+    },
+    "FeedBackPoint": {
+      "type": "object",
+      "properties": {
+        "station": {
+          "type": "string",
+          "description": "The station."
+        },
+        "evse": {
+          "type": "string",
+          "description": "The point."
+        },
+        "charging": {
+          "type": "boolean",
+          "description": "A session is open there."
+        },
+        "car": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Car"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What its car says of itself."
+        },
+        "soc": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint8",
+          "minimum": 0,
+          "maximum": 255,
+          "description": "The car's state of charge, in percent."
+        },
+        "feeding_back_kw": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "What it is asked to feed back, in kW."
+        },
+        "held": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NotNow"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Why it is not."
+        }
+      },
+      "required": [
+        "station",
+        "evse",
+        "charging",
+        "car",
+        "soc",
+        "feeding_back_kw",
+        "held"
+      ],
+      "description": "One point of a site now."
+    },
+    "Car": {
+      "type": "object",
+      "properties": {
+        "bidirectional": {
+          "type": "boolean",
+          "description": "It can feed back."
+        },
+        "departure": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "When its driver leaves."
+        },
+        "wants_kwh": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "What it still wants before then, in kWh."
+        }
+      },
+      "required": [
+        "bidirectional",
+        "departure",
+        "wants_kwh"
+      ],
+      "description": "What a car says of itself."
+    },
+    "NotNow": {
+      "type": "object",
+      "properties": {
+        "why": {
+          "type": "string",
+          "description": "`no_window`, `car_unknown`, `charges_only`, `soc_unknown`,\n`soc_reached`, `departure`, `station`."
+        }
+      },
+      "required": [
+        "why"
+      ],
+      "description": "Why a car is not feeding back now."
+    },
+    "FeedBackMonthLine": {
+      "type": "object",
+      "properties": {
+        "month": {
+          "type": "string",
+          "description": "`2026-11`."
+        },
+        "standing": {
+          "$ref": "#/$defs/MonthStanding",
+          "description": "Where it stands."
+        }
+      },
+      "required": [
+        "month",
+        "standing"
+      ],
+      "description": "A closed month in a list."
+    },
+    "PageOfFedBack": {
+      "type": "object",
+      "properties": {
+        "total": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "The whole list's length."
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/FedBack"
+          },
+          "description": "The rows on this page."
+        },
+        "older": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0,
+          "description": "The cursor for the next page, when there is one."
+        }
+      },
+      "required": [
+        "total",
+        "items",
+        "older"
+      ],
+      "description": "One page of a list, newest first, and the cursor for the older ones."
+    },
+    "PlanForm": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "windows": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PlanWindow"
+          },
+          "description": "Its windows; none ends feeding back."
+        },
+        "min_soc": {
+          "type": "integer",
+          "format": "uint8",
+          "minimum": 0,
+          "maximum": 255,
+          "description": "No car is taken below this state of charge, in percent."
+        }
+      },
+      "required": [
+        "windows",
+        "min_soc"
+      ],
+      "description": "A plan as the desk's form sends it."
+    },
+    "GridValues": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "csv": {
+          "type": "string",
+          "description": "The file: `quarter_hour;draw_kwh;feed_in_kwh`."
+        }
+      },
+      "required": [
+        "csv"
+      ],
+      "description": "The grid operator's quarter hours of a month."
+    },
+    "FeedBackMonthOfText": {
+      "type": "object",
+      "properties": {
+        "site": {
+          "type": "string",
+          "description": "The site."
+        },
+        "name": {
+          "type": "string",
+          "description": "What people call it."
+        },
+        "month": {
+          "type": "string",
+          "description": "`2026-11`."
+        },
+        "metering_concept": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MeteringConcept"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The metering concept it is settled under."
+        },
+        "records": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "description": "The sessions behind the figures."
+        },
+        "grid_at": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "When the grid operator's values were taken in."
+        },
+        "settled": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SettledMonth"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The last settlement."
+        },
+        "figures": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/Figure"
+          },
+          "description": "What settling it now would give."
+        },
+        "refused": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Text"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Why it cannot be settled now, and what to do."
+        }
+      },
+      "required": [
+        "site",
+        "name",
+        "month",
+        "metering_concept",
+        "records",
+        "grid_at",
+        "settled",
+        "figures",
+        "refused"
+      ],
+      "description": "A month of a site."
+    },
+    "SettledMonth": {
+      "type": "object",
+      "properties": {
+        "revision": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "description": "Which settlement of this month."
+        },
+        "by": {
+          "type": "string",
+          "description": "Who."
+        },
+        "at": {
+          "type": "string",
+          "description": "When."
+        },
+        "figures": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Figure"
+          },
+          "description": "Its figures."
+        },
+        "outdated": {
+          "type": "boolean",
+          "description": "It would come out differently now."
+        }
+      },
+      "required": [
+        "revision",
+        "by",
+        "at",
+        "figures",
+        "outdated"
+      ],
+      "description": "A settled month."
+    },
+    "Figure": {
+      "type": "object",
+      "properties": {
+        "number": {
+          "type": "string",
+          "description": "Its number there."
+        },
+        "value": {
+          "type": "string",
+          "description": "In kWh; (14) is a factor."
+        }
+      },
+      "required": [
+        "number",
+        "value"
+      ],
+      "description": "One numbered figure of `[MiSpeL Anlage 1]`."
+    },
+    "QuotaYear": {
+      "type": "object",
+      "properties": {
+        "year": {
+          "type": "integer",
+          "format": "int32",
+          "description": "The obligation year."
+        },
+        "declaration": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Declaration"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What the operator declared."
+        },
+        "operator_name": {
+          "type": "string",
+          "description": "Its name, before it declared one."
+        },
+        "declaration_until": {
+          "type": "string",
+          "description": "The last day the declaration must be kept."
+        },
+        "points": {
+          "$ref": "#/$defs/QuotaRouteOfQuotaPoint",
+          "description": "The points."
+        },
+        "forgone": {
+          "$ref": "#/$defs/Forgone",
+          "description": "What they forgo."
+        },
+        "vehicles": {
+          "$ref": "#/$defs/QuotaRouteOfQuotaVehicle",
+          "description": "The vehicles."
+        }
+      },
+      "required": [
+        "year",
+        "declaration",
+        "operator_name",
+        "declaration_until",
+        "points",
+        "forgone",
+        "vehicles"
+      ],
+      "description": "`GET /api/quota?year=`."
+    },
+    "Declaration": {
+      "type": "object",
+      "properties": {
+        "operator_name": {
+          "type": "string",
+          "description": "Its name as notified to the Bundesnetzagentur."
+        },
+        "conformity_signed_on": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The day it signed the declaration on calibrated metering."
+        },
+        "operator_code": {
+          "type": "boolean",
+          "description": "Its operator id was issued."
+        },
+        "third_party": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ThirdParty"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The one person it designated to notify for it."
+        }
+      },
+      "required": [
+        "operator_name",
+        "conformity_signed_on",
+        "operator_code",
+        "third_party"
+      ],
+      "description": "What the operator states for one year."
+    },
+    "ThirdParty": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Its name."
+        },
+        "agreed_on": {
+          "type": "string",
+          "description": "The date of the agreement."
+        }
+      },
+      "required": [
+        "name",
+        "agreed_on"
+      ],
+      "description": "A designated third party."
+    },
+    "QuotaRouteOfQuotaPoint": {
+      "type": "object",
+      "properties": {
+        "deadline": {
+          "type": "string",
+          "description": "The last day to file."
+        },
+        "closed": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Why no file can be made now."
+        },
+        "ready": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Totals"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What a file made now would add up to."
+        },
+        "notices": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "The announcements behind that."
+        },
+        "made": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/QuotaFile"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The file made and not filed."
+        },
+        "filed": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/QuotaFile"
+          },
+          "description": "The files sent."
+        },
+        "lines": {
+          "$ref": "#/$defs/PageOfQuotaPoint",
+          "description": "The lines."
+        }
+      },
+      "required": [
+        "deadline",
+        "closed",
+        "ready",
+        "notices",
+        "made",
+        "filed",
+        "lines"
+      ],
+      "description": "One route's year."
+    },
+    "Totals": {
+      "type": "object",
+      "properties": {
+        "lines": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Points or vehicles."
+        },
+        "mwh": {
+          "type": "string",
+          "description": "The energy the form states."
+        },
+        "counted_mwh": {
+          "type": "string",
+          "description": "The energy as it counts."
+        },
+        "kg_co2e": {
+          "type": "string",
+          "description": "The emissions the certificate will state."
+        }
+      },
+      "required": [
+        "lines",
+        "mwh",
+        "counted_mwh",
+        "kg_co2e"
+      ],
+      "description": "What a notification adds up to."
+    },
+    "QuotaFile": {
+      "type": "object",
+      "properties": {
+        "digest": {
+          "type": "string",
+          "description": "Its digest."
+        },
+        "by": {
+          "type": "string",
+          "description": "Who made it."
+        },
+        "at": {
+          "type": "string",
+          "description": "When."
+        },
+        "totals": {
+          "$ref": "#/$defs/Totals",
+          "description": "Its sums."
+        },
+        "cover": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CoverLine"
+          },
+          "description": "The cover sheet's lines."
+        },
+        "notices": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "The announcements behind it."
+        },
+        "large_form": {
+          "type": "boolean",
+          "description": "The form for more than 5,000 lines is due."
+        },
+        "changed": {
+          "type": "boolean",
+          "description": "The figures changed after it was made."
+        },
+        "filed_on": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The day it was sent."
+        },
+        "reference": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The authority's reference."
+        }
+      },
+      "required": [
+        "digest",
+        "by",
+        "at",
+        "totals",
+        "cover",
+        "notices",
+        "large_form",
+        "changed",
+        "filed_on",
+        "reference"
+      ],
+      "description": "A file made for the authority."
+    },
+    "CoverLine": {
+      "type": "object",
+      "properties": {
+        "what": {
+          "type": "string",
+          "description": "The form's word for it."
+        },
+        "count": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Points or vehicles."
+        },
+        "mwh": {
+          "type": "string",
+          "description": "Their energy."
+        }
+      },
+      "required": [
+        "what",
+        "count",
+        "mwh"
+      ],
+      "description": "One line of the form's cover sheet."
+    },
+    "PageOfQuotaPoint": {
+      "type": "object",
+      "properties": {
+        "total": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "The whole list's length."
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/QuotaPoint"
+          },
+          "description": "The rows on this page."
+        },
+        "older": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0,
+          "description": "The cursor for the next page, when there is one."
+        }
+      },
+      "required": [
+        "total",
+        "items",
+        "older"
+      ],
+      "description": "One page of a list, newest first, and the cursor for the older ones."
+    },
+    "QuotaPoint": {
+      "type": "object",
+      "properties": {
+        "evse": {
+          "type": "string",
+          "description": "The point."
+        },
+        "station": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Its station, unless it was retired."
+        },
+        "place": {
+          "type": "string",
+          "description": "Where it stands."
+        },
+        "standing": {
+          "type": "string",
+          "description": "`refused`, `counted`, `filed`, `idle`, `outside`."
+        },
+        "gaps": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Every condition it misses."
+        },
+        "mwh": {
+          "type": "string",
+          "description": "Signed energy, in `MWh`."
+        },
+        "sessions": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "description": "The sessions it came from."
+        },
+        "unsigned_kwh": {
+          "type": "string",
+          "description": "Energy without a verified signature, in kWh."
+        },
+        "fed_back_kwh": {
+          "type": "string",
+          "description": "Energy fed back, in kWh."
+        },
+        "access_changed": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The day it changed between public and private."
+        },
+        "direct": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Direct"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What came directly from a plant."
+        },
+        "direct_proved": {
+          "type": "boolean",
+          "description": "Whether that counts at the plant's own value."
+        }
+      },
+      "required": [
+        "evse",
+        "station",
+        "place",
+        "standing",
+        "gaps",
+        "mwh",
+        "sessions",
+        "unsigned_kwh",
+        "fed_back_kwh",
+        "access_changed",
+        "direct",
+        "direct_proved"
+      ],
+      "description": "A point's year."
+    },
+    "Direct": {
+      "type": "object",
+      "properties": {
+        "source": {
+          "type": "string",
+          "description": "`photovoltaics`, `wind_onshore`, `wind_offshore`."
+        },
+        "kwh": {
+          "type": "string",
+          "description": "In kWh."
+        },
+        "proof": {
+          "type": "string",
+          "description": "The number on the file of evidence."
+        },
+        "evidence": {
+          "$ref": "#/$defs/Evidence",
+          "description": "What is held."
+        }
+      },
+      "required": [
+        "source",
+        "kwh",
+        "proof",
+        "evidence"
+      ],
+      "description": "Electricity a point took directly from a plant."
+    },
+    "Evidence": {
+      "type": "object",
+      "properties": {
+        "same_connection_point": {
+          "type": "boolean",
+          "description": "The plant is behind the same grid connection point."
+        },
+        "quarter_hourly": {
+          "type": "boolean",
+          "description": "Quarter-hourly values show simultaneous use."
+        },
+        "duty_of_care": {
+          "type": "boolean",
+          "description": "The declaration on the duty of care is signed."
+        }
+      },
+      "required": [
+        "same_connection_point",
+        "quarter_hourly",
+        "duty_of_care"
+      ],
+      "description": "What is held of electricity from a plant `[38k §5(5)]`."
+    },
+    "QuotaRouteOfQuotaVehicle": {
+      "type": "object",
+      "properties": {
+        "deadline": {
+          "type": "string",
+          "description": "The last day to file."
+        },
+        "closed": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Why no file can be made now."
+        },
+        "ready": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Totals"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What a file made now would add up to."
+        },
+        "notices": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "The announcements behind that."
+        },
+        "made": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/QuotaFile"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The file made and not filed."
+        },
+        "filed": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/QuotaFile"
+          },
+          "description": "The files sent."
+        },
+        "lines": {
+          "$ref": "#/$defs/PageOfQuotaVehicle",
+          "description": "The lines."
+        }
+      },
+      "required": [
+        "deadline",
+        "closed",
+        "ready",
+        "notices",
+        "made",
+        "filed",
+        "lines"
+      ],
+      "description": "One route's year."
+    },
+    "PageOfQuotaVehicle": {
+      "type": "object",
+      "properties": {
+        "total": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "The whole list's length."
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/QuotaVehicle"
+          },
+          "description": "The rows on this page."
+        },
+        "older": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0,
+          "description": "The cursor for the next page, when there is one."
+        }
+      },
+      "required": [
+        "total",
+        "items",
+        "older"
+      ],
+      "description": "One page of a list, newest first, and the cursor for the older ones."
+    },
+    "QuotaVehicle": {
+      "type": "object",
+      "properties": {
+        "reference": {
+          "type": "string",
+          "description": "The operator's reference."
+        },
+        "class": {
+          "type": "string",
+          "description": "`m1` to `n3`, or `other`."
+        },
+        "registered_on": {
+          "type": "string",
+          "description": "The date of this registration."
+        },
+        "copy_on": {
+          "type": "string",
+          "description": "When the copy was filed."
+        },
+        "designated_on": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "When its holder designated the operator."
+        },
+        "standing": {
+          "type": "string",
+          "description": "`refused`, `counted`, `filed`."
+        },
+        "gaps": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Every condition it misses."
+        }
+      },
+      "required": [
+        "reference",
+        "class",
+        "registered_on",
+        "copy_on",
+        "designated_on",
+        "standing",
+        "gaps"
+      ],
+      "description": "A vehicle's year: no holder and no number."
+    },
+    "Supply": {
+      "type": "object",
+      "properties": {
+        "supply": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Direct"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What came from where."
+        }
+      },
+      "required": [
+        "supply"
+      ],
+      "description": "The change to a point's direct supply; none takes it back."
+    },
+    "VehicleForm": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "class": {
+          "type": "string",
+          "description": "`m1` to `n3`, or `other`."
+        },
+        "registered_on": {
+          "type": "string",
+          "description": "Field I."
+        },
+        "copy_on": {
+          "type": "string",
+          "description": "When the copy was filed."
+        },
+        "designated_on": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "When its holder designated the operator."
+        },
+        "battery_electric": {
+          "type": "boolean",
+          "description": "Field 10 says 0004."
+        },
+        "certificate": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Certificate2"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Holder and number; without it the ones on file stay."
+        }
+      },
+      "required": [
+        "class",
+        "registered_on",
+        "copy_on",
+        "designated_on",
+        "battery_electric",
+        "certificate"
+      ],
+      "description": "A vehicle, as the desk's form sends it."
+    },
+    "Certificate2": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "holder": {
+          "type": "string",
+          "description": "Field C.1.1."
+        },
+        "vin": {
+          "type": "string",
+          "description": "Field E."
+        },
+        "check_digit": {
+          "type": "string",
+          "description": "Field 3."
+        }
+      },
+      "required": [
+        "holder",
+        "vin",
+        "check_digit"
+      ],
+      "description": "The fields of a registration certificate that name a person."
+    },
+    "Sent": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "digest": {
+          "type": "string",
+          "description": "Its digest."
+        },
+        "on": {
+          "type": "string",
+          "description": "The day."
+        },
+        "reference": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The authority's reference."
+        }
+      },
+      "required": [
+        "digest",
+        "on",
+        "reference"
+      ],
+      "description": "The file that was sent, and when."
+    },
+    "Sites": {
+      "type": "object",
+      "properties": {
+        "sites": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ControlledSite"
+          },
+          "description": "Every site of the estate."
+        }
+      },
+      "required": [
+        "sites"
+      ],
+      "description": "`GET /api/sites`."
+    },
+    "ControlledSite": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Its short name."
+        },
+        "name": {
+          "type": "string",
+          "description": "What people call it."
+        },
+        "sited": {
+          "$ref": "#/$defs/SiteNowReading",
+          "description": "What its `sited` says."
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "sited"
+      ],
+      "description": "One site."
+    },
+    "SiteNowReading": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "state": {
+              "type": "string",
+              "const": "up"
+            },
+            "view": {
+              "$ref": "#/$defs/SiteNow",
+              "description": "Its view."
+            }
+          },
+          "required": [
+            "state",
+            "view"
+          ],
+          "description": "It answered."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "state": {
+              "type": "string",
+              "const": "down"
+            },
+            "since": {
+              "type": "string",
+              "description": "The first failure since it last answered."
+            },
+            "why": {
+              "$ref": "#/$defs/Text",
+              "description": "The class of the failure."
+            }
+          },
+          "required": [
+            "state",
+            "since",
+            "why"
+          ],
+          "description": "It did not."
+        }
+      ],
+      "description": "What one daemon said, or since when it has said nothing."
+    },
+    "SiteNow": {
+      "type": "object",
+      "properties": {
+        "site": {
+          "type": "string",
+          "description": "The site, as `sited` was started for it."
+        },
+        "connection_kw": {
+          "type": "string",
+          "description": "The connection, in kW."
+        },
+        "minimum_kw": {
+          "type": "string",
+          "description": "The Mindestleistung, in kW."
+        },
+        "failsafe_kw": {
+          "type": "string",
+          "description": "The failsafe power, in kW."
+        },
+        "failsafe_seconds": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "How long it is held."
+        },
+        "state": {
+          "$ref": "#/$defs/SiteState",
+          "description": "The state."
+        },
+        "since": {
+          "type": "string",
+          "description": "Since when."
+        },
+        "until": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "When the limit ends by itself."
+        },
+        "held": {
+          "type": "boolean",
+          "description": "The limit is one from before a restart."
+        },
+        "limit_kw": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The limit, in kW."
+        },
+        "ceiling_kw": {
+          "type": "string",
+          "description": "What the site keeps to, in kW."
+        },
+        "control_box": {
+          "$ref": "#/$defs/Contact",
+          "description": "The control box."
+        },
+        "csms": {
+          "$ref": "#/$defs/Contact",
+          "description": "`csmsd`, as `sited` reaches it."
+        },
+        "points": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SitePoint"
+          },
+          "description": "The points, in serving order."
+        },
+        "history": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SiteEvent"
+          },
+          "description": "The latest events, newest first."
+        }
+      },
+      "required": [
+        "site",
+        "connection_kw",
+        "minimum_kw",
+        "failsafe_kw",
+        "failsafe_seconds",
+        "state",
+        "since",
+        "until",
+        "held",
+        "limit_kw",
+        "ceiling_kw",
+        "control_box",
+        "csms",
+        "points",
+        "history"
+      ],
+      "description": "What `sited` says about its site."
+    },
+    "SitePoint": {
+      "type": "object",
+      "properties": {
+        "identity": {
+          "type": "string",
+          "description": "The station."
+        },
+        "evse": {
+          "type": "string",
+          "description": "The point."
+        },
+        "connected": {
+          "type": "boolean",
+          "description": "Whether `csmsd` reaches it."
+        },
+        "charging": {
+          "type": "boolean",
+          "description": "Whether a car is charging."
+        },
+        "controlled": {
+          "type": "boolean",
+          "description": "Whether it takes the site's limits."
+        },
+        "allowed_kw": {
+          "type": "string",
+          "description": "The most it may be drawing, in kW."
+        },
+        "standing_kw": {
+          "type": "string",
+          "description": "What it falls to when nobody steers it, in kW."
+        },
+        "said": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Its own word on the last limit."
+        },
+        "said_at": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Since when it says so."
+        }
+      },
+      "required": [
+        "identity",
+        "evse",
+        "connected",
+        "charging",
+        "controlled",
+        "allowed_kw",
+        "standing_kw",
+        "said",
+        "said_at"
+      ],
+      "description": "One point of a site."
+    },
+    "SiteEvent": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "event": {
+              "type": "string",
+              "const": "started"
+            },
+            "at": {
+              "type": "string",
+              "description": "When."
+            },
+            "held": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/HeldLimit"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The limit that went on."
+            }
+          },
+          "required": [
+            "event",
+            "at",
+            "held"
+          ],
+          "description": "`sited` started."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "event": {
+              "type": "string",
+              "const": "instructed"
+            },
+            "at": {
+              "type": "string",
+              "description": "When."
+            },
+            "kw": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "The limit, in kW."
+            },
+            "active": {
+              "type": "boolean",
+              "description": "`false` for a release."
+            },
+            "seconds": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0,
+              "description": "How long it is valid."
+            },
+            "accepted": {
+              "type": "boolean",
+              "description": "Whether it was acknowledged."
+            },
+            "reason": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "Why not."
+            }
+          },
+          "required": [
+            "event",
+            "at",
+            "kw",
+            "active",
+            "seconds",
+            "accepted",
+            "reason"
+          ],
+          "description": "The control box wrote a limit or a release."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "event": {
+              "type": "string",
+              "const": "failsafe_written"
+            },
+            "at": {
+              "type": "string",
+              "description": "When."
+            },
+            "failsafe": {
+              "$ref": "#/$defs/FailsafeValues",
+              "description": "The values in force."
+            },
+            "accepted": {
+              "type": "boolean",
+              "description": "Whether it was acknowledged."
+            }
+          },
+          "required": [
+            "event",
+            "at",
+            "failsafe",
+            "accepted"
+          ],
+          "description": "The control box wrote the failsafe values."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "event": {
+              "type": "string",
+              "const": "entered"
+            },
+            "at": {
+              "type": "string",
+              "description": "When."
+            },
+            "state": {
+              "$ref": "#/$defs/SiteState",
+              "description": "Which."
+            },
+            "limit_kw": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "The limit it states, in kW."
+            },
+            "ceiling_kw": {
+              "type": "string",
+              "description": "What the site keeps to, in kW."
+            }
+          },
+          "required": [
+            "event",
+            "at",
+            "state",
+            "limit_kw",
+            "ceiling_kw"
+          ],
+          "description": "Another state, or another limit in the same one."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "event": {
+              "type": "string",
+              "const": "control_box"
+            },
+            "at": {
+              "type": "string",
+              "description": "When."
+            },
+            "connected": {
+              "type": "boolean",
+              "description": "Whether it is there."
+            }
+          },
+          "required": [
+            "event",
+            "at",
+            "connected"
+          ],
+          "description": "The control box came or went."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "event": {
+              "type": "string",
+              "const": "csms"
+            },
+            "at": {
+              "type": "string",
+              "description": "When."
+            },
+            "reachable": {
+              "type": "boolean",
+              "description": "Whether it answers."
+            }
+          },
+          "required": [
+            "event",
+            "at",
+            "reachable"
+          ],
+          "description": "`csmsd` came or went."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "event": {
+              "type": "string",
+              "const": "told"
+            },
+            "at": {
+              "type": "string",
+              "description": "When."
+            },
+            "station": {
+              "type": "string",
+              "description": "The station."
+            },
+            "standing_kw": {
+              "type": "string",
+              "description": "What it falls to, in kW."
+            },
+            "now_kw": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "What it may draw now, in kW."
+            },
+            "confirmed": {
+              "type": "boolean",
+              "description": "Whether it confirmed."
+            },
+            "said": {
+              "type": "string",
+              "description": "Its own word."
+            }
+          },
+          "required": [
+            "event",
+            "at",
+            "station",
+            "standing_kw",
+            "now_kw",
+            "confirmed",
+            "said"
+          ],
+          "description": "A station was told what it may draw."
+        }
+      ],
+      "description": "What happened at a site."
+    },
+    "HeldLimit": {
+      "type": "object",
+      "properties": {
+        "kw": {
+          "type": "string",
+          "description": "In kW."
+        }
+      },
+      "required": [
+        "kw"
+      ],
+      "description": "A limit a restart did not lift."
+    },
+    "FailsafeValues": {
+      "type": "object",
+      "properties": {
+        "kw": {
+          "type": "string",
+          "description": "The power, in kW."
+        },
+        "seconds": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "How long it is held."
+        }
+      },
+      "required": [
+        "kw",
+        "seconds"
+      ],
+      "description": "The failsafe values."
     }
   }
 }

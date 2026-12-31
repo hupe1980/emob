@@ -1,53 +1,31 @@
-//! The tariff, carried to the screen the driver actually reads.
+//! The tariff, carried to the screen the driver reads.
 //!
-//! # The audience nobody serves from the tariff engine
+//! The ad-hoc price must be "known to end users before they initiate a recharging session"
+//! `[AFIR Art. 5(4)]`. OCPP 2.1's `SetDefaultTariff` installs a structured tariff per EVSE,
+//! `ChangeTransactionTariff` replaces one during a session, and the station shows the tariff's
+//! `description`. The [`emob_tariff::Tariff`] is the one that rates the CDR and that
+//! `emob-roam` and `emob-poi` publish.
 //!
-//! `[AFIR Art. 5(4)]` requires the ad-hoc price to be "known to end users
-//! **before they initiate** a recharging session". The place a driver learns it
-//! is the charge point's own display, and until OCPP 2.1 there was no
-//! structured way to put it there: 2.0.1 could send a `DisplayMessage` string
-//! and a running `CostUpdated` number, both computed somewhere else. So the
-//! price on the screen came from a field somebody typed, and the price on the
-//! invoice came from the tariff engine — which is the drift `emob-tariff`
-//! exists to make unrepresentable, surviving in the one place the Regulation
-//! actually names.
+//! OCPI picks, per dimension, the first *element* that matches `[OCPI 2.3.0 §Tariff]`. OCPP 2.1
+//! picks the first *price* in the dimension's own list whose conditions match
+//! `[OCPP 2.1 Part 2, TariffEnergyPrice]`. The elements are projected onto those lists in
+//! order, so the station selects the component that [`emob_tariff::matching_component`]
+//! selects.
 //!
-//! OCPP 2.1's *Tariff and Cost* block closes it. `SetDefaultTariff` installs a
-//! structured tariff per EVSE, `ChangeTransactionTariff` swaps one mid-session,
-//! and the station is required to show the tariff's own `description` to the
-//! driver. This module is the crossing onto that object, and it is the third
-//! audience of one inventory: the same [`emob_tariff::Tariff`] that rates the
-//! CDR, that `emob-roam` publishes to a roaming partner, and that `emob-poi`
-//! publishes to the national access point.
-//!
-//! # The two models are the same model
-//!
-//! OCPI orders *elements* and picks, per dimension, the first whose
-//! restrictions match `[OCPI 2.3.0 §Tariff]`. OCPP 2.1 orders *prices* within
-//! each dimension and picks the first whose conditions match
-//! `[OCPP 2.1 Part 2, TariffEnergyPrice]`. Projecting this workspace's element
-//! list onto one price list per dimension — in order, keeping each element's
-//! restrictions as that price's conditions — is exactly the projection
-//! [`emob_tariff::matching_component`] already performs at rating time. The
-//! station therefore selects the component the invoice will be built from, by
-//! construction rather than by agreement.
-//!
-//! # …and where they are not, the crossing says so
+//! # What OCPP 2.1 cannot say
 //!
 //! | Fact | OCPP 2.1 | What happens |
 //! |---|---|---|
-//! | a time price | `priceMinute`, per **minute** | an hourly rate with no exact per-minute spelling is **refused**: `[AFIR Art. 5(4)]` asks for the per-minute figure and a rounded one is not the price charged |
-//! | a price | excluding tax, with `taxRates` beside it | a gross tariff's net is computed at the wire's own precision, and the residual the station will re-derive is noted |
-//! | tax | one `taxRates` list per **dimension** | a dimension charged at two VAT rates is **refused**: one rate carried for both taxes the second tier at the first tier's rate, on the wire |
-//! | a flat fee's conditions | `TariffConditionsFixed` — wall clock only | a session fee restricted on energy, power or duration is **refused**: dropping the condition widens it at the station |
-//! | `step_size` | no field at all | noted: the station bills the quantity it measured |
-//! | `valid_until` | no field at all | noted: a version that ends has to be cleared by the CSMS |
-//! | an unevaluable restriction | — | **refused**, the same rule as the OCPI crossing: publishing it stripped widens the element at the receiver |
-//! | a reservation element | — | **refused**: OCPP 2.1 prices a transaction and has no reservation in it, so the price would reach the driver's screen as the price of charging |
+//! | a time price | `priceMinute`, per minute | refused when the hourly rate has no exact price per minute `[AFIR Art. 5(4)]` |
+//! | a price | excluding tax, with `taxRates` beside it | a gross price is converted at the wire's precision, and the residual is noted |
+//! | tax | one `taxRates` list per dimension | refused when a dimension is charged at two VAT rates |
+//! | a flat fee's conditions | `TariffConditionsFixed`, wall clock only | refused when the fee is restricted on energy, power or duration |
+//! | `step_size` | no field | noted: the station bills the quantity it measured |
+//! | `valid_until` | no field | noted: the CSMS has to clear a version that ends |
+//! | an unevaluable restriction | none | refused, as on OCPI: without it the element applies more widely |
+//! | a reservation element | none | refused: it would be shown as the price of charging |
 //!
-//! A refusal rather than a note wherever the loss would be **in the driver's
-//! disfavour and invisible**, which is the rule `emob-roam` states and the same
-//! rule stated here.
+//! A loss that would make the station charge a different price is refused; any other is noted.
 
 use emob_core::Crossing;
 use emob_tariff::{Dimension, Restrictions, Tariff, TariffElement, TaxIncluded, price_per_minute};
@@ -71,18 +49,13 @@ const HUNDRED: Decimal = Decimal::from_parts(100, 0, 0, false, 0);
 /// Carry a tariff onto OCPP 2.1's `TariffType`, for `SetDefaultTariff` or
 /// `ChangeTransactionTariff`.
 ///
-/// `at` is the instant the description is written for — a tariff with
-/// time-of-day elements describes differently at different hours, and a
-/// station being provisioned at 21:58 for a price that changes at 22:00 needs
-/// the caller to say which. It is an argument rather than a clock because a
-/// provisioning run replayed two years later has to produce the same bytes.
+/// `at` is the instant the description is written for: a tariff with time-of-day elements reads
+/// differently at 21:58 and at 22:00.
 ///
 /// # Errors
 ///
-/// [`SeamError::TariffNotCarriedByOcpp`] for every loss that would be in the
-/// driver's disfavour and invisible in the document — see the module table —
-/// and [`SeamError::UnrepresentableDecimal`] for a figure outside the wire's
-/// range.
+/// [`SeamError::TariffNotCarriedByOcpp`] for every refusal in the module's table, and
+/// [`SeamError::UnrepresentableDecimal`] for a figure outside the wire's range.
 pub fn to_ocpp(
     tariff: &Tariff,
     at: time::OffsetDateTime,
@@ -90,11 +63,9 @@ pub fn to_ocpp(
     let mut crossing = Crossing::lossless(());
 
     for (index, element) in tariff.elements.iter().enumerate() {
-        // OCPP 2.1's *Tariff and Cost* block prices a **transaction** and has no
-        // reservation in it: a reservation is `ReserveNow`'s and runs before the
-        // transaction exists. Stripped of its restriction the element would put
-        // the reservation's price per hour on the screen as the *charging*
-        // price — the same inversion the unevaluable case below refuses (D243).
+        // OCPP 2.1's *Tariff and Cost* block prices a transaction, and a reservation ends before
+        // one exists. Without its restriction the element would show the reservation's hourly price
+        // as the *charging* price.
         if let Some(kind) = element.restrictions.reservation {
             return Err(SeamError::TariffNotCarriedByOcpp {
                 pointer: format!("/elements/{index}"),
@@ -122,13 +93,8 @@ pub fn to_ocpp(
     let idle_time = prices(tariff, Dimension::ParkingTime, &mut crossing)?;
     let fixed = prices(tariff, Dimension::Flat, &mut crossing)?;
 
-    // The half of `[AFIR Art. 5(4)]` a wire can actually deliver: OCPP 2.1
-    // requires a station to show `description` to the driver, and this is the
-    // same disclosure `emob_tariff::describe` derives from the tariff that
-    // rates. Every tier, with its conditions, because "all its price
-    // components" means all of them — and in the tariff's own basis, so the
-    // number a driver reads is the number they pay whatever the wire quotes
-    // prices in.
+    // The station shows `description` to the driver `[AFIR Art. 5(4)]`. It lists every tier with
+    // its conditions, in the tariff's own basis, so the driver reads the figure they pay.
     let disclosure = emob_tariff::describe(tariff, at).full_disclosure();
     let tiers = disclosure.len();
     let description: Vec<MessageContent> = disclosure
@@ -136,17 +102,9 @@ pub fn to_ocpp(
         .take(MAX_DESCRIPTION_LINES)
         .map(|line| MessageContent::new(MessageFormat::UTF8, line))
         .collect();
-    // …and OCPP's list holds ten `[OCPP 2.1 Part 2, TariffType]`, which a
-    // tariff with more tiers than that overflows.
-    //
-    // A note rather than a refusal, and the line the refusals are drawn on is
-    // what decides it: the four above are cases where the **station would
-    // charge differently**, and no note repairs a number the driver is
-    // entitled to read at face value. This one changes nothing that is
-    // charged — the prices and their conditions all cross — and refusing would
-    // leave the station displaying no price at all, which is a worse breach of
-    // the same article than displaying ten tiers of twelve. So the operator is
-    // told, by a note that names the article, and the decision is theirs.
+    // OCPP's list holds ten lines `[OCPP 2.1 Part 2, TariffType]`. More tiers are a note and not a
+    // refusal: every price still crosses and is charged correctly, and a refusal would leave the
+    // station without any price to show.
     if tiers > MAX_DESCRIPTION_LINES {
         let dropped = tiers - MAX_DESCRIPTION_LINES;
         crossing.note(
@@ -176,11 +134,8 @@ pub fn to_ocpp(
         .map(|bound| cost(bound, tariff, "/maxCost", &mut crossing))
         .transpose()?;
 
-    // A tariff version's *end* has no field in OCPP 2.1: `validFrom` exists and
-    // nothing matches `validUntil`. A station handed a version that expires
-    // keeps charging under it, so the expiry is the CSMS's to enforce with
-    // `ClearTariffs` or the next `SetDefaultTariff` — and an operator who has
-    // not been told that will find out from an invoice.
+    // OCPP 2.1 has `validFrom` and no `validUntil`. A station keeps charging under an expired
+    // version until the CSMS sends `ClearTariffs` or the next `SetDefaultTariff`.
     if let Some(until) = tariff.valid_until {
         let until = until
             .format(&time::format_description::well_known::Rfc3339)
@@ -195,14 +150,8 @@ pub fn to_ocpp(
         );
     }
 
-    // The last question, asked of the finished document rather than of the
-    // tariff: does it satisfy the schema the station validates against? Every
-    // bound above is enumerated here from the specification, and an enumeration
-    // is a list somebody maintains — a tariff id longer than sixty characters,
-    // a condition string this build formats wrongly, a bound a future
-    // `ocpp-kit` tightens. The kit already owns the schema, so the answer is
-    // its to give, and a document refused here is one refused before a station
-    // ever sees it instead of after.
+    // The finished document is checked against the kit's own schema, for example the sixty
+    // characters of a tariff id, before a station sees it.
     if let Err(violations) = ocpp_kit::validate::Validate::validate(&built) {
         let first = violations
             .as_slice()
@@ -224,11 +173,8 @@ pub fn to_ocpp(
 /// The running cost a station displays, from the rating that will invoice it.
 ///
 /// `CostUpdated.totalCost` is the cost "including taxes"
-/// `[OCPP 2.1 Part 2, CostUpdatedRequest]`, so it is
-/// [`emob_tariff::Rated::gross`] — the same figure the CDR carries, rounded the
-/// way an invoice rounds it: per VAT category, then summed. A station showing a
-/// running total computed any other way is showing a number the invoice will
-/// not match, which is the whole failure this seam exists to prevent.
+/// `[OCPP 2.1 Part 2, CostUpdatedRequest]`, so it is [`emob_tariff::Rated::gross`], rounded per
+/// VAT category as on an invoice.
 ///
 /// # Errors
 ///
@@ -275,19 +221,16 @@ macro_rules! impl_tax_rates {
 }
 impl_tax_rates!(TariffEnergy, TariffTime, TariffFixed);
 
-/// One dimension of an OCPP tariff: its price list in element order, and the
-/// one VAT rate every price in it is quoted against.
+/// One dimension of an OCPP tariff: its price list in element order, and the one VAT rate the
+/// list is quoted against.
 struct Priced<P> {
     prices: Vec<P>,
     tax: Option<TaxRate>,
 }
 
-/// One dimension's price list, in element order, and the VAT rate the whole
-/// list is quoted against.
-///
-/// `None` when the tariff does not price the dimension anywhere — which is not
-/// the same as pricing it at zero, and OCPP reads an absent element the way
-/// OCPI does: there is no cost for it.
+/// One dimension's price list, in element order, and the VAT rate the whole list is quoted
+/// against. `None` when the tariff does not price the dimension: an absent list means that it
+/// costs nothing.
 fn prices<P: DimensionPrice>(
     tariff: &Tariff,
     dimension: Dimension,
@@ -303,12 +246,8 @@ fn prices<P: DimensionPrice>(
         return Ok(None);
     }
 
-    // One `taxRates` list per dimension, so every price under it is quoted
-    // against one rate. A tiered tariff whose tiers sit in different VAT
-    // categories has two taxable amounts under one heading, and there is
-    // no field to say so: carrying the first rate would tax the second tier at
-    // the first tier's rate, in a document the station computes its own totals
-    // from.
+    // One `taxRates` list covers the whole dimension. With tiers in different VAT categories, the
+    // first rate would tax the second tier wrongly.
     let rates: Vec<Option<Decimal>> = carrying
         .iter()
         .filter_map(|(_, element)| element.component(dimension))
@@ -401,13 +340,11 @@ fn prices<P: DimensionPrice>(
     Ok(Some(Priced { prices: out, tax }))
 }
 
-/// The net figure OCPP quotes, from the price the tariff states.
+/// The net figure OCPP quotes, from the price the tariff states: "Price per kWh (excl. tax)"
+/// `[OCPP 2.1 Part 2, TariffEnergyPrice]`, and the same for `priceMinute` and `priceFixed`.
 ///
-/// `[OCPP 2.1 Part 2, TariffEnergyPrice]` — "Price per kWh (**excl. tax**)" —
-/// and the same for `priceMinute` and `priceFixed`. A gross tariff's net is
-/// `gross / (1 + rate/100)`, which is not generally a terminating decimal: the
-/// crossing carries it at the wire's own precision and notes the residual the
-/// station will re-derive.
+/// A gross price's net is `gross / (1 + rate/100)`, often without an exact decimal. It crosses
+/// at the wire's precision, and the residual is noted.
 fn net_of(
     quoted: Decimal,
     basis: TaxIncluded,
@@ -418,10 +355,7 @@ fn net_of(
         // Already the figure OCPP asks for.
         TaxIncluded::No | TaxIncluded::NotApplicable => Ok(quoted),
         TaxIncluded::Yes => {
-            // A component stating no rate is a component at **zero** per cent,
-            // which is what `Rated::tax_summary` already reads it as: a gross
-            // price with no tax in it is its own net. Refusing here instead
-            // would be a second, stricter reading of one field.
+            // A component without a rate counts as zero per cent, as in `Rated::tax_summary`.
             let rate = vat.unwrap_or(Decimal::ZERO);
             let factor = Decimal::ONE + rate / HUNDRED;
             if factor.is_zero() {
@@ -439,13 +373,9 @@ fn net_of(
 
 /// One dimension's OCPP price type, and the unit it is quoted in.
 trait DimensionPrice: Sized {
-    /// The field of `TariffType` this list lives under, for a note's pointer.
-    ///
-    /// A function of the dimension rather than a constant, because the two time
-    /// dimensions share one price type and land in **different** fields —
-    /// `chargingTime` and `idleTime` — and a note pointing at the wrong one
-    /// names a field the reader does not have open, which is the whole of what
-    /// a pointer is for.
+    /// The field of `TariffType` this list lives under, for a note's pointer. It depends on the
+    /// dimension: the two time dimensions share one price type and use the fields `chargingTime`
+    /// and `idleTime`.
     fn pointer(dimension: Dimension) -> &'static str;
 
     /// The tariff's stored price in the unit this wire field is quoted in.
@@ -457,16 +387,13 @@ trait DimensionPrice: Sized {
 
     /// One price with its conditions.
     ///
+    /// `element` is the element's position, for the diagnostic of a fixed fee, the one that can be
+    /// refused here.
+    ///
     /// # Errors
     ///
-    /// [`SeamError::TariffNotCarriedByOcpp`] where OCPP has no field for a
-    /// condition the element states — which is not the same set for every
-    /// dimension.
-    ///
-    /// `element` is the element's position, and it is here for the one
-    /// implementation that can refuse: a fixed fee's conditions carry only the
-    /// wall clock, so its diagnostic has to name which element's fee it is
-    /// about. The two that cannot refuse ignore it.
+    /// [`SeamError::TariffNotCarriedByOcpp`] where OCPP has no field for a condition the element
+    /// states.
     fn price(price: Wire, restrictions: &Restrictions, element: usize) -> Result<Self, SeamError>;
 }
 
@@ -493,19 +420,9 @@ impl DimensionPrice for TariffTimePrice {
         }
     }
 
-    /// # The unit that makes a lawful tariff unrepresentable
-    ///
-    /// OCPI carries a time price per **hour** and OCPP 2.1 carries one per
-    /// **minute**, which is the unit `[AFIR Art. 5(4)]` states the duty in.
-    /// Sixty has a factor of three, so an ordinary occupancy fee of €2.50 an
-    /// hour is €0.041666… a minute and has no exact decimal spelling at all.
-    ///
-    /// `emob-tariff` already reports that as an AFIR breach for an ad-hoc
-    /// tariff — a price a driver cannot be shown exactly is not one "known to
-    /// end users before they initiate". Here it is not advice: the field is per
-    /// minute, and writing a rounded figure into it makes the station charge a
-    /// price the tariff does not. The remedy is in the message and it is the
-    /// same one: quote an hourly rate divisible by three.
+    /// OCPP 2.1 carries a time price per minute, OCPI per hour. €2.50 an hour is €0.041666… a
+    /// minute and has no exact decimal, so it is refused: the station would charge a price the
+    /// tariff does not have `[AFIR Art. 5(4)]`. An hourly rate divisible by three works.
     fn quote(dimension: Dimension, price: Decimal) -> Result<Decimal, SeamError> {
         price_per_minute(price).ok_or(SeamError::TariffNotCarriedByOcpp {
             pointer: format!("/{}/prices", Self::pointer(dimension)),
@@ -537,13 +454,12 @@ impl DimensionPrice for TariffFixedPrice {
     }
 }
 
-/// Carry an element's restrictions onto the conditions an energy or time price
-/// takes.
+/// Carry an element's restrictions onto the conditions an energy or time price takes.
 ///
 /// # Errors
 ///
-/// [`SeamError::UnrepresentableDecimal`] for a threshold outside what the wire
-/// can carry — a duration above OCPP's 32-bit seconds, above all.
+/// [`SeamError::UnrepresentableDecimal`] for a threshold outside what the wire can carry, such
+/// as a duration above OCPP's 32-bit seconds.
 fn conditions(restrictions: &Restrictions) -> Result<TariffConditions, SeamError> {
     let clock = |t: time::Time| format!("{:02}:{:02}", t.hour(), t.minute());
     let date = |d: time::Date| format!("{:04}-{:02}-{:02}", d.year(), u8::from(d.month()), d.day());
@@ -555,9 +471,7 @@ fn conditions(restrictions: &Restrictions) -> Result<TariffConditions, SeamError
     full.valid_to_date = restrictions.end_date.map(date);
     full.day_of_week = (!restrictions.days_of_week.is_empty())
         .then(|| restrictions.days_of_week.iter().copied().map(day).collect());
-    // OCPP counts energy in Wh and power in W where OCPI counts kWh and kW.
-    // A factor of a thousand is exact in decimal and moves the point rather
-    // than dividing, so a threshold keeps every digit it was written with.
+    // OCPP counts Wh and W, OCPI kWh and kW. The factor of a thousand is exact in decimal.
     full.min_energy = restrictions
         .min_kwh
         .map(|kwh| wire_of(kwh * THOUSAND))
@@ -574,31 +488,20 @@ fn conditions(restrictions: &Restrictions) -> Result<TariffConditions, SeamError
         .max_power_kw
         .map(|kw| wire_of(kw * THOUSAND))
         .transpose()?;
-    // `minTime`/`maxTime` are the duration of the whole transaction — charging
-    // and idle together — which is what `min_duration_s` is read against here
-    // and what OCPI means by it. `minChargingTime`/`minIdleTime` are narrower
-    // questions this model does not ask.
+    // `minTime` and `maxTime` are the duration of the whole transaction, charging and idle
+    // together, as `min_duration_s` is. `minChargingTime` and `minIdleTime` are not used.
     full.min_time = restrictions.min_duration_s.map(seconds).transpose()?;
     full.max_time = restrictions.max_duration_s.map(seconds).transpose()?;
 
     Ok(full)
 }
 
-/// The same restrictions, in the narrower shape a **fixed fee** takes.
+/// The same restrictions, in the narrower shape a fixed fee takes.
 ///
-/// # Why the flat fee is the strict one
-///
-/// `TariffConditionsFixed` carries the wall clock and nothing else — no energy,
-/// no power, no duration `[OCPP 2.1 Part 2, TariffConditionsFixed]`, which
-/// follows from a fixed fee being "evaluated only at the start of a
-/// transaction": at that instant no energy has flowed and no time has passed,
-/// so there is nothing for such a condition to be read against.
-///
-/// A session fee that applies only above 20 kWh is therefore a fee OCPP 2.1
-/// cannot condition, and one published without its condition is not narrower,
-/// it is **wider**: the station charges it on every session. That is the same
-/// inversion the OCPI crossing refuses an unevaluable restriction over, met on
-/// a different field.
+/// `TariffConditionsFixed` carries the wall clock only
+/// `[OCPP 2.1 Part 2, TariffConditionsFixed]`, because a fixed fee is "evaluated only at the
+/// start of a transaction". A fee that applies only above 20 kWh would be charged on every
+/// session.
 ///
 /// # Errors
 ///
@@ -637,22 +540,11 @@ fn fixed_conditions(
 
 /// A price bound, in the two figures OCPP's `PriceType` states.
 ///
-/// `exclTax` and `inclTax` are the same pair as OCPI's `PriceLimit`, and a
-/// tariff that states both crosses with both — they bind separately
-/// `[OCPI 2.3.0 §mod_tariffs_pricelimit_class]`, so a station given only one
-/// enforces only one.
-///
-/// Where the tariff states one limb, the other is derived at the rate the
-/// tariff's own components carry — [`Tariff::vat_basis`], asked through the same
-/// function both crossings and the rating engine use — because the pre-tax
-/// figure is the one a receiver enforces and a gross bound written into it is a
-/// bound enforced nineteen per cent too high, against the driver.
-///
-/// A basis **nobody stated** is zero per cent here, exactly as
-/// [`emob_tariff::Rated::tax_summary`] already reads one, so an ordinary gross
-/// price list with a `minCost` and no VAT rate anywhere publishes with
-/// `exclTax == inclTax` instead of being refused. Only components that state
-/// *different* rates leave no single taxable amount, and only that refuses.
+/// A tariff that states both `exclTax` and `inclTax` crosses with both, because both bind
+/// `[OCPI 2.3.0 §mod_tariffs_pricelimit_class]`. A missing one is derived at the rate the
+/// tariff's components carry ([`Tariff::vat_basis`]). No stated rate counts as zero per cent,
+/// as in [`emob_tariff::Rated::tax_summary`]. Components with *different* rates leave no single
+/// taxable amount and are refused.
 fn cost(
     limit: emob_tariff::PriceLimit,
     tariff: &Tariff,
@@ -731,7 +623,7 @@ pub const fn day(day: time::Weekday) -> DayOfWeek {
 }
 
 /// An instant in the spelling OCPP reads.
-fn instant(at: time::OffsetDateTime) -> Result<ocpp_kit::types::DateTime, SeamError> {
+pub(crate) fn instant(at: time::OffsetDateTime) -> Result<ocpp_kit::types::DateTime, SeamError> {
     at.format(&time::format_description::well_known::Rfc3339)
         .ok()
         .and_then(|text| ocpp_kit::types::DateTime::parse(&text).ok())
@@ -760,23 +652,12 @@ fn wire_of(value: Decimal) -> Result<Wire, SeamError> {
     }
 }
 
-/// The widest-scale wire decimal that fits, and the exact value it denotes.
+/// The widest-scale wire decimal that fits, and the exact value it denotes, so that the caller
+/// can note a difference. Shared with [`crate::setpoint`].
 ///
-/// Shared with [`crate::setpoint`]: a § 14a limit crosses onto the same
-/// `ChargingSchedulePeriod` field a price does, and two spellings of one
-/// conversion is the drift this workspace keeps finding.
-///
-/// `ocpp-kit`'s `Decimal` is a 64-bit mantissa at a scale of at most eighteen —
-/// the JSON number OCPP-J actually carries, kept exact rather than rounded
-/// through an `f64`. A `rust_decimal` is 96 bits at a scale of at most
-/// twenty-eight, so a value can be outside it, and every quotient this module
-/// takes is at the wider type's full precision.
-///
-/// The scale is walked **down** from what the value carries, so a figure that
-/// already fits crosses untouched — scale is a statement the tariff made and a
-/// conversion has no business weakening one it did not have to. The second
-/// return is what the wire value actually says, which is how the caller knows
-/// whether it has something to report.
+/// `ocpp-kit`'s `Decimal` is a 64-bit mantissa at a scale of at most eighteen; `rust_decimal`
+/// has 96 bits and twenty-eight. The scale is reduced only as far as needed, so a figure that
+/// fits keeps its zeros.
 pub(crate) fn to_wire(value: Decimal) -> Option<(Wire, Decimal)> {
     use rust_decimal::RoundingStrategy;
 
@@ -844,9 +725,8 @@ mod tests {
 
     #[test]
     fn the_driver_facing_description_is_the_afir_disclosure() {
-        // OCPP 2.1 requires the station to show `description`, and this is the
-        // one `[AFIR Art. 5(4)]` asks for — derived from the tariff that rates,
-        // in the tariff's own basis, per kWh before per session.
+        // OCPP 2.1 requires the station to show `description`. It is derived from the tariff that
+        // rates, per kWh before per session `[AFIR Art. 5(4)]`.
         let tariff = gross(vec![
             PriceComponent::new(Dimension::Flat, dec("0.50")),
             PriceComponent::new(Dimension::Energy, dec("0.49")),
@@ -862,10 +742,7 @@ mod tests {
 
     #[test]
     fn an_hourly_fee_with_no_exact_price_per_minute_is_refused() {
-        // The defect `emob-tariff` reports as an AFIR breach, met on the wire
-        // that states the duty's own unit. €2.50 an hour is €0.041666… a
-        // minute, and a rounded figure is a price the station charges and the
-        // tariff does not.
+        // €2.50 an hour is €0.041666… a minute, which the field cannot hold exactly.
         let mut tariff = gross(vec![
             PriceComponent::new(Dimension::Energy, dec("0.49")),
             PriceComponent::new(Dimension::ParkingTime, dec("2.50")),
@@ -878,7 +755,7 @@ mod tests {
             "the remedy belongs in the message: {err}"
         );
 
-        // …and the rate beside it that does divide crosses exactly.
+        // The rate beside it that does divide crosses exactly.
         let mut lawful = tariff;
         lawful.elements[0].components[1] = PriceComponent::new(Dimension::ParkingTime, dec("6.00"));
         let crossing = to_ocpp(&lawful, at()).unwrap();
@@ -938,8 +815,8 @@ mod tests {
 
     #[test]
     fn a_session_fee_ocpp_cannot_condition_is_refused_rather_than_widened() {
-        // `TariffConditionsFixed` carries the wall clock and nothing else, so a
-        // fee that applies above 20 kWh would be charged on every session.
+        // `TariffConditionsFixed` carries the wall clock only, so a fee that applies above 20 kWh
+        // would be charged on every session.
         let tariff = Tariff {
             elements: vec![TariffElement {
                 components: vec![PriceComponent::new(Dimension::Flat, dec("0.50"))],
@@ -957,10 +834,8 @@ mod tests {
 
     #[test]
     fn a_tiered_energy_price_keeps_the_order_that_selects_it() {
-        // OCPI picks the first element with a component for the dimension whose
-        // restrictions match; OCPP picks the first price in the dimension's own
-        // list whose conditions match. Projecting one onto the other in element
-        // order makes those the same choice.
+        // OCPI picks the first element that matches, OCPP the first price in the dimension's own
+        // list. In element order both choose the same.
         let tariff = Tariff {
             elements: vec![
                 TariffElement {
@@ -1050,10 +925,8 @@ mod tests {
 
     #[test]
     fn a_note_points_at_the_field_the_reader_has_open() {
-        // The two time dimensions share one price type and land in different
-        // fields. A note about the occupancy fee that points at `/chargingTime`
-        // names a field the reader does not have, which is the whole of what a
-        // pointer is for.
+        // The two time dimensions share one price type and use different fields, so a note on the
+        // occupancy fee must not point at `/chargingTime`.
         let mut tariff = gross(vec![
             PriceComponent::new(Dimension::ParkingTime, dec("6.00")).with_step_size(300),
         ]);
@@ -1063,8 +936,8 @@ mod tests {
         assert_eq!(crossing.notes().len(), 1, "{:?}", crossing.notes());
         assert_eq!(crossing.notes()[0].pointer, "/idleTime/prices/0");
 
-        // …and a fee OCPP quotes per minute that this tariff quotes per hour is
-        // refused under the field it would have gone in.
+        // A price per hour without an exact price per minute is refused under the field it would
+        // have gone in.
         let mut unquotable = tariff;
         unquotable.elements[0].components[0].price = dec("2.50");
         let err = to_ocpp(&unquotable, at()).unwrap_err();
@@ -1085,10 +958,8 @@ mod tests {
 
     #[test]
     fn the_finished_document_is_checked_against_ocpp_s_own_schema() {
-        // Every bound above is enumerated from the specification, and an
-        // enumeration is a list somebody maintains. The kit owns the schema, so
-        // the last question is its to answer — and a tariff id too long for the
-        // field is refused before a station ever sees it.
+        // The kit owns the schema, so a tariff id too long for the field is refused before a
+        // station sees it.
         let mut tariff = gross(vec![PriceComponent::new(Dimension::Energy, dec("0.49"))]);
         tariff.tax_included = TaxIncluded::No;
         tariff.id = "x".repeat(61).parse().unwrap();
@@ -1100,10 +971,8 @@ mod tests {
 
     #[test]
     fn a_tariff_deeper_than_the_description_list_says_what_the_driver_will_not_see() {
-        // OCPP's description holds ten lines. A note rather than a refusal:
-        // nothing about what is *charged* changes, and refusing would leave the
-        // station showing no price at all — a worse breach of the same article
-        // than showing ten tiers of twelve.
+        // OCPP's description holds ten lines. That is a note, because nothing about what is
+        // *charged* changes.
         let elements = (0..12)
             .map(|i| TariffElement {
                 components: vec![PriceComponent::new(
@@ -1131,8 +1000,7 @@ mod tests {
             "{:?}",
             crossing.notes()
         );
-        // …and all twelve prices still cross, because the prices are the thing
-        // that has to be right.
+        // All twelve prices still cross.
         assert_eq!(crossing.value.energy.as_ref().unwrap().prices.len(), 12);
     }
 
@@ -1168,8 +1036,8 @@ mod tests {
 
         let crossing = to_ocpp(&tariff, at()).unwrap();
         let min = crossing.value.min_cost.as_ref().unwrap();
-        // 5.00 / 1.19 is 4.2016806…, so 4.20 to the minor unit, and the note
-        // says the station will gross that back up to 4.998 rather than 5.00.
+        // 5.00 / 1.19 is 4.2016806…, so 4.20 to the minor unit, and the note says that the station
+        // will gross that up to 4.998.
         assert_eq!(min.excl_tax.unwrap().to_string(), "4.20");
         assert_eq!(min.incl_tax.unwrap().to_string(), "5.00");
         assert!(
@@ -1181,15 +1049,8 @@ mod tests {
 
     #[test]
     fn a_gross_bound_on_a_tariff_that_states_no_rate_is_carried_rather_than_refused() {
-        // The defect this pair of tests exists for. "No component states a
-        // rate" and "the components state different rates" were one `None`, and
-        // this crossing refused the first with the second's reason — so an
-        // ordinary gross price list with a minimum charge and no VAT rate
-        // anywhere could not be installed on a 2.1 station at all.
-        //
-        // Nothing is being stripped out, so the two bases are the same figure —
-        // which is exactly what the rating engine computes for the session that
-        // bound applies to.
+        // A gross price list with a minimum charge and no VAT rate can be installed: without a
+        // rate, both figures are the same.
         let mut tariff = gross(vec![PriceComponent::new(Dimension::Energy, dec("0.49"))]);
         tariff.min_price = Some(PriceLimit::gross(dec("5.00")));
 
@@ -1232,8 +1093,7 @@ mod tests {
         assert_eq!(wire.to_string(), "0.490");
         assert_eq!(carried, dec("0.490"));
 
-        // …and one wider than the wire is narrowed to what it can hold, with
-        // the caller told what it actually says.
+        // A value wider than the wire is narrowed, and the caller is told what it then says.
         let third = Decimal::ONE / Decimal::from(3);
         let (wire, carried) = to_wire(third).unwrap();
         assert_eq!(wire.scale(), 18);

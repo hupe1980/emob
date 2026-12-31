@@ -1,47 +1,23 @@
-//! The canonical record, carried onto OCPI — and back.
+//! The canonical record, carried onto OCPI and back.
 //!
-//! # Three places OCPI cannot hold what this workspace measured
+//! OCPI cannot hold three things this workspace measured:
 //!
-//! **A duration in hours is usually not a decimal.** OCPI types `total_time`,
-//! `TIME` and `PARKING_TIME` as a number of **hours**
-//! `[OCPI 2.3.0 §mod_cdrs_cdr_object]`. Sixty has a factor of three and 3600
-//! has two of them, so a session of twenty minutes is `1/3` of an hour and has
-//! no exact decimal spelling at all. Twenty-one minutes does — `0.35` — and
-//! twenty-two does not. This is the same arithmetic that makes an occupancy
-//! fee of €2.50 an hour unlawful under `[AFIR Art. 5(4)]`, met again one layer
-//! out, and the resolution is the same: state the exact figure where the
-//! format allows one, and where it does not, say so rather than let a rounded
-//! number pass for the measurement.
-//!
-//! The consequence is concrete. The money on this record was computed from
-//! **whole seconds**, multiplied before it was divided; a partner who
-//! re-derives it from the rounded `total_time` gets a different number, and
-//! the difference has no explanation anywhere in the document. So the crossing
-//! records one.
-//!
-//! **A charging period has a start and no end.** OCPI gives a period only
-//! `start_date_time`; a reader takes each period as running to the next one's
-//! start, and the last as running to `end_date_time`. A canonical
-//! [`emob_cdr::ChargingPeriod`] has both ends, because a
-//! station that authorises at 10:00 and sends its first meter value at 10:20
-//! produces a record that must not claim twenty minutes of measurement that
-//! never happened. Crossing that record into a model with no ends hands the
-//! receiver a document in which those twenty minutes are inside a measured
-//! period. Nothing is invented to fill the hole — inventing a zero-energy
-//! period would assert that no energy moved, which is precisely what nobody
-//! measured — and the span is reported instead.
-//!
-//! **Energy has no direction.** `ENERGY_EXPORT` exists and the specification
-//! marks it *Session Only*, so a CDR has only `ENERGY`, and `total_energy`
-//! carries no sign convention. A V2G discharge crossing to OCPI would arrive
-//! as an ordinary draw and settle backwards. That one is not a note; it is
-//! [`RoamError::ExportNotExpressible`].
+//! - Durations. OCPI types `total_time`, `TIME` and `PARKING_TIME` as hours
+//!   `[OCPI 2.3.0 §mod_cdrs_cdr_object]`. Twenty minutes are `1/3` hour, without an exact
+//!   decimal. The price is computed from whole seconds, so a partner who re-derives it from the
+//!   rounded figure can get another result. The crossing notes the rounding.
+//! - The end of a period. OCPI gives a period only `start_date_time`, and a reader takes it as
+//!   running to the next one's start. Where a canonical [`emob_cdr::ChargingPeriod`] ends
+//!   earlier, that time was not measured, and the crossing notes the span.
+//! - The direction of energy. `ENERGY_EXPORT` is *Session Only* and `total_energy` has no sign,
+//!   so energy the car fed back would arrive as a draw. It is refused:
+//!   [`RoamError::ExportNotExpressible`].
 
 use emob_cdr::{Cdr, ChargingPeriod, Cost, EvidenceRef};
 use emob_core::{Direction, Energy};
 use emob_session::{AuthPath, Provenance};
 use emob_tariff::{Dimension, Rated};
-use ocpi_kit::types::{CiString, Number, OcpiString};
+use ocpi_kit::types::{CiString, Number};
 use ocpi_kit::v2_3_0::cdrs::{
     AuthMethod, CdrDimension, CdrDimensionType, CdrLocation, CdrToken, SignedData, SignedValue,
 };
@@ -54,21 +30,16 @@ use crate::ocpi::location::{bounded, bounded_ocpi};
 use crate::partner::Partner;
 use crate::token::RoamingToken;
 
-/// The decimal places a duration in hours is rounded to when it has no exact
-/// spelling.
-///
-/// Four is what OCPI's own examples carry. The figure matters less than the
-/// fact that it is stated in one place and reported wherever it is used.
+/// The decimal places a duration in hours is rounded to when it has no exact spelling: as many
+/// as OCPI's own examples carry.
 pub const HOURS_SCALE: u32 = 4;
 
 /// Seconds in an hour, and the reason a duration in hours is usually not a
 /// decimal: `3600 = 2⁴ · 3² · 5²`, and only the twos and fives divide out.
 const SECONDS_PER_HOUR: i64 = 3600;
 
-/// A duration in hours, exactly, when the format can hold it exactly.
-///
-/// `None` when it cannot, which is whenever the second count is not a multiple
-/// of nine — the two factors of three in 3600 are the whole story.
+/// A duration in hours when it has an exact decimal, else `None`: the number of seconds has to
+/// be a multiple of nine.
 #[must_use]
 pub fn exact_hours(seconds: i64) -> Option<Decimal> {
     (seconds % 9 == 0).then(|| Decimal::from(seconds) / Decimal::from(SECONDS_PER_HOUR))
@@ -76,12 +47,8 @@ pub fn exact_hours(seconds: i64) -> Option<Decimal> {
 
 /// A duration in hours, rounded when it has to be, with whether it was.
 ///
-/// The result is normalised, so half an hour goes out as `0.5` rather than
-/// `0.50`. Trailing zeros are information *everywhere else in this workspace*
-/// — a register reporting `2935.600 kWh` is stating three decimals of
-/// resolution `[OCMF Tab. 7]` — and here they are not: the scale of a quotient
-/// is an artefact of the division, and a duration in hours makes no claim
-/// about the clock that measured it.
+/// Trailing zeros are removed: `0.5`, not `0.50`. The scale comes from the division and says
+/// nothing about the clock.
 fn hours(seconds: i64) -> (Decimal, bool) {
     exact_hours(seconds).map_or_else(
         || {
@@ -101,27 +68,18 @@ pub use crate::signed::SignedPayload;
 /// Everything the wire needs that a canonical CDR deliberately does not carry.
 #[derive(Debug, Clone)]
 pub struct Context<'a> {
-    /// The token the session was authorised with — see [`crate::token`] for
-    /// why it is an argument rather than a field.
+    /// The token the session was authorised with. See [`crate::token`].
     pub token: &'a RoamingToken,
     /// Where the session happened, from the register that publishes it.
     pub location: CdrLocation,
     /// The signed records, when the evidence store could supply them.
     pub signed: Vec<SignedPayload>,
-    /// The public key the records were checked against, as the registry holds
-    /// it.
+    /// The public key the records were checked against, as the registry holds it.
     ///
-    /// A **claim**, and OCPI's own field for it says as much. A key that
-    /// arrives beside the record it signs proves only that whoever sent both
-    /// owns a private key, which is why the key that decides anything here
-    /// comes from the key registry, out of band. It is carried so the partner
-    /// can compare it with theirs and find out *which* of the two documents is
-    /// the surprise.
+    /// It is sent so that the partner can compare it with its own copy. A key that arrives beside
+    /// the record it signs proves nothing: the receiver has to use its own registry.
     pub public_key: Option<String>,
-    /// When this document was written.
-    ///
-    /// An argument, because a domain crate reads no clock: an export replayed
-    /// two years later has to produce the same bytes.
+    /// When this document was written. An argument, so a repeated export gives the same bytes.
     pub last_updated: time::OffsetDateTime,
 }
 
@@ -129,14 +87,14 @@ pub struct Context<'a> {
 ///
 /// # Errors
 ///
-/// [`RoamError::NotRated`] for a record with no price, because OCPI's
-/// `total_cost` is required and zero means free;
-/// [`RoamError::ExportNotExpressible`] for a V2G discharge, which OCPI has no
-/// way to distinguish from a draw; [`RoamError::NoPeriods`] for a record with
-/// nothing behind its total; [`RoamError::SignedDataRequired`] when the
-/// partner settles on signed metering data and none was supplied; and
-/// [`RoamError::TooLong`] or [`RoamError::InvalidString`] for a value that
-/// does not fit the shape OCPI bounds it to.
+/// - [`RoamError::NotRated`] for a record without a price: `total_cost` is required, and zero
+///   means free.
+/// - [`RoamError::ExportNotExpressible`] for energy the car fed back.
+/// - [`RoamError::NoPeriods`] for a record with nothing behind its total.
+/// - [`RoamError::SignedDataRequired`] when the partner settles on signed metering data and
+///   none was supplied.
+/// - [`RoamError::TooLong`] or [`RoamError::InvalidString`] for a value OCPI's field does not
+///   hold.
 #[allow(clippy::too_many_lines)]
 pub fn to_ocpi(
     cdr: &Cdr,
@@ -186,16 +144,11 @@ pub fn to_ocpi(
         );
     }
 
-    // The periods cover what the meter measured; the record covers the
-    // session. Where the two differ, an OCPI reader — which takes a period as
-    // running to the next one's start — puts the difference *inside* a
-    // measured period.
+    // An OCPI reader takes a period as running to the next one's start, which would put time
+    // nobody measured inside a period.
     //
-    // Measured from the exact durations rather than from the whole-second
-    // figures above: OCPP stamps events to the millisecond, each period's
-    // `whole_seconds` truncates its own fraction, and a sum of truncations
-    // falls short of the truncated span by up to a second per period — which
-    // reported a gap on a record that had none.
+    // Compared from the exact durations: OCPP stamps events to the millisecond, and whole seconds
+    // per period would lose up to a second each.
     let covered: time::Duration = cdr.periods.iter().map(ChargingPeriod::duration).sum();
     let uncovered = ((cdr.ended_at - cdr.started_at) - covered).whole_seconds();
     if uncovered > 0 {
@@ -218,11 +171,8 @@ pub fn to_ocpi(
         crossing.note("/auth_method", reason);
     }
 
-    // How much of the register was cable rather than vehicle
-    // `[OCMF Tab. 7, CL]`. OCPI has no field for it and the compensation is
-    // already inside `total_energy`, so nothing is adjusted — but a partner
-    // disputing the energy will ask exactly this, and `[REA 6-A §3.2]` makes
-    // telling the affected party what is inside a measured value a duty.
+    // How much of the register was cable `[OCMF Tab. 7, CL]`. It is already inside `total_energy`
+    // and OCPI has no field for it, but the affected party has to be told `[REA 6-A §3.2]`.
     if let Some(loss) = cdr.evidence.as_ref().and_then(|e| e.compensated_loss)
         && !loss.is_zero()
     {
@@ -240,17 +190,11 @@ pub fn to_ocpi(
     let signed_data = signed_data(cdr.evidence.as_ref(), context, &mut crossing)?;
     let currency = cost.rated.currency;
 
-    // The parts are each rounded to the currency's minor unit and the whole is
-    // rounded once, so with several dimensions in play they can differ by a
-    // minor unit. `total_cost` is the number that settles; the breakdown is
-    // what makes it checkable, and a partner comparing the two deserves to
-    // know which is which before they open a dispute about a cent.
-    // Five parts, not four. `total_reservation_cost` is one of the
-    // per-dimension fields a receiver sums `[OCPI 2.3.0 §mod_cdrs_cdr_object]`,
-    // and `total_cost` is the session **and** the reservation — so leaving it
-    // out of both sides compared a four-part sum against a five-part total and
-    // reported a discrepancy of exactly the reservation on every record that
-    // carried one, quoting a `total_cost` the document does not state (D250).
+    // Each part is rounded to the currency's minor unit and the whole is rounded once, so the two
+    // can differ by a minor unit. `total_cost` is the figure that settles.
+    //
+    // `total_reservation_cost` is one of the parts, because `total_cost` includes the reservation
+    // `[OCPI 2.3.0 §mod_cdrs_cdr_object]`.
     let parts: Decimal = [
         Dimension::Energy,
         Dimension::Time,
@@ -278,16 +222,11 @@ pub fn to_ocpi(
     price_notes(cost, &mut crossing);
 
     if let Some(previous) = &cdr.supersedes {
-        // OCPI corrects a CDR in two documents: a Credit CDR that reverses the
-        // original — `credit = true`, `credit_reference_id` naming it, and
-        // `total_cost` negated — and then "a new CDR with a new unique ID and
-        // the fields `credit` and `credit_reference_id` **omitted**"
-        // `[OCPI 2.3.0 §mod_cdrs_cdr_object]`. This is that replacement, so
-        // the link to what it replaces has no field to travel in; naming the
-        // original in `credit_reference_id` would make this document claim to
-        // be the reversal, which `ocpi-kit`'s own validator refuses. The
-        // reversal is `to_ocpi_credit`, and the partner has to have received
-        // it first.
+        // OCPI corrects a CDR in two documents: a Credit CDR that reverses the original, and "a new
+        // CDR with a new unique ID and the fields `credit` and `credit_reference_id` omitted"
+        // `[OCPI 2.3.0 §mod_cdrs_cdr_object]`. This is the second, so it has no field for the
+        // record it replaces. `to_ocpi_credit` makes the reversal, which the partner must have
+        // received first.
         crossing.note(
             "/id",
             format!(
@@ -300,10 +239,8 @@ pub fn to_ocpi(
         );
     }
 
-    // 39 is the bound on the member and the specification narrows it: *"Normal
-    // (non-credit) CDRs SHALL only have an ID with a maximum length of 36"*,
-    // the extra three being room to append to a credit. So the narrower bound
-    // is the one this is checked against, and the wider one is the field.
+    // The field holds 39 characters, but "Normal (non-credit) CDRs SHALL only have an ID with a
+    // maximum length of 36".
     let _: CiString<{ ocpi_kit::v2_3_0::cdrs::NON_CREDIT_ID_MAX_LEN }> =
         bounded("id", cdr.key.id.as_str())?;
 
@@ -316,10 +253,8 @@ pub fn to_ocpi(
         .session_id(bounded::<36>("session_id", cdr.session_id.as_str())?)
         .cdr_token(cdr_token(context.token)?)
         .auth_method(auth_method)
-        // *"Reference to the authorization given by the eMSP"* — the provider's
-        // own handle on the decision it answered the `Authorize` with. Without
-        // it a partner settling this record has only the session id the CPO
-        // invented, and nothing of its own to correlate against.
+        // "Reference to the authorization given by the eMSP": with it the provider can tie the
+        // record to the `Authorize` it answered.
         .maybe_authorization_reference(
             cdr.authorization_reference
                 .as_deref()
@@ -341,11 +276,8 @@ pub fn to_ocpi(
         .maybe_total_time_cost(component_price(&cost.rated, Dimension::Time))
         .total_parking_time(Number::new(total_parking_time))
         .maybe_total_parking_cost(component_price(&cost.rated, Dimension::ParkingTime))
-        // The reservation, in the field `[OCPI 2.3.0 §mod_cdrs_cdr_object]`
-        // keeps for it. It is priced over a window that ran before any energy
-        // moved, so it is its own rating and its own total — and it is inside
-        // `total_cost`, which is why the pre-flight's own sum of the parts
-        // reconciles only when this field is sent with the rest.
+        // The reservation in its own field `[OCPI 2.3.0 §mod_cdrs_cdr_object]`. It is inside
+        // `total_cost`, so the parts add up only when it is sent.
         .maybe_total_reservation_cost(cost.reservation.as_ref().map(price))
         .last_updated(context.last_updated)
         .build();
@@ -355,23 +287,18 @@ pub fn to_ocpi(
 
 /// The Credit CDR that reverses a record already sent to a partner.
 ///
-/// OCPI has no way to amend a CDR: *"a CDR is immutable"*, and a correction is
-/// two documents. The first is this one — the original again, with `credit`
-/// set, `credit_reference_id` naming the original's `id`, and **only**
-/// `total_cost` carrying "the negative amounts of the original CDR"
-/// `[OCPI 2.3.0 §mod_cdrs_cdr_object]`. The second is the replacement, which
-/// [`to_ocpi`] produces from the superseding record with both fields omitted.
+/// OCPI corrects a CDR in two documents. This is the first: the original again, with `credit`
+/// set, `credit_reference_id` naming the original's `id`, and `total_cost` carrying "the
+/// negative amounts of the original CDR" `[OCPI 2.3.0 §mod_cdrs_cdr_object]`. The second is the
+/// replacement from [`to_ocpi`].
 ///
-/// `credit_id` is the Credit CDR's own id, which the specification wants
-/// distinct from the original's — "the id of the original CDR with something
-/// appended like for example `-C`" — and allows up to 39 characters for that
-/// reason, three more than a normal record may use.
+/// `credit_id` is the Credit CDR's own id, for example the original's with `-C` appended. It
+/// may use 39 characters, three more than a normal record.
 ///
 /// # Errors
 ///
-/// Everything [`to_ocpi`] refuses, and [`RoamError::TooLong`] or
-/// [`RoamError::InvalidString`] for a `credit_id` OCPI's 39-character field
-/// will not hold.
+/// Everything [`to_ocpi`] refuses, and [`RoamError::TooLong`] or [`RoamError::InvalidString`]
+/// for a `credit_id` the field does not hold.
 pub fn to_ocpi_credit(
     original: &Cdr,
     partner: &Partner,
@@ -390,10 +317,7 @@ pub fn to_ocpi_credit(
         original.key.id.as_str(),
     )?);
 
-    // The specification is explicit that the reversal lives in `total_cost`
-    // alone: every other total — energy, time, the per-dimension costs — is
-    // carried as the original stated it, and a partner reconciling the two
-    // documents reads the pair as "this one, undone".
+    // Only `total_cost` is negated. Every other total stays as the original stated it.
     let before = credit.total_cost.before_taxes.get();
     let mut reversed = Price::new(Number::new(-before));
     reversed.taxes = credit
@@ -425,7 +349,7 @@ pub fn to_ocpi_credit(
     Ok(crossing.map(|()| credit))
 }
 
-/// The OCPI field a rating note is **about**, as a JSON Pointer into the
+/// The OCPI field a rating note is about, as a JSON Pointer into the
 /// partner's own copy.
 ///
 /// A note names a dimension; the partner is looking at that dimension's total.
@@ -438,26 +362,14 @@ fn pointer_for(dimension: Dimension) -> &'static str {
     }
 }
 
-/// Carry the rating's own account of the price onto the wire.
+/// Carry the rating's own notes on the price to the partner.
 ///
-/// # Why a note and not a field
+/// OCPI states a quantity and a cost per dimension and has no field for why they differ. With
+/// "the first 10 kWh free", 30 kWh stand beside the cost of 20; a `step_size` bills more than
+/// was delivered.
 ///
-/// [`emob_tariff::RatingNote`] is serialisable *because* it is meant to travel:
-/// "a note that stays behind in the process that produced it is a note nobody
-/// can invoke". It was staying behind. OCPI states a quantity and a cost per
-/// dimension and has no field for the distance between them, so a partner
-/// receiving `total_energy: 30` beside a `total_energy_cost` computed for twenty
-/// kilowatt-hours — a promotional first tier, a night-only energy price, any
-/// tariff whose energy element is conditional — sees a document that does not
-/// multiply out and opens a dispute about a discount the operator gave on
-/// purpose. The same is true in the other direction of a `step_size`, which
-/// bills a block more than the record states.
-///
-/// [`emob_tariff::RatingNote::concerns_the_payer`] is already the question
-/// "is this a term of the price, or a fault in a document the payer did not
-/// write" — asked here for the party that settles, exactly as `emob-billing`
-/// asks it for the party that pays (D260). The rest stay with the operator:
-/// a partner cannot act on a fault in this side's tariff.
+/// [`emob_tariff::RatingNote::concerns_the_payer`] selects the notes to send. The others are
+/// faults in this operator's own tariff and stay here.
 fn price_notes(cost: &emob_cdr::Cost, crossing: &mut Crossing<()>) {
     let mut carry = |pointer: &str, note: &emob_tariff::RatingNote| {
         crossing.note(pointer.to_owned(), note.to_string());
@@ -472,9 +384,7 @@ fn price_notes(cost: &emob_cdr::Cost, crossing: &mut Crossing<()>) {
             | emob_tariff::RatingNote::DurationBelowResolution { dimension, .. } => {
                 carry(pointer_for(*dimension), note);
             }
-            // Seconds no dimension may price, inside a `total_parking_time`
-            // that counts them: the one payer-facing note that is about a
-            // quantity rather than about a cost.
+            // Seconds no dimension may price, inside a `total_parking_time` that counts them.
             _ => carry("/total_parking_time", note),
         }
     }
@@ -487,8 +397,8 @@ fn price_notes(cost: &emob_cdr::Cost, crossing: &mut Crossing<()>) {
     }
 }
 
-/// The charging periods, and how many whole seconds of them the vehicle was
-/// parked rather than charging — the figure `total_parking_time` states.
+/// The charging periods, and the seconds in which the vehicle was not charging, for
+/// `total_parking_time`.
 fn charging_periods(cdr: &Cdr) -> Crossing<(Vec<ocpi_kit::v2_3_0::cdrs::ChargingPeriod>, i64)> {
     let mut crossing = Crossing::lossless(());
     let mut periods = Vec::with_capacity(cdr.periods.len());
@@ -503,22 +413,16 @@ fn charging_periods(cdr: &Cdr) -> Crossing<(Vec<ocpi_kit::v2_3_0::cdrs::Charging
                 format!("{seconds} s is {in_hours} h rounded to {HOURS_SCALE} places"),
             );
         }
-        // `total_parking_time` is defined on **energy transfer** — "the
-        // duration of the charging session where the EV was not charging (no
-        // energy was transferred between EVSE and EV)"
-        // `[OCPI 2.3.0 §mod_cdrs_cdr_object]` — while the priced
-        // `PARKING_TIME` *dimension* is defined on the vehicle's demand. The
-        // two are the same figure until the operator withholds power, and a
-        // stack that computes one from the other is wrong in one of them.
+        // `total_parking_time` is defined by energy transfer: "the duration of the charging session
+        // where the EV was not charging (no energy was transferred between EVSE and EV)"
+        // `[OCPI 2.3.0 §mod_cdrs_cdr_object]`. The priced `PARKING_TIME` dimension is defined by
+        // the vehicle's demand. They differ when the operator withholds power.
         if !period.activity.transfers_energy() {
             parking_seconds += seconds;
         }
 
-        // A period that was interpolated is a period whose energy is an
-        // assumption of constant power across a gap, which a tapering charge
-        // curve does not deliver. The assumption travels with the number all
-        // the way to the partner's copy, because a settlement dispute turns on
-        // it and OCPI has no field that says so.
+        // Interpolated energy assumes constant power across a gap, which a tapering charge does not
+        // deliver. OCPI has no field for that, so the partner gets a note.
         if period.provenance == Provenance::Interpolated {
             crossing.note(
                 format!("/charging_periods/{index}"),
@@ -534,9 +438,8 @@ fn charging_periods(cdr: &Cdr) -> Crossing<(Vec<ocpi_kit::v2_3_0::cdrs::Charging
         periods.push(period_of(period, in_hours));
     }
 
-    // The gap an OCPI reader cannot see: between one period's end and the
-    // next one's start there is time this record does not claim, and a reader
-    // computing spans from starts alone puts it inside the earlier period.
+    // Time between one period's end and the next one's start is not claimed by this record, and an
+    // OCPI reader would count it to the earlier period.
     for pair in cdr.periods.windows(2) {
         let gap = (pair[1].start - pair[0].end).whole_seconds();
         if gap > 0 {
@@ -556,21 +459,12 @@ fn charging_periods(cdr: &Cdr) -> Crossing<(Vec<ocpi_kit::v2_3_0::cdrs::Charging
 
 /// One period, in OCPI's dimensions.
 fn period_of(period: &ChargingPeriod, in_hours: Decimal) -> ocpi_kit::v2_3_0::cdrs::ChargingPeriod {
-    // `TIME` is *"Time charging"* and `PARKING_TIME` is *"Time in this
-    // ChargingPeriod during which the **vehicle is not requesting power**"*
-    // `[OCPI 2.3.0 §mod_cdrs_chargingperiod_class]`, so which one a period
-    // carries is the same fact the CDR states rather than infers — a quarter
-    // hour that genuinely measured `0.000 kWh` while the session was charging
-    // is a taper, not an occupancy, and pricing it as the latter charges a
-    // driver for parking they were told was charging.
+    // `TIME` is "Time charging", `PARKING_TIME` is "Time in this ChargingPeriod during which the
+    // vehicle is not requesting power" `[OCPI 2.3.0 §mod_cdrs_chargingperiod_class]`. The period's
+    // stated activity decides, not its energy.
     //
-    // A period the *operator* withheld power in is neither, and it crosses as
-    // neither: the specification's own erratum says a `PARKING_TIME` volume
-    // there would expose the driver to "penalizing loitering fees … when the
-    // EVSE is not offering energy to the vehicle while the vehicle is still
-    // requesting power". So the period carries its energy and no time
-    // dimension, which is a statement the partner can read, and the seconds
-    // are still inside the `total_time` the record states.
+    // Time in which the operator withheld power is neither. Such a period carries its energy and
+    // no time dimension; its seconds are still inside `total_time`.
     let mut dimensions = vec![CdrDimension::new(
         CdrDimensionType::Energy,
         Number::new(period.energy.kwh()),
@@ -617,10 +511,8 @@ pub fn auth_method(path: AuthPath) -> AuthMethod {
         AuthPath::Roaming | AuthPath::PlugAndCharge | AuthPath::AutoCharge => {
             AuthMethod::AuthRequest
         }
-        // `AuthPath` is `#[non_exhaustive]`. A path this build of the crossing
-        // has not learned yet reports that somebody was asked, which is the
-        // claim that does not put the decision on the CPO's own list — and
-        // `auth_method_note` says the path had no exact spelling.
+        // `AuthPath` is `#[non_exhaustive]`. For an unknown path this says that somebody was asked,
+        // and `auth_method_note` says that the path had no exact spelling.
         _ => AuthMethod::AuthRequest,
     }
 }
@@ -687,12 +579,9 @@ fn signed_data(
         values.push(SignedValue {
             nature: bounded::<32>("signed_data.nature", &payload.nature)?,
             plain_data: bounded_ocpi::<5000>("signed_data.plain_data", &payload.plain_data)?,
-            // Not bounds-checked, deliberately, and `ocpi-kit` carries it the
-            // same way: the signature covers these bytes, an OCMF record from
-            // a real meter routinely runs past the `string(5000)` the
-            // specification gives, and a record that has been shortened to fit
-            // is a record that does not verify. `validate()` reports the
-            // length; nothing repairs it.
+            // Not bounds-checked: the signature covers these bytes, and a real OCMF record can
+            // exceed the `string(5000)` of the specification. A shortened record does not verify.
+            // `validate()` reports the length.
             signed_data: ocpi_kit::types::OcpiString::new_lenient(&payload.signed_data),
             extensions: ocpi_kit::types::Extensions::new(),
         });
@@ -724,18 +613,11 @@ fn signed_data(
     ))
 }
 
-/// What the record comes to in total — the session **and** its reservation.
+/// What the record comes to in total: the session and its reservation.
 ///
 /// `total_cost` is "the total sum of all the costs of this transaction"
-/// `[OCPI 2.3.0 §mod_cdrs_cdr_object]`, and the pre-flight on the other side
-/// checks it against the sum of the per-dimension fields — one of which is
-/// `total_reservation_cost`. A total taken from the session's rating alone
-/// leaves a record that fails its own receiver's arithmetic by exactly the
-/// reservation.
-///
-/// The tax amounts merge **per rate** rather than concatenating: a session fee
-/// at 20 % and a reservation at 20 % are one taxable group on the document, and
-/// two `TaxAmount` entries at one rate is a breakdown no accountant reproduces.
+/// `[OCPI 2.3.0 §mod_cdrs_cdr_object]`, including `total_reservation_cost`. Tax amounts are
+/// merged per rate: 20 % on the session and 20 % on the reservation are one group.
 fn total_price(cost: &Cost) -> Price {
     let Some(reservation) = cost.reservation.as_ref() else {
         return price(&cost.rated);
@@ -787,33 +669,11 @@ fn price(rated: &Rated) -> Price {
 
 /// One dimension's share of the total, as an OCPI price.
 ///
-/// OCPI breaks the total out per dimension and most implementations fill only
-/// `total_cost`, which leaves the receiver able to disagree with the whole
-/// number and with no part of it. The lines are already there; carrying them
-/// costs nothing and makes the record checkable a piece at a time.
-///
-/// # Why this rounds, and rounds where the rating rounds
-///
-/// A gross tariff states what the driver pays and the net has to be recovered
-/// by dividing by `1 + rate/100`. At 19 % that divisor is `1.19`, and `8.82 /
-/// 1.19` is `7.4117647058823529411764705882…` — a figure with more significant
-/// digits than a JSON number survives, which `ocpi-kit`'s own validator
-/// reports as `Imprecise` rather than letting a peer's parser decide where to
-/// cut it.
-///
-/// So each side is rounded to the **currency's own minor unit**, which is
-/// exactly what [`Rated::tax_summary`] does for the record's total — the yen
-/// has no minor unit and the dinar has three, and a component rounded to a
-/// hard-coded two invents a hundredth of a unit that does not exist. Rounding
-/// the two sides separately and taking the tax as the remainder keeps
-/// `before_taxes + tax` equal to the amount, which is the identity a receiver
-/// checks.
+/// Net and gross are rounded to the currency's minor unit, as [`Rated::tax_summary`] does:
+/// `8.82 / 1.19` has more digits than a JSON number keeps. The tax is the remainder, so
+/// `before_taxes + tax` equals the amount.
 fn component_price(rated: &Rated, dimension: Dimension) -> Option<Price> {
-    // Per VAT rate, not per dimension. One dimension can be charged at two
-    // prices — that is what a tier is — and the two tiers can sit in different
-    // tax categories. Reading the rate off the first line and applying it to
-    // the summed amount taxes the second tier at the first tier's rate, which
-    // is a number the partner's own accountant will not reproduce.
+    // Per VAT rate: the tiers of one dimension can sit in different tax categories.
     let taxes = rated.tax_summary_for(dimension);
     if taxes.is_empty() {
         return None;
@@ -831,20 +691,15 @@ fn component_price(rated: &Rated, dimension: Dimension) -> Option<Price> {
     Some(price)
 }
 
-/// The total energy of an OCPI CDR, checked against its own periods.
-///
-/// The first question to ask of a record somebody else built, and the one a
-/// canonical [`Cdr`] answers by construction. A partner whose periods do not
-/// sum to their own total is a partner whose re-rating will not match theirs.
+/// The total energy of an OCPI CDR, checked against its own periods. A canonical [`Cdr`] has
+/// passed this check already; a partner's document has not.
 ///
 /// # Errors
 ///
 /// [`RoamError::DoesNotConserve`] when the two disagree.
 pub fn check_conserves(cdr: &ocpi_kit::v2_3_0::Cdr) -> Result<Energy, RoamError> {
-    // Both spellings of *energy drawn*. `ENERGY` is the only one this crate
-    // writes, but this function's purpose is records somebody else built, and a
-    // partner who used `ENERGY_IMPORT` would otherwise sum to nothing here.
-    // `inbound::preflight` reports the deviation itself.
+    // Both spellings of *energy drawn*. This crate writes `ENERGY` only; a partner may send
+    // `ENERGY_IMPORT`, which `inbound::preflight` reports.
     let sum: Decimal = cdr
         .charging_periods
         .iter()
@@ -868,14 +723,10 @@ pub fn check_conserves(cdr: &ocpi_kit::v2_3_0::Cdr) -> Result<Energy, RoamError>
     })
 }
 
-/// The signed records an inbound CDR carries, for verification **here**.
+/// The signed records an inbound CDR carries, not verified.
 ///
-/// The mirror of the transparency file's reader, and for the same reason: a
-/// record is checked against the key this side's registry holds, never against
-/// the key the document carries, which is the artefact under examination.
-/// So this returns the payloads and does not verify them — verifying is
-/// `emob-eichrecht`'s job and it needs a registry this crate has no business
-/// holding.
+/// Verify them with `emob-eichrecht` against the key in this side's own registry, never against
+/// the key in the document.
 #[must_use]
 pub fn inbound_payloads(cdr: &ocpi_kit::v2_3_0::Cdr) -> Vec<SignedPayload> {
     cdr.signed_data
@@ -891,16 +742,6 @@ pub fn inbound_payloads(cdr: &ocpi_kit::v2_3_0::Cdr) -> Vec<SignedPayload> {
                 .collect()
         })
         .unwrap_or_default()
-}
-
-/// The key an inbound CDR claims its records were signed with.
-///
-/// Worth exactly one comparison: a key that differs from the one the registry
-/// holds is a dispute with an answer, and one that matches narrows the
-/// argument to the numbers. It is never what the records are verified against.
-#[must_use]
-pub fn claimed_key(cdr: &ocpi_kit::v2_3_0::Cdr) -> Option<&OcpiString<512>> {
-    cdr.signed_data.as_ref()?.public_key.as_ref()
 }
 
 /// A CDR's id, as the ledger keys it.
@@ -932,10 +773,8 @@ mod tests {
 
     #[test]
     fn the_quarter_hour_grid_this_workspace_settles_on_is_always_exact() {
-        // Not a coincidence worth relying on silently: 900 = 4·225 and
-        // 9 | 900, so every whole number of quarter hours has an exact
-        // spelling in hours. It is the sessions that start and stop between
-        // them that do not.
+        // A quarter hour is 900 seconds, so every whole number of quarter hours has an exact
+        // decimal in hours.
         for quarters in 1..=96_i64 {
             assert!(
                 exact_hours(quarters * 900).is_some(),
@@ -946,11 +785,8 @@ mod tests {
 
     #[test]
     fn the_ratings_own_account_of_the_price_reaches_the_partner() {
-        // `RatingNote` is serialisable *because* it is meant to travel, and the
-        // OCPI crossing was not carrying it. A partner receiving 30 kWh beside a
-        // cost computed for twenty — an ordinary promotional first tier — reads a
-        // document that does not multiply out, and OCPI has no field that says
-        // why. The note is that field (D260).
+        // A partner receiving 30 kWh beside a cost computed for twenty needs the note: OCPI has no
+        // field for the reason.
         let rated = emob_tariff::Rated {
             lines: Vec::new(),
             currency: emob_core::Currency::EUR,
@@ -967,8 +803,7 @@ mod tests {
                     seconds: Decimal::from(600),
                     periods: 1,
                 },
-                // …and a fault in this side's own tariff, which a partner
-                // cannot act on and does not receive.
+                // A fault in this side's own tariff, which the partner does not receive.
                 emob_tariff::RatingNote::UnevaluableRestriction {
                     index: 0,
                     restrictions: vec!["min_current".into()],

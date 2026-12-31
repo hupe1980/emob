@@ -1,31 +1,12 @@
-//! What a crossing cost, said out loud.
+//! What a value lost when it was carried onto a wire.
 //!
-//! # Why this is vocabulary rather than one wire's detail
+//! A wire format has its own model: a quantity is rounded, a distinction is collapsed, a
+//! fact has no field. Every translation onto a wire in this workspace returns a
+//! [`Crossing`]: the value, and notes that say what changed. OCPI (`emob-roam`), the
+//! DATEX II feed (`emob-poi`) and OCPP 2.1 tariffs (`emob-ocpp`) use it.
 //!
-//! A canonical value carried onto a wire is not a re-encoding. The wire has its
-//! own model, and where the two models disagree something has to give: a
-//! quantity is rounded, a distinction is collapsed, a fact has no field to live
-//! in. A `From` impl makes those decisions silently, once, at the moment nobody
-//! is looking — and the consequence surfaces weeks later as two parties holding
-//! two different numbers for one session.
-//!
-//! So every translation onto a wire in this workspace returns a [`Crossing`]:
-//! the value, and the account. The account is not decoration. It is the answer
-//! to *"why does your number differ from mine"*, and it is the only artefact
-//! either party has when the session is six weeks old.
-//!
-//! Three seams now state that in the same words — OCPI in `emob-roam`, the
-//! DATEX II national access point feed in `emob-poi`, and OCPP 2.1's tariff in
-//! `emob-ocpp` — so the type lives in the crate all three depend on rather than
-//! being spelled three ways. A partner reading an account of an OCPI downgrade
-//! and an operator reading an account of what a charge point's own screen
-//! cannot show are asking the same question.
-//!
-//! # The pointer points at what the reader is looking at
-//!
-//! [`Note::pointer`] is an RFC 6901 JSON Pointer into the **target** document —
-//! the thing the recipient will have open when they ask. A note that points
-//! into the source names a field the reader cannot see.
+//! [`Note::pointer`] is an RFC 6901 JSON Pointer into the target document, the one the
+//! recipient reads.
 
 use core::fmt;
 
@@ -101,11 +82,8 @@ impl<T> Crossing<T> {
         self.notes.iter().map(ToString::to_string)
     }
 
-    /// The value, discarding the account.
-    ///
-    /// Deliberately verbose. A caller reaching for this is throwing away the
-    /// only record of what the recipient's copy does not say, and the name is
-    /// the last place to notice.
+    /// The value, discarding the notes: the only record of what the recipient's copy does
+    /// not say.
     #[must_use]
     pub fn into_value_discarding_notes(self) -> T {
         self.value
@@ -120,11 +98,8 @@ impl<T> Crossing<T> {
         }
     }
 
-    /// Append notes from anywhere — a lower layer's own account, prefixed so
-    /// the merged report says which object each loss was in.
-    ///
-    /// A page of records translated together otherwise produces twenty notes
-    /// all pointing at `/total_cost`.
+    /// Append notes from a nested translation, with `prefix` put before each pointer so
+    /// the merged list says which object each loss was in.
     pub fn absorb_notes(&mut self, prefix: &str, notes: impl IntoIterator<Item = Note>) {
         self.notes.extend(notes.into_iter().map(|note| Note {
             pointer: format!("{prefix}{}", note.pointer),

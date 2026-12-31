@@ -1,42 +1,21 @@
 //! How strongly a session was tied to a person, on an ordered scale.
 //!
-//! # Why this is vocabulary rather than a detail of one crate
+//! Two records make that claim: the session knows which mechanism authorised it, and the
+//! signed meter record states how the user was identified `[OCMF Tab. 11]`. Both use this
+//! scale, so they can be compared; when they disagree, believe the signed one.
 //!
-//! Two independent records make a claim about it, and the whole point is that
-//! they can be compared:
-//!
-//! - the **session** knows which mechanism authorised it — a card at the point,
-//!   a roaming `Authorize`, a contract certificate the vehicle presented;
-//! - the **signed meter record** states how the signature component identified
-//!   the user `[OCMF Tab. 11]`, and that statement is inside the bytes a
-//!   private key covered.
-//!
-//! When the two disagree, the one with a signature behind it is the one to
-//! believe. That comparison is only possible if both sides speak the same
-//! scale, which is why the scale lives here — in the crate both depend on —
-//! rather than in either of them.
-//!
-//! # What is deliberately not on the scale
-//!
-//! OCMF's error levels — `MISMATCH`, `INVALID`, `OUTDATED`, `UNKNOWN` — are not
-//! weak assignments. They are failures: the certificate did not check out, the
-//! trust anchor expired, the UIDs did not match. Putting them at the bottom of
-//! an ordered scale would make "the certificate was rejected" compare as
-//! *slightly worse than* an RFID UID, and a `>=` somewhere would then bill it.
-//! They are handled where they belong, as findings in `emob-eichrecht`.
+//! OCMF's error levels (`MISMATCH`, `INVALID`, `OUTDATED`, `UNKNOWN`) are not on the
+//! scale: a rejected certificate is a failure, not a weak assignment. `emob-eichrecht`
+//! reports them as findings.
 
 /// How strongly a user was tied to a session, ordered weakest to strongest.
 ///
-/// A coarsening of `[OCMF Tab. 11]`'s levels with the error states left out, so
-/// that comparing two strengths is always meaningful.
+/// The levels of `[OCMF Tab. 11]` without the error states.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
 pub enum IdentificationStrength {
-    /// No assignment at all — `IS: false`, or `IL: NONE`.
-    ///
-    /// The default, because a claim nobody made is the weakest possible claim
-    /// and every comparison against it should come out that way.
+    /// No assignment: `IS: false`, or `IL: NONE`. The default.
     #[default]
     None,
     /// Unsecured — a bare RFID UID, a MAC address.

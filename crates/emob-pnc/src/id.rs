@@ -1,41 +1,18 @@
-//! The two identifiers a Plug & Charge contract is assembled from.
+//! The vehicle's identifier, [`Pcid`]: the Common Name of its provisioning certificate,
+//! under which contracts are assigned to it `[OPCP §Provisioning Certificate Pool]`.
 //!
-//! One of them already exists: [`emob_core::Emaid`] parses all three contract
-//! grammars, verifies the check digit against the right one of two algorithms,
-//! and preserves the text it was given. Nothing here re-implements it.
-//!
-//! The other is the **vehicle's**, and it had no owner: the PCID that names one
-//! car in one OEM's production, carried as the Common Name of its provisioning
-//! certificate. It is the key the whole ecosystem is arranged around — a
-//! provisioning certificate is stored under it, contracts are assigned to it,
-//! and deleting it deletes them `[OPCP §Provisioning Certificate Pool]` — and
-//! it is the one identifier here that no other crate in this workspace has a
-//! reason to know.
+//! The contract's identifier is [`emob_core::Emaid`].
 
 use core::fmt;
 
 /// A Provisioning Certificate Identifier: one vehicle, in one OEM's production.
 ///
-/// `[OPCP §Handling of IDs]` gives the grammar as an ABNF from
-/// VDE-AR-E 2802-100-1 and, in the same paragraph, as the expression the
-/// ecosystem applies — *"the WMI (3 Characters) of the OEM, followed by 14
-/// alphanumeric characters which uniquely identifies the vehicle and an
-/// optional check digit"*, matched against `^[a-zA-Z0-9]{17,18}$`.
+/// *"the WMI (3 Characters) of the OEM, followed by 14 alphanumeric characters which
+/// uniquely identifies the vehicle and an optional check digit"*, matched against
+/// `^[a-zA-Z0-9]{17,18}$` `[OPCP §Handling of IDs]`.
 ///
-/// # The WMI is a method because it decides authority
-///
-/// The Provisioning Certificate Pool checks it against the OEM account's
-/// authorised list before it stores anything, and the Contract Certificate Pool
-/// pushes a new contract to the OEM enrolled for it. Holding the id as a string
-/// and slicing it at the call site writes that rule down in as many places as it
-/// is asked.
-///
-/// # Case
-///
-/// Upper-cased, and the text is not preserved: the ecosystem *"will normalize to
-/// the form above (no seperators and captial letters)"*, so two spellings are
-/// one vehicle. The opposite of [`emob_core::Emaid`]'s choice, and deliberately
-/// — an eMAID is quoted back to a driver, a PCID is a pool lookup.
+/// Upper-cased on reading, because the ecosystem *"will normalize to the form above"*:
+/// two spellings are one vehicle. ([`emob_core::Emaid`] keeps its text instead.)
 ///
 /// ```
 /// use emob_pnc::Pcid;
@@ -65,8 +42,7 @@ impl Pcid {
     ///
     /// [`PcidError::Length`] outside seventeen to eighteen characters, and
     /// [`PcidError::NotAlphanumeric`] for anything that is not `[0-9A-Z]` after
-    /// upper-casing — which is where a separator lands, because the ecosystem
-    /// strips those rather than accepting them.
+    /// upper-casing, separators included.
     pub fn new(raw: &str) -> Result<Self, PcidError> {
         let upper = raw.to_ascii_uppercase();
         if !(PCID_MIN..=PCID_MAX).contains(&upper.chars().count()) {
@@ -90,12 +66,11 @@ impl Pcid {
         &self.0
     }
 
-    /// The World Manufacturer Identifier — ISO 3780, the first three
-    /// characters.
+    /// The World Manufacturer Identifier (ISO 3780), the first three characters.
     ///
-    /// The OEM this vehicle belongs to, and therefore which OEM account may
-    /// publish its provisioning certificate and which OEM is notified when a
-    /// contract is written against it `[OPCP §Provisioning Certificate Pool]`.
+    /// It decides which OEM account may publish the vehicle's provisioning certificate,
+    /// and which OEM is notified of a new contract
+    /// `[OPCP §Provisioning Certificate Pool]`.
     #[must_use]
     pub fn wmi(&self) -> &str {
         &self.0[..WMI_LEN]
@@ -118,12 +93,7 @@ impl core::str::FromStr for Pcid {
 
 #[cfg(feature = "serde")]
 impl<'de> serde::Deserialize<'de> for Pcid {
-    /// Through [`Pcid::new`], because a `derive` would restore a `Pcid` from
-    /// any string at all — including one that is not a PCID and one that is not
-    /// normalised, which is two vehicles where the ecosystem holds one.
-    ///
-    /// The rule this workspace keeps re-learning (D264): a value arrives
-    /// through a door, and the door is not only the constructor.
+    /// Through [`Pcid::new`], so the value is checked and normalised.
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let raw = String::deserialize(deserializer)?;
         Self::new(&raw).map_err(serde::de::Error::custom)
@@ -192,10 +162,8 @@ mod tests {
 
     #[test]
     fn a_separator_is_refused_rather_than_stripped() {
-        // The ecosystem normalises separators *away*; a value that still has
-        // one has not been through that normalisation, and quietly deleting it
-        // here would accept two spellings of one vehicle as one — while a
-        // registry somewhere else, keyed on the raw text, held two.
+        // A separator is refused, not dropped: elsewhere the raw text could be a key, and
+        // the vehicle would exist twice.
         let error = Pcid::new("HUB-JECTOPENPNC008").expect_err("a hyphen");
         assert!(
             matches!(error, PcidError::NotAlphanumeric { offending: '-', .. }),

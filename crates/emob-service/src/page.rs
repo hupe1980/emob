@@ -1,16 +1,14 @@
-//! Bounded lists for the operator views (spec 007).
+//! Bounded lists for the operator views.
 //!
-//! A read model that returns its whole history is fast on day one and down on
-//! day forty. Every list an operator view serves is therefore a [`Page`]: the
-//! count, the newest `limit` items, and the cursor for the page before them.
+//! Every list an operator view serves is a [`Page`]: the count, the newest `limit` items,
+//! and the cursor for the page before them.
 //!
-//! A cursor is a **position** in the daemon's append-only fold — an index that
-//! only grows — so the page after "show older" is the same page however many
-//! sessions arrived in between. It is an integer, not a secret: a forged one
-//! selects another page of a list the token may already read (SR-090).
+//! A cursor is a position in the daemon's append-only fold, so the page after "show
+//! older" is the same however many sessions arrived in between. It is an integer, not a
+//! secret: a forged one selects another page of a list the token may already read.
 //!
-//! The limit and every cursor are checked, not clamped: a `limit` of a million
-//! is a `400`, so is a parameter the view does not know (SR-088, SR-089).
+//! The limit and every cursor are checked, not clamped: a `limit` of a million is a
+//! `400`, and so is a parameter the view does not know.
 
 use axum::Json;
 use axum::extract::rejection::QueryRejection;

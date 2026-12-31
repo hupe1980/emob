@@ -71,6 +71,7 @@ impl Invoice {
         }
         Ok(Self {
             kind: DocumentKind::CreditNote,
+            replaces: None,
             cancels: Some(Cancelled {
                 number: self.number.clone(),
                 issued_on: self.issued_on,

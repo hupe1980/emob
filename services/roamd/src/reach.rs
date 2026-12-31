@@ -1,64 +1,87 @@
-//! Where the credentials handshake may reach back to (SR-010, SR-037, SR-045).
+//! Where this node may be pointed by a partner.
 //!
-//! `[OCPI 2.3.0 §credentials]` makes the receiver of a registration **fetch**
-//! the versions URL the registrant supplied, with the token it supplied. Once
-//! the inbound router is mounted, that is a request this node makes to any URL
-//! anybody holding a Token A writes down — the cloud metadata endpoint, the
-//! journal volume's admin port, the other daemons on the compose network.
+//! `[OCPI 2.3.0 §credentials]` makes the receiver of a registration **fetch** the
+//! versions URL the registrant supplied, then the URLs that document names. Anybody
+//! holding a Token A could so point this node at the cloud metadata endpoint or an
+//! internal port.
 //!
-//! So before any request: `https` only; `http`, and an address that resolves
-//! to loopback, a private or link-local range, the unspecified address or a
-//! multicast group, only for a host the estate allowlists. The name is resolved
-//! **once** here and every address it resolves to is checked.
+//! So [`ReachBack::to`] is the only way to a client. It admits `https` only; `http`, and
+//! an address that resolves to loopback, a private or link-local range, the unspecified
+//! address or a multicast group, only for a host the estate allowlists.
 //!
-//! This check is the early answer, in a sentence the registrant is shown. The
-//! enforcement is the kit's: since `ocpi-kit` 0.5 its resolver refuses every
-//! address the URL policy does not permit on every connection and every
-//! redirect hop, so a name that rebinds to an internal address between this
-//! lookup and the connection is refused there too. "Internal" is the kit's own
-//! rule — the IANA special-purpose registries — so the two cannot disagree.
-//!
-//! `[roaming] reach_back_allow` is for development estates: the kit's policy
-//! cannot say "private only for these hosts", so a non-empty allowlist opens
-//! private addresses to every peer's connection, and only this check still
-//! names the hosts. A production estate leaves it empty.
+//! This check gives the reason for the log. The kit enforces the same rule (the IANA
+//! special-purpose registries) on every connection, redirect hop and `next` page, so a
+//! name that rebinds after this lookup is refused there.
 
 use std::net::IpAddr;
 
-/// The guard, with the estate's allowlist.
-#[derive(Debug, Clone, Default)]
+use ocpi_kit::client::{ClientConfig, OcpiClient};
+use ocpi_kit::types::UrlPolicy;
+
+/// The guard, and the two clients behind it.
+#[derive(Debug, Clone)]
 pub struct ReachBack {
     allow: Vec<String>,
+    /// For every partner: `https`, public addresses.
+    public: OcpiClient,
+    /// For the allowlisted hosts alone; `None` when the estate names none.
+    listed: Option<OcpiClient>,
 }
 
 impl ReachBack {
     /// A guard that allows nothing internal.
-    #[must_use]
-    pub fn strict() -> Self {
-        Self::default()
+    ///
+    /// # Errors
+    ///
+    /// No usable TLS backend.
+    pub fn strict() -> Result<Self, String> {
+        Self::allowing(Vec::<String>::new())
     }
 
     /// A guard that allows these hosts over `http` and at internal addresses.
-    #[must_use]
-    pub fn allowing<I, S>(hosts: I) -> Self
+    ///
+    /// # Errors
+    ///
+    /// No usable TLS backend.
+    pub fn allowing<I, S>(hosts: I) -> Result<Self, String>
     where
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        Self {
-            allow: hosts
-                .into_iter()
-                .map(|host| host.into().to_ascii_lowercase())
-                .collect(),
-        }
+        let client = |policy: UrlPolicy| {
+            OcpiClient::with_config(ClientConfig::default().with_url_policy(policy))
+                .map_err(|error| format!("the OCPI client could not be built: {error}"))
+        };
+        let allow: Vec<String> = hosts
+            .into_iter()
+            .map(|host| host.into().to_ascii_lowercase())
+            .filter(|host| !host.is_empty())
+            .collect();
+        // The kit reads an empty list as "any host", and writes an IPv6 host
+        // in its brackets.
+        let listed = if allow.is_empty() {
+            None
+        } else {
+            let hosts = allow.iter().map(|host| {
+                host.parse::<std::net::Ipv6Addr>()
+                    .map_or_else(|_| host.clone(), |ip| format!("[{ip}]"))
+            });
+            Some(client(UrlPolicy::permissive().with_allowed_hosts(hosts))?)
+        };
+        Ok(Self {
+            allow,
+            public: client(UrlPolicy::default())?,
+            listed,
+        })
     }
 
-    /// Whether `url` may be fetched, resolving its host once.
+    /// The client that may call `url`, whose host is resolved here once.
     ///
     /// # Errors
     ///
-    /// Why not, in a sentence the registrant is shown.
-    pub async fn admit(&self, url: &str) -> Result<(), String> {
+    /// Why it may not be called. Not for the partner that named it: what a name
+    /// resolves to in here is not its business.
+    pub async fn to(&self, url: &str) -> Result<&OcpiClient, String> {
         let uri: http::Uri = url
             .parse()
             .map_err(|error| format!("{url} is not a URL this node will reach back to: {error}"))?;
@@ -68,10 +91,10 @@ impl ReachBack {
             .trim_start_matches('[')
             .trim_end_matches(']')
             .to_ascii_lowercase();
-        let allowed = self.allow.contains(&host);
+        let listed = self.listed.as_ref().filter(|_| self.allow.contains(&host));
         let port = match uri.scheme_str() {
             Some("https") => uri.port_u16().unwrap_or(443),
-            Some("http") if allowed => uri.port_u16().unwrap_or(80),
+            Some("http") if listed.is_some() => uri.port_u16().unwrap_or(80),
             Some("http") => {
                 return Err(format!(
                     "{url} is not https: a credentials token sent in clear is one anybody on the \
@@ -80,8 +103,8 @@ impl ReachBack {
             }
             _ => return Err(format!("{url} is neither https nor http")),
         };
-        if allowed {
-            return Ok(());
+        if let Some(client) = listed {
+            return Ok(client);
         }
         let addresses: Vec<IpAddr> = tokio::net::lookup_host((host.as_str(), port))
             .await
@@ -97,7 +120,7 @@ impl ReachBack {
                  into its own network on a registrant's say-so"
             ));
         }
-        Ok(())
+        Ok(&self.public)
     }
 }
 
@@ -106,7 +129,7 @@ impl ReachBack {
 /// connection itself.
 #[must_use]
 pub fn is_internal(address: IpAddr) -> bool {
-    !ocpi_kit::types::UrlPolicy::default().permits_address(address)
+    !UrlPolicy::default().permits_address(address)
 }
 
 #[cfg(test)]
@@ -115,14 +138,14 @@ mod tests {
 
     #[tokio::test]
     async fn sr_045_sr_037_the_metadata_endpoint_is_never_reached() {
-        let guard = ReachBack::strict();
+        let guard = ReachBack::strict().unwrap();
         let refusal = guard
-            .admit("http://169.254.169.254/latest/meta-data")
+            .to("http://169.254.169.254/latest/meta-data")
             .await
             .expect_err("plain http to a link-local address");
         assert!(refusal.contains("not https"), "{refusal}");
         let refusal = guard
-            .admit("https://169.254.169.254/ocpi/versions")
+            .to("https://169.254.169.254/ocpi/versions")
             .await
             .expect_err("https does not make an internal address external");
         assert!(refusal.contains("internal address"), "{refusal}");
@@ -130,22 +153,29 @@ mod tests {
 
     #[tokio::test]
     async fn sr_045_sr_037_loopback_and_private_ranges_are_refused_unless_allowlisted() {
-        let guard = ReachBack::strict();
+        let guard = ReachBack::strict().unwrap();
         for url in [
             "https://127.0.0.1:8443/ocpi/versions",
             "https://10.0.0.7/ocpi/versions",
             "https://[::1]/ocpi/versions",
             "https://[::ffff:192.168.1.1]/ocpi/versions",
         ] {
-            assert!(guard.admit(url).await.is_err(), "{url}");
+            assert!(guard.to(url).await.is_err(), "{url}");
         }
-        let demo = ReachBack::allowing(["127.0.0.1"]);
-        assert_eq!(
-            demo.admit("http://127.0.0.1:9583/ocpi/versions").await,
-            Ok(())
-        );
+        let demo = ReachBack::allowing(["127.0.0.1", "::1"]).unwrap();
+        for url in [
+            "http://127.0.0.1:9583/ocpi/versions",
+            "http://[::1]:9583/ocpi/versions",
+        ] {
+            let client = demo.to(url).await.unwrap();
+            let policy = &client.config().url_policy;
+            assert!(policy.check(&url.parse().unwrap()).is_ok(), "{url}");
+            // The client that reaches the listed host reaches no other.
+            let other = "https://10.0.0.7/ocpi/versions".parse().unwrap();
+            assert!(policy.check(&other).is_err());
+        }
         assert!(
-            demo.admit("http://10.0.0.7/ocpi/versions").await.is_err(),
+            demo.to("http://10.0.0.7/ocpi/versions").await.is_err(),
             "the allowlist names hosts, not a licence for http"
         );
     }

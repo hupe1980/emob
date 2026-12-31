@@ -1,6 +1,6 @@
 [package]
 name        = "billd"
-description = "Closes billing periods: issues retail and partner invoices and corrections, numbers them and posts them to the ledger"
+description = "The billing daemon: partner invoices and cancellations, and closed customer months handed to the account system"
 publish     = false
 version.workspace      = true
 authors.workspace      = true
@@ -14,7 +14,7 @@ emob-billing = { workspace = true }
 emob-cdr     = { workspace = true }
 emob-core    = { workspace = true }
 emob-events = { workspace = true, features = ["envelope"] }
-emob-service = { workspace = true, features = ["webhook-client"] }
+emob-service = { workspace = true, features = ["agents"] }
 
 # The only manifest that may declare it: it takes a clock (`cargo xtask check-graph`).
 doubleentry  = { workspace = true }
@@ -39,11 +39,10 @@ tokio        = { workspace = true, features = ["rt-multi-thread", "macros", "sig
 tracing      = { workspace = true }
 
 [dev-dependencies]
-# The local identity provider signs the customers' tokens in tests.
-portald        = { path = "../portald", features = ["local-idp"] }
-emob-service = { workspace = true, features = ["dataschema", "oidc"] }
-# The published event schemas, held to what is sent.
-jsonschema     = { workspace = true }
+# emob's own agent prepares a cancellation at the real route.
+agentd         = { path = "../agentd" }
+# The local identity provider signs people in in tests.
+emob-service = { workspace = true, features = ["local-idp", "dataschema"] }
 # The invoice files, read back and validated.
 en16931        = { workspace = true }
 en16931-formats = { workspace = true }

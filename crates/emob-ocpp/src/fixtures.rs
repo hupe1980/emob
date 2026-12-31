@@ -1,32 +1,19 @@
-//! Real artefacts, from somebody else's document.
+//! Real artefacts from the Open Charge Alliance's application note: the example message of
+//! `[OCA SMV §5.2]`, its decoded record, and the published key. A test that signs its own
+//! message only shows that the code agrees with itself.
 //!
-//! # Why a fixture module rather than a constant beside each test
+//! The record is from a DZG GSH01.1K2L and has four features to read:
 //!
-//! Every test in this crate that signs its own message proves that the code
-//! agrees with itself, which is not the question. These three come out of the
-//! Open Charge Alliance's own application note — the example message of
-//! `[OCA SMV §5.2]`, its decoded record, and the key it is published with — and
-//! they are shared because several layers of the seam have to agree about the
-//! same bytes: the 1.6 nesting, the base64, the record, and the signature over
-//! it.
+//! - a `SignedMeterValueType` serialised as JSON into a `SampledValue.value` string, as in OCPP
+//!   1.6;
+//! - `RV` written as a quoted string, `"0.636"`;
+//! - a manufacturer OBIS register, `01-00:98.08.00.FF`, whose direction this crate does not
+//!   guess;
+//! - a top-level `"U"` array with the *lifetime* register, the cable resistance and the
+//!   duration `[OCMF §Extension Points]`.
 //!
-//! The record is a **DZG GSH01.1K2L**, a fifth vendor for this workspace's
-//! corpus, and it exercises four things a self-written fixture would not:
-//!
-//! - the OCPP 1.6 spelling, where a `SignedMeterValueType` is JSON serialised
-//!   into a `SampledValue.value` string;
-//! - `RV` written as a **quoted string** — `"0.636"`, not `0.636`;
-//! - a manufacturer OBIS register, `01-00:98.08.00.FF`, whose direction this
-//!   crate therefore refuses to guess;
-//! - a top-level `"U"` extension array carrying the *lifetime* register, the
-//!   cable resistance and the duration — the fields `[OCMF §Extension Points]`
-//!   reserves for a manufacturer, beside the `RD` that actually bills.
-//!
-//! And the one that matters most: the OCPP message's own `meterStop` is
-//! `108814`, the **lifetime** register in watt-hours. The billable quantity is
-//! the signed transaction difference, `0.636 kWh`. A CSMS billing
-//! `meterStop − meterStart` from the OCPP fields would bill a number nothing
-//! signed, off a register that is not the session's.
+//! The message's `meterStop` is `108814`, the lifetime register in watt-hours. The billable
+//! quantity is the signed difference, `0.636 kWh`.
 //!
 //! © Open Charge Alliance, CC BY-ND 4.0. Reproduced as a conformance fixture.
 

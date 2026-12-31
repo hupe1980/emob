@@ -1,612 +1,462 @@
-//! The notification `[38k §8(1)]` asks for, and what it refuses to contain.
+//! The `[38k §6]` notification: metered energy from public charge points.
 
-use crate::error::ThgError;
-use crate::factors::{DriveEfficiency, EmissionsBasis, MJ_PER_KWH, counting_factor};
-use emob_cdr::{Cdr, CdrLedger};
+use std::collections::BTreeMap;
+
 use emob_core::crossing::{Crossing, Note};
-use emob_core::obligation::{ObligationId, Status, assess};
-use emob_core::station::ChargePointProfile;
-use emob_core::{Direction, Energy, EvseId};
+use emob_core::station::{ChargePointProfile, FurtherIdentifiers};
+use emob_core::{Energy, EvseId, PartyId};
 use rust_decimal::Decimal;
-use std::collections::{BTreeMap, BTreeSet};
 use time::{Date, Month};
 
-/// The country whose electricity-tax territory `[38k §5(1)]` names.
-const TAX_TERRITORY: &str = "DE";
+use crate::announced::{EmissionValues, RenewableSource};
+use crate::error::{PointGap, ThgError};
+use crate::factors::{BATTERY_ELECTRIC, FIRST_COUNTED_YEAR, MJ_PER_KWH, counting_factor};
+use crate::withdrawn::Withdrawn;
 
-/// Who is filing, and for whose points `[38k §5(1) S. 2, §5(2)]`.
-///
-/// The third party is the operator itself, or a person the operator has
-/// designated in Textform — and **one** designated person per operator per
-/// obligation year. This crate can see the half of that rule which is inside
-/// one notification: a point whose operator has not designated this filer does
-/// not belong in it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct Attribution {
-    /// The third party filing the notification.
-    pub third_party: String,
-    /// The operator identifiers whose designation it holds — the operator part
-    /// of an EVSE ID `[AFIR Art. 20(1)]`, uppercased.
-    pub operators: BTreeSet<String>,
-}
-
-impl Attribution {
-    /// An operator filing for its own points.
-    #[must_use]
-    pub fn own(operator: &str) -> Self {
-        Self {
-            third_party: operator.to_ascii_uppercase(),
-            operators: BTreeSet::from([operator.to_ascii_uppercase()]),
-        }
-    }
-
-    /// A designated third party and the operators that designated it.
-    pub fn designated<I, S>(third_party: impl Into<String>, operators: I) -> Self
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<str>,
-    {
-        Self {
-            third_party: third_party.into(),
-            operators: operators
-                .into_iter()
-                .map(|o| o.as_ref().to_ascii_uppercase())
-                .collect(),
-        }
-    }
-
-    /// Whether the filer holds this operator's designation.
-    #[must_use]
-    pub fn covers(&self, operator: &str) -> bool {
-        self.operators.contains(&operator.to_ascii_uppercase())
-    }
-}
-
-/// The window `[38k §6(1) S. 2 Nr. 5]` asks for when the energy was not
-/// withdrawn across the whole obligation year.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct Window {
-    /// The first day a countable record started on.
-    #[cfg_attr(feature = "serde", serde(with = "emob_core::wire::date"))]
-    pub from: Date,
-    /// The last day a countable record ended on.
-    #[cfg_attr(feature = "serde", serde(with = "emob_core::wire::date"))]
-    pub to: Date,
-}
-
-/// One point's line in the notification `[38k §6(1) S. 2]`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct PointRecord {
-    /// Nr. 1 — the identification code the ID registration organisation
-    /// assigned `[AFIR Art. 20(1)]`.
-    pub evse_id: EvseId,
-    /// Nr. 3 — where the point is.
-    pub location: String,
-    /// Nr. 4 — the energetic quantity withdrawn for use in electric road
-    /// vehicles, determined in conformity with the measuring and calibration
-    /// law. Held in kilowatt-hours and reported in megawatt-hours.
-    pub energy: Energy,
-    /// Nr. 5 — the window the energy was withdrawn in, when it is **not** the
-    /// whole obligation year.
-    ///
-    /// `None` says "the whole year", which is the paragraph's own condition
-    /// for leaving the field out — not "unknown".
-    pub window: Option<Window>,
-    /// How many settled records the quantity came from. Not asked for, and
-    /// kept because a line nobody can trace back to sessions is a line nobody
-    /// can defend.
-    pub sessions: u32,
-}
-
-impl PointRecord {
-    /// Nr. 4's unit: the exact quantity in megawatt-hours.
-    ///
-    /// Exact rather than rounded. A meter states three decimals of a
-    /// kilowatt-hour on purpose, and dividing by a thousand is a decimal point
-    /// moving rather than an approximation.
-    #[must_use]
-    pub fn megawatt_hours(&self) -> Decimal {
-        self.energy.kwh() / Decimal::from(1000)
-    }
-}
-
-/// A `[38k §8(1)]` notification: every eligible point, its energy, and the
-/// three factors the emissions follow from.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct Claim {
-    /// The obligation year.
-    pub year: i32,
-    /// Who is filing, and for whom.
-    pub attribution: Attribution,
-    /// One line per point, ordered by identifier.
-    pub records: Vec<PointRecord>,
-    /// The emissions value and the announcement it came from.
-    pub basis: EmissionsBasis,
-    /// Anlage 3's adjustment factor.
-    pub efficiency: DriveEfficiency,
-}
-
-/// Which route of the Verordnung a notification is filed under.
-///
-/// The two are not a flag on one claim: `[38k §6]` counts metered kilowatt-hours
-/// at a **public** point and is filed by its operator or their designated third
-/// party; `[38k §7]` counts a published *Schätzwert* per registered battery-
-/// electric vehicle and is filed against a Zulassungsbescheinigung. This crate
-/// builds the first. The enum exists because the *deadlines* differ, and a
-/// deadline is the one fact about the second that is worth stating before the
-/// claim type exists.
+/// The two routes and their deadlines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
 pub enum Route {
-    /// `[38k §6]` — metered energy from publicly accessible charge points.
-    PublicChargePoints,
-    /// `[38k §7]` — the estimate route, *„in anderen Fällen"*.
-    EstimatedPerVehicle,
+    /// `[38k §6]`: metered energy from public charge points.
+    Points,
+    /// `[38k §7]`: a published estimate per battery-electric vehicle.
+    Vehicles,
 }
 
 impl Route {
-    /// The last day a notification for `year` may be filed under this route
-    /// `[38k §8(1) S. 1]`.
-    ///
-    /// > Der Dritte teilt der zuständigen Stelle … die energetischen Mengen des
-    /// > elektrischen Stroms mit, die 1. nach § 6 … entnommen wurde, **bis zum
-    /// > Ablauf des 28. Februar des Folgejahres** oder 2. nach § 7 … **bis zum
-    /// > Ablauf des 15. November des jeweiligen Verpflichtungsjahres**.
-    ///
-    /// The two dates are not variations of one rule and one of them is not even
-    /// in the following year: a `[38k §7]` claim is due **inside** the year it
-    /// is about, six weeks before that year ends. An operator that files both
-    /// routes on one calendar has to hold two dates, and this is them.
-    ///
-    /// The February date is a fixed day and not the end of the month, so a leap
-    /// year does **not** move it: 2028's notification is due 28 February 2029
-    /// and 2027's is due 28 February 2028, which is a leap year and has a 29th
-    /// the Verordnung does not give you.
+    /// The last day to notify `year` `[38k §8(1) S. 1]`: 28 February of the
+    /// following year for points, 15 November of the year itself for
+    /// vehicles. There is no late notification.
     ///
     /// # Panics
     ///
-    /// Only for a `year` at the edge of `time::Date`'s own supported range, at
-    /// which point the obligation year is not one anybody is filing for.
+    /// For a year [`Date`] cannot hold.
     #[must_use]
     pub fn deadline(self, year: i32) -> Date {
         match self {
-            Self::PublicChargePoints => Date::from_calendar_date(year + 1, Month::February, 28)
-                .expect("28 February is a date in every year"),
-            Self::EstimatedPerVehicle => Date::from_calendar_date(year, Month::November, 15)
-                .expect("15 November is a date in every year"),
+            Self::Points => Date::from_calendar_date(year + 1, Month::February, 28),
+            Self::Vehicles => Date::from_calendar_date(year, Month::November, 15),
         }
+        .expect("a calendar day")
     }
 
-    /// Whether a notification for `year` filed on `on` is still in time.
-    ///
-    /// Inclusive of the deadline itself — *„bis zum Ablauf des"* is the end of
-    /// that day, not its start.
+    /// Whether a notification of `year` on `on` is in time, the deadline's own
+    /// day included.
     #[must_use]
     pub fn in_time(self, year: i32, on: Date) -> bool {
         on <= self.deadline(year)
     }
 }
 
-impl Claim {
-    /// The route this claim is filed under — always `[38k §6]`, because that is
-    /// the claim this crate builds.
-    ///
-    /// Stated rather than assumed so that [`Self::deadline`] reads it from the
-    /// document instead of from the reader's memory, and so that a `[38k §7]`
-    /// claim can be added beside it without changing what this one means.
-    pub const ROUTE: Route = Route::PublicChargePoints;
+/// What `[38k §5(5)]` asks before electricity from a plant counts at the
+/// plant's own value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
+pub struct DirectEvidence {
+    /// The plant is behind the same grid connection point.
+    pub same_connection_point: bool,
+    /// The metering point operator's quarter-hourly values show simultaneous
+    /// generation and consumption.
+    pub quarter_hourly: bool,
+    /// The declaration on the duty of care is signed.
+    pub duty_of_care: bool,
+}
 
-    /// The last day this notification may be filed `[38k §8(1) S. 1 Nr. 1]`.
-    ///
-    /// A date rather than a check, because a domain crate reads no clock: the
-    /// service that files compares it against today, and a replay two years
-    /// later gets the same answer it got then.
+impl DirectEvidence {
+    /// Whether all of it is held.
     #[must_use]
-    pub fn deadline(&self) -> Date {
-        Self::ROUTE.deadline(self.year)
-    }
-
-    /// Whether filing on `on` is in time.
-    ///
-    /// The whole of what a missed deadline costs is the claim: there is no late
-    /// filing and no partial credit, and a year of a fleet's public
-    /// kilowatt-hours is a five- or six-figure sum. `[38k §8(5)]` adds the other
-    /// way it is lost — *„Mitteilungen … die unvollständig sind, werden von der
-    /// zuständigen Stelle abgelehnt"* — which is what every refusal in
-    /// [`ClaimBuilder`] is for.
-    #[must_use]
-    pub fn in_time(&self, on: Date) -> bool {
-        Self::ROUTE.in_time(self.year, on)
-    }
-
-    /// The energetic quantity across every point, in megawatt-hours
-    /// `[38k §6(1) S. 2 Nr. 4]`.
-    #[must_use]
-    pub fn megawatt_hours(&self) -> Decimal {
-        self.records.iter().map(PointRecord::megawatt_hours).sum()
-    }
-
-    /// The quantity as it enters the reference-value calculation — multiplied
-    /// by the year's factor `[38k §5(3) S. 1]`.
-    ///
-    /// # Panics
-    ///
-    /// If [`Self::year`] states a year `[38k §5(3)]` counts nothing in — before
-    /// [`crate::factors::FIRST_COUNTED_YEAR`]. [`ClaimBuilder`] refuses one, so
-    /// no claim this crate assembles can reach it; the fields are public, so a
-    /// claim deserialised from a store or written by hand can. That is a
-    /// document nobody may file, and it is better to say so than to return a
-    /// number for a year the Verordnung has none for.
-    #[must_use]
-    pub fn counted_megawatt_hours(&self) -> Decimal {
-        let factor = counting_factor(self.year).expect("the year was checked at construction");
-        self.megawatt_hours() * factor
-    }
-
-    /// The greenhouse-gas emissions of that electricity, in kilograms of CO₂
-    /// equivalent `[38k §5(3) S. 2]`.
-    ///
-    /// The energetic quantity, times the year's factor, times the announced
-    /// emissions value, times Anlage 3's drive-efficiency factor. Exact
-    /// decimal throughout: the conversion to megajoules is `× 3.6`, which is
-    /// exact, so nothing here is an approximation and two runs agree to the
-    /// last digit.
-    ///
-    /// What this is **not** is the quota an operator sells. That is the
-    /// difference against the reference value in § 37a of the
-    /// Bundes-Immissionsschutzgesetz, which is the competent authority's
-    /// arithmetic and not this Verordnung's — so this crate stops at the
-    /// figure the Verordnung defines.
-    #[must_use]
-    pub fn emissions_kg_co2e(&self) -> Decimal {
-        let mj = self.counted_megawatt_hours() * Decimal::from(1000) * MJ_PER_KWH;
-        mj * self.basis.grams_co2e_per_mj() * self.efficiency.factor() / Decimal::from(1000)
+    pub const fn is_complete(self) -> bool {
+        self.same_connection_point && self.quarter_hourly && self.duty_of_care
     }
 }
 
-/// Builds a notification out of profiles and settled records, refusing what
-/// `[38k §6(3)]` makes ineligible instead of quietly including it.
+/// Electricity a point took directly from a renewable plant in one year.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct DirectSupply {
+    /// The plant's source.
+    pub source: RenewableSource,
+    /// How much of the point's energy came from it.
+    pub energy: Energy,
+    /// The number written on the file of evidence (column Q).
+    pub proof: String,
+    /// What is held.
+    pub evidence: DirectEvidence,
+}
+
+impl DirectSupply {
+    /// Whether it counts at the plant's own value: energy, a number and every
+    /// proof `[38k §5(5)]`.
+    #[must_use]
+    pub fn is_proved(&self) -> bool {
+        !self.energy.is_zero() && self.evidence.is_complete() && !self.proof.trim().is_empty()
+    }
+}
+
+/// Where a point stands, in the form's columns.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct Address {
+    /// Street.
+    pub street: String,
+    /// House number.
+    pub house_number: String,
+    /// Postal code.
+    pub postal_code: String,
+    /// City.
+    pub city: String,
+}
+
+impl Address {
+    fn is_complete(&self) -> bool {
+        [
+            &self.street,
+            &self.house_number,
+            &self.postal_code,
+            &self.city,
+        ]
+        .iter()
+        .all(|part| !part.trim().is_empty())
+    }
+}
+
+/// Who operates the points, and who notifies for them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct Operator {
+    /// The party its EVSE-IDs name.
+    pub party: PartyId,
+    /// Its name as notified to the Bundesnetzagentur (column B).
+    pub name: String,
+    /// When it designated a third party in text form `[38k §5(2)]` (column R);
+    /// `None` when it notifies itself.
+    #[cfg_attr(feature = "serde", serde(with = "emob_core::wire::date::option"))]
+    pub designated_on: Option<Date>,
+}
+
+/// A point as the notification needs it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Point {
+    /// Its profile: accessibility, register notice and quota posture.
+    pub profile: ChargePointProfile,
+    /// The register's id for it (column C).
+    pub register_id: Option<String>,
+    /// Where it stands.
+    pub address: Address,
+    /// What it took directly from a renewable plant.
+    pub direct: Option<DirectSupply>,
+}
+
+impl Point {
+    /// Every condition the point misses, none when it counts.
+    ///
+    /// The parts of [`emob_core::obligation::ObligationId::ThgEligibility`],
+    /// then the form's mandatory columns `[38k §8(5)]`, then the energy stated
+    /// from a plant.
+    #[must_use]
+    pub fn gaps(
+        &self,
+        operator: &Operator,
+        values: Option<&EmissionValues>,
+        withdrawn: &Withdrawn,
+    ) -> Vec<PointGap> {
+        let profile = &self.profile;
+        let evse = &profile.evse_id;
+        // Nothing else is worth fixing on a point the paragraph never reaches.
+        if evse.country_code() != "DE" {
+            return vec![PointGap::OutsideGermany];
+        }
+        if evse.operator_id() != operator.party.party_id()
+            || evse.country_code() != operator.party.country_code()
+        {
+            return vec![PointGap::OtherOperator];
+        }
+        if !profile.is_public() {
+            return vec![PointGap::NotPublic];
+        }
+        let quota = &profile.quota;
+        let mut gaps: Vec<PointGap> = [
+            (
+                profile.registration.commissioning_notified_on.is_none(),
+                PointGap::NotNotified,
+            ),
+            (!quota.publication.is_public(), PointGap::NotPublished),
+            (
+                !quota.conformity_declared,
+                PointGap::NoConformityDeclaration,
+            ),
+            (!quota.operator_code_assigned, PointGap::NoOperatorCode),
+            (
+                quota.further_identifiers == FurtherIdentifiers::Missing,
+                PointGap::NoFurtherIdentifier,
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(missing, gap)| missing.then_some(gap))
+        .collect();
+        if self
+            .register_id
+            .as_ref()
+            .is_none_or(|id| id.trim().is_empty())
+        {
+            gaps.push(PointGap::NoRegisterId);
+        }
+        if !self.address.is_complete() {
+            gaps.push(PointGap::NoAddress);
+        }
+        if self
+            .direct
+            .as_ref()
+            .is_some_and(|direct| direct.energy.kwh() > withdrawn.signed.kwh())
+        {
+            gaps.push(PointGap::DirectExceedsMeasured);
+        }
+        // Filing is final, so a proved supply waits for its value rather than
+        // counting at the grid's.
+        if self
+            .direct
+            .as_ref()
+            .filter(|direct| direct.is_proved())
+            .zip(values)
+            .is_some_and(|(direct, values)| values.of(direct.source).is_none())
+        {
+            gaps.push(PointGap::NoSourceValue);
+        }
+        gaps
+    }
+}
+
+/// One point's line `[38k §6(1) S. 2]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct PointRecord {
+    /// The full EVSE-ID (Nr. 1 and 2) `[BAnz AT 30.06.2026 B9]`.
+    pub evse_id: EvseId,
+    /// The register's id.
+    pub register_id: String,
+    /// The rated power, in kW.
+    pub rated_power_kw: Decimal,
+    /// Where it stands (Nr. 3).
+    pub address: Address,
+    /// The signed energy of the year (Nr. 4), whatever its source.
+    pub energy: Energy,
+    /// The share that came directly from a renewable plant, with its evidence.
+    pub direct: Option<DirectSupply>,
+    /// The first day energy was withdrawn (Nr. 5).
+    #[cfg_attr(feature = "serde", serde(with = "emob_core::wire::date"))]
+    pub from: Date,
+    /// The last day energy was withdrawn (Nr. 5).
+    #[cfg_attr(feature = "serde", serde(with = "emob_core::wire::date"))]
+    pub to: Date,
+    /// The records the energy came from.
+    pub sessions: u32,
+}
+
+impl PointRecord {
+    /// The energy from the grid, in `MWh`.
+    #[must_use]
+    pub fn grid_mwh(&self) -> Decimal {
+        mwh(self.energy.kwh()) - self.direct_mwh()
+    }
+
+    /// The energy directly from a plant, in `MWh`.
+    #[must_use]
+    pub fn direct_mwh(&self) -> Decimal {
+        self.direct
+            .as_ref()
+            .map_or(Decimal::ZERO, |direct| mwh(direct.energy.kwh()))
+    }
+}
+
+/// Exact: a decimal point moves.
+pub(crate) fn mwh(kwh: Decimal) -> Decimal {
+    (kwh / Decimal::ONE_THOUSAND).normalize()
+}
+
+/// `[38k §5(3) S. 2]`: counted `MWh` × 3 600 MJ × kg `CO₂e` per GJ × 0.4, in kg.
+/// One GJ is 1 000 MJ, so `MWh` × 3.6 is GJ.
+pub(crate) fn emissions_kg(counted_mwh: Decimal, kg_per_gj: Decimal) -> Decimal {
+    (counted_mwh * MJ_PER_KWH * kg_per_gj * BATTERY_ELECTRIC).normalize()
+}
+
+/// A `[38k §6]` notification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct Claim {
+    /// The obligation year.
+    pub year: i32,
+    /// Whose points they are, and who notifies.
+    pub operator: Operator,
+    /// One line per point, by identifier.
+    pub records: Vec<PointRecord>,
+    /// The announced values it is calculated with.
+    pub values: EmissionValues,
+}
+
+impl Claim {
+    /// The last day to file it.
+    #[must_use]
+    pub fn deadline(&self) -> Date {
+        Route::Points.deadline(self.year)
+    }
+
+    /// The energy withdrawn, in `MWh`: what the form states.
+    #[must_use]
+    pub fn megawatt_hours(&self) -> Decimal {
+        self.records.iter().map(|r| mwh(r.energy.kwh())).sum()
+    }
+
+    /// The energy as it counts, in `MWh`: the authority multiplies, not the
+    /// form.
+    #[must_use]
+    pub fn counted_megawatt_hours(&self) -> Decimal {
+        self.megawatt_hours() * self.factor()
+    }
+
+    /// The emissions the certificate will state `[38k §8(2)]`, in kg `CO₂e`.
+    ///
+    /// Not a price: what the quota is worth depends on a fuel supplier's whole
+    /// balance (§ 37a `BImSchG`).
+    #[must_use]
+    pub fn emissions_kg_co2e(&self) -> Decimal {
+        self.records
+            .iter()
+            .map(|record| {
+                let grid = emissions_kg(record.grid_mwh() * self.factor(), self.values.grid);
+                let direct = record.direct.as_ref().map_or(Decimal::ZERO, |direct| {
+                    emissions_kg(
+                        record.direct_mwh() * self.factor(),
+                        self.values.of(direct.source).unwrap_or(self.values.grid),
+                    )
+                });
+                grid + direct
+            })
+            .sum()
+    }
+
+    /// Zero for a year without one, which no builder admits.
+    fn factor(&self) -> Decimal {
+        counting_factor(self.year).unwrap_or_default()
+    }
+}
+
+/// Builds a [`Claim`] point by point.
 #[derive(Debug, Clone)]
 pub struct ClaimBuilder {
     year: i32,
-    attribution: Attribution,
-    basis: EmissionsBasis,
-    efficiency: DriveEfficiency,
+    operator: Operator,
+    values: EmissionValues,
     records: BTreeMap<String, PointRecord>,
     notes: Vec<Note>,
 }
 
 impl ClaimBuilder {
-    /// A notification for one obligation year, on one announced basis.
+    /// A notification for the year `values` were announced for.
     ///
     /// # Errors
     ///
-    /// [`ThgError::YearNotCounted`] for a year `[38k §5(3)]` states no factor
-    /// for, and [`ThgError::SourceNotYetCountable`] for a renewable basis whose
-    /// source does not count yet.
-    pub fn new(
-        year: i32,
-        attribution: Attribution,
-        basis: EmissionsBasis,
-        efficiency: DriveEfficiency,
-    ) -> Result<Self, ThgError> {
-        if counting_factor(year).is_none() {
+    /// [`ThgError::YearNotCounted`] and [`ThgError::Implausible`].
+    pub fn new(operator: Operator, values: EmissionValues) -> Result<Self, ThgError> {
+        if counting_factor(values.year).is_none() {
             return Err(ThgError::YearNotCounted {
-                year,
-                first: crate::factors::FIRST_COUNTED_YEAR,
+                year: values.year,
+                first: FIRST_COUNTED_YEAR,
             });
         }
-        basis.usable_in(year)?;
+        values.check()?;
         Ok(Self {
-            year,
-            attribution,
-            basis,
-            efficiency,
+            year: values.year,
+            operator,
+            values,
             records: BTreeMap::new(),
             notes: Vec::new(),
         })
     }
 
-    /// The obligation year's first and last day.
-    #[must_use]
-    fn bounds(&self) -> (Date, Date) {
-        let first = Date::from_calendar_date(self.year, Month::January, 1)
-            .expect("1 January is a date in every year");
-        let last = Date::from_calendar_date(self.year, Month::December, 31)
-            .expect("31 December is a date in every year");
-        (first, last)
-    }
-
-    /// Add one point and the records that ran on it.
-    ///
-    /// The ledger is read through [`CdrLedger::live`], so a corrected record
-    /// contributes once and the superseded original contributes nothing — the
-    /// same rule `emob-billing` applies, for the same reason.
+    /// Add a point and what it withdrew in the year. A point that counts but
+    /// withdrew nothing gets no line and a note.
     ///
     /// # Errors
     ///
-    /// [`ThgError::NotPublic`] and [`ThgError::NotEligible`] for a point
-    /// `[38k §6(3)]` refuses, [`ThgError::OutsideTaxTerritory`] for a point
-    /// outside Germany, [`ThgError::NoAgreement`] for one whose operator has
-    /// not designated this filer, and [`ThgError::Unmeasured`] for a record
-    /// carrying energy no meter signed.
-    pub fn point(
-        &mut self,
-        profile: &ChargePointProfile,
-        location: impl Into<String>,
-        ledger: &CdrLedger,
-    ) -> Result<(), ThgError> {
-        let id = profile.evse_id.canonical().to_string();
-
-        if profile.evse_id.country_code() != TAX_TERRITORY {
-            return Err(ThgError::OutsideTaxTerritory {
-                evse_id: id,
-                country: profile.evse_id.country_code().to_string(),
-            });
+    /// [`ThgError::PointRefused`] with every gap, and [`ThgError::PointTwice`].
+    pub fn point(&mut self, point: &Point, withdrawn: &Withdrawn) -> Result<(), ThgError> {
+        let evse_id = point.profile.evse_id.clone();
+        let id = evse_id.canonical().to_string();
+        let gaps = point.gaps(&self.operator, Some(&self.values), withdrawn);
+        if !gaps.is_empty() {
+            return Err(ThgError::PointRefused { evse_id: id, gaps });
         }
-        if !self.attribution.covers(profile.evse_id.operator_id()) {
-            return Err(ThgError::NoAgreement {
-                third_party: self.attribution.third_party.clone(),
-                operator: profile.evse_id.operator_id().to_string(),
-                evse_id: id,
-            });
-        }
-
-        // Judged on the last day of the obligation year: a point that became
-        // eligible in March is eligible for the year, and the records outside
-        // its window are excluded by date rather than by verdict.
-        let (first, last) = self.bounds();
-        let assessment = assess(profile, last);
-        match assessment.status_of(ObligationId::ThgEligibility) {
-            Some(Status::Satisfied) => {}
-            Some(Status::NotApplicable) => return Err(ThgError::NotPublic { evse_id: id }),
-            _ => {
-                let remedy = assessment
-                    .failing()
-                    .find(|f| f.obligation.id == ObligationId::ThgEligibility)
-                    .map_or_else(
-                        || "the duty is not in force on this date".to_string(),
-                        |f| f.obligation.remedy.to_string(),
-                    );
-                return Err(ThgError::NotEligible {
-                    evse_id: id,
-                    remedy,
-                });
-            }
-        }
-
-        let Contribution {
-            energy,
-            sessions,
-            earliest,
-            latest,
-        } = self.contribution(profile, ledger, first, last)?;
-
-        if sessions == 0 {
-            self.notes.push(Note::new(
-                format!("/records/{id}"),
-                "no countable record in the obligation year, so the point has no line".to_string(),
-            ));
-            return Ok(());
-        }
-
-        // Nr. 5 is stated only when the window is narrower than the year.
-        let window = match (earliest, latest) {
-            (Some(from), Some(to)) if from > first || to < last => Some(Window { from, to }),
-            _ => None,
-        };
-
-        // `[38k §8(1) S. 3]`: one notification per point per obligation year.
-        // A second line for a point already in this notification is the same
-        // rule one level down, and letting it overwrite loses the first
-        // window's energy without failing anything.
         if self.records.contains_key(&id) {
-            return Err(ThgError::PointAlreadyReported { evse_id: id });
+            return Err(ThgError::PointTwice { evse_id: id });
         }
+        let mut note =
+            |reason: String| self.notes.push(Note::new(format!("/records/{id}"), reason));
+        if withdrawn.unsigned_sessions > 0 {
+            note(format!(
+                "{} in {} records has no verified signature and does not count `[38k §6(3) Nr. 2]`",
+                withdrawn.unsigned, withdrawn.unsigned_sessions
+            ));
+        }
+        if !withdrawn.fed_back.is_zero() {
+            note(format!(
+                "{} was fed back and does not count `[38k §5(1)]`",
+                withdrawn.fed_back
+            ));
+        }
+        let Some((from, to)) = withdrawn.days() else {
+            note("no signed energy in this year, so no line".to_owned());
+            return Ok(());
+        };
+        let direct = point
+            .direct
+            .clone()
+            .filter(|direct| !direct.energy.is_zero())
+            .filter(|direct| {
+                let proved = direct.is_proved();
+                if !proved {
+                    note(format!(
+                        "{} from {} lacks its evidence and counts at the grid value `[38k §5(5) S. 6]`",
+                        direct.energy,
+                        direct.source.form_word()
+                    ));
+                }
+                proved
+            });
         self.records.insert(
             id,
             PointRecord {
-                evse_id: profile.evse_id.clone(),
-                location: location.into(),
-                energy,
-                window,
-                sessions,
+                evse_id,
+                register_id: point.register_id.clone().unwrap_or_default(),
+                rated_power_kw: point.profile.rated_power_kw,
+                address: point.address.clone(),
+                energy: withdrawn.signed,
+                direct,
+                from,
+                to,
+                sessions: withdrawn.sessions,
             },
         );
         Ok(())
     }
 
-    /// What one point's records contribute to this obligation year.
-    ///
-    /// Split out of [`Self::point`] because it is the half that reads the
-    /// ledger, and the half above it reads the calendar: a point is eligible or
-    /// it is not, and *then* its records are counted.
+    /// The notification, with a note for everything that did not reach it.
     ///
     /// # Errors
     ///
-    /// [`ThgError::Unmeasured`] for a contributing record carrying energy no
-    /// meter signed `[38k §6(3) Nr. 2]`.
-    fn contribution(
-        &mut self,
-        profile: &ChargePointProfile,
-        ledger: &CdrLedger,
-        first: Date,
-        last: Date,
-    ) -> Result<Contribution, ThgError> {
-        let id = profile.evse_id.canonical().to_string();
-        let mut out = Contribution::default();
-
-        for cdr in ledger.live().filter(|c| c.evse_id == profile.evse_id) {
-            if cdr.direction != Direction::Import {
-                self.notes.push(Note::new(
-                    format!("/records/{id}"),
-                    format!(
-                        "{} is an export: `[38k §5(1)]` counts electricity withdrawn for use in the vehicle",
-                        cdr.key.id
-                    ),
-                ));
-                continue;
-            }
-
-            // The energy this record withdrew **inside the obligation year**,
-            // period by period — not the whole record because it happened to
-            // start inside it. See `energy_in_year`.
-            let (inside, outside) = energy_in_year(cdr, first, last);
-            if inside.is_zero() {
-                continue;
-            }
-
-            // Asked only of a record that contributes. A record from another
-            // year is not this notification's to vouch for.
-            //
-            // **Present is not verified.** `[38k §6(3) Nr. 2]` wants the energy
-            // determined in conformity with metrology law, which is exactly the
-            // question `emob-eichrecht` already answered — and asking only
-            // whether an `EvidenceRef` exists asks the weaker half of it. A
-            // record whose chain did not hold up carries one, says
-            // `energy_billable: false`, and is refused for money by the CDR
-            // builder and by `priced`. Asking whether an `EvidenceRef` merely
-            // **exists** admits it — into a file whose whole claim is that only
-            // signed kilowatt-hours reach it. Evidence that is present and
-            // failed is worse than evidence that is absent (D231).
-            let signed = cdr
-                .evidence
-                .as_ref()
-                .is_some_and(|evidence| evidence.energy_billable);
-            if !signed {
-                return Err(ThgError::Unmeasured {
-                    cdr: cdr.key.id.to_string(),
-                });
-            }
-
-            if !outside.is_zero() {
-                self.notes.push(Note::new(
-                    format!("/records/{id}"),
-                    format!(
-                        "{} spans the turn of the obligation year: {inside} of it was withdrawn \
-                         in {}, and {outside} belongs to the neighbouring year and is filed \
-                         there. The record's own total is the sum of the two, so a THG file and \
-                         a billing file will state different figures for this session on purpose \
-                         `[38k §5(1)]`",
-                        cdr.key.id, self.year
-                    ),
-                ));
-            }
-
-            out.energy = sum(out.energy, inside);
-            out.sessions += 1;
-            // The day a period withdrew on is the day its quarter hour
-            // **began**, for both bounds. A settlement period is half-open, so
-            // the one running 23:45 to 00:00 withdrew nothing on the 1st — and
-            // reading its exclusive end as an inclusive day would state a
-            // window ending in a year this notification does not report.
-            for period in periods_in_year(cdr, first, last) {
-                let day = period.quarter_hour.start().date();
-                out.earliest = Some(out.earliest.map_or(day, |e: Date| e.min(day)));
-                out.latest = Some(out.latest.map_or(day, |l: Date| l.max(day)));
-            }
-        }
-
-        Ok(out)
-    }
-
-    /// The notification, and the account of what did not reach it.
-    ///
-    /// # Errors
-    ///
-    /// [`ThgError::NothingToReport`] when no point contributed.
+    /// [`ThgError::NothingToReport`].
     pub fn build(self) -> Result<Crossing<Claim>, ThgError> {
         if self.records.is_empty() {
             return Err(ThgError::NothingToReport);
         }
-        let claim = Claim {
+        let mut crossing = Crossing::lossless(Claim {
             year: self.year,
-            attribution: self.attribution,
+            operator: self.operator,
             records: self.records.into_values().collect(),
-            basis: self.basis,
-            efficiency: self.efficiency,
-        };
-        let mut crossing = Crossing::lossless(claim);
+            values: self.values,
+        });
         crossing.absorb_notes("", self.notes);
         Ok(crossing)
     }
-}
-
-/// One point's contribution to one obligation year.
-#[derive(Debug, Default)]
-struct Contribution {
-    energy: Energy,
-    sessions: u32,
-    earliest: Option<Date>,
-    latest: Option<Date>,
-}
-
-/// Adding two energies cannot fail here: both are non-negative by
-/// construction, and the sum of two non-negative decimals is one.
-fn sum(total: Energy, more: Energy) -> Energy {
-    Energy::from_kwh(total.kwh() + more.kwh())
-        .expect("the sum of two non-negative energies is non-negative")
-}
-
-/// The charging periods of a record that fall inside an obligation year.
-///
-/// # Which instant puts a period in a year
-///
-/// The **start** of its quarter hour. `[38k §5(1)]` counts the electricity
-/// *withdrawn* in the obligation year, and the quarter hour running 23:45 to
-/// 00:00 on 31 December withdrew its energy on 31 December — whatever it is
-/// labelled.
-///
-/// That distinction is load-bearing here, because German metrology labels a
-/// Messperiode by its **end** `[PTB-A 50.7 §3.1.7.2]`, so the same quarter hour
-/// appears in an MSCONS load profile under `2027-01-01T00:00`. Reading
-/// [`QuarterHour::metering_timestamp`] here would move a whole quarter hour of
-/// every New Year's Eve into the following obligation year — the same
-/// fifteen-minute shift that error causes on the market side, arriving as a tax
-/// question instead of an allocation one.
-fn periods_in_year(
-    cdr: &Cdr,
-    first: Date,
-    last: Date,
-) -> impl Iterator<Item = &emob_cdr::ChargingPeriod> {
-    cdr.periods.iter().filter(move |period| {
-        let day = period.quarter_hour.start().date();
-        day >= first && day <= last
-    })
-}
-
-/// A record's energy split at the turn of the obligation year: what was
-/// withdrawn inside it, and what was not.
-///
-/// # Why a session is not attributed whole
-///
-/// A charge that begins at 23:45 on 31 December and ends at 00:15 on 1 January
-/// withdrew half its energy in each obligation year. Attributing the record to
-/// the year it *started* in — which is what a `started_at` filter does — files
-/// the January half under December and files nothing at all in January, so the
-/// operator loses the quota on it and the notification states a figure for a
-/// year in which that electricity was not withdrawn.
-///
-/// The workspace already holds the answer: a CDR carries the quarter-hour
-/// periods `emob_session::split` produced, and that split **conserves
-/// exactly**. So the two halves sum to the record's own total to the last
-/// digit, and a session that does not cross the boundary yields its whole
-/// energy on one side and zero on the other — the ordinary case, unchanged.
-fn energy_in_year(cdr: &Cdr, first: Date, last: Date) -> (Energy, Energy) {
-    let mut inside = Energy::ZERO;
-    let mut outside = Energy::ZERO;
-    for period in &cdr.periods {
-        let day = period.quarter_hour.start().date();
-        if day >= first && day <= last {
-            inside = sum(inside, period.energy);
-        } else {
-            outside = sum(outside, period.energy);
-        }
-    }
-    (inside, outside)
 }

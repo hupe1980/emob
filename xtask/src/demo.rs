@@ -1,28 +1,24 @@
-//! `cargo xtask demo` — six services, simulated stations and two roaming peers on loopback.
+//! `cargo xtask demo`: seven services, simulated stations and two roaming peers on
+//! loopback.
 //!
-//! One process runs the charging estate, staff desk, customer portal and the account system's receiver.
-//! It writes a seeded `estate.toml` for **Stadtwerke
-//! Musterstadt eMobility** (one site, three charge points on OCPP 1.6, 2.0.1
-//! and 2.1, one `emob-sim` meter each, security profile 2 over `just dev-ca`'s
-//! throwaway TLS); starts the six services through
-//! the very `daemon::run` each `main` calls (FR-003); registers `ocpi-kit`'s
-//! `MockPeer` as two roaming partners; connects three `ocpp-kit` stations over
-//! `wss://`; and plays a morning on one simulated clock — seven sessions
-//! billed, one signed value tampered with and refused, one blocked card, one
-//! card uid both partners hold. Then
-//! it closes the month with `billd`'s own calendar function and keeps running
-//! until Ctrl-C.
+//! One process runs the charging estate, staff desk, customer portal and the account
+//! system's receiver. It writes a seeded `estate.toml` for **Stadtwerke Musterstadt
+//! eMobility** (one site, three charge points on OCPP 1.6, 2.0.1 and 2.1, one `emob-sim`
+//! meter each, security profile 2 over `just dev-ca`'s throwaway TLS); starts the
+//! services through the `run` each `main` calls; registers `ocpi-kit`'s `MockPeer` as two
+//! roaming partners; connects three `ocpp-kit` stations over `wss://`; and plays a
+//! morning on one simulated clock: seven sessions billed, one signed value tampered with
+//! and refused, one blocked card, one card uid both partners hold, one faulted station an
+//! agent resets. Then it closes the month with `billd`'s own calendar function and keeps
+//! running until Ctrl-C.
 //!
-//! `--check` plays the same story at full speed and asserts every outcome it
-//! printed (SR-078): CI runs it on every push.
+//! `--check` plays the same story at full speed and asserts every outcome it printed; CI
+//! runs it on every push.
 //!
-//! # Loopback, and nothing that outlives it
-//!
-//! Every listener binds a loopback address and a non-loopback `--listen` is
-//! refused before anything binds (SR-070). Every secret is minted for this run
-//! and lives only in this process (SR-071); the one printed is the operator
-//! token inside the Heute link (SR-072, SR-074). Journals live in a scratch
-//! directory removed on exit (SR-073).
+//! Every listener binds a loopback address and a non-loopback `--listen` is refused
+//! before anything binds. Every secret is minted for this run, lives only in this process
+//! and is never printed: the desk and the portal are opened by signing in at the demo's
+//! own identity provider. Journals live in a scratch directory removed on exit.
 
 mod account_system;
 mod agent;
@@ -121,11 +117,11 @@ fn parse(args: &[String]) -> Result<Options, Refusal> {
             other => return Err(usage(format!("{other}: not an option of cargo xtask demo"))),
         }
     }
-    // SR-070: refused before anything binds.
+    // Refused before anything binds.
     if !options.listen.is_loopback() {
         return Err(usage(format!(
-            "--listen {}: the demo binds loopback only — it hands out an operator token \
-             and station passwords, throwaway ones, and they stay on this machine",
+            "--listen {}: the demo binds loopback only — its provider signs in whoever asks, \
+             and that stays on this machine",
             options.listen
         )));
     }
@@ -163,7 +159,7 @@ fn speed(text: &str) -> Result<Speed, String> {
     }
 }
 
-/// SR-075 / SR-076: the dev CA's material is there, and its key is not.
+/// The dev CA's material is there, and its key is not.
 fn tls_material(dir: &Path) -> Result<(), Refusal> {
     for file in ["ca.pem", "server.pem", "server.key"] {
         if !dir.join(file).is_file() {
@@ -190,7 +186,7 @@ fn tls_material(dir: &Path) -> Result<(), Refusal> {
     Ok(())
 }
 
-// ── secrets (SR-071) ────────────────────────────────────────────────────────
+// ── secrets ────────────────────────────────────────────────────────
 
 fn random_hex(bytes: usize) -> String {
     let mut buffer = vec![0_u8; bytes];
@@ -200,10 +196,8 @@ fn random_hex(bytes: usize) -> String {
 
 /// Everything secret this run holds, minted now.
 struct Secrets {
-    operator: String,
-    desk_read: String,
-    /// The portal's client secret at the demo's identity provider.
-    customer: String,
+    /// The desk's and the portal's client secret at the demo's provider.
+    client: String,
     service: String,
     webhook: String,
     token_a: String,
@@ -211,12 +205,9 @@ struct Secrets {
     /// The second partner's Token A and Token B.
     second_tokens: [String; 2],
     data_keys: [String; 4],
-    signing_keys: [String; 4],
+    signing_keys: [String; 5],
     konto_signing: String,
     konto_token: String,
-    agent_token: String,
-    /// The agent's Ed25519 seed, in hex.
-    agent_key: String,
     passwords: [String; 3],
 }
 
@@ -225,9 +216,7 @@ impl Secrets {
         let mut webhook = vec![0_u8; 24];
         getrandom::fill(&mut webhook).expect("the OS random number generator");
         Self {
-            operator: random_hex(16),
-            desk_read: random_hex(16),
-            customer: random_hex(32),
+            client: random_hex(32),
             service: random_hex(16),
             webhook: format!(
                 "whsec_{}",
@@ -244,16 +233,20 @@ impl Secrets {
                 base64::engine::general_purpose::STANDARD.encode(random_hex(12))
             ),
             konto_token: random_hex(16),
-            agent_token: random_hex(16),
-            agent_key: random_hex(32),
         }
     }
 
     fn env(&self) -> Env {
-        let mut values: BTreeMap<&'static str, String> = [
-            (estate::env::OPERATOR, self.operator.clone()),
-            ("EMOB_PORTAL_CLIENT_SECRET", self.customer.clone()),
-            (estate::env::DESK_READ, self.desk_read.clone()),
+        let agents = agent::names();
+        let agents = agents.iter().flat_map(|name| {
+            [
+                (agent::secret(name), self.client.clone()),
+                (agent::signing(name), agent::seed(name).to_owned()),
+            ]
+        });
+        let mut values: BTreeMap<String, String> = [
+            (estate::env::DESK_CLIENT, self.client.clone()),
+            (estate::env::PORTAL_CLIENT, self.client.clone()),
             (estate::env::SERVICE, self.service.clone()),
             (estate::env::WEBHOOK, self.webhook.clone()),
             (estate::env::TOKEN_A, self.token_a.clone()),
@@ -266,32 +259,30 @@ impl Secrets {
                 crate::account_system::PRODUCER_TOKEN,
                 self.konto_token.clone(),
             ),
-            (agent::TOKEN_ENV, self.agent_token.clone()),
         ]
         .into_iter()
+        .map(|(name, value)| (name.to_owned(), value))
+        .chain(agents)
         .collect();
         for (name, key) in estate::env::DATA_KEYS.iter().zip(&self.data_keys) {
-            values.insert(name, key.clone());
+            values.insert((*name).to_owned(), key.clone());
         }
         for (name, key) in estate::env::SIGNING_KEYS.iter().zip(&self.signing_keys) {
-            values.insert(name, key.clone());
+            values.insert((*name).to_owned(), key.clone());
         }
         Arc::new(move |name| values.get(name).cloned())
     }
 
-    /// Every secret but the operator token, which the Heute link carries.
+    /// Every secret.
     fn never_printed(&self) -> Vec<&str> {
         let mut all = vec![
-            self.desk_read.as_str(),
-            self.customer.as_str(),
+            self.client.as_str(),
             self.service.as_str(),
             self.webhook.as_str(),
             self.token_a.as_str(),
             self.token_b.as_str(),
             self.konto_signing.as_str(),
             self.konto_token.as_str(),
-            self.agent_token.as_str(),
-            self.agent_key.as_str(),
         ];
         all.extend(self.second_tokens.iter().map(String::as_str));
         all.extend(self.data_keys.iter().map(String::as_str));
@@ -300,12 +291,10 @@ impl Secrets {
         all
     }
 
-    /// What no log line may hold (SR-102): every secret, the operator token
-    /// too, and the cards' UIDs.
+    /// What no log line may hold: every secret and the cards' UIDs.
     fn never_logged(&self) -> Vec<&str> {
         let mut all = self.never_printed();
         all.extend([
-            self.operator.as_str(),
             estate::GOOD_CARD,
             estate::BLOCKED_CARD,
             portal::PRIVATE_CARD,
@@ -316,7 +305,7 @@ impl Secrets {
     }
 }
 
-// ── the scratch directory (SR-073) ──────────────────────────────────────────
+// ── the scratch directory ──────────────────────────────────────────
 
 /// A directory only this user can read, removed when dropped — on a normal
 /// exit, after Ctrl-C and after a failed check alike.
@@ -355,7 +344,7 @@ impl Drop for Removed {
     }
 }
 
-// ── ports (SR-077) ──────────────────────────────────────────────────────────
+// ── ports ──────────────────────────────────────────────────────────
 
 /// The ports, each checked free by binding it. Fixed ones are what the README
 /// names; `--check` takes whatever the system hands out. The partner's
@@ -365,7 +354,7 @@ fn ports(
     fixed: bool,
     account_system: Option<SocketAddr>,
 ) -> Result<(Ports, tokio::net::TcpListener), Refusal> {
-    let wanted: [(&str, u16); 9] = [
+    let wanted: [(&str, u16); 10] = [
         ("csmsd (OCPP)", 9000),
         ("csmsd", 9001),
         ("roamd", 9583),
@@ -374,6 +363,7 @@ fn ports(
         ("deskd", 9587),
         ("portald", 9589),
         ("the account system", 9591),
+        ("agentd", 9580),
         ("the partner", 9590),
     ];
     let mut held = Vec::new();
@@ -402,6 +392,7 @@ fn ports(
         deskd: addr(5),
         portald: addr(6),
         account_system: account_system.unwrap_or_else(|| addr(7)),
+        agentd: addr(8),
     };
     let partner = held.pop().expect("partner listener");
     partner
@@ -413,8 +404,8 @@ fn ports(
 
 // ── output ──────────────────────────────────────────────────────────────────
 
-/// Everything the demo says goes through here, so `--check` can hold its own
-/// output to SR-074.
+/// Everything the demo says goes through here, so `--check` can search its own output for
+/// a secret.
 #[derive(Default)]
 struct Out(Mutex<String>);
 
@@ -481,6 +472,7 @@ pub fn main(args: &[String]) -> ExitCode {
 
 /// The daemons, running.
 struct Estate {
+    agentd: agentd::daemon::Running,
     empd: empd::daemon::Running,
     billd: billd::daemon::Running,
     roamd: roamd::daemon::Running,
@@ -498,6 +490,7 @@ impl Estate {
             serving.abort();
         }
         self.deskd.kill().await;
+        self.agentd.kill().await;
         self.csmsd.kill().await;
         self.roamd.kill().await;
         self.billd.kill().await;
@@ -547,8 +540,8 @@ async fn run(options: Options) -> ExitCode {
         secrets.konto_signing = signing;
         secrets.konto_token = token;
     }
-    // SR-102: under --check every daemon's log line is kept, as the JSON a
-    // deployment writes, and searched for anything secret at the end.
+    // Under --check every daemon's log line is kept, as the JSON a deployment writes, and
+    // searched for anything secret at the end.
     let logs = if options.check {
         emob_service::telemetry::Captured::start("debug")
     } else {
@@ -568,15 +561,12 @@ async fn run(options: Options) -> ExitCode {
         Ok(Ending::Checked(failures, tokens)) => {
             let mut failures = failures;
             let printed = out.text();
-            if let Some(found) = secrets
+            if secrets
                 .never_printed()
                 .into_iter()
-                .find(|secret| printed.contains(secret))
+                .any(|secret| printed.contains(secret))
             {
-                let _ = found;
-                failures.push(
-                    "SR-074: the output holds a secret other than the operator token".to_owned(),
-                );
+                failures.push("SR-074: the output holds a secret".to_owned());
             }
             if let Some(logs) = &logs {
                 let mut never = secrets.never_logged();
@@ -607,8 +597,7 @@ async fn run(options: Options) -> ExitCode {
 
 enum Ending {
     Interrupted,
-    /// The failures, and every receipt token the logs must not hold
-    /// (SR-130).
+    /// The failures, and every receipt token the logs must not hold.
     Checked(Vec<String>, Vec<String>),
 }
 
@@ -651,23 +640,13 @@ async fn demo(
                 .ok()
         })
         .context("the day the demo's price changes")?;
-    // The identity provider the customers sign in at, on the demo's clock.
-    let idp = {
-        let clock = Arc::clone(&clock);
-        idp::start(
-            Arc::new(move || clock.now()),
-            &secrets.customer,
-            ports.portald,
-        )
-        .await?
-    };
+    // The identity provider everybody signs in at.
+    let idp = idp::start(&secrets.client, ports.portald, ports.deskd).await?;
+    let clerk = idp::clerk(&idp);
     let mut text = estate::text(options.seed, &ports, &hashes, &tls, price_change)
         .replace(estate::ISSUER, &idp.issuer);
-    // The agent at csmsd's gate: its key and manifest lie beside the estate.
-    text.push_str(&estate::agent(&agent::files(
-        &scratch.0,
-        &secrets.agent_key,
-    )?));
+    // The agents emob brings: clients of the same provider.
+    text.push_str(&estate::agents());
     // The second eMSP, which holds a card uid the first holds too.
     text.push_str(&estate::second_partner());
     // The operator's security.txt: drafted from the estate as `emob security-txt`
@@ -688,12 +667,11 @@ async fn demo(
     )
     .context("writing security.txt")?;
     std::fs::write(scratch.0.join("estate.toml"), &text).context("writing the estate")?;
-    // Spec 012: the estate the demo runs is one `cargo xtask check` passes — the
+    // The estate the demo runs is one `cargo xtask check` passes — the
     // demo is the first estate anybody reads.
-    anyhow::ensure!(
-        crate::check::passes(&scratch.0.join("estate.toml")),
-        "the demo's own estate does not pass `cargo xtask check`"
-    );
+    crate::check::passes(&scratch.0.join("estate.toml"))
+        .map_err(anyhow::Error::msg)
+        .context("the demo's own estate does not pass `cargo xtask check`")?;
     let env = secrets.env();
     let journals = scratch.0.join("journals");
     std::fs::create_dir(&journals)?;
@@ -793,12 +771,7 @@ async fn demo(
         http: ports.csmsd,
         ops: "127.0.0.1:0".parse().unwrap(),
         journal: journal("csmsd"),
-        estate: {
-            let mut sections: csmsd::estate::Estate = emob_service::estate::from_str(&text)?;
-            // The agent's files are named relative to the estate.
-            sections.csms.dir.clone_from(&scratch.0);
-            sections
-        },
+        estate: emob_service::estate::from_str(&text)?,
         env: env.clone(),
         shutdown: Shutdown::new(),
         identity: me("csmsd"),
@@ -807,6 +780,19 @@ async fn demo(
     })
     .await
     .context("csmsd")?;
+    let agentd = agentd::daemon::run(agentd::daemon::Options {
+        http: ports.agentd,
+        ops: "127.0.0.1:0".parse().unwrap(),
+        journal: journal("agentd"),
+        estate: emob_service::estate::from_str(&text)?,
+        env: env.clone(),
+        shutdown: Shutdown::new(),
+        identity: me("agentd"),
+        clock: Arc::clone(&business_clock),
+        rhythm: Some(agent::RHYTHM),
+    })
+    .await
+    .context("agentd")?;
     let deskd = deskd::run(deskd::Options {
         http: ports.deskd,
         ops: "127.0.0.1:0".parse().unwrap(),
@@ -819,22 +805,18 @@ async fn demo(
     })
     .await
     .context("deskd")?;
-    // On the demo's clock, as the provider that dates its tokens.
-    let portal_clock = Arc::clone(&clock);
-    let portald = portald::run_with_clock(
-        portald::Options {
-            http: ports.portald,
-            ops: "127.0.0.1:0".parse().unwrap(),
-            estate: emob_service::estate::from_str(&text)?,
-            env: secrets.env(),
-            shutdown: Shutdown::new(),
-            identity: me("portald"),
-        },
-        Arc::new(move || portal_clock.now()),
-    )
+    let portald = portald::run(portald::Options {
+        http: ports.portald,
+        ops: "127.0.0.1:0".parse().unwrap(),
+        estate: emob_service::estate::from_str(&text)?,
+        env: secrets.env(),
+        shutdown: Shutdown::new(),
+        identity: me("portald"),
+    })
     .await
     .context("portald")?;
     let estate = Estate {
+        agentd,
         account_system: receiver,
         portald,
         empd,
@@ -854,29 +836,29 @@ async fn demo(
     let meters = estate::meters(options.seed);
     let mut wires = Vec::new();
     for ((point, password), meter) in CHARGE_POINTS.iter().zip(&secrets.passwords).zip(&meters) {
-        wires.push(
-            Wire::connect(
-                point.identity,
-                point.version,
-                ports.ocpp,
-                &tls.join("ca.pem"),
-                password,
-                meter.public_key().sec1_bytes(),
-            )
-            .await?,
-        );
+        let wire = Wire::connect(
+            point.identity,
+            point.version,
+            ports.ocpp,
+            &tls.join("ca.pem"),
+            password,
+            meter.public_key().sec1_bytes(),
+        )
+        .await?;
+        wire.available(clock.now()).await?;
+        wires.push(wire);
     }
     out.say(format!(
-        "  ✓ empd billd roamd csmsd deskd portald up · CP-1 (1.6) CP-2 (2.0.1) CP-3 (2.1) on wss://{} with profile 2 · partners DE*MSP and NL*FLX registered",
+        "  ✓ empd billd roamd csmsd agentd deskd portald up · CP-1 (1.6) CP-2 (2.0.1) CP-3 (2.1) on wss://{} with profile 2 · partners DE*MSP and NL*FLX registered",
         ports.ocpp
     ));
-    // SR-072 / SR-077: every listener is bound, on loopback.
+    // Every listener is bound, on loopback.
     out.say(format!(
         "\n{}",
         link(
             "Heute",
-            &format!("http://demo:{}@{}/", secrets.operator, ports.deskd),
-            "the operator page, signed in"
+            &format!("http://{}/", ports.deskd),
+            "the desk · sign in as Ada, or as Ben who only reads"
         )
     ));
 
@@ -885,7 +867,7 @@ async fn demo(
     let fleet_sessions = portal::fleet_sessions(&sessions);
     let demo_agreement = portal::enrol(
         &ports,
-        &secrets.operator,
+        &clerk,
         "STOCK-1006",
         CHARGE_POINTS[0].evse,
         "PAYER-PRIVATE",
@@ -893,7 +875,7 @@ async fn demo(
     .await?;
     portal::grant_private(
         &ports,
-        &secrets.operator,
+        &clerk,
         &demo_agreement,
         &idp.access_token(idp::PERSON),
     )
@@ -901,8 +883,7 @@ async fn demo(
     let mut fleet_agreements = Vec::new();
     for (stock, session) in ["STOCK-1007", "STOCK-1008"].into_iter().zip(fleet_sessions) {
         let point = CHARGE_POINTS[sessions[session].beat.station].evse;
-        fleet_agreements
-            .push(portal::enrol(&ports, &secrets.operator, stock, point, "PAYER-FLEET").await?);
+        fleet_agreements.push(portal::enrol(&ports, &clerk, stock, point, "PAYER-FLEET").await?);
     }
     out.say(format!(
         "  Customer portal: http://{}/customer/ · sign in as Mika at the demo's identity provider",
@@ -998,19 +979,22 @@ async fn demo(
         }
     }
 
-    // Spec 064: an agent resets CP-1 through the gate and is refused a start.
-    let agent_answers = agent::act(
+    // CP-1 reports a fault and an agent brings it back; the start it
+    // asks for is not granted.
+    let start_answer = agent::start(
         ports.csmsd,
-        &secrets.agent_token,
+        &idp.agent_token(agentd::worker::STATION),
         estate::CHARGE_POINTS[0].identity,
     )
     .await?;
+    let recovery = agent::recover(&wires[0], &clock, &estate.agentd).await?;
     out.say(agent::told(
         estate::CHARGE_POINTS[0].identity,
-        &agent_answers,
+        &recovery,
+        &start_answer,
     ));
 
-    // Spec 064: both partners hold one uid; the tap asks both.
+    // Both partners hold one uid; the tap asks both.
     shared_card::hold((&partner, &roamd_for_partner), (&second, &roamd_for_second)).await?;
     let shared_status = wires[0].tap(shared_card::UID).await?;
     let (collisions, collision_facts) = shared_card::seen(&estate.roamd);
@@ -1053,13 +1037,13 @@ async fn demo(
     }
 
     // The month's end: billd's own calendar, at the simulated date.
-    let last = clock.now().to_offset(time::UtcOffset::UTC);
-    if start.to_offset(time::UtcOffset::UTC).month() != last.month() {
-        let cutoff = last.date().replace_day(1)?;
+    let ran_until = clock.now();
+    let last = estate::billing_day(ran_until);
+    if estate::billing_day(start).month() != last.month() {
+        let cutoff = last.replace_day(1)?;
         billd::daemon::close_what_is_due(&estate.billd.books, &estate.billd.estate, cutoff);
     }
     let next_month = last
-        .date()
         .replace_day(1)
         .ok()
         .and_then(|first| first.checked_add(time::Duration::days(32)))
@@ -1099,14 +1083,12 @@ async fn demo(
             )
         })
         .collect();
-    // Spec 023: what the next person needs, on the station they will drive to.
-    if let Ok(by) = emob_service::Actor::operator("demo") {
-        let _ = estate.csmsd.csmsd.note(
-            &by,
-            "CP-3",
-            "Zufahrt über das Tor am Betriebshof, Schlüssel im Kasten neben Säule 2.",
-        );
-    }
+    // What the next person needs, on the station they will drive to.
+    let _ = estate.csmsd.csmsd.note(
+        &idp.operator(idp::CLERK),
+        "CP-3",
+        "Zufahrt über das Tor am Betriebshof, Schlüssel im Kasten neben Säule 2.",
+    );
     for (number, records, total) in &invoices {
         out.say(format!(
             "  ⏩ month end: billd issues invoice {number} to MSP Mobility GmbH — {} lines, {total}",
@@ -1128,7 +1110,7 @@ async fn demo(
     billing_time.reach(next_month.midnight().assume_utc()).await;
     let demo_month = portal::close(
         &ports,
-        &secrets.operator,
+        &clerk,
         "PAYER-PRIVATE",
         &[&demo_agreement],
         sessions[portal::PRIVATE_SESSION].charged.ended_at,
@@ -1136,7 +1118,7 @@ async fn demo(
     .await?;
     let fleet_month = portal::close(
         &ports,
-        &secrets.operator,
+        &clerk,
         "PAYER-FLEET",
         &[&fleet_agreements[0], &fleet_agreements[1]],
         sessions[fleet_sessions[0]].charged.ended_at,
@@ -1157,14 +1139,14 @@ async fn demo(
     ));
     clock.freeze();
 
-    // The witness reads every journal's signed head (spec 008).
+    // The witness reads every journal's signed head.
     let rounds = estate.deskd.watch.round().await;
     let held = estate.deskd.watch.view();
     let witnessed: Vec<(String, bool)> = rounds
         .iter()
         .map(|(name, verdict)| {
             (
-                (*name).to_owned(),
+                name.clone(),
                 verdict.as_ref().is_ok_and(|verdict| !verdict.is_alarm()),
             )
         })
@@ -1196,9 +1178,12 @@ async fn demo(
         .csmsd
         .with_cdrs(|ledger| ledger.iter().map(|cdr| cdr.key.to_string()).collect());
     if let Some(path) = &options.links {
+        // Ada, signed in at the desk, for a script that opens no browser.
+        let start = format!("http://{}/signin?to=/", ports.deskd);
+        let cookie = idp.enter(&start, idp::CLERK).await?;
         let mut text = format!(
-            "heute=http://{}/\ntoken={}\ninbox=http://{}/\nbilld=http://{}\n",
-            ports.deskd, secrets.operator, partner.addr, ports.billd
+            "heute=http://{}/\ntoken={}\ncookie={cookie}\ninbox=http://{}/\nbilld=http://{}\n",
+            ports.deskd, clerk, partner.addr, ports.billd
         );
         if let Some(receipt) = &said_receipt {
             let _ = writeln!(text, "receipt=http://{}{receipt}", ports.csmsd);
@@ -1206,14 +1191,14 @@ async fn demo(
         if let Some(refused) = &refused_receipt {
             let _ = writeln!(text, "refused=http://{}{refused}", ports.csmsd);
         }
-        // The month's invoice page (spec 010), which `just a11y` checks too.
+        // The month's invoice page, which `just a11y` checks too.
         if let Some((number, ..)) = invoices.first() {
             let invoice = estate.billd.invoices.path(number);
             let _ = writeln!(text, "invoice=http://{}{invoice}", ports.billd);
         }
         let _ = writeln!(text, "portal=http://{}/customer/", ports.portald);
         let _ = writeln!(text, "customer={}", idp::customer(&idp));
-        let received_at = last.format(&time::format_description::well_known::Rfc3339)?;
+        let received_at = ran_until.format(&time::format_description::well_known::Rfc3339)?;
         let _ = writeln!(
             text,
             "agreement={demo_agreement}\nretail_period={}\nfleet_period={}\nfleet_agreement={fleet_agreement}\nreceived_at={received_at}",
@@ -1234,7 +1219,7 @@ async fn demo(
         );
         let mut seen = seen;
         seen.witnessed = witnessed;
-        // Spec 011: each session's receipt link, and what each display showed.
+        // Each session's receipt link, and what each display showed.
         let receipts: Vec<(usize, String)> = sessions
             .iter()
             .zip(&transactions)
@@ -1246,7 +1231,7 @@ async fn demo(
                 Some((session.beat.station, estate.csmsd.csmsd.receipt_path(&key)?))
             })
             .collect();
-        let tokens: Vec<String> = receipts
+        let mut tokens: Vec<String> = receipts
             .iter()
             .filter_map(|(_, path)| path.strip_prefix("/r/").map(str::to_owned))
             .collect();
@@ -1274,7 +1259,7 @@ async fn demo(
                 (wire.identity.to_owned(), shown, expected)
             })
             .collect();
-        // Spec 015: what each station's display was given besides receipts —
+        // What each station's display was given besides receipts —
         // the price, its Preisstand and, on 2.1, the page's own code.
         seen.prices = wires
             .iter()
@@ -1290,7 +1275,7 @@ async fn demo(
             .collect();
         seen.unattributed = unattributed(&journals);
         let mut failures = judge(&seen, story::billable());
-        // Spec 064: what the account system took, in the order it came.
+        // What the account system took, in the order it came.
         if let Some((receiver, _)) = &estate.account_system {
             failures.extend(account_system::judge(
                 &receiver.taken(),
@@ -1298,19 +1283,13 @@ async fn demo(
             ));
         }
         failures.extend(agent::judge(
-            &agent_answers,
+            &recovery,
+            &start_answer,
             &estate.csmsd.csmsd.with_journal(|journal| {
                 use emob_service::journal::Journal as _;
-                journal.records().map_or_else(
-                    |_| Vec::new(),
-                    |records| {
-                        records
-                            .into_iter()
-                            .filter(|record| record.kind.starts_with("agent_"))
-                            .map(|record| record.kind.clone())
-                            .collect()
-                    },
-                )
+                journal
+                    .records()
+                    .map_or_else(|_| Vec::new(), |records| agent::acted(&records))
             }),
         ));
         failures.extend(shared_card::judge(
@@ -1324,7 +1303,7 @@ async fn demo(
                 second.peer.cdrs.len()
             ));
         }
-        // Spec 010: the invoice as its recipient reads it, files validated
+        // The invoice as its recipient reads it, files validated
         // by their consumer.
         match invoices.first() {
             Some((number, ..)) => {
@@ -1363,9 +1342,34 @@ async fn demo(
         // stack's headers, the page's policy a nonce its script tags carry.
         failures.extend(headers_hold(ports.portald, ports.csmsd).await);
         // Requirement 62: a customer signs in at the provider and sees their agreement.
-        if let Err(why) = portal::signs_in(ports.portald, &demo_agreement).await {
-            failures.push(format!("the customer signs in at the portal: {why:#}"));
+        let portal = format!("http://{}/customer/", ports.portald);
+        let desk = format!("http://{}", ports.deskd);
+        for (who, start, page, shows) in [
+            (
+                idp::PERSON,
+                format!("{portal}signin"),
+                portal,
+                demo_agreement.as_str(),
+            ),
+            // all-platforms requirement 30: staff sign in there too.
+            (
+                idp::CLERK,
+                format!("{desk}/signin?to=/"),
+                format!("{desk}/api/session"),
+                idp::CLERK_NAME,
+            ),
+        ] {
+            match portal::signed_in(&idp, &start, who, &page).await {
+                Ok(shown) if shown.contains(shows) => {}
+                Ok(_) => failures.push(format!("{who} signs in and sees {shows}")),
+                Err(why) => failures.push(format!("{who} signs in: {why:#}")),
+            }
         }
+        // The clerk's token is in no output and in no log.
+        if out.text().contains(&clerk) {
+            failures.push("SR-074: the output holds an access token".to_owned());
+        }
+        tokens.push(clerk);
         if reqwest::get(format!("http://{}/.well-known/security.txt", ports.deskd))
             .await
             .map_or(true, |answer| answer.status().is_success())
@@ -1496,25 +1500,25 @@ struct Observed {
     month_receipts: Vec<(Vec<String>, rust_decimal::Decimal)>,
     /// BT-115 of each invoice.
     payable: Vec<rust_decimal::Decimal>,
-    /// Each journalled daemon the witness read, and whether its head was
-    /// witnessed without an alarm (SR-098).
+    /// Each journalled daemon the witness read, and whether its head was witnessed
+    /// without an alarm.
     witnessed: Vec<(String, bool)>,
-    /// Journals with a record that names no actor (SC-002).
+    /// Journals with a record that names no actor.
     unattributed: Vec<String>,
-    /// Each station, what its display showed and what it should have
-    /// (spec 011): CP-3's receipt links, nothing on CP-1 and CP-2.
+    /// Each station, what its display showed and what it should have: CP-3's receipt
+    /// links, nothing on CP-1 and CP-2.
     displayed: Vec<(String, Vec<String>, Vec<String>)>,
-    /// Each station: what it said at boot, and whether a meter signed a
-    /// billed session there (spec 012).
+    /// Each station: what it said at boot, and whether a meter signed a billed session
+    /// there.
     known: Vec<(String, Option<String>, bool, Option<String>)>,
-    /// What each station's display showed that is not a receipt (spec 015).
+    /// What each station's display showed that is not a receipt.
     prices: Vec<(String, Vec<String>)>,
 }
 
-/// SC-002: every record of every journal the demo wrote names who caused it.
+/// Every record of every journal the demo wrote names who caused it.
 fn unattributed(dir: &Path) -> Vec<String> {
     let mut found = Vec::new();
-    for name in ["csmsd", "billd", "roamd", "empd", "witness"] {
+    for name in ["csmsd", "billd", "roamd", "empd", "agentd", "witness"] {
         let text =
             std::fs::read_to_string(dir.join(name).join("journal.jsonl")).unwrap_or_default();
         // factlog's own signature records carry no actor; every fact does.
@@ -1543,8 +1547,8 @@ fn unattributed(dir: &Path) -> Vec<String> {
     found
 }
 
-/// SR-102: every captured line is JSON, a request line carries its id, and
-/// none holds a secret, a token or a card UID — named by kind, never echoed.
+/// Every captured line is JSON, a request line carries its id, and none holds a secret, a
+/// token or a card UID. A finding names the kind, never the value.
 fn logs_hold_nothing_secret(logs: &str, never: &[&str]) -> Vec<String> {
     let mut failures = Vec::new();
     if never.iter().any(|secret| logs.contains(secret)) {
@@ -1608,7 +1612,7 @@ fn observe(
         month_receipts: estate.csmsd.csmsd.with_cdrs(|ledger| {
             let mut months = BTreeMap::new();
             for cdr in ledger.iter() {
-                let end = cdr.ended_at.to_offset(time::UtcOffset::UTC);
+                let end = estate::billing_day(cdr.ended_at);
                 let (records, payable) = months
                     .entry((end.year(), u8::from(end.month())))
                     .or_insert_with(|| (Vec::new(), rust_decimal::Decimal::ZERO));
@@ -1648,8 +1652,8 @@ fn observe(
     }
 }
 
-/// SR-078: every printed outcome compared with what the story should have
-/// produced; one sentence per difference.
+/// Every printed outcome compared with what the story should have produced; one sentence
+/// per difference.
 fn judge(seen: &Observed, billable: usize) -> Vec<String> {
     let mut failures = Vec::new();
     let mut expect = |ok: bool, what: String| {
@@ -1742,7 +1746,7 @@ fn judge(seen: &Observed, billable: usize) -> Vec<String> {
         );
     }
     expect(
-        seen.witnessed.len() == 4 && seen.witnessed.iter().all(|(_, ok)| *ok),
+        seen.witnessed.len() == 5 && seen.witnessed.iter().all(|(_, ok)| *ok),
         format!(
             "SR-098: the witness read every journal's signed head: {:?}",
             seen.witnessed
@@ -1888,7 +1892,7 @@ mod tests {
             invoices: vec![("R-2026-0001".to_owned(), keys.clone())],
             month_receipts: vec![(keys, rust_decimal::Decimal::new(8578, 2))],
             payable: vec![rust_decimal::Decimal::new(8578, 2)],
-            witnessed: ["csmsd", "billd", "roamd", "empd"]
+            witnessed: ["csmsd", "billd", "roamd", "empd", "agentd"]
                 .map(|name| (name.to_owned(), true))
                 .to_vec(),
             unattributed: Vec::new(),
@@ -2047,8 +2051,6 @@ mod tests {
         for secret in one.never_printed() {
             assert!(!two.never_printed().contains(&secret));
         }
-        assert_ne!(one.operator, two.operator);
-        assert_eq!(one.operator.len(), 32, "SR-072: 128 bits");
         let at = |port| SocketAddr::from(([127, 0, 0, 1], port));
         let ports = Ports {
             ocpp: at(1),
@@ -2059,6 +2061,7 @@ mod tests {
             deskd: at(6),
             portald: at(7),
             account_system: at(8),
+            agentd: at(9),
         };
         let hash = csmsd::edge::hash_password(ocpp_kit::Version::V1_6, &one.passwords[0]).unwrap();
         let text = estate::text(
@@ -2068,11 +2071,7 @@ mod tests {
             Path::new("/t"),
             time::macros::date!(2027 - 01 - 01),
         );
-        for secret in one
-            .never_printed()
-            .into_iter()
-            .chain([one.operator.as_str()])
-        {
+        for secret in one.never_printed() {
             assert!(!text.contains(secret), "the estate file holds a secret");
         }
     }

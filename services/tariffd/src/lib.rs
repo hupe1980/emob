@@ -1,82 +1,47 @@
-//! `tariffd` — the service that publishes a tariff version.
+//! `tariffd`: the service that publishes a tariff version.
 //!
-//! # What it decides, and what it must not
+//! Three audiences are owed a charge point's ad-hoc price:
 //!
-//! Three audiences are owed a charge point's ad-hoc price, and each is a duty
-//! with its own citation: the **driver at the point** before they start
-//! `[AFIR Art. 5(4)]`, over OCPP 2.1's *Tariff and Cost* block; the **roaming
-//! partner** that will settle against it, over OCPI; and the **national access
-//! point** `[AFIR Art. 20(2)(f)]`, over DATEX II.
+//! - the **driver at the point**, before they start `[AFIR Art. 5(4)]`, over OCPP 2.1's
+//!   *Tariff and Cost* block ([`emob_ocpp::to_ocpp`]);
+//! - the **roaming partner** that settles against it, over OCPI
+//!   ([`emob_roam::ocpi::tariff::to_ocpi`]);
+//! - the **national access point** `[AFIR Art. 20(2)(f)]`, over DATEX II
+//!   ([`emob_poi::rate::publish`]).
 //!
-//! Almost every stack computes that price three times, in three systems, and
-//! reconciles none of them against the invoice. This one computes it **none**
-//! times: each payload is built by the crate that already owns the crossing —
-//! [`emob_ocpp::to_ocpp`], [`emob_roam::ocpi::tariff::to_ocpi`],
-//! [`emob_poi::rate::publish`] — from the one [`Tariff`] that rates the CDR. The
-//! service decides *when* a version takes effect and *whether it went out*. It
-//! has no vocabulary for what a price is.
+//! Each payload is built from the one [`Tariff`] that rates the CDR; this service decides
+//! *when* a version goes out.
 //!
-//! # Publishing is not what makes a version effective
+//! # Ahead of time
 //!
-//! The version in force is decided by its own window — [`TariffHistory`] — and a
-//! CDR is priced with whichever version covered the instant the session started.
-//! Publication is a **duty about** that fact, not the fact itself, and the duty
-//! runs *ahead* of it: `[AFIR Art. 5(4)]` requires the price to be "known to end
-//! users **before they initiate** a recharging session".
-//!
-//! So a publication that happens when a version takes effect is already late.
-//! The driver standing at the point at that instant was shown the old price and
-//! will be billed the new one, which is the display-versus-bill drift this
-//! workspace exists to make unrepresentable — arriving through the *schedule*
-//! rather than through the arithmetic.
-//!
-//! [`Tariffd::due`] therefore looks **forward** by a lead time, and
-//! [`Tariffd::late`] is the separate, sharper question: which versions are in
-//! force right now that some audience never confirmed. The first is work; the
-//! second is a breach with a name.
+//! The version in force is decided by its own window ([`TariffHistory`]). The price has
+//! to be known to end users **before they initiate** a session `[AFIR Art. 5(4)]`, so
+//! [`Tariffd::due`] looks **forward** by a lead time.
 //!
 //! # All three audiences, or none
 //!
-//! [`Tariffd::prepare`] builds every payload before any of them is sent, and
-//! fails as a whole. That is the one design decision here worth arguing about,
-//! and the argument is the same one the crossings make individually: OCPP 2.1
-//! **refuses** a tariff it cannot state without widening the price against the
-//! driver — an hourly rate with no exact per-minute spelling, a dimension at two
-//! VAT rates. Publishing the other two anyway would leave the national access
-//! point and every roaming partner quoting a price the estate's own stations do
-//! not charge, which is worse than publishing nothing: a driver comparing on a
-//! map is then misled by a document this operator signed off.
+//! [`Tariffd::prepare`] builds every payload before any of them is sent, and fails as a
+//! whole. OCPP 2.1 **refuses** a tariff it cannot state without widening the price
+//! against the driver, such as an hourly rate with no exact per-minute spelling.
+//! Publishing the other two would quote a price the estate's own stations do not charge.
 //!
-//! # No I/O
-//!
-//! Nothing here opens a socket. [`Tariffd::prepare`] returns the payloads and the
-//! daemon sends them; [`Tariffd::confirm`] records a delivery that **succeeded**.
-//! An audience that was not confirmed stays unconfirmed, so a failed push shows
-//! up in [`Tariffd::late`] rather than being forgotten — which is the whole
-//! reason the record is separate from the send.
+//! Nothing here opens a socket: the daemons that hold them deliver the payloads.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs, clippy::pedantic)]
 
 pub mod driver;
 pub mod http;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use emob_core::{Crossing, Note, PartyId, TariffId};
 use emob_tariff::{Tariff, TariffFingerprint, TariffHistory};
 
 /// Who is owed a price, and under which duty.
 ///
-/// Three, because the Regulation names three and each is a different document.
-///
-/// # The fourth destination is deliberately not a fourth variant
-///
-/// `emob_roam::oicp::pricing::to_oicp_product` carries a tariff onto a Hubject
-/// pricing product, and it is not on this schedule for two reasons: a product
-/// states a **`MaximumProductChargingPower`**, which is a fact about the estate
-/// rather than about the tariff, and this service holds histories rather than
-/// estates; and it goes **to Hubject** over OICP, a transport no daemon here
-/// speaks.
+/// A Hubject pricing product (`emob_roam::oicp::pricing::to_oicp_product`) is not among
+/// them: it states a `MaximumProductChargingPower`, a fact about the estate, and goes to
+/// Hubject over OICP.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Audience {
     /// The driver at the point, over OCPP 2.1's *Tariff and Cost* block —
@@ -91,18 +56,6 @@ pub enum Audience {
 impl Audience {
     /// Every audience a version is owed to.
     pub const ALL: [Self; 3] = [Self::Station, Self::NationalAccessPoint, Self::Partner];
-
-    /// The duty this audience is owed under.
-    #[must_use]
-    pub const fn citation(self) -> &'static str {
-        match self {
-            Self::Station => "[AFIR Art. 5(4)]",
-            Self::NationalAccessPoint => "[AFIR Art. 20(2)(f)]",
-            // A settlement obligation between two companies rather than a
-            // regulatory one, and the only one of the three with no article.
-            Self::Partner => "the contract with the partner",
-        }
-    }
 }
 
 impl core::fmt::Display for Audience {
@@ -117,8 +70,7 @@ impl core::fmt::Display for Audience {
 
 /// Everything one version has to be sent as, built together.
 ///
-/// Held rather than sent: this crate opens no socket, and the daemon that does
-/// calls [`Tariffd::confirm`] for each audience that **accepted** it.
+/// Held rather than sent: this crate opens no socket.
 #[derive(Debug, Clone)]
 pub struct Publication {
     /// Which tariff.
@@ -136,9 +88,6 @@ pub struct Publication {
     /// The tariff a roaming partner re-rates against.
     pub partner: ocpi_kit::v2_3_0::Tariff,
     /// What every crossing could not carry exactly, in one account.
-    ///
-    /// Three seams, one report: an operator reading why a station cannot show a
-    /// tier and why OCPI rounded a bound is reading one document.
     pub notes: Vec<Note>,
 }
 
@@ -153,13 +102,11 @@ pub enum PublishError {
         tariff_id: String,
     },
 
-    /// A charge point cannot be given this tariff without widening the price
-    /// against the driver.
+    /// A charge point cannot be given this tariff without widening the price against the
+    /// driver.
     ///
-    /// Fatal to the **whole** publication, not just to this audience. The other
-    /// two would otherwise quote a price the estate's own stations do not
-    /// charge, and a driver comparing on a map would be misled by a document
-    /// this operator published. See the module documentation.
+    /// Fatal to the **whole** publication: the other two audiences would quote a price
+    /// the estate's own stations do not charge.
     #[error(
         "the charge points cannot be given this version ({0}), so no audience is: publishing the \
          other two would quote a price the estate does not charge"
@@ -172,16 +119,9 @@ pub enum PublishError {
 
     /// The tariff carries a known **id** and content no version of it has.
     ///
-    /// A tariff id is a name, and names get reused — which is why a CDR records
-    /// the fingerprint of what priced it and not only the id
-    /// (`emob_cdr::Cost::tariff_fingerprint`). Checking the name and publishing
-    /// the content sends an edited object that never entered the history to all
-    /// three audiences — the driver at the point, the national access point and
-    /// every roaming partner — quoting a price no session is ever billed at,
-    /// because `TariffHistory::in_force_at` is what rates a CDR (D255).
-    ///
-    /// That is the failure the module documentation opens by naming, reached
-    /// through the *identifier* rather than through the arithmetic.
+    /// Ids get reused, so a CDR records the fingerprint of what priced it
+    /// (`emob_cdr::Cost::tariff_fingerprint`). An edited tariff that is not in the
+    /// history is a price no session is ever billed at ([`TariffHistory::in_force_at`]).
     #[error(
         "tariff {tariff_id} is published by this service and no version of it has the \
          content {fingerprint}: publishing it would quote a price no session is rated at"
@@ -194,50 +134,10 @@ pub enum PublishError {
     },
 }
 
-/// What one audience knows about one version.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Confirmed {
-    at: time::OffsetDateTime,
-}
-
-/// A version that is in force and that somebody was never told about.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Late {
-    /// Which tariff.
-    pub tariff_id: TariffId,
-    /// Which version, by content.
-    pub fingerprint: TariffFingerprint,
-    /// When it took effect.
-    pub effective_at: Option<time::OffsetDateTime>,
-    /// Who was never told.
-    pub audience: Audience,
-}
-
-impl core::fmt::Display for Late {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(
-            f,
-            "tariff {} version {} took effect{} and {} were never told: {} requires the price to \
-             be known before a session starts, so every session since has been shown one price \
-             and billed another",
-            self.tariff_id,
-            self.fingerprint.short(),
-            self.effective_at
-                .map_or_else(String::new, |at| format!(" at {at}")),
-            self.audience,
-            self.audience.citation(),
-        )
-    }
-}
-
-/// The service: which tariffs it publishes, and what each audience has been
-/// told.
+/// The service: which tariffs it publishes.
 #[derive(Debug, Default)]
 pub struct Tariffd {
     histories: BTreeMap<TariffId, TariffHistory>,
-    /// Keyed by content, so a version that is redeployed unchanged is already
-    /// published and one that was edited under the same id is not.
-    told: BTreeMap<(TariffId, TariffFingerprint), BTreeMap<Audience, Confirmed>>,
 }
 
 impl Tariffd {
@@ -249,23 +149,16 @@ impl Tariffd {
 
     /// Take on a tariff's history.
     ///
-    /// The history is what decides which version governs a session, and it
-    /// already refuses what this service must never publish: overlapping
-    /// windows, an empty one, and a change that does not land on a
-    /// settlement-period boundary `[PTB-A 50.7 §3.1.7.2]`. So there is nothing
-    /// left here to validate — which is the point.
+    /// [`TariffHistory`] has already refused overlapping windows, an empty one, and a
+    /// change that does not land on a settlement-period boundary `[PTB-A 50.7 §3.1.7.2]`.
     pub fn publish(&mut self, history: TariffHistory) {
         self.histories.insert(history.id().clone(), history);
     }
 
-    /// The versions that take effect within `lead` of `now` and that some
-    /// audience has not confirmed.
+    /// The versions in force at `now` or taking effect within `lead` of it.
     ///
-    /// **Forward-looking, deliberately.** `[AFIR Art. 5(4)]` requires the price
-    /// to be known to the driver *before* they initiate a session, so a
-    /// publication that goes out when the version takes effect is already late
-    /// for every driver standing at a point at that instant. The lead is the
-    /// operator's; being ahead of it is the duty.
+    /// Forward-looking, because the price has to be known to the driver *before* they
+    /// initiate a session `[AFIR Art. 5(4)]`.
     #[must_use]
     pub fn due(&self, now: time::OffsetDateTime, lead: time::Duration) -> Vec<&Tariff> {
         let horizon = now + lead;
@@ -278,54 +171,20 @@ impl Tariffd {
                     // …and in force, or about to be.
                     && version.valid_from.is_none_or(|from| from <= horizon)
             })
-            .filter(|version| !self.everyone_knows(version))
             .collect()
-    }
-
-    /// The versions that are **in force now** and that somebody was never told
-    /// about.
-    ///
-    /// The sharp question, and a different one from [`Self::due`]: this is not
-    /// work outstanding, it is a price the estate is charging that one of the
-    /// three audiences has never seen. Every session since it took effect was
-    /// shown one price and billed another.
-    #[must_use]
-    pub fn late(&self, now: time::OffsetDateTime) -> Vec<Late> {
-        let mut out = Vec::new();
-        for (id, history) in &self.histories {
-            let Some(version) = history.in_force_at(now) else {
-                continue;
-            };
-            let fingerprint = version.fingerprint();
-            let told = self.told.get(&(id.clone(), fingerprint));
-            for audience in Audience::ALL {
-                if told.is_some_and(|told| told.contains_key(&audience)) {
-                    continue;
-                }
-                out.push(Late {
-                    tariff_id: id.clone(),
-                    fingerprint,
-                    effective_at: version.valid_from,
-                    audience,
-                });
-            }
-        }
-        out
     }
 
     /// Build every payload one version has to go out as.
     ///
-    /// `at` is the instant the documents are written for — a tariff with
-    /// time-of-day elements describes differently at different hours, and a
-    /// station provisioned at 21:58 for a price that changes at 22:00 needs the
-    /// caller to say which. It is an argument rather than a clock because a
-    /// publication replayed two years later has to produce the same bytes.
+    /// `at` is the instant the documents are written for: a tariff with time-of-day
+    /// elements describes differently at different hours, so a station provisioned at
+    /// 21:58 for a price that changes at 22:00 needs the caller to say which.
     ///
     /// # Errors
     ///
     /// [`PublishError::UnknownTariff`], and [`PublishError::Station`] or
-    /// [`PublishError::Partner`] where a crossing refuses — which fails the
-    /// **whole** publication. See the module documentation for why.
+    /// [`PublishError::Partner`] where a crossing refuses, which fails the **whole**
+    /// publication.
     pub fn prepare(
         &self,
         tariff: &Tariff,
@@ -338,11 +197,8 @@ impl Tariffd {
             });
         };
 
-        // The name is not the version. Every payload below is built from the
-        // object handed in, and `TariffHistory::in_force_at` is what a CDR is
-        // rated with — so a version that is not in the history is a price this
-        // estate publishes and never charges, which is the drift this service
-        // opens by saying it exists to prevent (D255).
+        // The name is not the version: a version that is not in the history is a price
+        // this estate would publish and never charge.
         let fingerprint = tariff.fingerprint();
         if !history
             .versions()
@@ -377,41 +233,6 @@ impl Tariffd {
             partner,
             notes: account.notes().to_vec(),
         })
-    }
-
-    /// Record that one audience **accepted** a version.
-    ///
-    /// Called after the send, never before it. A push that failed leaves the
-    /// audience unconfirmed, so the version turns up in [`Self::late`] the
-    /// moment it takes effect — which is the whole reason recording a delivery
-    /// is a separate act from attempting one.
-    pub fn confirm(
-        &mut self,
-        publication: &Publication,
-        audience: Audience,
-        at: time::OffsetDateTime,
-    ) {
-        self.told
-            .entry((publication.tariff_id.clone(), publication.fingerprint))
-            .or_default()
-            .insert(audience, Confirmed { at });
-    }
-
-    /// Which audiences have confirmed a version, in a stable order.
-    #[must_use]
-    pub fn confirmed(&self, tariff: &Tariff) -> BTreeSet<Audience> {
-        self.told
-            .get(&(tariff.id.clone(), tariff.fingerprint()))
-            .map(|told| told.keys().copied().collect())
-            .unwrap_or_default()
-    }
-
-    /// Whether every audience has confirmed this exact version.
-    fn everyone_knows(&self, version: &Tariff) -> bool {
-        let confirmed = self.confirmed(version);
-        Audience::ALL
-            .iter()
-            .all(|audience| confirmed.contains(audience))
     }
 
     /// The tariffs this service publishes.

@@ -1,4 +1,4 @@
-//! Back-Channel Logout: the provider ends a session here [OIDC BCL 1.0 §2.8] (SR-438).
+//! Back-Channel Logout: the provider ends a session here [OIDC BCL 1.0 §2.8].
 mod support;
 
 use axum::http::{StatusCode, header};
@@ -151,7 +151,10 @@ async fn signing_out_at_the_provider_signs_out_here() {
     // The browser follows the portal's sign-out to the provider and comes back to the portal.
     let back = f.client.get(out.location()).send().await.unwrap();
     assert_eq!(back.status(), StatusCode::SEE_OTHER);
-    assert_eq!(back.headers()[header::LOCATION], ORIGIN);
+    assert_eq!(
+        back.headers()[header::LOCATION],
+        format!("{ORIGIN}/customer/").as_str()
+    );
     assert!(!signed_in(&f, &mut here).await);
     f.stop().await;
 }

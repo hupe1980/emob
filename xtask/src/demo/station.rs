@@ -1,12 +1,10 @@
-//! One simulated charge point on the wire: `ocpp-kit`'s own `Station`, over
-//! `wss://` with Basic auth (security profile 2, SR-075), speaking 1.6, 2.0.1
-//! or 2.1.
+//! One simulated charge point on the wire: `ocpp-kit`'s own `Station`, over `wss://` with
+//! Basic auth (security profile 2), speaking 1.6, 2.0.1 or 2.1.
 //!
-//! The session it plays is `emob-sim`'s: the signed OCMF records and the
-//! transaction events a real station would have sent for them
-//! ([`emob_sim::ChargedSession::events`]). This module only spells those events
-//! in each generation's JSON and lets the kit's typed request check the
-//! spelling before it leaves.
+//! The session it plays is `emob-sim`'s: the signed OCMF records and the transaction
+//! events a real station would have sent for them ([`emob_sim::ChargedSession::events`]).
+//! This module spells those events in each generation's JSON, and the kit's typed request
+//! checks the spelling.
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -21,11 +19,20 @@ use ocpp_kit::transport::{
 use ocpp_kit::{RawValue, Version, v1_6, v2_0_1, v2_1};
 use serde_json::{Value, json};
 
-/// A station that answers two things the CSMS asks of it: its display, keeping
-/// what it was asked to show (spec 011), and a reset, which it accepts
-/// (spec 064). Everything else is not supported: the demo only sends.
+/// A station that takes what the CSMS shows on its display, a reset and a request for its
+/// status. Everything else is not supported: the demo only sends.
 #[derive(Clone, Default)]
-struct Quiet(Arc<Mutex<Vec<String>>>);
+struct Quiet {
+    /// What its display was asked to show.
+    shown: Arc<Mutex<Vec<String>>>,
+    /// Which of the commands it got.
+    asked: Arc<Mutex<Vec<String>>>,
+}
+
+fn lock(held: &Mutex<Vec<String>>) -> std::sync::MutexGuard<'_, Vec<String>> {
+    held.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 impl Handler for Quiet {
     fn on_request(
@@ -34,15 +41,14 @@ impl Handler for Quiet {
         request: ocpp_kit::engine::IncomingRequest,
     ) -> ocpp_kit::transport::BoxFuture<'_, Result<Box<RawValue>, ocpp_kit::rpc::CallError>> {
         Box::pin(async move {
-            if request.action != "SetDisplayMessage" && request.action != "Reset" {
-                return Err(ocpp_kit::rpc::CallError::not_supported(&request.action));
+            match request.action.as_str() {
+                "SetDisplayMessage" => {}
+                "Reset" | "TriggerMessage" => lock(&self.asked).push(request.action.to_string()),
+                other => return Err(ocpp_kit::rpc::CallError::not_supported(other)),
             }
             let shown: Value = serde_json::from_str(request.payload.get()).unwrap_or_default();
             if let Some(content) = shown["message"]["message"]["content"].as_str() {
-                self.0
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .push(content.to_owned());
+                lock(&self.shown).push(content.to_owned());
             }
             RawValue::from_string(r#"{"status":"Accepted"}"#.to_owned())
                 .map_err(|error| ocpp_kit::rpc::CallError::internal(error.to_string()))
@@ -66,8 +72,8 @@ pub struct Wire {
     /// Its OCPP version.
     pub version: Version,
     handle: Handle,
-    /// What the CSMS asked its display to show.
-    shown: Quiet,
+    /// What the CSMS asked of it.
+    quiet: Quiet,
     /// The meter's public key as the OCA envelope carries it (2.x).
     public_key: String,
     seq: i32,
@@ -87,7 +93,7 @@ impl Wire {
         password: &str,
         public_key: &[u8],
     ) -> Result<Self> {
-        let shown = Quiet::default();
+        let quiet = Quiet::default();
         let tls = ClientTls::builder()
             .root_file(ca)
             .context("reading the dev CA")?
@@ -102,14 +108,14 @@ impl Wire {
             .tls(tls)
             .reconnect(false)
             .ping_interval(None)
-            .handler(shown.clone())
+            .handler(quiet.clone())
             .build()?
             .spawn()?;
         let wire = Self {
             identity,
             version,
             handle,
-            shown,
+            quiet,
             public_key: base64::engine::general_purpose::STANDARD.encode(public_key),
             seq: 0,
         };
@@ -170,11 +176,49 @@ impl Wire {
     /// What the CSMS asked this station's display to show, oldest first.
     #[must_use]
     pub fn displayed(&self) -> Vec<String> {
-        self.shown
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        lock(&self.quiet.shown).clone()
+    }
+
+    /// The resets and requests for its status it got, oldest first.
+    #[must_use]
+    pub fn asked(&self) -> Vec<String> {
+        lock(&self.quiet.asked).clone()
+    }
+
+    /// Say that its connector is free since `at`, as a station does after its boot.
+    ///
+    /// # Errors
+    ///
+    /// The CSMS did not answer.
+    pub async fn available(&self, at: time::OffsetDateTime) -> Result<()> {
+        let report = json!({
+            "timestamp": rfc3339(at), "connectorStatus": "Available", "evseId": 1, "connectorId": 1,
+        });
+        match self.version {
+            Version::V1_6 => self.status(at, "Available", "NoError").await?,
+            Version::V2_0_1 => {
+                let report: v2_0_1::StatusNotificationRequest = typed(report)?;
+                self.handle.call(report).await?;
+            }
+            _ => {
+                let report: v2_1::StatusNotificationRequest = typed(report)?;
+                self.handle.call(report).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Say how its connector is since `at`, in OCPP 1.6's words.
+    ///
+    /// # Errors
+    ///
+    /// The CSMS did not answer.
+    pub async fn status(&self, at: time::OffsetDateTime, status: &str, error: &str) -> Result<()> {
+        let report: v1_6::StatusNotificationRequest = typed(json!({
+            "connectorId": 1, "status": status, "errorCode": error, "timestamp": rfc3339(at),
+        }))?;
+        self.handle.call(report).await?;
+        Ok(())
     }
 
     /// A heartbeat, so Heute never shows a demo station as silent.

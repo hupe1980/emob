@@ -1,31 +1,24 @@
 //! The HTTP surface a peer registers with and pushes to.
 //!
-//! Two modules, and the first is not optional: `[OCPI 2.3.0 §credentials]`
-//! makes Credentials symmetric and required of every implementation. The second
-//! is the one this node exists for — a partner's charge detail record, through
-//! the four gates `Roamd::receive` already applies, in the order that makes them
-//! mean something.
+//! Every module is served once per version in [`crate::peering::versions`], under
+//! `/ocpi/<version>/`, by the same handlers: the kit carries an older body onto the 2.3.0
+//! model and back. A partner is registered in the version whose credentials endpoint it
+//! called, and may call no other.
 //!
-//! Every module is served once per version in [`crate::peering::versions`],
-//! under `/ocpi/<version>/`, by the same handlers: the kit carries an older body
-//! onto the 2.3.0 model and back. A partner is registered in the version whose
-//! credentials endpoint it called, and may call no other.
+//! OCPI 2.1.1 writes no role, so one connection is one CPO and one eMSP. A 2.1.1 eMSP
+//! registers at `/ocpi`, a 2.1.1 CPO at [`LEGACY_EMSP`] below it.
 //!
-//! OCPI 2.1.1 writes no role, so one connection is one CPO and one eMSP. A
-//! 2.1.1 eMSP registers at `/ocpi`, a 2.1.1 CPO at [`LEGACY_EMSP`] below it.
-//!
-//! Nothing here decides anything. Every rule is [`crate::Roamd`]'s and every document
-//! is `emob-roam`'s; what is added is the socket, and the one fact a socket
-//! brings with it — **who** is calling.
+//! Every rule is [`crate::Roamd`]'s and every document `emob-roam`'s; this module adds
+//! the socket and **who** is calling.
 
 use std::sync::{Arc, Mutex};
 
 use ocpi_kit::VersionNumber;
-use ocpi_kit::client::{ClientConfig, Discovered, OcpiClient, Selected};
+use ocpi_kit::client::{Discovered, Selected};
 use ocpi_kit::server::{
     CdrsReceiver, CredentialsHandler, Handled, OcpiRouter, RequestContext, ServerConfig,
 };
-use ocpi_kit::transport::{CredentialsToken, OcpiError};
+use ocpi_kit::transport::{CredentialsToken, OcpiError, StatusCode};
 use ocpi_kit::types::Url;
 use ocpi_kit::v2_3_0::credentials::{Credentials, PartyRole};
 use ocpi_kit::v2_3_0::types::Role;
@@ -35,12 +28,8 @@ use crate::{Node, Verdict};
 use emob_roam::crossing::AbsorbLossy as _;
 use emob_service::Actor;
 
-/// How a registration's own token is minted.
-///
-/// An argument rather than a `rand` call inside the handler, for the reason
-/// every instant in this workspace is one: a handshake replayed in a test has to
-/// produce the same bytes, and a token generator reached through ambient
-/// randomness is the one thing in a handshake that cannot be replayed.
+/// How a registration's own token is minted: an argument, so a test can replay a
+/// handshake byte for byte.
 pub type MintToken = Arc<dyn Fn(&str) -> String + Send + Sync>;
 
 /// The credentials module: registration, rotation and unregistration.
@@ -48,7 +37,6 @@ pub struct Handshake<J: emob_service::journal::Journal> {
     /// This node's own credentials, as it hands them to a peer.
     me: Credentials,
     node: Arc<Mutex<Node<J>>>,
-    client: OcpiClient,
     mint: MintToken,
     reach: crate::reach::ReachBack,
 }
@@ -58,7 +46,6 @@ impl<J: emob_service::journal::Journal> Clone for Handshake<J> {
         Self {
             me: self.me.clone(),
             node: Arc::clone(&self.node),
-            client: self.client.clone(),
             mint: Arc::clone(&self.mint),
             reach: self.reach.clone(),
         }
@@ -88,6 +75,15 @@ fn common(peer_id: &str, discovered: &Discovered) -> Result<VersionNumber, Strin
         .ok_or_else(|| nothing_common(peer_id, discovered))
 }
 
+/// Where a partner says its details for `version` are.
+fn details_url(discovered: &Discovered, version: &VersionNumber) -> Option<Url> {
+    discovered
+        .versions()
+        .iter()
+        .find(|v| v.version == *version)
+        .map(|v| v.url.clone())
+}
+
 /// The version whose credentials endpoint a request arrived at.
 fn called(context: &RequestContext) -> Result<VersionNumber, OcpiError> {
     versions()
@@ -104,95 +100,100 @@ fn called(context: &RequestContext) -> Result<VersionNumber, OcpiError> {
 impl<J: emob_service::journal::Journal> Handshake<J> {
     /// A handler over this node's own credentials object.
     ///
-    /// # Errors
-    ///
-    /// The `reqwest` failure when no TLS backend is available, as text — see
-    /// `dispatch::DispatchSetupError` for why the type is not named.
-    /// `reach` is the guard every reach-back passes before a request is made
-    /// (SR-037): the router is never mounted without one.
+    /// `reach` is the guard every address a partner names passes before a request is
+    /// made.
+    #[must_use]
     pub fn new(
         me: Credentials,
         node: Arc<Mutex<Node<J>>>,
         mint: MintToken,
-        config: ClientConfig,
         reach: crate::reach::ReachBack,
-    ) -> Result<Self, String> {
-        Ok(Self {
+    ) -> Self {
+        Self {
             me,
             node,
-            client: OcpiClient::with_config(config).map_err(|error| error.to_string())?,
             mint,
             reach,
-        })
+        }
     }
 
-    /// The step `[OCPI 2.3.0 §credentials]` will not let a registration skip.
+    /// The step `[OCPI 2.3.0 §credentials]` will not let a registration skip:
     ///
     /// > *When the initializing party requests data from the other party during
     /// > the open POST call to its credentials endpoint. If one of the GETs can
     /// > not be processed, the party should return this error in the POST
     /// > response.*
     ///
-    /// A peer that hands over a token nobody can use has not registered, and
-    /// recording it would leave this node holding a credential for a platform it
-    /// cannot reach. The failure is `3001`, which is what the paragraph names.
+    /// The failure is `3001`. The registration is in `version`, the one whose endpoint
+    /// was called, so the partner has to offer it.
     ///
-    /// The registration is in `version`, the one whose endpoint was called, so
-    /// the partner has to offer it.
+    /// The registrant is told which step failed and never what an address resolved to or
+    /// answered: otherwise a Token A would be a way to read whatever this node can reach.
+    /// The log has the reason.
     async fn reach_back(
         &self,
         peer_id: &str,
         version: &VersionNumber,
         credentials: &Credentials,
     ) -> Result<Selected, OcpiError> {
-        // Before anything is sent: a registrant's URL is a request this node
-        // makes on its behalf.
-        self.reach
-            .admit(credentials.url.as_str())
-            .await
-            .map_err(|why| OcpiError::Remote {
-                status_code: ocpi_kit::transport::StatusCode::new(3001),
-                status_message: Some(why),
-            })?;
+        let failed = |code: StatusCode, told: String, why: &str| {
+            tracing::warn!(peer = %peer_id, %why, "a registration did not complete");
+            OcpiError::Remote {
+                status_code: code,
+                status_message: Some(told),
+            }
+        };
+        let unreadable = |why: String| {
+            failed(
+                StatusCode::new(3001),
+                "this node could not read the versions at the credentials' url with the token \
+                 beside it: it has to be an https URL at a public address"
+                    .to_owned(),
+                &why,
+            )
+        };
         let token = CredentialsToken::new(credentials.token.as_str())
             .map_err(|error| OcpiError::Unauthorized(error.to_string()))?;
+        let client = self
+            .reach
+            .to(credentials.url.as_str())
+            .await
+            .map_err(unreadable)?;
         let discovered = ocpi_kit::client::Registration::new(credentials.url.clone(), token)
-            .discover(self.client.transport())
+            .discover(client.transport())
             .await
-            .map_err(|error| OcpiError::Remote {
-                status_code: ocpi_kit::transport::StatusCode::new(3001),
-                status_message: Some(format!(
-                    "this node could not read {}'s versions with the token it was given, so \
-                         the registration would leave it holding a credential for a platform it \
-                         cannot reach: {error}",
-                    credentials.url.as_str()
-                )),
-            })?;
+            .map_err(|error| unreadable(clause(&error)))?;
         // Nothing in common is refused before anything is stored or issued.
-        if !discovered.versions().iter().any(|v| v.version == *version) {
-            return Err(OcpiError::Remote {
-                status_code: ocpi_kit::transport::StatusCode::UNSUPPORTED_VERSION,
-                status_message: Some(format!(
-                    "registering in {version}: {}",
-                    nothing_common(peer_id, &discovered)
-                )),
-            });
-        }
-        // `select` fetches the **version details**, which is where the
-        // peer's endpoints are. Reading the versions list alone tells this node
-        // where the peer's directory is and not where to push a record — and
-        // this is the only moment the endpoints are on offer (D330).
+        let Some(details) = details_url(&discovered, version) else {
+            let ours: Vec<_> = versions().iter().map(ToString::to_string).collect();
+            return Err(failed(
+                StatusCode::UNSUPPORTED_VERSION,
+                format!(
+                    "no common version: registering in {version}, which your versions do not \
+                     offer; this node serves {}",
+                    ours.join(", ")
+                ),
+                &nothing_common(peer_id, &discovered),
+            ));
+        };
+        let unusable = |why: String| {
+            failed(
+                StatusCode::new(3001),
+                format!(
+                    "this node could not read your version details for {version}: they have to be \
+                     at an https URL at a public address"
+                ),
+                &why,
+            )
+        };
+        // The details' address is the partner's word as much as the first.
+        let client = self.reach.to(details.as_str()).await.map_err(unusable)?;
+        // `select` fetches the **version details**, where the peer's endpoints are. This
+        // is the only moment they are on offer.
         let selected = discovered
-            .select(self.client.transport(), version)
+            .select(client.transport(), version)
             .await
-            .map_err(|error| OcpiError::Remote {
-                status_code: ocpi_kit::transport::StatusCode::new(3002),
-                status_message: Some(format!(
-                    "{} published no version details this node can use, so there is nothing to \
-                     register at: {error}",
-                    credentials.url.as_str()
-                )),
-            })?;
+            .map_err(|error| unusable(clause(&error)))?;
         Ok(selected)
     }
 
@@ -206,8 +207,8 @@ impl<J: emob_service::journal::Journal> Handshake<J> {
         previous: Option<&emob_service::vault::Digest>,
     ) -> Handled<Credentials> {
         let issued = (self.mint)(peer_id);
-        // Digested and sealed before anything is recorded: the journal holds
-        // neither token (SR-044).
+        // Digested and sealed before anything is recorded: the journal holds neither
+        // token.
         let mut node = lock(&self.node);
         let peers = node.state().peers();
         let current = peers.registered().find(|r| r.peer_id == peer_id);
@@ -242,7 +243,7 @@ impl<J: emob_service::journal::Journal> Handshake<J> {
         let by = partner(peer_id)?;
         node.register(&by, registration)
             .map_err(|error| OcpiError::Remote {
-                status_code: ocpi_kit::transport::StatusCode::new(3000),
+                status_code: StatusCode::new(3000),
                 status_message: Some(format!(
                     "this node could not record the registration, so it will not issue a token it \
                      cannot reproduce: {error}"
@@ -255,32 +256,39 @@ impl<J: emob_service::journal::Journal> Handshake<J> {
 }
 
 impl<J: emob_service::journal::Journal> Handshake<J> {
-    /// Register with a partner from this side `[OCPI 2.3.0 §credentials]`:
-    /// read its versions and details with the Token A it handed over, send
-    /// this node's credentials with a fresh Token B, and keep the Token C it
-    /// answers with. Every endpoint must be on the versions URL's origin, and
-    /// on `https` unless it is loopback, before Token B is sent (SR-152).
+    /// Register with a partner from this side `[OCPI 2.3.0 §credentials]`: read its
+    /// versions and details with the Token A it handed over, send this node's credentials
+    /// with a fresh Token B, and keep the Token C it answers with. Every endpoint must be
+    /// on the versions URL's origin, and on `https` unless it is loopback, before Token B
+    /// is sent.
     ///
     /// # Errors
     ///
-    /// The clause that failed, never a token (SR-151).
+    /// The clause that failed, never a token.
     pub async fn initiate(
         &self,
         peer_id: &str,
         versions: &str,
         token_a: &str,
     ) -> Result<(), String> {
-        self.reach.admit(versions).await?;
+        let client = self.reach.to(versions).await?;
         let url = Url::new_lenient(versions.to_owned());
         let token = CredentialsToken::new(token_a)
             .map_err(|_| "credentials: Token A is not a token".to_owned())?;
         let discovered = ocpi_kit::client::Registration::new(url, token)
-            .discover(self.client.transport())
+            .discover(client.transport())
             .await
             .map_err(|error| format!("versions: {}", clause(&error)))?;
         let version = common(peer_id, &discovered).map_err(|why| format!("versions: {why}"))?;
+        let details = details_url(&discovered, &version)
+            .ok_or("versions: the version has no details address")?;
+        let client = self
+            .reach
+            .to(details.as_str())
+            .await
+            .map_err(|why| format!("version details: {why}"))?;
         let selected = discovered
-            .select(self.client.transport(), &version)
+            .select(client.transport(), &version)
             .await
             .map_err(|error| format!("version details: {}", clause(&error)))?;
         let origin = origin(versions).ok_or("versions: not an absolute URL")?;
@@ -317,8 +325,18 @@ impl<J: emob_service::journal::Journal> Handshake<J> {
             })
             .collect();
         let version = selected.version().clone();
+        let credentials_at = selected
+            .details()
+            .credentials_url()
+            .ok_or("version details: no credentials endpoint")?
+            .clone();
+        let client = self
+            .reach
+            .to(credentials_at.as_str())
+            .await
+            .map_err(|why| format!("credentials: {why}"))?;
         let peer = selected
-            .register(self.client.transport(), &mine)
+            .register(client.transport(), &mine)
             .await
             .map_err(|error| format!("credentials: {}", clause(&error)))?;
         let mut node = lock(&self.node);
@@ -393,8 +411,8 @@ pub(crate) fn clause(error: &OcpiError) -> String {
     match error {
         OcpiError::Remote { status_code, .. } => format!("the partner answered OCPI {status_code}"),
         OcpiError::Unauthorized(_) => "the partner refused the token".to_owned(),
-        // The partner's own words are not repeated: a body can echo the token
-        // it was sent (SR-151).
+        // The partner's own words are not repeated: a body can echo the token it was
+        // sent.
         OcpiError::MalformedJson(_) => "the partner answered HTTP 400".to_owned(),
         OcpiError::Status { code, .. } => format!("the partner answered HTTP {code}"),
         // An empty path is the answer as a whole.
@@ -592,14 +610,14 @@ impl<J: emob_service::journal::Journal> CredentialsHandler for Handshake<J> {
         }
         node.unregister(&by, &context.peer.peer_id)
             .map_err(|error| OcpiError::Remote {
-                status_code: ocpi_kit::transport::StatusCode::new(3000),
+                status_code: StatusCode::new(3000),
                 status_message: Some(error.to_string()),
             })
     }
 }
 
-/// The CDRs module's receiving half. The `Location` it returns is under the
-/// endpoint the record arrived at, so the sender can `GET` it (D333).
+/// The CDRs module's receiving half. The `Location` it returns is under the endpoint the
+/// record arrived at, so the sender can `GET` it.
 pub struct Inbox<J: emob_service::journal::Journal> {
     node: Arc<Mutex<Node<J>>>,
     handoff: Arc<Handoff>,
@@ -614,8 +632,7 @@ impl<J: emob_service::journal::Journal> Clone for Inbox<J> {
     }
 }
 
-/// What a received record owes billing, for a charge by this provider's
-/// driver (spec 043).
+/// What a received record owes billing, for a charge by this provider's driver.
 pub struct Handoff {
     /// This deployment's `roamd`, which emits `de.emob.cdr.received`.
     pub emitter: emob_service::cloudevent::Emitter,
@@ -671,8 +688,8 @@ impl Handoff {
     }
 }
 
-/// What a partner's signed values prove, verified against emob's own key
-/// registry; `None` when none verify (spec 043, SR-030).
+/// What a partner's signed values prove, verified against emob's own key registry; `None`
+/// when none verify.
 fn evidence(
     keys: &emob_eichrecht::KeyRegistry,
     cdr: &ocpi_kit::v2_3_0::cdrs::Cdr,
@@ -701,9 +718,9 @@ fn evidence(
         .then(|| emob_cdr::EvidenceRef::from_evidence(&verified, "OCMF"))
 }
 
-/// The partner's signed values that verified against emob's keys, in the
-/// record's order: what the driver checks in transparency software (spec 043,
-/// FR-005). A value emob could not verify is left out.
+/// The partner's signed values that verified against emob's keys, in the record's order:
+/// what the driver checks in transparency software. A value emob could not verify is left
+/// out.
 fn verified_payloads(
     document: &ocpi_kit::v2_3_0::cdrs::Cdr,
     cdr: &emob_cdr::Cdr,
@@ -818,17 +835,7 @@ impl<J: emob_service::journal::Journal> CdrsReceiver for Inbox<J> {
         let cap = emob_service::caps::CDR_READ;
         let principal = cpo_principal(state, &context, &key.party, cap).ok_or_else(unavailable)?;
         let document = state.document_received(&key).ok_or_else(unavailable)?;
-        if node.is_halted()
-            || state
-                .may(
-                    &principal,
-                    cap,
-                    &key.party,
-                    document.id.as_str(),
-                    time::OffsetDateTime::now_utc(),
-                )
-                .is_err()
-        {
+        if node.is_halted() || !principal.may_act_for(cap, &key.party) {
             return Err(unavailable());
         }
         Ok(document.clone())
@@ -862,11 +869,11 @@ impl<J: emob_service::journal::Journal> CdrsReceiver for Inbox<J> {
             let evidence = evidence(&self.handoff.keys, &arrived.value);
             let document = arrived.value.clone();
             let actor = by.clone();
-            node.receive_handing(&by, &principal, &arrived, evidence, at, move |inbound| {
+            node.receive(&by, &principal, &arrived, evidence, move |inbound| {
                 handoff.owed(&actor, &document, inbound, at)
             })
             .map_err(|error| OcpiError::Remote {
-                status_code: ocpi_kit::transport::StatusCode::new(3000),
+                status_code: StatusCode::new(3000),
                 status_message: Some(error.to_string()),
             })?
         };
@@ -878,7 +885,7 @@ impl<J: emob_service::journal::Journal> CdrsReceiver for Inbox<J> {
             }
             other => {
                 return Err(OcpiError::Remote {
-                    status_code: ocpi_kit::transport::StatusCode::new(2001),
+                    status_code: StatusCode::new(2001),
                     status_message: Some(format!("{other:?}")),
                 });
             }
@@ -944,9 +951,8 @@ pub fn router<J: emob_service::journal::Journal>(
         .cdrs_receiver(inbox)
         .tokens_sender(tokens)
         .sessions_receiver(sessions)
-        // The CPO side (spec 051): a partner eMSP's app reads emob's
-        // stations and prices, pushes its cards, reads its sessions and
-        // records, and starts and stops a charge.
+        // The CPO side: a partner eMSP's app reads emob's stations and prices, pushes its
+        // cards, reads its sessions and records, and starts and stops a charge.
         .locations_sender(cpo.clone())
         .tariffs_sender(cpo.clone())
         .tokens_receiver(cpo.clone())

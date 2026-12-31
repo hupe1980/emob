@@ -1,52 +1,21 @@
 //! The charge point register, and the national access point feed it generates.
 //!
-//! # One number, two duties
+//! An operator has to publish its points, their availability and the ad-hoc price, free
+//! of charge, through the national access point `[AFIR Art. 20(2)(f)]`: in Germany the
+//! Mobilithek, in the DATEX II Recharging profile, from 14 April 2026
+//! `[DATEX-II-Profil]`.
 //!
-//! `[AFIR Art. 5(4)]` makes the price a driver is shown before a session the
-//! price they may be charged for it. `[AFIR Art. 20(2)(f)]` makes that same
-//! ad-hoc price data an operator must publish, free of charge, through the
-//! national access point — the Mobilithek in Germany, in the DATEX II
-//! Recharging profile, from **14 April 2026** `[DATEX-II-Profil]`.
+//! - **The price** is the [`emob_tariff::Tariff`] that [`emob_tariff::rate`] charges
+//!   with, so the feed and the bill show the same number `[AFIR Art. 5(4)]`. [`rate`]
+//!   lists what the profile cannot say about it.
+//! - **The status** is checked against the register: a decommissioned point cannot be
+//!   published as `available`, because [`status::Report`] cannot be built for it
+//!   `[LSV26 §4(1)]`, `[DATEX-II-Profil Tab. B.45]`.
+//! - **The references** of a status message are checked against the published table; a
+//!   consumer would silently drop one that does not resolve. See [`feed`].
 //!
-//! Two duties about one number, and almost every stack in this market computes
-//! it twice: once in the billing system that rates the CDR, and once in the
-//! export job that fills the feed. Two computations is two chances to be wrong,
-//! and the failure is asymmetric — a feed is read by route planners and
-//! comparison sites, and nobody ever reconciles it against an invoice.
-//!
-//! So this crate does not have a price model. It publishes
-//! [`emob_tariff::Tariff`], the same value [`emob_tariff::rate`] charges with,
-//! in exact decimal from the tariff to the JSON number. See [`rate`] for the
-//! two things the profile's vocabulary cannot say about it.
-//!
-//! # The register is upstream of the feed
-//!
-//! `[LSV26 §4(1)]` makes three events notifiable — commissioning,
-//! decommissioning and a change of operator — so an operator meeting its
-//! notification duty knows, for every point, which lifecycle state it is in.
-//! `[DATEX-II-Profil Tab. B.45]` has a literal for two of them. Those facts
-//! usually live in different systems, and the feed is usually generated from
-//! the one that does not know — which is why decommissioned points stay
-//! published as `available` for months.
-//!
-//! [`status::Report`] cannot be constructed for a status the register
-//! contradicts. That is the whole mechanism: there is no way to build the
-//! document.
-//!
-//! # The silence between the two publications
-//!
-//! A status message carries no infrastructure. Every object in it is a
-//! versioned reference into a table publication sent separately, and a
-//! reference that does not resolve is dropped by the consumer rather than
-//! rejected. Bump a point's `versionG` in one job and not the other and that
-//! point leaves every map, with no error anywhere. [`feed`] is where that is
-//! made to be an error.
-//!
-//! # Publication and delivery
-//!
-//! Callers supply the publication time to [`datex::table::publication`] so a
-//! replay produces the same bytes. The `poid` service schedules and delivers
-//! the resulting static and dynamic publications.
+//! Callers supply the publication time, so a replay produces the same bytes. The `poid`
+//! service schedules and delivers the publications.
 //!
 //! # An example
 //!
@@ -124,10 +93,8 @@ pub mod rate;
 pub mod site;
 pub mod status;
 
-// The connector vocabulary is `emob-core`'s: one inventory, two audiences —
-// the compliance profile `[AFIR Anh. II 1.1]` judges and the feed that
-// publishes it. Re-exported so a reader of this crate finds it where the rest
-// of the location model is.
+// `emob-core`'s vocabulary: the compliance profile `[AFIR Anh. II 1.1]` judges and the
+// feed read the same connectors.
 pub use emob_core::ConnectorType;
 pub use error::{PoiError, Result};
 pub use feed::Feed;

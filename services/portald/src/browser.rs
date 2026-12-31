@@ -5,11 +5,11 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse as _, Redirect, Response};
 use axum::routing::get;
 use axum::{Router, middleware};
+use emob_service::session::Ended;
 use emob_service::ui::{self, Lang};
 use serde::Deserialize;
 
-use crate::client::{Owners, valid_reference};
-use crate::session::Ended;
+use crate::client::Owners;
 use crate::views;
 
 #[derive(Deserialize, Default)]
@@ -70,48 +70,6 @@ async fn private(State(app): App, response: Response) -> Response {
     response
 }
 
-pub(crate) fn same_origin(app: &Owners, headers: &HeaderMap) -> bool {
-    let mut origins = headers.get_all(header::ORIGIN).iter();
-    origins
-        .next()
-        .is_some_and(|value| value.as_bytes() == app.origin.as_bytes())
-        && origins.next().is_none()
-        && headers
-            .get("sec-fetch-site")
-            .is_none_or(|site| site.as_bytes() == b"same-origin")
-}
-
-/// The one cookie. The browser takes a `__Host-` name only with `Secure`,
-/// `Path=/` and no `Domain`, so no sibling host or path can plant one; loopback
-/// counts as secure. `Lax`, because the provider sends the browser back with a
-/// cross-site navigation.
-const COOKIE: &str = "__Host-emob_customer";
-
-/// The session id or sign-in binding this browser holds.
-pub(crate) fn cookie(headers: &HeaderMap) -> Option<&str> {
-    let mut matched = headers
-        .get_all(header::COOKIE)
-        .iter()
-        .filter_map(|h| h.to_str().ok())
-        .flat_map(|h| h.split(';'))
-        .filter_map(|pair| pair.trim().split_once('='))
-        .filter(|(key, _)| *key == COOKIE);
-    let (_, id) = matched.next()?;
-    (matched.next().is_none() && valid_reference(id)).then_some(id)
-}
-
-pub(crate) fn set_cookie(value: Option<&str>, response: &mut Response) {
-    let expiry = if value.is_none() { "; Max-Age=0" } else { "" };
-    let cookie = format!(
-        "{COOKIE}={}; Path=/; Secure; HttpOnly; SameSite=Lax{expiry}",
-        value.unwrap_or("")
-    );
-    response.headers_mut().insert(
-        header::SET_COOKIE,
-        HeaderValue::from_str(&cookie).expect("a hex id and static attributes"),
-    );
-}
-
 fn home(lang: Lang) -> Response {
     Redirect::to(&format!("/customer/?lang={}", lang.tag())).into_response()
 }
@@ -132,20 +90,20 @@ pub(crate) fn expired(app: &Owners, lang: Lang) -> Response {
         StatusCode::UNAUTHORIZED,
         Some(lang.pick("Bitte melden Sie sich erneut an.", "Please sign in again.")),
     );
-    set_cookie(None, &mut r);
+    app.sign_in.set_cookie(None, r.headers_mut());
     r
 }
 
 async fn overview(State(app): App, Query(q): Query<Params>, headers: HeaderMap) -> Response {
     let lang = q.lang(&headers);
-    let held = cookie(&headers);
+    let held = app.sign_in.cookie(&headers);
     if !app.sign_in.signed_in(held) {
         // A session that ran out is gone for good, whatever the clock does next.
         if held.and_then(|id| app.sign_in.end(id)).is_some() {
             return expired(&app, lang);
         }
         // Nobody is signed in: say so, or say that nobody can be just now.
-        return match app.sign_in.provider.metadata(app.sign_in.now()).await {
+        return match app.sign_in.provider().metadata(app.sign_in.now()).await {
             Ok(_) => views::signed_out(&app, lang, StatusCode::OK, None),
             Err(refused) => {
                 tracing::warn!("sign-in: {refused}");

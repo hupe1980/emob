@@ -3,8 +3,8 @@
 use std::str::FromStr;
 
 use emob_billing::handover::{
-    self, BATCH, HandoverError, Item, Line, Month, Product, balanced, batches, credit, lines,
-    reversal, section_key,
+    self, BATCH, HandoverError, Item, Line, Month, Product, balanced, batches, carried, credit,
+    lines, reversal, section_key,
 };
 use rust_decimal::Decimal;
 use time::macros::date;
@@ -164,14 +164,23 @@ fn a_re_closed_month_nets_to_the_new_payable() {
     let mut second_items = items();
     second_items[1].gross = dec("9.00");
     let second = lines(&november(2, &second_items));
+    // The credit outlives the close it was given on (068-audit-fixes/FR-031).
+    let kept = carried(&[(second[1].clone(), dec("2.34"))]);
+    assert_eq!(kept[0].corrects.as_ref(), Some(&second[1].reference));
+    assert_ne!(kept[0].reference, credited.reference);
     let everything: Vec<Line> = first
         .iter()
         .cloned()
         .chain([credited])
         .chain(taken_back)
         .chain(second)
+        .chain(kept)
         .collect();
-    assert_eq!(sum(&everything), dec("14.00"), "4.99 + 9.00 + 0.01");
+    assert_eq!(
+        sum(&everything),
+        dec("11.66"),
+        "4.99 + 9.00 + 0.01, less the credit"
+    );
 
     // A line with nothing left, and a correction, are not taken back again.
     let spent = vec![(first[0].clone(), Decimal::ZERO)];

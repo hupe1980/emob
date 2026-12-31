@@ -12,10 +12,10 @@ pub(crate) const USAGE: &str = "usage: cargo xtask check [--secrets] [--schema] 
     subscribers test\n\
             Sends one signed sample of every event type a [[subscribers]]\n\
             entry takes, marked emobtest, and prints each answer.\n\
-    demo    Runs six services on loopback: three simulated stations, two roaming\n\
+    demo    Runs seven services on loopback: three simulated stations, two roaming\n\
             partners, a seeded morning. --check plays it at full speed and asserts\n\
             what it prints.\n\
-    witness Reads each daemon's signed journal head (EMOB_OPERATOR_TOKEN) and\n\
+    witness Reads each daemon's signed journal head (EMOB_SERVICE_TOKEN) and\n\
             alarms when one went backwards, forked or changed key.\n\
     check-feed\n\
             Reads a DATEX II AFIR file (XML or JSON), lists what the reader\n\

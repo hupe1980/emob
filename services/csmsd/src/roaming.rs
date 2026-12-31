@@ -1,11 +1,9 @@
-//! What `roamd` needs to keep a roaming partner current (spec 051): a
-//! partner's session as it runs, and each point's status as it changes.
+//! What `roamd` needs to keep a roaming partner current: a partner's session as it runs, and
+//! each point's status as it changes.
 //!
-//! Both leave through the outbox as catalogue events, like a record, so a
-//! restart cannot lose one; unlike a record, each is gone from the outbox once
-//! delivered. `de.emob.session.changed` is announced only for a card another
-//! provider issued — emob's own drivers' sessions stay here — and at most once
-//! every [`PACE`] while energy rises, so a long charge is a handful of facts.
+//! Both leave through the outbox as catalogue events, so a restart cannot lose one, and each is
+//! gone from the outbox once delivered. `de.emob.session.changed` is announced only for a card
+//! another provider issued, and at most once every [`PACE`] while energy rises.
 
 use emob_core::Direction;
 use emob_events::envelope::Cause;
@@ -13,9 +11,14 @@ use emob_events::{self as events, EventType, point, session};
 use emob_poi::status::PointStatus;
 use emob_service::Actor;
 
-/// The two types this module emits, named in full for the catalogue's check.
+/// The types this module emits, named in full for the catalogue's check.
 const SESSION: &EventType = &emob_events::session::CHANGED;
+const REFUSED: &EventType = &emob_events::session::REFUSED;
 const POINT: &EventType = &emob_events::point::CHANGED;
+
+/// What `agentd` is told: the types its manifests subscribe to.
+pub const AGENTD_TAKES: [&str; 2] = [POINT.kind, REFUSED.kind];
+
 use emob_service::journal::Journal;
 use ocpp_kit::rpc::CallError;
 
@@ -26,7 +29,7 @@ use crate::{Csmsd, Key, lock};
 pub const PACE: time::Duration = time::Duration::minutes(5);
 
 impl<J: Journal> Csmsd<J> {
-    /// Owe `data` as one `kind` event to `roamd` and every subscriber taking
+    /// Owe `data` as one `kind` event to `roamd`, `agentd` and every subscriber taking
     /// the type.
     fn announce<D: serde::Serialize>(
         &self,
@@ -55,7 +58,12 @@ impl<J: Journal> Csmsd<J> {
                 return Ok(());
             }
         };
-        let deliveries = std::iter::once(Target::Roamd)
+        // No partner is told that a session was refused.
+        let roamd = (kind.kind != REFUSED.kind).then_some(Target::Roamd);
+        let agentd = self.agents_told && AGENTD_TAKES.contains(&kind.kind);
+        let deliveries: Vec<Delivery> = roamd
+            .into_iter()
+            .chain(agentd.then_some(Target::Agentd))
             .chain(
                 self.announcing
                     .iter()
@@ -69,7 +77,29 @@ impl<J: Journal> Csmsd<J> {
                 body: body.clone(),
             })
             .collect();
+        if deliveries.is_empty() {
+            return Ok(());
+        }
         self.record(by, Event::Announced { deliveries })
+    }
+
+    /// Announce that a session at `station` reached no billable record.
+    pub(crate) fn session_refused(&self, by: &Actor, station: &str) -> Result<(), CallError> {
+        let Some(registered) = self.registered(station) else {
+            return Ok(());
+        };
+        let now = self.now();
+        self.announce(
+            by,
+            REFUSED,
+            format!("refused/{}/{}", registered.evse, now.unix_timestamp_nanos()),
+            format!("point/{}", registered.evse),
+            session::Refused {
+                station: station.to_owned(),
+                evse: registered.evse,
+                at: now,
+            },
+        )
     }
 
     /// Announce `station`'s point status when it differs from the last one
@@ -80,19 +110,24 @@ impl<J: Journal> Csmsd<J> {
             return Ok(());
         };
         let now = self.now();
-        let status = lock(&self.folded)
-            .state()
-            .stations
-            .get(station)
-            .and_then(|known| known.public_status(now).0)
-            .and_then(|seen| PointStatus::from_ocpp(&seen.status))
-            .unwrap_or(PointStatus::Unknown)
-            .as_profile_str();
+        let (status, fault) = {
+            let folded = lock(&self.folded);
+            let known = folded.state().stations.get(station);
+            let status = known
+                .and_then(|known| known.public_status(now).0)
+                .and_then(|seen| PointStatus::from_ocpp(&seen.status))
+                .unwrap_or(PointStatus::Unknown);
+            let fault = known
+                .and_then(|known| known.fault().map(str::to_owned))
+                .filter(|_| status == PointStatus::Faulted);
+            (status.as_profile_str(), fault)
+        };
+        let said = (status.to_owned(), fault.clone());
         let mut statuses = lock(&self.statuses);
-        if statuses.get(station).is_some_and(|said| said == status) {
+        if statuses.get(station) == Some(&said) {
             return Ok(());
         }
-        statuses.insert(station.to_owned(), status.to_owned());
+        statuses.insert(station.to_owned(), said);
         drop(statuses);
         self.announce(
             by,
@@ -103,6 +138,7 @@ impl<J: Journal> Csmsd<J> {
                 station: station.to_owned(),
                 evse: registered.evse,
                 status: status.to_owned(),
+                fault,
                 at: now,
             },
         )
@@ -144,10 +180,12 @@ impl<J: Journal> Csmsd<J> {
             first
         };
         let assembled = open.transaction.assemble(Direction::Import).ok();
-        let total = assembled
-            .as_ref()
-            .and_then(|a| a.session.total(Direction::Import))
-            .map(emob_core::Energy::kwh);
+        let total = match &assembled {
+            Some(assembled) => assembled.session.total(Direction::Import),
+            None if ended => None,
+            None => open.transaction.energy_so_far(Direction::Import),
+        }
+        .map(emob_core::Energy::kwh);
         // Energy the signed readings do not yet state — none so far, or a
         // register that went backwards — is not an update: the start is
         // announced at zero, and the record stays the account of the energy.
@@ -167,7 +205,11 @@ impl<J: Journal> Csmsd<J> {
             || open.transaction.events.first().map_or(now, |e| e.at),
             |a| a.session.started_at,
         );
-        let station = self.registered(&key.0);
+        let station = open
+            .station
+            .as_deref()
+            .cloned()
+            .or_else(|| self.registered(&key.0));
         // No tariff in force, no price: the record will be refused, and a
         // session announced in a guessed currency would say otherwise.
         let Some(currency) = station

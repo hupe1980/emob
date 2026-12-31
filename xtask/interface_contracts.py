@@ -16,6 +16,8 @@ OPERATIONS = {
 # The agents' gate: no role contract probes it; its tools carry their level.
 AGENT_GATE = "/v1/csmsd/agent/calls"
 AGENT_TOOLS = {"reset", "unlock_connector", "trigger_message"}
+# A site's energy management sets its feed-back plan: no role contract probes it.
+SITE_PLAN = "/v1/csmsd/feed-back-plans/{site}"
 PROBED_SERVICES = {
     "authorize": {"empd"},
     "receiver": {"billd", "roamd"},
@@ -62,6 +64,11 @@ WEBHOOKS = {
         "deliverSessionChanged",
         "de.emob.session.changed",
         SCHEMA_BASE + "events/v1/de.emob.session.changed.json",
+    ),
+    "sessionRefused": (
+        "deliverSessionRefused",
+        "de.emob.session.refused",
+        SCHEMA_BASE + "events/v1/de.emob.session.refused.json",
     ),
     "pointChanged": (
         "deliverPointChanged",
@@ -165,6 +172,12 @@ def check():
         "agent gate tools",
         set(gate["requestBody"]["content"]["application/json"]["schema"]["properties"]["tool"]["enum"]),
         AGENT_TOOLS,
+    )
+    plan = paths.pop(SITE_PLAN)
+    expect(
+        "feed-back plan security",
+        [plan[method]["security"] for method in ("get", "put")],
+        [[{"siteBearer": []}]] * 2,
     )
     expect("release probe paths", set(paths), {path for _, path in OPERATIONS})
     expect("release probe operations", operation_keys(paths), set(OPERATIONS))

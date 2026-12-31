@@ -1,19 +1,7 @@
-//! `tariffd` — the daemon that publishes a tariff version.
+//! `tariffd`: the daemon that publishes a tariff version.
 //!
-//! Sockets, a clock and a schedule. What a price *says* is decided by
-//! [`emob_tariff`] and carried by three crossings that already exist; what this
-//! process adds is *when* — see [`tariffd`] for why that split is the whole
-//! design rather than a convenience.
-//!
-//! # The loop is the product
-//!
-//! Every tick: ask the service which versions take effect within the lead,
-//! prepare each one (all three audiences or none), send, and record only what
-//! came back accepted. Then ask the sharper question — which versions are in
-//! force that somebody was never told about — and log each one with the article
-//! it breaches. That second list is what an operator is paged for: it is not
-//! work outstanding, it is a price the estate is charging that a driver was
-//! never shown.
+//! Every tick it asks which versions take effect within the lead and checks that each
+//! crosses to all three audiences. See [`tariffd`].
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -27,12 +15,8 @@ use tariffd::{Audience, Tariffd};
 /// What the daemon waits for before it takes traffic.
 const TARIFFS: &str = "tariffs";
 
-/// How far ahead of a version taking effect it is published.
-///
-/// `[AFIR Art. 5(4)]` requires the price to be known to the driver **before**
-/// they initiate a session, so publishing when a version takes effect is
-/// already late for everybody at a point at that instant. An hour is the
-/// operator's call; being ahead of it is the duty.
+/// How far ahead of a version taking effect it is published: the price has to be known to
+/// the driver **before** they initiate a session `[AFIR Art. 5(4)]`.
 const LEAD: time::Duration = time::Duration::hours(1);
 
 /// How often the schedule is asked.
@@ -48,14 +32,13 @@ async fn main() -> Result<()> {
     let readiness = Readiness::new().expecting(TARIFFS);
     let shutdown = Shutdown::new();
 
-    // A real deployment loads these from the store `tariffd` writes to. The
-    // service holds no tariff it was not given, and refuses to publish one.
-    // The estate's tariffs: the same entries `csmsd` rates with, built by the
-    // same function, so the price published is the price billed.
+    // The estate's tariffs: the same entries `csmsd` rates with, built by the same
+    // function, so the price published is the price billed.
     let path = estate::path();
     let estate: tariffd::http::Estate =
         estate::load(&path).with_context(|| format!("reading the estate at {}", path.display()))?;
-    let operators = estate::operator_tokens(&estate.operators, &estate::process_env())?;
+    let operators =
+        emob_service::Operators::of(estate.staff.as_ref(), emob_service::system_clock())?;
     let service = Arc::new(Mutex::new(tariffd::http::published(&estate)?));
     let party = estate.parties.operator.clone();
     readiness.up(TARIFFS);
@@ -85,15 +68,12 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-/// One tick of the schedule.
-///
-/// Split out because it is the whole of what the daemon does: check that each
-/// due version crosses to every audience, and say who delivers it.
+/// One tick of the schedule: check that each due version crosses to every audience, and
+/// say who delivers it.
 fn publish_due(service: &Mutex<Tariffd>, party: &PartyId) {
     let now = time::OffsetDateTime::now_utc();
 
-    // Prepared under the lock and sent outside it: a push is a socket, and a
-    // socket held under a lock is a daemon that stops answering its own probe.
+    // The lock is held only to prepare.
     let prepared = {
         let held = lock(service);
         held.due(now, LEAD)
@@ -102,8 +82,7 @@ fn publish_due(service: &Mutex<Tariffd>, party: &PartyId) {
                 Ok(publication) => Some(publication),
                 Err(error) => {
                     // A version no audience can be given is not a version to
-                    // publish partially. It stays due, and it will be reported
-                    // late the moment it takes effect — once, not every minute.
+                    // publish partially. It is said once, not every minute.
                     if once(format!("unprepared {error}")) {
                         tracing::error!(%error, "a version could not be prepared for any audience");
                     }
@@ -113,11 +92,9 @@ fn publish_due(service: &Mutex<Tariffd>, party: &PartyId) {
             .collect::<Vec<_>>()
     };
 
-    // The payloads are checked here — a version that cannot cross to every
-    // audience is refused for all of them — and delivered by the daemons that
-    // hold the sockets: `csmsd` to its stations, `poid` to the national access
-    // point, `roamd` to roaming partners (spec 051). This daemon confirms no
-    // delivery it did not make, so it reports none as late either.
+    // A version that cannot cross to every audience is refused for all of them. The
+    // daemons that hold the sockets deliver the payloads: `csmsd` to its stations, `poid`
+    // to the national access point, `roamd` to roaming partners.
     for publication in prepared {
         let version = publication.fingerprint.short();
         if !once(format!("prepared {}@{version}", publication.tariff_id)) {
@@ -147,8 +124,8 @@ const fn deliverer(audience: Audience) -> &'static str {
     }
 }
 
-/// Whether `line` is said for the first time in this process: a state is
-/// logged when it starts, not on every pass of the loop (spec 012, FR-001).
+/// Whether `line` is said for the first time in this process: a state is logged when it
+/// starts, not on every pass of the loop.
 fn once(line: String) -> bool {
     static SAID: std::sync::Mutex<std::collections::BTreeSet<String>> =
         std::sync::Mutex::new(std::collections::BTreeSet::new());
@@ -157,11 +134,8 @@ fn once(line: String) -> bool {
         .insert(line)
 }
 
-/// A lock that survives a panic elsewhere.
-///
-/// The guarded value is a plain map, and a daemon that answers a poisoned lock
-/// by refusing to publish a price is a worse failure than the one it is
-/// avoiding — the same reasoning `csmsd` states for its ledgers.
+/// A lock that survives a panic elsewhere: the guarded value is a plain map, and
+/// publishing has to go on.
 fn lock(service: &Mutex<Tariffd>) -> std::sync::MutexGuard<'_, Tariffd> {
     service
         .lock()

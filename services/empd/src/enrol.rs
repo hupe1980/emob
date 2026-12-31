@@ -309,11 +309,6 @@ impl Agreements {
         Emaid::parse(contract.as_str()).is_ok_and(|id| self.native_accounts.contains(&id))
     }
 
-    /// The agreement a contract was issued under.
-    pub(crate) fn for_contract(&self, contract: &ContractId) -> Option<&Agreement> {
-        self.all().find(|agreement| &agreement.emaid == contract)
-    }
-
     pub(crate) fn for_card(&self, reference: &TokenRef) -> Option<&Agreement> {
         self.by_card
             .get(reference)

@@ -1,32 +1,28 @@
-//! Plug & Charge at `Authorize`: the contract chain a station forwards,
-//! checked against the pools this estate trusts (spec 053).
+//! Plug & Charge at `Authorize`: the contract chain a station forwards, checked against the
+//! pools this estate trusts.
 //!
 //! # Both generations, every pool
 //!
-//! `[DA-656 Anh. 2.1.2]` makes a Plug & Charge point support ISO 15118-2 and
-//! ISO 15118-20 from 1 January 2027, and OCPP's `Authorize` does not say which
-//! one the vehicle spoke. So the chain is tried under -20's rules and then
-//! -2's, in every pool. The rules differ by curve, so a chain cannot pass
-//! under the weaker set by accident. The root must be one the pool publishes
-//! `[V2G2-925]`: a contract from an ecosystem this estate is not connected to
-//! is refused, even though its signatures check.
+//! A Plug & Charge point supports ISO 15118-2 and ISO 15118-20 from 1 January 2027
+//! `[DA-656 Anh. 2.1.2]`, and OCPP's `Authorize` does not say which one the vehicle spoke. So
+//! the chain is tried under -20's rules and then -2's, in every pool. The rules differ by
+//! curve, so a chain cannot pass under the weaker set by accident. The root must be one the
+//! pool publishes `[V2G2-925]`: a contract from any other ecosystem is refused, even though its
+//! signatures check.
 //!
 //! # The eMAID comes off the certificate
 //!
-//! `emob_pnc::verify_contract` reads it from the leaf `[V2G2-108]`. The token
-//! the station sent beside the chain must name the same contract. If it does
-//! not, the request is refused and the reason names both, so a station
-//! cannot put one driver's token on another driver's certificate.
+//! `emob_pnc::verify_contract` reads it from the leaf `[V2G2-108]`. The token the station sent
+//! beside the chain must name the same contract. If it does not, the request is refused and the
+//! reason names both, so a station cannot put one driver's token on another driver's
+//! certificate.
 //!
 //! # Who vouches for the standing
 //!
-//! `emob_pnc` will not treat "no revocation status" as good. `csmsd` fetches
-//! no OCSP or CRL. Every certificate on a contract path below the root is the
-//! Mobility Operator's own, so the operator that issued the contract is asked
-//! right after the path check, as every token's provider is. Its answer is the
-//! contract's standing. A path that passes here and that the provider then
-//! refuses is refused. The journal records the provider as the source of the
-//! standing, not an OCSP responder.
+//! `emob_pnc` does not treat "no revocation status" as good, and `csmsd` fetches no OCSP or
+//! CRL. Every certificate on a contract path below the root is the Mobility Operator's own, so
+//! that operator is asked right after the path check, and its answer is the contract's
+//! standing. The journal records the provider as the source of the standing.
 
 use emob_pnc::{
     Generation, PncError, PoolId, PoolRegistry, RevocationList, VerifiedContract, Withdrawals,
@@ -241,9 +237,7 @@ fn vouched(chain: &[&[u8]], at: time::OffsetDateTime) -> RevocationList {
         })
 }
 
-/// How far a refusal got: the one that got furthest explains best. Another
-/// pool's root, or the other generation's curve, says only that this was the
-/// wrong place to look.
+/// How far a refusal got: the one that got furthest explains best.
 const fn rank(error: &PncError) -> u8 {
     match error {
         PncError::Chain {

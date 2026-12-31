@@ -1,29 +1,24 @@
 //! Data at rest: one key per daemon, a keyed digest and a sealed box.
 //!
-//! # Why a journal needs this
+//! A journal is append-only and ends up in backups and support bundles, so a daemon never
+//! writes a credential or a card UID into it in the clear. What it only needs to
+//! recognise (a token a partner presents) is journalled as a [`Digest`]; what it needs to
+//! use again (the token it presents to a partner, a UID a CDR must carry) as a [`Sealed`]
+//! box.
 //!
-//! A journal is append-only and hash-chained, so it is the one file a daemon
-//! can never rewrite — and the file most likely to leave the building, in a
-//! backup or a support bundle. A credential written into it is a credential in
-//! every copy for ever; a card UID written into it can never be erased
-//! (GDPR Article 17). So a daemon writes neither: what it needs only to
-//! *recognise* (a token a partner presents) is journalled as a [`Digest`], and
-//! what it needs to *use* again (the token it presents to a partner, a UID a
-//! CDR must carry) as a [`Sealed`] box.
+//! # Keys
 //!
-//! # One key, two purposes, and a name
+//! Each daemon reads one 32-byte [`DataKey`] from `<DAEMON>_DATA_KEY` (standard base64;
+//! `just dev-keys` prints a set). Two subkeys are derived from it, one for HMAC-SHA256
+//! and one for AES-256-GCM.
 //!
-//! Each daemon reads one 32-byte [`DataKey`] from `<DAEMON>_DATA_KEY`
-//! (standard base64; `just dev-keys` prints a set). Two subkeys are derived
-//! from it — one for HMAC-SHA256, one for AES-256-GCM — so the same bytes are
-//! never a MAC key and a cipher key at once. Every digest and every box carries
-//! the [`KeyId`] it was made under, so a record under another key is told apart
-//! from a forgery: for `empd` that is crypto-erasure (the key was destroyed on
-//! purpose), for `roamd` and `csmsd` a refusal to start.
+//! Every digest and every box carries the [`KeyId`] it was made under, so a record under
+//! another key is told apart from a forgery: for `empd` that is crypto-erasure (the key
+//! was destroyed on purpose), for `roamd` and `csmsd` a refusal to start.
 //!
-//! Each call names a **purpose** (`"roamd/token-b"`, `"empd/uid"`): it is mixed
-//! into the digest and is the AEAD's associated data, so a box sealed for one
-//! field cannot be replayed into another.
+//! Each call names a purpose (`"roamd/token-b"`, `"empd/uid"`): it is mixed into the
+//! digest and is the AEAD's associated data, so a box sealed for one field does not open
+//! in another.
 
 use core::fmt;
 

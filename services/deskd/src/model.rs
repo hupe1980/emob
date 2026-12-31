@@ -1,13 +1,9 @@
-//! The bounded views Heute shows, as `deskd` reads them (spec 007).
+//! The bounded views Heute shows, as `deskd` reads them.
 //!
-//! Mirrors rather than the daemons' own types: depending on `csmsd` to read
-//! its JSON would put `ocpp-kit` and `ocpi-kit` under the desk. Only the
-//! fields the page shows are named, and unknown fields are ignored, so a daemon
-//! adding to its view does not break the desk. The end-to-end test reads the
-//! real daemons, which is what holds the two in step.
-//!
-//! Where a value is a domain type — a rate, a finding — it **is** the domain
-//! type, so the page cannot word a kind the domain does not have.
+//! They mirror the daemons' types, because depending on `csmsd` would put `ocpp-kit` and
+//! `ocpi-kit` under the desk. Only the fields the page shows are named, and unknown fields are
+//! ignored. The end-to-end test reads the real daemons and keeps the two in step. Rates and
+//! findings are the domain's own types.
 
 use emob_eichrecht::Finding;
 use emob_session::success::Rate;
@@ -53,6 +49,37 @@ pub struct Csmsd {
     /// Agents' commands no station has answered.
     #[serde(default)]
     pub agent_holds: Page<AgentHold>,
+    /// The station certificates that need somebody.
+    #[serde(default)]
+    pub certificates: Certificates,
+    /// What the THG-Quote needs before its next deadline.
+    #[serde(default)]
+    pub quota: Option<crate::quota::QuotaReminder>,
+    /// The closed feed-back months that wait for somebody, one per site.
+    #[serde(default)]
+    pub feed_back: Vec<crate::feed_back::FeedBackReminder>,
+}
+
+/// Which station certificates to renew.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Certificates {
+    /// How many stations still present one on P-256.
+    pub p256: u64,
+    /// Those that expire within 30 days, the soonest first.
+    pub expiring: Page<ExpiringCertificate>,
+}
+
+/// A station whose certificate expires soon, or has.
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+pub struct ExpiringCertificate {
+    /// The station.
+    pub identity: String,
+    /// The key's curve.
+    pub key: String,
+    /// When it expires.
+    #[serde(with = "time::serde::rfc3339")]
+    #[schemars(with = "String")]
+    pub expires: time::OffsetDateTime,
 }
 
 /// An agent's command a station has not answered: it holds the station.
@@ -70,7 +97,7 @@ pub struct AgentHold {
     pub at: time::OffsetDateTime,
 }
 
-/// One mobile network with a silent station (spec 022).
+/// One mobile network with a silent station.
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 pub struct NetworkShare {
     /// MCC-MNC.
@@ -178,6 +205,25 @@ pub struct Billd {
     /// Handovers the account system refused or has not taken for a day.
     #[serde(default)]
     pub handovers: Page<Handover>,
+    /// Invoices proposed for cancellation: a record on them was corrected, or
+    /// an agent prepared it.
+    #[serde(default)]
+    pub cancellations: Page<Proposed>,
+}
+
+/// One invoice proposed for cancellation.
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+pub struct Proposed {
+    /// The proposal's id.
+    pub proposal: String,
+    /// The invoice.
+    pub number: String,
+    /// Whose it is.
+    pub partner: String,
+    /// How many of its records were corrected.
+    pub corrections: u64,
+    /// The agent that prepared it, `agent:<name>`.
+    pub prepared_by: Option<String>,
 }
 
 /// One handover to the account system.
@@ -187,7 +233,7 @@ pub struct Handover {
     pub reference: String,
     /// The contract account.
     pub account: String,
-    /// `holder`, `month` or `credit`.
+    /// `holder`, `month`, `credit`, `invoice` or `cancellation`.
     pub kind: String,
     /// `YYYY-MM`, for a month and a credit.
     pub period: Option<String>,
@@ -228,7 +274,7 @@ pub enum Submission {
 pub struct Roamd {
     /// Consignments a partner has not accepted.
     pub consignments: Page<Consignment>,
-    /// Card uids two partners hold (spec 064).
+    /// Card uids two partners hold.
     pub collisions: Page<Collision>,
 }
 

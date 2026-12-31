@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use emob_billing::handover;
 use emob_billing::invoice::Invoice;
-use emob_core::{Currency, Money, PartyId};
+use emob_core::{Currency, Money, PartyId, TimeZone};
 use emob_service::estate::{RetailAccount, RetailOffer};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -48,7 +48,7 @@ struct Agreement {
     offer: RetailOffer,
 }
 
-/// One billed item of a month, at its agreed gross.
+/// One billed item of a month, at its agreed gross; negative for energy fed back.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Line {
     /// The handed-over line's reference, once the revision is known.
@@ -66,14 +66,26 @@ struct Line {
     net: String,
     tax: String,
     gross: String,
-    /// For a charge at a partner CPO's point: that CPO, and what its own
-    /// record says the charge came to: gross where it states a tax (spec 043).
+    /// For a charge at a partner CPO's point: that CPO, and what its own record
+    /// says the charge came to, gross where it states a tax.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cpo: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cpo_net: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cpo_gross: Option<String>,
+    /// What was credited on the same item in the close before this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    credited: Option<Carried>,
+}
+
+/// Credits a re-close carries onto an item's new line.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Carried {
+    /// The line of the close before.
+    line: String,
+    /// Gross, to the cent.
+    amount: String,
 }
 
 /// An agreement's section of the bill.
@@ -107,14 +119,18 @@ struct Summary {
     gross: String,
     rounding: String,
     payable: String,
+    /// What the account's cars fed back earned, positive: its lines are
+    /// negative, carry no VAT and are in `payable` and in no other sum.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fed_back: Option<String>,
     lines: Vec<Line>,
     /// The sections the lines are shown under.
     #[serde(default)]
     sections: Vec<Section>,
     withheld: Vec<Hold>,
     /// Partner records not billed this month, each with its reason. Unlike
-    /// `withheld`, they do not stop the month: the partner's claim is not this
-    /// provider's charge until its evidence holds (spec 043).
+    /// `withheld`, they do not stop the month: a partner's claim is not this
+    /// provider's charge until its evidence holds.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     set_aside: Vec<Hold>,
 }
@@ -134,6 +150,7 @@ impl Summary {
             gross: money(Decimal::ZERO),
             rounding: money(Decimal::ZERO),
             payable: money(Decimal::ZERO),
+            fed_back: None,
             lines: Vec::new(),
             sections: Vec::new(),
             withheld: Vec::new(),
@@ -165,6 +182,7 @@ impl Summary {
                 Some(handover::Item {
                     product: match (line.kind.as_str(), &line.cpo) {
                         ("monthly", _) => handover::Product::Fee,
+                        ("feed_back", _) => handover::Product::FeedBack,
                         (_, Some(_)) => handover::Product::Roaming,
                         _ => handover::Product::Charging,
                     },
@@ -231,6 +249,18 @@ impl Closed {
         self.summary.handed_over(self.revision).unwrap_or_default()
     }
 
+    /// The lines that carry the credits of the close before.
+    pub(crate) fn carried(&self) -> Vec<handover::Line> {
+        let credited: Vec<_> = self
+            .summary
+            .lines
+            .iter()
+            .zip(self.lines())
+            .filter_map(|(shown, line)| Some((line, shown.credited.as_ref()?.amount.parse().ok()?)))
+            .collect();
+        handover::carried(&credited)
+    }
+
     /// The sections its lines are shown under.
     pub(crate) fn sections(&self) -> &[Section] {
         &self.summary.sections
@@ -256,7 +286,7 @@ pub(crate) struct Ledger {
     credits: adjustment::Credits,
     pub(crate) handovers: crate::handover::Queue,
     agreement_receipts: BTreeMap<String, BTreeSet<(OffsetDateTime, String)>>,
-    // A partner's records by the authorization reference emob gave it (spec 043).
+    // A partner's records by the authorization reference emob gave it.
     roamed_receipts: BTreeMap<String, BTreeSet<(OffsetDateTime, String)>>,
 }
 
@@ -274,6 +304,11 @@ impl Ledger {
                 .push((agreement, key));
         }
         if let Some(month) = month {
+            for line in &month.summary.lines {
+                if let (Some(reference), Some(credited)) = (&line.reference, &line.credited) {
+                    self.credits.carry(reference, credited);
+                }
+            }
             self.months
                 .entry((month.account().to_owned(), month.period().to_owned()))
                 .or_default()
@@ -361,10 +396,38 @@ impl Ledger {
             .into_iter()
             .flatten()
             .filter(|month| &month.provider == provider)
-            .flat_map(Closed::lines)
+            .flat_map(|month| month.lines().into_iter().chain(month.carried()))
             .find(|line| line.reference == reference)
             .map(|line| line.gross.abs())
             .or_else(|| self.credits.amount(reference))
+    }
+
+    /// Put the credits given on `previous` on the lines that bill the same
+    /// items again, or hold the re-close naming each one it has no room for.
+    fn carry(&self, previous: &Closed, summary: &mut Summary) {
+        for (given_on, line) in previous.summary.lines.iter().zip(previous.lines()) {
+            let credited = self.credits.credited(&line.reference);
+            if credited <= Decimal::ZERO {
+                continue;
+            }
+            let again = summary.lines.iter_mut().find(|new| {
+                (&new.kind, &new.source, &new.agreement)
+                    == (&given_on.kind, &given_on.source, &given_on.agreement)
+                    && new
+                        .gross
+                        .parse()
+                        .is_ok_and(|gross: Decimal| credited <= gross)
+            });
+            if let Some(again) = again {
+                again.credited = Some(Carried {
+                    line: line.reference,
+                    amount: money(credited),
+                });
+            } else {
+                summary.hold(&given_on.source, "credit_not_carried");
+                "held".clone_into(&mut summary.state);
+            }
+        }
     }
 
     /// A month's lines with what stands on each after its credits.
@@ -414,7 +477,12 @@ impl Period {
             .previous_day()
             .expect("a calendar month follows its first day")
     }
-    fn contains(self, at: OffsetDateTime) -> bool {
-        self.start.midnight().assume_utc() <= at && at < self.next.midnight().assume_utc()
+    /// The month's first instant and the next month's, on `zone`'s clocks.
+    fn bounds(self, zone: &TimeZone) -> (OffsetDateTime, OffsetDateTime) {
+        let midnight = |day: Date| {
+            zone.instant_at(day, time::Time::MIDNIGHT)
+                .unwrap_or_else(|| day.midnight().assume_utc())
+        };
+        (midnight(self.start), midnight(self.next))
     }
 }

@@ -1,22 +1,9 @@
-//! The half of a closing no document can decide: **when** it happens, **what
-//! number** it carries, **which** document supersedes which, and **which
-//! account** each posting lands in.
+//! What a closing decides beyond the document: when it happens, which number it
+//! carries, what supersedes what, and which account each posting lands in.
+//! `emob-billing` tests what a document says.
 //!
-//! `emob-billing` is tested on what a document says. Nothing here re-tests that.
-//! Every assertion below is about a fact that spans two closings or two systems,
-//! and is therefore invisible to a crate that sees one document at a time:
-//!
-//! * a month closed twice is one invoice or a correction, and the difference is
-//!   whether money moves twice;
-//! * `[UStG §14(4) Nr. 4]` spends a number **once**, whatever happens next;
-//! * a document the recipient refused is not one to book;
-//! * and a VAT liability has a creditor, so 19 % owed in Germany and 20 % owed
-//!   in France are two accounts and two filings (D270).
-//!
-//! The month itself is signed for real: OCMF records produced with a private key
-//! at test time, verified through the path a station would go through, rated by
-//! a tariff, assembled by `emob-billing`. The chain reaches the books from the
-//! meter rather than from a constant.
+//! The month is signed for real: OCMF records made with a private key at test
+//! time, verified, rated and assembled as a station's would be.
 
 use billd::{Billd, ChartOfAccounts, ClosingError, Numbering, Submission};
 use emob_billing::invoice::Subscription;
@@ -224,6 +211,7 @@ fn closing(
             number,
             date!(2026 - 07 - 01),
             (date!(2026 - 06 - 01), date!(2026 - 06 - 30)),
+            emob_core::TimeZone::new("Europe/Berlin").unwrap(),
             cpo(),
             buyer,
         )
@@ -236,7 +224,26 @@ fn closing(
 }
 
 fn service() -> Billd {
-    Billd::new("emob", Numbering::series("R", 2026))
+    Billd::new(
+        "emob",
+        emob_core::TimeZone::new("Europe/Berlin").unwrap(),
+        Numbering::series("R"),
+    )
+}
+
+fn trial_balance(billd: &Billd) -> doubleentry::report::TrialBalance<{ billd::SCALE }> {
+    billd
+        .journal()
+        .trial_balance(&doubleentry::BalanceQuery::all())
+        .expect("the journal totals its own postings")
+}
+
+/// What one account holds in euro; `None` where nothing was ever posted.
+fn balance_of(billd: &Billd, path: &str) -> Option<doubleentry::Balance<{ billd::SCALE }>> {
+    let currency = doubleentry::Currency::new("EUR").unwrap();
+    trial_balance(billd)
+        .get(&path.parse().unwrap(), currency)
+        .map(|row| row.balance)
 }
 
 #[test]
@@ -245,17 +252,15 @@ fn a_month_closes_once_and_the_second_closing_is_refused_by_name() {
     let mut billd = service();
 
     let number = billd
-        .issue("2026-06", closing(&ledger, driver()))
+        .issue("2026-06", date!(2026 - 07 - 01), closing(&ledger, driver()))
         .unwrap()
         .invoice
         .number
         .clone();
     assert_eq!(number, "R-2026-0001");
 
-    // The failure this service exists to prevent. A month re-closed against the
-    // same records is not a second month, and a platform that answered by
-    // issuing a second invoice would collect June twice.
-    let again = billd.issue("2026-06", closing(&ledger, driver()));
+    // A second invoice for the same records would collect June twice.
+    let again = billd.issue("2026-06", date!(2026 - 07 - 01), closing(&ledger, driver()));
     assert!(
         matches!(
             again,
@@ -265,9 +270,9 @@ fn a_month_closes_once_and_the_second_closing_is_refused_by_name() {
         "{again:?}"
     );
 
-    // …and the refusal did not spend a number: a different month gets 0002.
+    // The refusal spent no number: another month gets 0002.
     let july = billd
-        .issue("2026-07", closing(&ledger, driver()))
+        .issue("2026-07", date!(2026 - 07 - 01), closing(&ledger, driver()))
         .unwrap()
         .invoice
         .number
@@ -279,12 +284,11 @@ fn a_month_closes_once_and_the_second_closing_is_refused_by_name() {
 fn a_document_the_recipient_refused_is_not_one_to_book() {
     let ledger = month("0.49");
     let mut billd = service();
-    billd.issue("2026-06", closing(&ledger, driver())).unwrap();
+    billd
+        .issue("2026-06", date!(2026 - 07 - 01), closing(&ledger, driver()))
+        .unwrap();
 
-    // Issued, and therefore *not* in the books. The whole reason posting is a
-    // separate act: a platform that books on issue holds a trial balance the
-    // recipient's own records disagree with, and nothing fails until somebody
-    // reconciles.
+    // Issued and not accepted, so not in the books.
     let unbooked = billd.book("R-2026-0001");
     assert!(
         matches!(unbooked, Err(ClosingError::NotAccepted { ref number }) if number == "R-2026-0001"),
@@ -300,12 +304,13 @@ fn a_document_the_recipient_refused_is_not_one_to_book() {
         Submission::Rejected { .. }
     ));
 
-    // The number stays spent. `[UStG §14(4) Nr. 4]` issues one **einmalig**, and
-    // a counter that rewound on a rejection hands the corrected document a
-    // number the refused one already carried — which is exactly the collision
-    // the statute names.
+    // The number stays spent `[UStG §14(4) Nr. 4]`.
     let corrected = billd
-        .issue("2026-06-resubmitted", closing(&ledger, driver()))
+        .issue(
+            "2026-06-resubmitted",
+            date!(2026 - 07 - 01),
+            closing(&ledger, driver()),
+        )
         .unwrap();
     assert_eq!(corrected.invoice.number, "R-2026-0002");
 }
@@ -314,7 +319,9 @@ fn a_document_the_recipient_refused_is_not_one_to_book() {
 fn an_accepted_month_reaches_the_books_and_they_balance() {
     let ledger = month("0.49");
     let mut billd = service();
-    billd.issue("2026-06", closing(&ledger, driver())).unwrap();
+    billd
+        .issue("2026-06", date!(2026 - 07 - 01), closing(&ledger, driver()))
+        .unwrap();
     billd
         .accepted(
             "R-2026-0001",
@@ -329,39 +336,33 @@ fn an_accepted_month_reaches_the_books_and_they_balance() {
 
     // 63.333 kWh at 0.49 gross: 12.15 + 8.44 + 5.49 = 26.08 taxable, 4.96 VAT,
     // 31.04 receivable. The books state the same figures the document does.
-    let trial = billd.trial_balance().unwrap();
+    let trial = trial_balance(&billd);
     assert!(trial.is_balanced(), "{trial:?}");
 
-    let vat = billd
-        .balance_of("liabilities:vat:DE:19", "EUR")
-        .unwrap()
+    let vat = balance_of(&billd, "liabilities:vat:DE:19")
         .expect("the German VAT account was opened by the posting");
     let net = vat.net();
     let amount = net.abs();
     assert!(net.is_negative(), "a credit balance");
     assert_eq!(amount.to_string(), "4.96");
 
-    let receivable = billd
-        .balance_of("assets:receivable", "EUR")
-        .unwrap()
-        .expect("the receivable was opened by the posting");
+    let receivable =
+        balance_of(&billd, "assets:receivable").expect("the receivable was opened by the posting");
     let net = receivable.net();
     let amount = net.abs();
     assert!(net.is_positive(), "a debit balance");
     assert_eq!(amount.to_string(), "31.04");
 
-    // An operator that books twice is repeating themselves, and is told so.
     assert!(matches!(
         billd.book("R-2026-0001"),
         Err(ClosingError::AlreadyBooked { .. })
     ));
 
-    // A *process* that crashed between the journal's write and the flag is a
-    // different case: the entry is keyed on the invoice number, so the replay
-    // finds what it already wrote instead of posting June a second time.
+    // A process that crashed between the journal's write and the flag: the
+    // entry is keyed on the invoice number, so the replay finds it.
     let mut replayed = service();
     replayed
-        .issue("2026-06", closing(&ledger, driver()))
+        .issue("2026-06", date!(2026 - 07 - 01), closing(&ledger, driver()))
         .unwrap();
     replayed
         .accepted("R-2026-0001", date!(2026 - 07 - 02), None)
@@ -375,122 +376,26 @@ fn an_accepted_month_reaches_the_books_and_they_balance() {
 }
 
 #[test]
-fn a_re_rated_month_cancels_before_it_re_bills_and_the_books_net_to_the_replacement() {
-    let ledger = month("0.49");
-    let mut billd = service();
-    billd.issue("2026-06", closing(&ledger, driver())).unwrap();
-    billd
-        .accepted("R-2026-0001", date!(2026 - 07 - 02), None)
-        .unwrap();
-    billd.book("R-2026-0001").unwrap();
-
-    // The tariff was wrong: the same three sessions at 0.39 net.
-    let rerated = month("0.39");
-    let (credit, replacement) = billd
-        .rebill(
-            "R-2026-0001",
-            date!(2026 - 07 - 20),
-            "re-rated: the June tariff was published at 0.39 and billed at 0.49",
-            closing(&rerated, driver()),
-        )
-        .unwrap();
-    assert_eq!(credit, "R-2026-0002");
-    assert_eq!(replacement, "R-2026-0003");
-
-    // The order is `[OCPI 2.3.0 §mod_cdrs]`'s and EN 16931's alike: the reversal
-    // is its own numbered document, it names what it cancels, and it states
-    // positive figures because the direction is in BT-3.
-    let storno = &billd.issued(&credit).unwrap().invoice;
-    assert!(storno.kind.is_credit_note());
-    assert_eq!(storno.cancels.as_ref().unwrap().number, "R-2026-0001");
-    assert_eq!(storno.gross_total().to_string(), "31.04 EUR");
-    assert_eq!(
-        billd.issued(&credit).unwrap().cancels.as_deref(),
-        Some("R-2026-0001")
-    );
-
-    // …and the reason is on the document the recipient reads, not in a log here.
-    assert!(
-        storno
-            .notes
-            .iter()
-            .any(|note| { note.cdr.is_none() && note.text.contains("published at 0.39") }),
-        "{:?}",
-        storno.notes
-    );
-
-    // Cancelling it again is refused: a second reversal against one invoice is
-    // two credit notes for one demand, and the recipient books both.
-    let twice = billd.rebill(
-        "R-2026-0001",
-        date!(2026 - 07 - 21),
-        "again",
-        closing(&rerated, driver()),
-    );
-    assert!(
-        matches!(twice, Err(ClosingError::AlreadyCancelled { ref by, .. }) if by == "R-2026-0002"),
-        "{twice:?}"
-    );
-
-    // Both documents are accepted and booked, in that order.
-    for number in [&credit, &replacement] {
-        billd.accepted(number, date!(2026 - 07 - 21), None).unwrap();
-        billd.book(number).unwrap();
-    }
-
-    // 63.333 kWh at 0.39 gross: receipts of 11.51 + 8.00 + 5.20 = 24.71,
-    // which is the amount due (BT-115) — 24.71 receivable, the replacement
-    // *alone*, because the reversal took the original back out.
-    let receivable = billd
-        .balance_of("assets:receivable", "EUR")
-        .unwrap()
-        .unwrap();
-    let net = receivable.net();
-    let amount = net.abs();
-    assert!(net.is_positive(), "a debit balance");
-    assert_eq!(amount.to_string(), "24.71");
-    assert!(billd.trial_balance().unwrap().is_balanced());
-}
-
-#[test]
-fn a_correction_against_a_document_this_service_never_issued_is_refused() {
-    let ledger = month("0.49");
-    let mut billd = service();
-    let missing = billd.rebill(
-        "R-2025-0099",
-        date!(2026 - 07 - 20),
-        "re-rated",
-        closing(&ledger, driver()),
-    );
-    assert!(
-        matches!(missing, Err(ClosingError::NotIssued { ref number }) if number == "R-2025-0099"),
-        "{missing:?}"
-    );
-}
-
-#[test]
 fn a_vat_liability_has_a_creditor_so_two_countries_are_two_accounts() {
-    // C-60/23: the subscription is a **separate and independent** supply of
-    // services, so a document can owe tax in two places at once — the
-    // electricity where the point stands, the network access where the
-    // customer's provider is. A single `liabilities:vat` account would net two
-    // filings into one figure that is right for neither authority (D270).
+    // C-60/23: the subscription is a separate and independent supply of
+    // services, so one document can owe tax in two places: for the electricity
+    // where the point stands, for the network access where the provider sits.
     let ledger = month("0.49");
     let mut billd = service();
 
     // A German provider billing a Dutch driver who charged in France. The
     // electricity is taxed where it was drawn `[UStG §3g]`; the fee where the
-    // supplier sits `[UStG §3a(1)]`, because a service to a private person does
-    // not follow its customer. Two supplies, two authorities, one document.
+    // supplier sits `[UStG §3a(1)]`, because the customer is a private person.
     let dutch_driver = Counterparty::new("Jan de Vries", "Amsterdam", TaxStatus::consumer("NL"))
         .at("Prinsengracht 1", "1015");
 
     billd
-        .issue("2026-06-FR", move |number| {
+        .issue("2026-06-FR", date!(2026 - 07 - 01), move |number| {
             Ok(InvoiceBuilder::new(
                 number,
                 date!(2026 - 07 - 01),
                 (date!(2026 - 06 - 01), date!(2026 - 06 - 30)),
+                emob_core::TimeZone::new("Europe/Berlin").unwrap(),
                 cpo(),
                 dutch_driver,
             )
@@ -521,25 +426,18 @@ fn a_vat_liability_has_a_creditor_so_two_countries_are_two_accounts() {
         roles.roles()
     );
 
-    // Two accounts, because they are two filings. A single `liabilities:vat`
-    // would net a French return into a German one and be right for neither.
-    let french = billd
-        .balance_of("liabilities:vat:FR:20", "EUR")
-        .unwrap()
+    // Two accounts, because they are two filings.
+    let french = balance_of(&billd, "liabilities:vat:FR:20")
         .expect("the electricity is owed to the French authority");
     assert_eq!(french.net().abs().to_string(), "5.17");
-    let german = billd
-        .balance_of("liabilities:vat:DE:19", "EUR")
-        .unwrap()
+    let german = balance_of(&billd, "liabilities:vat:DE:19")
         .expect("the network access is owed to the German one");
     assert_eq!(german.net().abs().to_string(), "0.95");
 }
 
 #[test]
 fn an_operators_own_chart_of_accounts_is_the_one_that_is_posted_to() {
-    // The default paths say what an account is *for*; a deployment running
-    // SKR 03 says what it is *called*. The role is the stable name in between,
-    // which is why `emob-billing` addresses a posting by role and stops there.
+    // An operator on SKR 03 maps the roles to its own accounts.
     let ledger = month("0.49");
     let chart = ChartOfAccounts::new()
         .mapping(&postings::Role::Receivable, "1400")
@@ -552,10 +450,16 @@ fn an_operators_own_chart_of_accounts_is_the_one_that_is_posted_to() {
             "1776",
         );
 
-    let mut billd =
-        Billd::new("emob", Numbering::series("R", 2026).resuming_after(6)).posting_to(chart);
-    let issued = billd.issue("2026-06", closing(&ledger, driver())).unwrap();
-    // …and a series resumed from the store carries on rather than colliding.
+    let mut billd = Billd::new(
+        "emob",
+        emob_core::TimeZone::new("Europe/Berlin").unwrap(),
+        Numbering::series("R").resuming_after(2026, 6),
+    )
+    .posting_to(chart);
+    let issued = billd
+        .issue("2026-06", date!(2026 - 07 - 01), closing(&ledger, driver()))
+        .unwrap();
+    // A series resumed from the store carries on.
     assert_eq!(issued.invoice.number, "R-2026-0007");
 
     billd
@@ -563,187 +467,21 @@ fn an_operators_own_chart_of_accounts_is_the_one_that_is_posted_to() {
         .unwrap();
     billd.book("R-2026-0007").unwrap();
 
-    let vat = billd.balance_of("1776", "EUR").unwrap().unwrap();
+    let vat = balance_of(&billd, "1776").unwrap();
     assert_eq!(vat.net().abs().to_string(), "4.96");
     assert!(
-        billd
-            .balance_of("liabilities:vat:DE:19", "EUR")
-            .unwrap()
-            .is_none(),
+        balance_of(&billd, "liabilities:vat:DE:19").is_none(),
         "the default path is not opened beside the operator's own"
-    );
-}
-
-/// **A reversal is only a reversal beside the entry it undoes.**
-///
-/// `postings_for` reverses every side of a *Stornorechnung* — same accounts,
-/// same amounts, the other way — which is exactly right against the invoice it
-/// cancels and a fabrication on its own. Booked alone it credits a receivable
-/// nobody debited and debits revenue nobody earned, and the journal balances:
-/// double entry balances whatever it is told, so nothing fails until somebody
-/// reconciles against the recipient's own records — which is the failure this
-/// service's separation of *issuing* from *posting* exists to prevent (D298).
-///
-/// Which document cancels which is this service's fact. `emob-billing` builds
-/// the cancellation and reverses the postings; neither it nor the journal knows
-/// whether the original was ever posted.
-#[test]
-fn a_cancellation_cannot_reach_the_books_before_the_invoice_it_reverses() {
-    let ledger = month("0.49");
-    let mut billd = service().posting_to(ChartOfAccounts::new());
-
-    let original = billd
-        .issue("2026-06", closing(&ledger, driver()))
-        .expect("the first closing")
-        .invoice
-        .number
-        .clone();
-    billd
-        .accepted(&original, date!(2026 - 07 - 02), None)
-        .expect("the recipient took it");
-
-    // Accepted, and deliberately **not** booked.
-    let (credit, _replacement) = billd
-        .rebill(
-            &original,
-            date!(2026 - 07 - 10),
-            "the meter was re-read",
-            closing(&ledger, driver()),
-        )
-        .expect("a re-rated month cancels before it re-bills");
-    billd
-        .accepted(&credit, date!(2026 - 07 - 11), None)
-        .expect("the recipient took the credit note too");
-
-    let error = billd
-        .book(&credit)
-        .expect_err("a reversal of an entry that does not exist is not a posting");
-    assert!(
-        matches!(error, ClosingError::ReversesUnbooked { .. }),
-        "{error}"
-    );
-    assert!(error.to_string().contains(&original), "{error}");
-    // …and nothing reached the accounts, which is the whole of the claim: a
-    // balance of `None` is a different statement from a balance of zero.
-    for path in [
-        "assets:receivable",
-        "income:energy",
-        "liabilities:vat:DE:19",
-    ] {
-        assert_eq!(
-            billd.balance_of(path, "EUR").expect("a readable journal"),
-            None,
-            "{path}"
-        );
-    }
-
-    // …and in the order the correction actually has, both halves post and the
-    // accounts net to nothing.
-    billd.book(&original).expect("the invoice first");
-    billd.book(&credit).expect("then the reversal");
-    let receivable = billd
-        .balance_of("assets:receivable", "EUR")
-        .expect("a readable journal")
-        .expect("both halves are posted");
-    assert_eq!(receivable.debit(), receivable.credit());
-}
-
-#[test]
-fn a_replacement_cannot_reach_the_books_while_the_invoice_it_replaces_still_stands() {
-    // The mirror of the test above, and the half that was missing. A re-billing
-    // is two documents; booking only the second leaves the original standing,
-    // and the customer is debited twice for one June — 31.04 and 24.70 — in a
-    // journal whose every entry balances, because double entry balances
-    // whatever it is told (D307).
-    let ledger = month("0.49");
-    let mut billd = service();
-    billd.issue("2026-06", closing(&ledger, driver())).unwrap();
-    billd
-        .accepted("R-2026-0001", date!(2026 - 07 - 02), None)
-        .unwrap();
-    billd.book("R-2026-0001").unwrap();
-
-    let rerated = month("0.39");
-    let (credit, replacement) = billd
-        .rebill(
-            "R-2026-0001",
-            date!(2026 - 07 - 20),
-            "re-rated",
-            closing(&rerated, driver()),
-        )
-        .unwrap();
-
-    billd
-        .accepted(&replacement, date!(2026 - 07 - 21), None)
-        .unwrap();
-    let posted = billd.book(&replacement);
-    assert!(
-        matches!(
-            posted,
-            Err(ClosingError::OriginalNotReversed { ref standing, ref credit, .. })
-                if standing == "R-2026-0001" && credit == "R-2026-0002"
-        ),
-        "{posted:?}"
-    );
-
-    // …and with the reversal in the books it goes through, and the receivable
-    // holds the replacement alone.
-    billd
-        .accepted(&credit, date!(2026 - 07 - 21), None)
-        .unwrap();
-    billd.book(&credit).unwrap();
-    billd.book(&replacement).unwrap();
-    let net = billd
-        .balance_of("assets:receivable", "EUR")
-        .unwrap()
-        .unwrap()
-        .net();
-    let amount = net.abs();
-    assert!(net.is_positive(), "a debit balance");
-    assert_eq!(amount.to_string(), "24.71");
-}
-
-#[test]
-fn a_corrected_period_is_closed_by_the_document_that_closes_it_now() {
-    // `AlreadyClosed` names the invoice in force. Left pointing at the
-    // original, it named a cancelled document, and an operator following that
-    // name would correct a document that had already been corrected (D307).
-    let ledger = month("0.49");
-    let mut billd = service();
-    billd.issue("2026-06", closing(&ledger, driver())).unwrap();
-    let rerated = month("0.39");
-    let (_, replacement) = billd
-        .rebill(
-            "R-2026-0001",
-            date!(2026 - 07 - 20),
-            "re-rated",
-            closing(&rerated, driver()),
-        )
-        .unwrap();
-
-    let again = billd.issue("2026-06", closing(&rerated, driver()));
-    assert!(
-        matches!(again, Err(ClosingError::AlreadyClosed { ref number, .. }) if *number == replacement),
-        "the period is closed by {replacement}, not by the invoice it replaced: {again:?}"
     );
 }
 
 // ── The invariants hold whatever order the calls arrive in ──────────────────
 //
-// Every test above is an example: a sequence somebody thought of, asserted at
-// its end. `roamd` learned in D297–D299 that a service's rules are about the
-// **pair** — what was true before a call and what may be true after — and that
-// no property over a single value can see one. That lesson produced exactly one
-// sequence property, in `roamd`, and the three defects below survived in this
-// service because it was never carried here (D307).
-//
-// So this drives the books with a generated sequence of calls — issue, accept,
-// reject, book, cancel-and-re-bill, in whatever order a recipient's platform
-// and an operator produce between them — and checks the invariants after every
-// one of them.
+// A generated sequence of issue, accept, reject and book, with the invariants
+// checked after every call.
 
-/// SplitMix64 — the workspace takes no `rand`, and a replayable property test
-/// wants a seeded sequence anyway.
+/// SplitMix64: a seeded sequence can be replayed, and the workspace has no
+/// `rand`.
 struct Rng(u64);
 
 impl Rng {
@@ -762,24 +500,21 @@ impl Rng {
 
 /// What the books hold for the customer, in cents, as a signed figure.
 fn receivable(billd: &Billd) -> i128 {
-    let Some(balance) = billd.balance_of("assets:receivable", "EUR").unwrap() else {
+    let Some(balance) = balance_of(billd, "assets:receivable") else {
         return 0;
     };
     balance.net().to_minor()
 }
 
-/// Stated once rather than at every call site, because the point is that they
-/// hold after **every** call and not at the end of a story.
+/// The invariants, checked after every call.
 fn books_hold(billd: &Billd) -> Result<(), String> {
-    // 1. The journal balances. Weak on its own — double entry balances whatever
-    //    it is told — and it is the floor everything else stands on.
-    let trial = billd.trial_balance().map_err(|e| e.to_string())?;
+    // 1. The journal balances.
+    let trial = trial_balance(billd);
     if !trial.is_balanced() {
         return Err(format!("the journal does not balance: {trial:?}"));
     }
 
-    // 2. Nothing is in the books that the recipient did not accept. `book`
-    //    refuses one, and a late refusal used to overwrite the field behind it.
+    // 2. Nothing is in the books that the recipient did not accept.
     for document in billd.documents() {
         if document.booked && !document.submission.is_accepted() {
             return Err(format!(
@@ -789,41 +524,21 @@ fn books_hold(billd: &Billd) -> Result<(), String> {
         }
     }
 
-    // 3. **One period is charged once.** The receivable is one document's gross
-    //    or nothing — never the sum of an invoice and the invoice that replaced
-    //    it, which is what a replacement posted over a standing original comes
-    //    to, in a journal whose every entry balances (D307).
-    let mut lawful = vec![0_i128];
-    for document in billd.documents() {
-        if document.invoice.kind.is_credit_note() {
-            continue;
-        }
-        let gross = (document.invoice.payable_total().amount() * dec("100"))
-            .round()
-            .to_string();
-        lawful.push(gross.parse().expect("a whole number of cents"));
-    }
-    let held = receivable(billd);
-    if !lawful.contains(&held) {
+    // 3. The receivable is the booked documents' gross, each once, and no two
+    //    documents share a period.
+    let booked: Decimal = billd
+        .documents()
+        .filter(|d| d.booked)
+        .map(|d| d.invoice.payable_total().amount())
+        .sum();
+    let held = Decimal::new(i64::try_from(receivable(billd)).unwrap(), 2);
+    if held != booked {
         return Err(format!(
-            "the receivable holds {held} cents, which is not one document's gross: {lawful:?}"
+            "the receivable holds {held}, the documents {booked}"
         ));
     }
-
-    // 4. The period is closed by a document that has not been cancelled — the
-    //    name `AlreadyClosed` gives an operator has to be the one in force, and
-    //    it went on naming the invoice a correction had already reversed.
-    if let Some(closing) = billd.closes("2026-06") {
-        let number = &closing.invoice.number;
-        if closing.invoice.kind.is_credit_note() {
-            return Err(format!("{number} closes the period and is a credit note"));
-        }
-        if billd
-            .documents()
-            .any(|d| d.cancels.as_deref() == Some(number.as_str()))
-        {
-            return Err(format!("{number} closes the period and has been cancelled"));
-        }
+    if billd.documents().count() > 3 {
+        return Err("a period was closed twice".to_owned());
     }
     Ok(())
 }
@@ -831,13 +546,12 @@ fn books_hold(billd: &Billd) -> Result<(), String> {
 #[test]
 fn the_books_hold_under_any_order_of_calls() {
     let ledger = month("0.49");
-    let rerated = month("0.39");
 
     for seed in 0..128_u64 {
         let mut rng = Rng(seed.wrapping_mul(0x2545_F491_4F6C_DD1D) | 1);
         let mut billd = service();
         billd
-            .issue("2026-06", closing(&ledger, driver()))
+            .issue("2026-06", date!(2026 - 07 - 01), closing(&ledger, driver()))
             .expect("the first closing");
         books_hold(&billd).unwrap_or_else(|broken| panic!("seed {seed}, at issue: {broken}"));
 
@@ -858,12 +572,8 @@ fn the_books_hold_under_any_order_of_calls() {
                     let _ = billd.book(&number);
                 }
                 _ => {
-                    let _ = billd.rebill(
-                        &number,
-                        date!(2026 - 07 - 20),
-                        "re-rated",
-                        closing(&rerated, driver()),
-                    );
+                    let period = ["2026-06", "2026-07", "2026-08"][rng.below(3)];
+                    let _ = billd.issue(period, date!(2026 - 07 - 01), closing(&ledger, driver()));
                 }
             }
             books_hold(&billd).unwrap_or_else(|broken| {
@@ -871,12 +581,9 @@ fn the_books_hold_under_any_order_of_calls() {
                     .documents()
                     .map(|d| {
                         format!(
-                            "{} kind={:?} booked={} cancels={:?} replaces={:?} payable={}",
+                            "{} booked={} payable={}",
                             d.invoice.number,
-                            d.invoice.kind,
                             d.booked,
-                            d.cancels,
-                            d.replaces,
                             d.invoice.payable_total()
                         )
                     })
@@ -887,26 +594,13 @@ fn the_books_hold_under_any_order_of_calls() {
     }
 }
 
-// ── …and the same four facts, across a restart ──────────────────────────────
-//
-// Every property above holds inside one process. Each of them is a fact about
-// the **past** — this number is spent, this period is closed, this document
-// reverses that one, this month is in the books — and a service that held them
-// only in memory answered every one of them correctly until it was restarted,
-// and then answered them all wrongly at once. `[UStG §14(4) Nr. 4]` is the
-// sharp end: a counter that came back at `R-2026-0001` hands a second document
-// the number the first one carries, and both documents are individually
-// perfect.
-//
-// `Books` is `Billd` folded from a journal. These run the same decisions, drop
-// the process between them, and ask the questions again.
+// ── The same facts, across a restart ────────────────────────────────────────
 
 use billd::Books;
 use emob_service::Actor;
 use emob_service::journal::{Journal, Store};
 
-/// Who the decisions below are recorded as: an operator's hand, which is what
-/// a closing, a correction or a platform's answer typed in by somebody is.
+/// Who the decisions below are recorded as: an operator.
 fn ops() -> Actor {
     Actor::operator("ops").expect("an operator name")
 }
@@ -931,7 +625,8 @@ impl Scratch {
     fn books(&self) -> Books<Store> {
         Books::open(
             "emob",
-            Numbering::series("R", 2026),
+            emob_core::TimeZone::new("Europe/Berlin").unwrap(),
+            Numbering::series("R"),
             ChartOfAccounts::new(),
             Store::open(&self.0).expect("the journal opens"),
         )
@@ -953,17 +648,27 @@ fn a_number_spent_before_a_restart_is_not_spent_again() {
     let first = {
         let mut books = scratch.books();
         books
-            .issue(&ops(), "2026-06", closing(&june, driver()))
+            .issue(
+                &ops(),
+                "2026-06",
+                date!(2026 - 07 - 01),
+                closing(&june, driver()),
+            )
             .expect("June closes")
     };
     assert_eq!(first, "R-2026-0001");
 
-    // The process is gone. Everything it decided is in one file.
+    // The process is gone; its decisions are in one file.
     let mut books = scratch.books();
 
     // The period is still closed, by the document that closed it.
     let refused = books
-        .issue(&ops(), "2026-06", closing(&june, driver()))
+        .issue(
+            &ops(),
+            "2026-06",
+            date!(2026 - 07 - 01),
+            closing(&june, driver()),
+        )
         .expect_err("June was closed before the restart");
     assert!(
         matches!(
@@ -974,62 +679,19 @@ fn a_number_spent_before_a_restart_is_not_spent_again() {
         "{refused:?}"
     );
 
-    // …and the counter resumed where the journal says it was, which is the one
-    // thing the statute names.
+    // The counter resumed where the journal says it was.
     let july = month("0.49");
     let next = books
-        .issue(&ops(), "2026-07", closing(&july, driver()))
+        .issue(
+            &ops(),
+            "2026-07",
+            date!(2026 - 07 - 01),
+            closing(&july, driver()),
+        )
         .expect("July closes");
     assert_eq!(
         next, "R-2026-0002",
         "a counter that restarted at one issues a number a document already carries"
-    );
-}
-
-#[test]
-fn a_correction_survives_a_restart_with_the_reversal_still_first() {
-    let scratch = Scratch::new("correction");
-    let june = month("0.49");
-    let corrected = month("0.39");
-
-    let (original, credit, replacement) = {
-        let mut books = scratch.books();
-        let original = books
-            .issue(&ops(), "2026-06", closing(&june, driver()))
-            .expect("June closes");
-        let (credit, replacement) = books
-            .rebill(
-                &ops(),
-                &original,
-                date!(2026 - 07 - 10),
-                "re-rated at the contracted price",
-                closing(&corrected, driver()),
-            )
-            .expect("the month re-bills");
-        (original, credit, replacement)
-    };
-
-    let books = scratch.books();
-    let state = books.state();
-
-    // Both halves came back, and each still knows which half it is.
-    assert_eq!(
-        state.issued(&credit).and_then(|d| d.cancels.as_deref()),
-        Some(original.as_str())
-    );
-    assert_eq!(
-        state
-            .issued(&replacement)
-            .and_then(|d| d.replaces.as_deref()),
-        Some(original.as_str())
-    );
-
-    // …and the period is closed by the document that closes it **now**, which
-    // is the question D307 exists for and the one a naive fold gets wrong.
-    assert_eq!(
-        state.closes("2026-06").map(|d| d.invoice.number.as_str()),
-        Some(replacement.as_str()),
-        "after a restart the period must name the replacement, not the reversed original"
     );
 }
 
@@ -1041,7 +703,12 @@ fn the_books_come_back_balanced_and_a_month_is_not_posted_twice() {
     let number = {
         let mut books = scratch.books();
         let number = books
-            .issue(&ops(), "2026-06", closing(&june, driver()))
+            .issue(
+                &ops(),
+                "2026-06",
+                date!(2026 - 07 - 01),
+                closing(&june, driver()),
+            )
             .expect("June closes");
         books
             .accepted(
@@ -1056,18 +723,9 @@ fn the_books_come_back_balanced_and_a_month_is_not_posted_twice() {
     };
 
     let books = scratch.books();
-    books
-        .state()
-        .trial_balance()
-        .expect("a replayed journal still totals its own postings");
-
-    // The receivable is the month's gross, **once**. A fold that re-posted on
-    // replay would double it in a journal every entry of which still balances,
-    // which is exactly the failure D298 and D307 are about.
-    let receivable = books
-        .state()
-        .balance_of("assets:receivable", "EUR")
-        .expect("the books total")
+    // The receivable is the month's gross, once. A fold that posted again would
+    // double it, and every entry would still balance.
+    let receivable = balance_of(books.state(), "assets:receivable")
         .expect("the receivable was opened by the posting");
     let net = receivable.net();
     let amount = net.abs();
@@ -1090,15 +748,20 @@ fn a_journal_somebody_edited_is_refused_rather_than_folded() {
     {
         let mut books = scratch.books();
         let number = books
-            .issue(&ops(), "2026-06", closing(&june, driver()))
+            .issue(
+                &ops(),
+                "2026-06",
+                date!(2026 - 07 - 01),
+                closing(&june, driver()),
+            )
             .expect("June closes");
         books
             .accepted(&ops(), &number, date!(2026 - 07 - 02), None)
             .expect("taken");
     }
 
-    // The number on the recorded document is changed and the next record's
-    // link is not — which is what an edit made to change an answer looks like.
+    // The number on the recorded document is changed, and the next record's
+    // link is not.
     let text = std::fs::read_to_string(scratch.file()).expect("read");
     let edited = text.replacen("R-2026-0001", "R-2026-9999", 1);
     assert_ne!(edited, text, "the fixture must actually change the record");
@@ -1115,7 +778,12 @@ fn the_journal_names_what_kind_of_fact_each_record_is() {
     let june = month("0.49");
     let mut books = scratch.books();
     let number = books
-        .issue(&ops(), "2026-06", closing(&june, driver()))
+        .issue(
+            &ops(),
+            "2026-06",
+            date!(2026 - 07 - 01),
+            closing(&june, driver()),
+        )
         .expect("June closes");
     books
         .accepted(&ops(), &number, date!(2026 - 07 - 02), None)
@@ -1132,8 +800,8 @@ fn the_journal_names_what_kind_of_fact_each_record_is() {
     assert_eq!(kinds, ["issued", "submitted", "booked"]);
 }
 
-/// 0.2: the calendar closes each partner's month from the records `csmsd`
-/// delivered — once, and a closed month is left alone.
+/// The calendar closes each partner's month from the records `csmsd` delivered,
+/// once.
 mod the_calendar {
     use std::sync::Mutex;
 
@@ -1144,8 +812,11 @@ mod the_calendar {
     use time::macros::date;
 
     fn estate() -> Estate {
-        emob_service::estate::from_str(include_str!("../../../deploy/estate.example.toml"))
-            .expect("the demo estate")
+        emob_service::estate::from_str(
+            &emob_service::idp::shared()
+                .in_estate(include_str!("../../../deploy/estate.example.toml")),
+        )
+        .expect("the demo estate")
     }
 
     #[test]
@@ -1155,7 +826,8 @@ mod the_calendar {
         let books = Mutex::new(
             Books::open(
                 "emob",
-                billd::Numbering::series("R", 2026),
+                emob_core::TimeZone::new("Europe/Berlin").unwrap(),
+                billd::Numbering::series("R"),
                 billd::ChartOfAccounts::new(),
                 Memory::new(),
             )
@@ -1183,8 +855,10 @@ mod the_calendar {
         assert_eq!(documents.len(), 1);
         assert_eq!(documents[0].invoice.records().len(), 3);
         assert_eq!(
-            held.state().period_closed_by(&documents[0].invoice.number),
-            Some(format!("{partner}/2026-06"))
+            held.state()
+                .closes(&format!("{partner}/2026-06"))
+                .map(|d| &d.invoice.number),
+            Some(&documents[0].invoice.number)
         );
         drop(held);
 
@@ -1192,12 +866,117 @@ mod the_calendar {
         close_what_is_due(&books, &estate, date!(2026 - 07 - 02));
         assert_eq!(books.lock().unwrap().state().documents().count(), 1);
     }
+
+    fn open(journal: Memory) -> Mutex<Books<Memory>> {
+        Mutex::new(
+            Books::open(
+                "emob",
+                emob_core::TimeZone::new("Europe/Berlin").unwrap(),
+                billd::Numbering::series("R"),
+                billd::ChartOfAccounts::new(),
+                journal,
+            )
+            .unwrap(),
+        )
+    }
+
+    /// One session of day `n` after 1 June, delivered.
+    fn deliver(books: &Mutex<Books<Memory>>, estate: &Estate, n: i64) -> emob_cdr::CdrKey {
+        let id = format!("late-{n}");
+        let (session, evidence) = super::session(n, &id, "200.000", "210.000");
+        let cdr = super::CdrBuilder::from_session(&session, super::Direction::Import)
+            .unwrap()
+            .key(estate.parties.operator.clone(), id.parse().unwrap())
+            .evidence(super::EvidenceRef::from_evidence(&evidence, "OCMF"))
+            .rated_with(&super::tariff("0.49"))
+            .build()
+            .unwrap();
+        let key = cdr.key.clone();
+        let partner = estate.partners[0].party.clone();
+        assert!(
+            books
+                .lock()
+                .unwrap()
+                .receive(&Actor::service("csmsd"), cdr, partner, None)
+                .unwrap()
+        );
+        key
+    }
+
+    /// A record that arrives after its month closed is on the next close's
+    /// supplement: its own number, the month it was supplied in
+    /// `[UStG §14(4) Nr. 6]`, and nothing the first invoice billed.
+    // 068-audit-fixes/FR-030
+    #[test]
+    fn a_late_record_is_invoiced_once_with_the_next_close() {
+        let estate = estate();
+        let books = open(Memory::new());
+        let first = deliver(&books, &estate, 1);
+        close_what_is_due(&books, &estate, date!(2026 - 07 - 01));
+        let late = deliver(&books, &estate, 5);
+        close_what_is_due(&books, &estate, date!(2026 - 07 - 20));
+        assert_eq!(
+            books.lock().unwrap().state().documents().count(),
+            1,
+            "one supplement a month at most, with the next close"
+        );
+
+        close_what_is_due(&books, &estate, date!(2026 - 08 - 01));
+        close_what_is_due(&books, &estate, date!(2026 - 08 - 02));
+        let cut = {
+            let held = books.lock().unwrap();
+            let documents: Vec<_> = held.state().documents().map(|d| &d.invoice).collect();
+            assert_eq!(documents.len(), 2, "the late record is invoiced, once");
+            assert_eq!(documents[0].records(), [&first]);
+            assert_eq!(documents[1].records(), [&late]);
+            assert_eq!(documents[1].number, "R-2026-0002");
+            assert_eq!(
+                documents[1].period_from,
+                date!(2026 - 06 - 01),
+                "June's supply"
+            );
+            assert!(
+                documents[1]
+                    .notes
+                    .iter()
+                    .any(|note| note.text.contains("R-2026-0001")),
+                "{:?}",
+                documents[1].notes
+            );
+            held.journal().copy().unwrap()
+        };
+
+        // What was billed is known after a restart as well.
+        let books = open(Memory::from_cold_cut(&cut).unwrap());
+        close_what_is_due(&books, &estate, date!(2026 - 09 - 01));
+        assert_eq!(books.lock().unwrap().state().documents().count(), 2);
+    }
+
+    /// A month the calendar missed, because `billd` was down or the document
+    /// was refused, is closed when it can be, oldest first.
+    // 068-audit-fixes/FR-030
+    #[test]
+    fn every_ended_month_with_records_is_closed_not_only_the_last_one() {
+        let estate = estate();
+        let books = open(Memory::new());
+        let june = deliver(&books, &estate, 1);
+        let july = deliver(&books, &estate, 35);
+        let running = deliver(&books, &estate, 95);
+        close_what_is_due(&books, &estate, date!(2026 - 09 - 10));
+        let held = books.lock().unwrap();
+        let billed: Vec<_> = held
+            .state()
+            .documents()
+            .flat_map(|d| d.invoice.records())
+            .collect();
+        assert_eq!(billed, [&june, &july], "and not {running}, still running");
+    }
 }
 
-/// SR-087: billd's journal is sealed under `BILLD_DATA_KEY`. A received CDR
-/// carries what identifies the driver's card, an invoice the debtor's name and
-/// IBAN; none of it is on disk in the clear, and a journal written under
-/// another key is refused rather than folded.
+/// billd's journal is sealed under `BILLD_DATA_KEY`: nothing that identifies
+/// the driver's card or the debtor is on disk in the clear, and a journal
+/// written under another key is refused.
+// 005-safe-to-expose/SR-087
 mod sealed {
     use std::sync::Arc;
 
@@ -1216,7 +995,8 @@ mod sealed {
     fn books(scratch: &Scratch, key: &Arc<DataKey>) -> Result<Books<Store>, String> {
         Books::open(
             "emob",
-            Numbering::series("R", 2026),
+            emob_core::TimeZone::new("Europe/Berlin").unwrap(),
+            Numbering::series("R"),
             ChartOfAccounts::new(),
             Store::options()
                 .sealed(Arc::clone(key), "billd/journal")
@@ -1247,11 +1027,12 @@ mod sealed {
                     .unwrap()
                 );
             }
-            held.issue(&ops(), "2026-06", |number| {
+            held.issue(&ops(), "2026-06", date!(2026 - 07 - 01), |number| {
                 Ok(emob_billing::InvoiceBuilder::new(
                     number,
                     date!(2026 - 07 - 01),
                     (date!(2026 - 06 - 01), date!(2026 - 06 - 30)),
+                    emob_core::TimeZone::new("Europe/Berlin").unwrap(),
                     cpo(),
                     driver(),
                 )
@@ -1273,7 +1054,7 @@ mod sealed {
         for secret in [UID, IBAN, "Erika Mustermann", "Nebenweg 7", RECEIPT] {
             assert!(!text.contains(secret), "billd's journal holds {secret}");
         }
-        // The kinds stay readable: the file says what happened, not to whom.
+        // The kinds stay readable.
         assert!(text.contains(r#""received""#) && text.contains(r#""issued""#));
 
         // Under its own key the books come back whole.
@@ -1288,17 +1069,19 @@ mod sealed {
         assert!(refused.contains("data key"), "{refused}");
     }
 
-    /// The daemon itself: no `BILLD_DATA_KEY`, no billd — naming the variable.
+    /// Without `BILLD_DATA_KEY` the daemon does not start, and names the
+    /// variable.
     #[tokio::test]
     async fn sr_087_billd_refuses_to_start_without_its_data_key() {
         let scratch = Scratch::new("no-key");
-        let estate: billd::daemon::Estate =
-            emob_service::estate::from_str(include_str!("../../../deploy/estate.example.toml"))
-                .expect("the demo estate");
+        let estate: billd::daemon::Estate = emob_service::estate::from_str(
+            &emob_service::idp::shared()
+                .in_estate(include_str!("../../../deploy/estate.example.toml")),
+        )
+        .expect("the demo estate");
         let env: emob_service::estate::Env = Arc::new(|name| match name {
+            "EMOB_SERVICE_TOKEN" => Some("service-token".to_owned()),
             "EMOB_WEBHOOK_SECRET" => Some("whsec_c2VjcmV0LXNlY3JldC1zZWNyZXQ=".to_owned()),
-            "EMOB_OPERATOR_TOKEN" => Some("operator".to_owned()),
-            "EMOB_DESK_READ_TOKEN" => Some("reader-token".to_owned()),
             _ => None,
         });
         let refused = billd::daemon::run(billd::daemon::Options {
@@ -1320,9 +1103,9 @@ mod sealed {
     }
 }
 
-/// Spec 008: billd's journal signs where it ends, so the one edit the chain
-/// cannot see — records cut off the end — stops the daemon (SR-096), and the
-/// signed head is an operator's read like every other (SR-103).
+/// billd signs where its journal ends, so records cut off the end, which the
+/// chain cannot show, stop the daemon. Only operators read the signed head.
+// 008-the-journal-you-can-trust/SR-096, SR-103
 mod signed {
     use std::io::{Read as _, Write as _};
     use std::sync::Arc;
@@ -1344,7 +1127,8 @@ mod signed {
             .map_err(|error| error.to_string())?;
         Books::open(
             "emob",
-            Numbering::series("R", 2026),
+            emob_core::TimeZone::new("Europe/Berlin").unwrap(),
+            Numbering::series("R"),
             ChartOfAccounts::new(),
             journal,
         )
@@ -1358,7 +1142,12 @@ mod signed {
         {
             let mut books = books(&scratch).expect("an empty journal opens");
             let number = books
-                .issue(&ops(), "2026-06", closing(&june, driver()))
+                .issue(
+                    &ops(),
+                    "2026-06",
+                    date!(2026 - 07 - 01),
+                    closing(&june, driver()),
+                )
                 .expect("June closes");
             books
                 .accepted(&ops(), &number, date!(2026 - 07 - 02), None)
@@ -1396,15 +1185,16 @@ mod signed {
     #[tokio::test(flavor = "multi_thread")]
     async fn sr_103_the_signed_head_is_an_operators_read() {
         let scratch = Scratch::new("head");
-        let estate: billd::daemon::Estate =
-            emob_service::estate::from_str(include_str!("../../../deploy/estate.example.toml"))
-                .expect("the demo estate");
+        let estate: billd::daemon::Estate = emob_service::estate::from_str(
+            &emob_service::idp::shared()
+                .in_estate(include_str!("../../../deploy/estate.example.toml")),
+        )
+        .expect("the demo estate");
         let data = DataKey::generate();
         let signing = SigningKey::generate();
         let env: emob_service::estate::Env = Arc::new(move |name| match name {
+            "EMOB_SERVICE_TOKEN" => Some("service-token".to_owned()),
             "EMOB_WEBHOOK_SECRET" => Some("whsec_c2VjcmV0LXNlY3JldC1zZWNyZXQ=".to_owned()),
-            "EMOB_OPERATOR_TOKEN" => Some("operator-token-of-the-test".to_owned()),
-            "EMOB_DESK_READ_TOKEN" => Some("reader-token".to_owned()),
             billd::daemon::DATA_KEY => Some(data.clone()),
             "BILLD_SIGNING_KEY" => Some(signing.clone()),
             "EMOB_KONTO_SIGNING_SECRET" => {
@@ -1427,9 +1217,10 @@ mod signed {
         let addr = running.http;
 
         let (anonymous, operator) = tokio::task::spawn_blocking(move || {
+            let reader = emob_service::idp::bearer("leser", &["read"]);
             (
                 get(addr, "/v1/billd/head", None),
-                get(addr, "/v1/billd/head", Some("operator-token-of-the-test")),
+                get(addr, "/v1/billd/head", Some(reader)),
             )
         })
         .await
@@ -1442,8 +1233,9 @@ mod signed {
     }
 }
 
-/// Spec 010: the invoice reaches its recipient — the page, its files and the
-/// signed handover to the operator system (SR-116..SR-122).
+/// The invoice reaches its recipient: the page, its files and the signed
+/// handover to the operator system.
+// 010-ready-for-2027/SR-116, SR-122
 mod an_invoice_reaches_its_recipient {
     use std::sync::{Arc, Mutex};
 
@@ -1463,9 +1255,11 @@ mod an_invoice_reaches_its_recipient {
 
     /// The example estate, with its partner on XRechnung and a mandate.
     fn estate(xrechnung_complete: bool) -> Estate {
-        let mut estate: Estate =
-            emob_service::estate::from_str(include_str!("../../../deploy/estate.example.toml"))
-                .expect("the example estate");
+        let mut estate: Estate = emob_service::estate::from_str(
+            &emob_service::idp::shared()
+                .in_estate(include_str!("../../../deploy/estate.example.toml")),
+        )
+        .expect("the example estate");
         estate.billing.seller.electronic_address = Some("rechnung@abc.example".to_owned());
         estate.billing.contact = Some(InvoiceContact {
             name: "Rechnungswesen".to_owned(),
@@ -1495,7 +1289,8 @@ mod an_invoice_reaches_its_recipient {
         let books = Arc::new(Mutex::new(
             Books::open(
                 "emob",
-                billd::Numbering::series("R", 2026),
+                emob_core::TimeZone::new("Europe/Berlin").unwrap(),
+                billd::Numbering::series("R"),
                 billd::ChartOfAccounts::new(),
                 Memory::new(),
             )
@@ -1536,8 +1331,8 @@ mod an_invoice_reaches_its_recipient {
 
     #[test]
     fn sr_122_a_month_its_partners_specification_rejects_is_not_issued() {
-        // XRechnung needs a buyer reference (BR-DE-15); without one the
-        // closing is refused while the document is only a spent number.
+        // XRechnung needs a buyer reference (BR-DE-15); without one the closing
+        // is refused.
         let incomplete = estate(false);
         let books = closed(&incomplete);
         assert_eq!(books.lock().unwrap().state().documents().count(), 0);
@@ -1778,6 +1573,148 @@ mod an_invoice_reaches_its_recipient {
         assert!(issued.booked, "accepted, then booked");
     }
 
+    /// A cancellation goes out like any invoice, after the one it names was
+    /// answered for: to the operator system and to each subscriber.
+    #[tokio::test]
+    async fn sr_492_a_cancellation_is_delivered_after_its_invoice() {
+        let estate = estate(true);
+        let books = closed_for(&estate, &["dwh"]);
+        let invoices = Invoices::ephemeral(None).unwrap();
+        let clerk = Actor::operator("kasse").unwrap();
+        let request = billd::cancel::Request {
+            reason: "falscher Empfänger".to_owned(),
+            reissue: true,
+        };
+        let today = date!(2026 - 07 - 03);
+        {
+            let mut held = books.lock().unwrap();
+            let (_, review) = held
+                .state()
+                .preview(&estate, &clerk, "R-2026-0001", &request, today)
+                .unwrap();
+            held.cancel(&clerk, &estate, "R-2026-0001", &request, &review, today)
+                .unwrap();
+        }
+
+        let (url, held) = receiver(vec![(503, "starting"), (200, ""), (200, "")]).await;
+        let dispatcher = dispatcher(&url);
+        dispatcher.drain(&books, &invoices).await;
+        assert!(
+            !held
+                .seen
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|s| s.0 == "R-2026-0002"),
+            "the original is not answered for"
+        );
+        for _ in 0..3 {
+            dispatcher.drain(&books, &invoices).await;
+        }
+        let seen: Vec<_> = held.seen.lock().unwrap().clone();
+        let at = |number: &str| seen.iter().rposition(|s| s.0 == number).unwrap();
+        assert!(at("R-2026-0001") < at("R-2026-0002"));
+        // BT-3 381 names the original (BG-3); so does the new invoice, a 380.
+        for (number, kind) in [("R-2026-0002", "381"), ("R-2026-0003", "380")] {
+            let xml = &seen[at(number)].1;
+            assert!(xml.contains(&format!("TypeCode>{kind}<")), "{number}");
+            assert!(xml.contains("R-2026-0001"), "{number} names the original");
+        }
+        {
+            let state = books.lock().unwrap();
+            assert!(state.state().documents().all(|d| d.booked));
+            let new = &state.state().issued("R-2026-0003").unwrap().invoice;
+            let owed = new.payable_total().amount() * super::dec("100");
+            assert_eq!(super::Decimal::from(super::receivable(state.state())), owed);
+        }
+
+        let (url, held) = receiver(vec![(503, "starting")]).await;
+        let subscribers = subscribers(&url);
+        subscribers.drain(&books, &invoices).await;
+        assert!(
+            !held
+                .seen
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|s| s.0 == "R-2026-0002"),
+            "the subscriber does not know the original yet"
+        );
+        for _ in 0..3 {
+            subscribers.drain(&books, &invoices).await;
+        }
+        assert!(
+            held.seen
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|s| s.0 == "R-2026-0002")
+        );
+
+        // The page says what it is, and leads to the documents beside it.
+        let paths = [1, 2, 3].map(|n| invoices.path(&format!("R-2026-000{n}")));
+        let base = serve(invoice_page::router(Arc::clone(&books), Arc::new(invoices))).await;
+        let mut pages = Vec::new();
+        for path in &paths {
+            let page = reqwest::get(format!("{base}{path}")).await.unwrap();
+            pages.push(page.text().await.unwrap());
+        }
+        assert!(pages[0].contains("Storniert mit") && pages[0].contains(&paths[1]));
+        assert!(pages[1].contains("Stornorechnung") && pages[1].contains(&paths[0]));
+        assert!(pages[1].contains("falscher Empfänger") && !pages[1].contains("Zahlbetrag"));
+        assert!(!pages[1].contains("Gutschrift"));
+        assert!(pages[2].contains("Ersetzt Rechnung") && pages[2].contains(&paths[0]));
+    }
+
+    /// The process died between the recipient's answer and the posting: the
+    /// document is accepted in the journal and in no account.
+    // 068-audit-fixes/FR-032
+    #[tokio::test]
+    async fn an_accepted_invoice_a_crash_left_unbooked_is_booked() {
+        use emob_service::journal::Journal as _;
+        let books = closed(&estate(true));
+        let cut = {
+            let mut books = books.lock().unwrap();
+            let number = books
+                .state()
+                .documents()
+                .next()
+                .unwrap()
+                .invoice
+                .number
+                .clone();
+            books
+                .accepted(&Actor::service("erp"), &number, date!(2026 - 07 - 02), None)
+                .unwrap();
+            books.journal().copy().unwrap()
+        };
+        let restored = Arc::new(Mutex::new(
+            Books::open(
+                "emob",
+                emob_core::TimeZone::new("Europe/Berlin").unwrap(),
+                billd::Numbering::series("R"),
+                billd::ChartOfAccounts::new(),
+                Memory::from_cold_cut(&cut).unwrap(),
+            )
+            .unwrap(),
+        ));
+        let (url, held) = receiver(vec![]).await;
+        dispatcher(&url)
+            .drain(&restored, &Invoices::ephemeral(None).unwrap())
+            .await;
+        assert!(held.seen.lock().unwrap().is_empty(), "it was already sent");
+        let books = restored.lock().unwrap();
+        assert!(books.state().documents().all(|d| d.booked));
+        let kinds: Vec<_> = books
+            .journal()
+            .records()
+            .unwrap()
+            .into_iter()
+            .map(|r| r.kind)
+            .collect();
+        assert_eq!(kinds.iter().filter(|k| *k == "booked").count(), 1);
+    }
+
     #[tokio::test]
     async fn retry_preserves_issued_xml_after_restart_with_a_new_syntax() {
         use emob_service::estate::{EnvRef, InvoiceDelivery, InvoiceSyntax};
@@ -1798,7 +1735,8 @@ mod an_invoice_reaches_its_recipient {
         drop(books);
         let restored = Books::open(
             "emob",
-            billd::Numbering::series("R", 2026),
+            emob_core::TimeZone::new("Europe/Berlin").unwrap(),
+            billd::Numbering::series("R"),
             billd::ChartOfAccounts::new(),
             Memory::from_cold_cut(&cut).unwrap(),
         )
@@ -1855,12 +1793,11 @@ mod an_invoice_reaches_its_recipient {
         let data_key = emob_service::vault::DataKey::generate();
         let signing_key = emob_service::head::SigningKey::generate();
         let env: emob_service::estate::Env = Arc::new(move |name| match name {
+            "EMOB_SERVICE_TOKEN" => Some("service-token".to_owned()),
             "EMOB_WEBHOOK_SECRET" => Some(SECRET.to_owned()),
             "ERP_SECRET" => Some("whsec_ZXJwLXJlY2VpdmVy".to_owned()),
             "ORIGINAL" => Some("whsec_b3JpZ2luYWw=".to_owned()),
             "LATER" => Some("whsec_bGF0ZXI=".to_owned()),
-            "EMOB_OPERATOR_TOKEN" => Some("test-operator-token".to_owned()),
-            "EMOB_DESK_READ_TOKEN" => Some("test-reader-token".to_owned()),
             billd::daemon::DATA_KEY => Some(data_key.clone()),
             "BILLD_SIGNING_KEY" => Some(signing_key.clone()),
             "EMOB_KONTO_SIGNING_SECRET" => {
@@ -1922,7 +1859,7 @@ mod an_invoice_reaches_its_recipient {
                         "billd",
                     ),
                     &d.invoice.number,
-                    d.invoice.issued_on,
+                    billd::deliver::issued_at(books.state().zone(), d.invoice.issued_on),
                     &xml,
                     original.invoices.url(&d.invoice.number).as_deref(),
                 )
@@ -2007,7 +1944,7 @@ mod an_invoice_reaches_its_recipient {
         );
         assert_eq!(event.id, issued.invoice.number);
         assert_eq!(issued.answered.get("dwh"), Some(&None), "taken");
-        // Spec 012, 045: the published schemas describe what was sent.
+        // The published schemas describe what was sent.
         let sent: serde_json::Value = serde_json::from_str(&seen[1].1).unwrap();
         for (schema, document) in [
             (

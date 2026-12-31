@@ -1,141 +1,83 @@
 +++
-title = "§ 14a EnWG smart charging"
+title = "§ 14a EnWG: steer charge points with EEBUS and OCPP"
 weight = 10
-description = "§ 14a EnWG smart charging: which charge points a grid operator may curtail, EEBUS LPC setpoints as exact decimals, and allocation under an OCPP 2.1 ceiling."
+description = "Carry out a grid operator's § 14a EnWG limit at an EV charging site: the control box over EEBUS, limits to each station over OCPP, and evidence as CSV."
 
 [extra]
-state = "built"
 nav = "§ 14a"
 +++
 
-Since 1 January 2024, **§ 14a EnWG** lets a German distribution grid operator
-reduce the draw of a *steuerbare Verbrauchseinrichtung* (SteuVE, a controllable
-consumer device) — which includes a non-public charge point over 4.2 kW on the
-low-voltage grid. In return the site keeps a guaranteed minimum draw and pays a
-reduced grid fee `[EnWG §14a]` `[BK6-22-300]`. emob splits this into three
-crates: `emob-smart` decides **which** points the rule reaches and **what** the
-site may draw; `emob-eebus` reads the grid operator's setpoint off the EEBUS
-wire; `emob-ocpp` sends the result to each charge point as an OCPP 2.1 charging
-profile.
+emob carries out a grid operator's power limit at your charging site. Its site controller, `sited`, takes the limit from the control box over EEBUS, shares it among the charge points, has `csmsd` send each station its limit over OCPP, and keeps the evidence.
 
-## Which charge points § 14a covers: public ones are excluded
+```mermaid
+flowchart LR
+    B["control box"] -->|"EEBUS LPC"| S["sited<br/>at the site"]
+    S -->|"limit per station"| C["csmsd"]
+    C -->|"OCPP charging profile"| P["stations"]
+    P -->|"confirmed or refused"| C --> S
+    S --> E["evidence<br/>signed journal, CSV"]
+```
 
-`[BK6-22-300 Ziff. 2.4.1]` — the Bundesnetzagentur's ruling under § 14a —
-defines the device it covers as
+## Does § 14a apply to your charge points?
 
-> ein Ladepunkt für Elektromobile, **der kein öffentlich zugänglicher Ladepunkt
-> im Sinne des § 2 Nr. 5 der Ladesäulenverordnung (LSV) ist**
+A charge point is a controllable device under § 14a when it is **not publicly accessible**, draws more than 4.2 kW and is on the low-voltage grid `[EnWG §14a]` `[BK6-22-300 Ziff. 2.4.1]`. Depots, workplaces and fleet yards are covered. A public fast charger is not, and emob refuses to put one in a steered site.
 
-A **publicly accessible** charge point is not a SteuVE. The forecourt fast
-charger is outside § 14a; the depot, the workplace car park and the fleet yard
-are inside it. A platform that curtails a public charger because a grid operator
-asked breaks its promise to a driver over a duty that does not exist.
+In return for the reduced grid fee, the site accepts limits but keeps a minimum power: 4.2 kW for one device `[BK6-22-300 Ziff. 4.5]`. `sited` acknowledges a lower limit and holds the site at the minimum.
 
-`SteuVe::of` reads the conditions — accessibility, grid level, rated power above
-`THRESHOLD_KW` — off the same charge-point facts the compliance calendar judges,
-and returns `NotSteuVe` with the reason otherwise. A compliance answer and the
-load manager therefore cannot disagree about whether the statute applies.
+## Set up a site
 
-## What the LPC state tells the operator
+1. Add the site to the estate. Stations are served in the order you list them.
 
-The Festlegung is implemented over the EEBUS use case *Limitation of Power
-Consumption* `[LPC §2.3.2]`, which gives a controllable system five states:
+   ```toml
+   [[sites]]
+   id = "betriebshof"
+   name = "Betriebshof"
+   connection_kw = "22"
+   stations = [{ identity = "DEPOT-1" }, { identity = "DEPOT-2", switches_to_one_phase = true }]
+   url = "http://127.0.0.1:9586"
+   token_env = "SITED_BETRIEBSHOF_TOKEN"
 
-| State | What it means | What the operator does |
+   [sites.eebus]
+   listen = "0.0.0.0:4712"
+   certificate = "sited.pem"
+   key = "sited.key"
+   control_box_ski = "…"   # printed on the control box
+   ```
+
+2. Run `sited identity`. It creates the certificate and prints the SKI that the installer enters at the control box.
+3. Start `sited` on the control box's network, with the site's token and `SITED_SIGNING_KEY`.
+
+Only the named control box is admitted. The site's token opens this site's stations and nothing else, so a stolen box gives no access to another site. The [`sited` README](https://github.com/hupe1980/emob/blob/main/services/sited/README.md) lists every variable.
+
+To try it, run `just dev`: the example site has a simulated control box. `echo 4.2 > target/control-box` limits the site, `free` releases it, `silent` cuts the line.
+
+## What the desk shows
+
+**Grid control** shows each site's limit and why it holds, what each point may draw, whether the station confirmed it, and the history. Today names a site that is limited, whose control box is silent, or where a station does not obey.
+
+| State | Meaning | What to do |
 |---|---|---|
-| no Energy Guard | no control box commissioned | nothing |
-| `init` | commissioned controller waiting for a heartbeat and limit | check the pairing and configured failsafe power |
-| `limited` | a setpoint is in force | obey it |
-| `unlimited/controlled` | the grid operator is connected and allows full power `[LPC-905]` | nothing |
-| `failsafe state` | 120 seconds since the last heartbeat in either controlled state `[LPC-911/912]` | check connectivity and heartbeat timestamps |
-| `unlimited/autonomous` | the silence has outlasted `[LPC-022]`'s release, two to 24 hours | tell the grid operator it cannot curtail this site |
+| `init` | waiting for the control box; the failsafe power holds | check the pairing |
+| `limited` | a limit is in force | nothing |
+| `unlimited/controlled` | the grid operator allows full power | nothing |
+| `failsafe state` | the control box has been silent for 120 seconds `[LPC-911/912]` | check the box and the network |
+| `unlimited/autonomous` | the silence outlasted the failsafe time, 2 to 24 hours `[LPC-022]` | tell the grid operator that it cannot limit the site |
 
-A timed limit expires at its own deadline while communication is healthy;
-updating only the watts keeps that deadline. A heartbeat alone cannot restore an
-old setpoint after loss. The site turns autonomous after its configured failsafe
-residence, counted from the 120-second threshold. The library's tests drive these
-transitions through allocation to the resulting OCPP profiles.
-[EEBUS LPC specification](https://www.eebus.org/wp-content/uploads/2023/04/EEBus_UC_TS_LimitationOfPowerConsumption_V1.0.0_public.pdf)
+## What happens when something fails
 
-## Reading the EEBUS setpoint as an exact decimal
+- **A station counts only when it confirms.** One that refuses, does not answer or is offline is counted at the most it can draw, and the others get less.
+- **Every station holds two profiles**: a standing limit that never ends, and a leased one that ends after 300 seconds unless `sited` renews it. If `sited`, `csmsd` or the link dies, the station falls back to the standing limit. The standing limits of a site add up to its failsafe power.
+- **`sited` reaches the stations through `csmsd`.** With the WAN down, a new limit does not arrive; the standing limits hold.
 
-The minimum draw (*Mindestleistung*) is 4.2 kW `[BK6-22-300 Ziff. 4.5]`.
-Three-phase at 6 A — the lowest current the `DIN EN 61851-1` control pilot can
-signal — is 4.14 kW. Sixty watts apart, and a platform must tell them apart to
-show it honoured the claim.
+The limit is sent as `ChargingStationMaxProfile` (`ChargePointMaxProfile` on 1.6), which no transaction profile can exceed `[OCPP 2.1 Part 2 §K, 3.4]`.
 
-SPINE (the EEBUS data model) carries power as a `ScaledNumber`: an integer
-mantissa and a power of ten, which is a decimal. Converting it to `f64` loses
-that — 70 % of 9.9 kW is `6930.000000000001` in `f64` — so `eebus` holds its
-limits as `ScaledNumber`, and `emob_eebus::watts_of` reads one into a
-`Decimal`, exactly:
+## The evidence
 
-```rust
-use emob_eebus::watts_of;
-
-assert_eq!(watts_of(&ScaledNumber::new(42,  2)), Some(Decimal::from(4200)));
-assert_eq!(watts_of(&ScaledNumber::new(414, 1)), Some(Decimal::from(4140)));
-```
-
-A scale no decimal can hold returns `None` and the write is **NACKed**, not
-approximated: `scale` is a signed 16-bit number the peer chooses, and a
-substituted value would be a limit nobody asked for, applied to a site that will
-obey it. This mirrors the OCPP seam — the protocol library handles the
-communication; the number that decides anything comes from an exact source.
-
-## Allocating power under the grid operator's ceiling
-
-`Allocation` has no public constructor. `emob_smart::allocate` is the only way to
-get one, it takes the grid limit, and every market plan — a tariff optimiser, a
-departure schedule, a fleet scheduler — enters as a `Demand`:
-
-```rust
-use emob_smart::allocate;
-
-let allocation = allocate(&site, &market_plan, &grid_limit);
-assert!(allocation.total_kw() <= allocation.ceiling_kw());
-assert!(allocation.within_ceiling());
-```
-
-This is `[BK6-22-300 Ziff. 4.6]`'s priority rule — the grid operator's reduction
-outranks market-driven load control (*marktliche Laststeuerung*) — made
-structural: no allocation exists that did not pass through the ceiling.
-
-Two more rules:
-
-- A setpoint **below** the Mindestleistung is answered by holding at the
-  Mindestleistung and saying so in a `SmartNote`; obeying silently would give up
-  a legal claim without anyone noticing.
-- A charge point gets its own 6 A floor or zero, never something in between.
-  `DIN EN 61851-1` has no duty cycle meaning "charge slowly", so a proportional
-  share below the floor is a site drawing nothing while reporting it allocated
-  everything.
-
-## Sending the limit as an OCPP 2.1 charging profile
-
-`emob_ocpp::to_charging_profiles` turns an allocation into OCPP 2.1 charging
-profiles. OCPP resolves overlapping profiles by **purpose first, stack level
-second**. `ChargingStationExternalConstraints` is the purpose reserved for an
-external actor such as a distribution grid operator. Sent as a
-`TxDefaultProfile` instead, the grid limit would share a tier with the optimiser
-it must outrank, and the station would decide between them by a stack level
-someone typed.
-
-So the purpose is fixed, not a parameter, and the stack level is **zero**:
-there is only ever one external constraint.
-
-Three facts an allocation holds have no field on that wire, and each is reported
-in the crossing's notes rather than dropped: the site ceiling (OCPP addresses
-EVSEs, not sites), the headroom (*"we held you down"* versus *"nobody was
-plugged in"*), and which full-power state the site is in.
+You must show that a command was carried out and keep the records for at least two years `[BK6-22-300 Anlage 1 Ziff. 7.2, 7.3]`. `sited` journals each instruction with its answer, each state, and each limit with the station's reply. **Download the evidence** on the desk gives a period of up to 366 days as CSV. It states what was allowed and answered, not the power that was measured.
 
 ## A feeder that does not herd
 
-A price signal tells every car the same thing at the same second. Under
-spot-price charging, 42 % of customers' transformers overload against 6.9 %
-under a power tariff ([arXiv 2611.35944](https://arxiv.org/abs/2611.35944)).
-`csmsd` prevents the herd itself, at the start, with no forecast. A feeder in the
-estate is a rating over a set of stations:
+A price signal starts every car in the same second. Under spot prices, 42 % of transformers in one study overload, against 6.9 % under a power tariff ([arXiv 2611.35944](https://arxiv.org/abs/2611.35944)). A feeder in the estate spreads remote starts below a rating:
 
 ```toml
 [[feeders]]
@@ -146,53 +88,19 @@ delay_seconds = 600      # each start waits a random 0–600 s; at most 1800
 stations = ["CP-1", "CP-2"]
 ```
 
-Every remote start on a feeder is **admitted** first (`emob_smart::Feeder::admit`):
+A start gets the power that is free. If that is below 6 A (4.14 kW on three phases), it is refused with `409`: `feeder F1 is full: 2 kW free, 4.14 kW needed`. The delay goes to the station in the start's charging profile, so list only stations that accept one `[OCPP 2.0.1 F01.FR.12]`. Default and maximum delay follow the UK rules `[SI 2021/1467 reg. 11]`; German law prescribes none.
 
-- **The limit.** The start gets what is free, up to the EVSE's rating. If less than
-  the 6 A floor is free (4.14 kW on three phases), it is refused with HTTP 409:
-  `feeder F1 is full: 2 kW free, 4.14 kW needed`, and the station is not asked.
-- **The delay.** It gets a delay drawn from the feeder, the station and the
-  start, so a replay draws the same one. The start's `TxProfile` holds 0 W
-  until the delay, then the limit: a leading period on OCPP 1.6 and 2.0.1, and
-  `randomizedDelay` on 2.1 `[OCPP 2.1 K01.FR.96]`. The 600 s default and the
-  1800 s ceiling follow the UK's smart charge point rules
-  `[SI 2021/1467 reg. 11]`; German law prescribes no delay.
-- **The record.** The admission is journalled before the station is asked, so a
-  restart still counts it. A station that answers `Rejected`, for example
-  because it cannot take the profile `[OCPP 2.0.1 F01.FR.26]`, releases it at
-  once. The answer passes on its `reasonCode`:
-  `{"status": "Rejected", "reason_code": "InvalidProfile"}`.
+In the [simulation](https://github.com/hupe1980/emob/blob/main/crates/emob-smart/tests/a_feeder_does_not_herd.rs), 100 cars at 11 kW start by price alone and peak at 1,100 kW. On the feeder they stay below its 400 kVA, and every car is charged before it leaves.
 
-A feeder lists only stations that take a charging profile with a start
-`[OCPP 2.0.1 F01.FR.12]`. The
-[simulation](https://github.com/hupe1980/emob/blob/main/crates/emob-smart/tests/a_feeder_does_not_herd.rs)
-charges 100 cars at 11 kW on a 400 kVA feeder. Started by price alone they peak
-at 1,100 kW within one second. Admitted, they stay under the feeder's usable
-rating, and their starts spread over ten minutes, at most two in any second.
-Every car still gets its energy before it leaves.
+## In Rust
 
-## The evidence § 14a asks for
+[`emob-smart`](https://crates.io/crates/emob-smart) decides who is covered and shares the power. An allocation can only come from a function that takes the grid limit, so no price plan goes above it `[BK6-22-300 Ziff. 4.6]`:
 
-`[LPC §4.1.5]` makes the **pair** the operator's evidence: what the grid operator
-asked for, and what was answered. A setpoint nobody can show was honoured was not
-honoured; an allocation with no instruction behind it is a site throttling
-itself. The `sited` library keeps that pair in order, refusals included
-(`Sited::log`).
+```rust
+let allocation = emob_smart::allocate(&site, &market_plan, &grid_limit);
+assert!(allocation.total_kw() <= allocation.ceiling_kw());
+```
 
-## sited: the site controller runs at the edge
+A point gets at least 6 A or nothing: below that, `DIN EN 61851-1` has no signal. [`emob-eebus`](https://crates.io/crates/emob-eebus) reads the EEBUS limit as an exact decimal, and [`emob-ocpp`](https://crates.io/crates/emob-ocpp) turns a share into a charging profile.
 
-`sited` is the one service designed to run **at the site** rather than in a data
-centre. A controller behind a broken WAN link would hold a site at 4.2 kW
-because the process could not be reached, not because a grid operator asked.
-
-Northbound it speaks SHIP over TLS 1.2 (EEBUS); southbound, OCPP. The rules live
-in the crates and the daemon holds none of them, so the whole exchange —
-including the commissioning `[LPC §3.3]` prescribes — runs as an ordinary test
-with two engines, real datagrams and time as a variable. The `sited` daemon
-starts with an empty site and shows its LPC state to operators (`GET /v1/sited`).
-It opens no SHIP session and sends no OCPP profiles: both legs run in the library
-tests only.
-
-**Related:** [The OCPP seam](@/docs/ocpp.md) ·
-[Compliance](@/docs/compliance.md) ·
-[Sessions and settlement](@/docs/settlement.md) · [Glossary](@/docs/glossary.md)
+**Related:** [Feed-back charging](@/docs/bidirectional.md) · [OCPP](@/docs/ocpp.md) · [Compliance](@/docs/compliance.md) · [The desk](@/docs/desk.md#grid)

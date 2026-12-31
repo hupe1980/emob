@@ -1,5 +1,5 @@
-//! An agent's manifest grants three tools in one shape and nothing else
-//! (spec 064, SR-462, SR-466). `csmsd` at start and `cargo xtask check` both
+//! An agent's manifest grants three tools in one shape and nothing else.
+//! `csmsd` at start and `cargo xtask check` both
 //! call the loader these cases go through.
 
 use std::path::{Path, PathBuf};
@@ -23,7 +23,7 @@ fn edited(from: &str, to: &str) -> String {
 fn refusal(agent: &str, text: &str) -> String {
     let dir = tempfile::tempdir().unwrap();
     let path = written(&dir, "manifest.yaml", text);
-    let reason = load(agent, &path).expect_err("the manifest is refused");
+    let reason = load(agent, Some(&path)).expect_err("the manifest is refused");
     assert!(reason.contains("manifest.yaml"), "names the file: {reason}");
     reason
 }
@@ -32,7 +32,7 @@ fn refusal(agent: &str, text: &str) -> String {
 fn the_example_manifest_grants_the_three_tools() {
     let dir = tempfile::tempdir().unwrap();
     let path = written(&dir, "support.yaml", EXAMPLE);
-    let loaded = load("support", &path).unwrap();
+    let loaded = load("support", Some(&path)).unwrap();
     let granted: Vec<&str> = loaded
         .manifest
         .spec
@@ -63,7 +63,7 @@ fn sr_462_a_manifest_with_a_remote_start_is_refused_naming_the_tool() {
 // 064-the-estate-among-others/SR-462
 #[test]
 fn sr_462_an_unreadable_or_malformed_manifest_is_refused_naming_the_file() {
-    let reason = load("support", Path::new("/nonexistent/support.yaml")).unwrap_err();
+    let reason = load("support", Some(Path::new("/nonexistent/support.yaml"))).unwrap_err();
     assert!(reason.contains("/nonexistent/support.yaml"), "{reason}");
     refusal("support", "kind: Agent\nmetadata: [");
 }
@@ -100,25 +100,24 @@ fn sr_462_a_grant_without_its_protected_fields_is_refused() {
     assert!(reason.contains("protected fields"), "{reason}");
 }
 
-// 064-the-estate-among-others/SR-462
+// 071-agents-do-the-work/SR-499
 #[test]
-fn sr_462_a_manifest_with_a_model_or_an_execution_is_refused() {
-    let reason = refusal(
-        "support",
-        &edited(
-            "spec:\n",
-            "spec:\n  models: { privileged: { provider: fake, model: m-1 } }\n",
-        ),
-    );
-    assert!(reason.contains("spec.models"), "{reason}");
-    let reason = refusal(
-        "support",
-        &edited(
-            "spec:\n",
-            "spec:\n  execution: { kind: completion }\n  models: { privileged: { provider: fake, model: m-1 } }\n",
-        ),
-    );
-    assert!(reason.contains("spec.execution"), "{reason}");
+fn sr_499_every_shipped_manifest_passes_and_another_name_needs_a_file() {
+    let shipped = csmsd::agent::manifest::SHIPPED;
+    let loaded = load_all(shipped.map(|(agent, _)| (agent, None))).unwrap();
+    assert_eq!(loaded.len(), shipped.len());
+    for agent in &loaded {
+        let acts = ["reset", "unlock_connector", "trigger_message"]
+            .map(|tool| agent.grants(&format!("csmsd/{tool}")));
+        assert_eq!(
+            acts,
+            [agent.agent == "station_recovery"; 3],
+            "{}",
+            agent.agent
+        );
+    }
+    let reason = load("support", None).unwrap_err();
+    assert!(reason.contains("`manifest` is missing"), "{reason}");
 }
 
 // 064-the-estate-among-others/SR-466
@@ -126,11 +125,8 @@ fn sr_462_a_manifest_with_a_model_or_an_execution_is_refused() {
 fn sr_466_another_agents_name_or_capability_is_refused() {
     let reason = refusal("field", EXAMPLE);
     assert!(reason.contains("metadata.name"), "{reason}");
-    let reason = refusal(
-        "support",
-        &edited("station.act.support", "station.act.field"),
-    );
-    assert!(reason.contains("station.act.support"), "{reason}");
+    let reason = refusal("support", &edited("emob.agent.support", "emob.agent.field"));
+    assert!(reason.contains("emob.agent.support"), "{reason}");
 }
 
 // 064-the-estate-among-others/SR-466
@@ -138,14 +134,22 @@ fn sr_466_another_agents_name_or_capability_is_refused() {
 fn sr_466_two_agents_with_one_manifest_are_refused_naming_both() {
     let dir = tempfile::tempdir().unwrap();
     let path = written(&dir, "support.yaml", EXAMPLE);
-    let reason = load_all([("support", path.as_path()), ("field", path.as_path())]).unwrap_err();
+    let reason = load_all([
+        ("support", Some(path.as_path())),
+        ("field", Some(path.as_path())),
+    ])
+    .unwrap_err();
     assert!(
         reason.contains("support") && reason.contains("field"),
         "{reason}"
     );
 
     let other = written(&dir, "field.yaml", &EXAMPLE.replace("support", "field"));
-    let loaded = load_all([("support", path.as_path()), ("field", other.as_path())]).unwrap();
+    let loaded = load_all([
+        ("support", Some(path.as_path())),
+        ("field", Some(other.as_path())),
+    ])
+    .unwrap();
     assert_eq!(loaded.len(), 2);
-    assert_ne!(loaded[0].file, loaded[1].file);
+    assert_ne!(loaded[0].digest, loaded[1].digest);
 }

@@ -1,16 +1,8 @@
-//! `rate` does not panic, on any input that passed a door.
+//! `rate` does not panic on any input that was accepted.
 //!
-//! `Decimal` panics on overflow rather than saturating, and every figure here is
-//! multiplied — by a price, by a VAT factor, by a thousand to reach watt-hours.
-//! Both operands arrive from a **partner**: the quantity on a charge detail
-//! record, the price and the published limits on the tariff beside it. The
-//! sibling property files generate both in the range a charge point produces,
-//! which is the range where none of this matters.
-//!
-//! Two doors, and this file is what proves each is load-bearing (D305):
-//! `Energy` is bounded where it is built, and a price — which is not a
-//! measurement and has no natural bound — is checked where it is used, leaving
-//! its dimension unbilled *with a sentence* rather than taking the process down.
+//! `Decimal` panics on overflow, and quantities, prices and limits can come from a partner.
+//! `Energy` is bounded where it is built. A price has no natural bound and is checked where it
+//! is used: its dimension then stays unbilled, with a note.
 
 use emob_core::{Activity, Currency, Energy, QuantityError, TimeZone};
 use emob_tariff::{
@@ -32,8 +24,7 @@ fn the_bound_is_past_anything_a_charge_point_can_deliver() {
         lifetime < Energy::MAX_KWH,
         "the bound must not be reachable by a real machine: {lifetime} kWh"
     );
-    // …and not by orders of magnitude, so it is a line past which a number
-    // stopped being a measurement rather than a limit somebody will hit.
+    // The bound stays within 10 000 times that.
     assert!(lifetime * Decimal::from(10_000) > Energy::MAX_KWH);
 
     Energy::from_kwh(lifetime).expect("a lifetime of full-power charging is an energy");
@@ -58,7 +49,7 @@ fn a_quantity_no_meter_states_is_refused_at_the_door() {
     assert!(Energy::from_wh(absurd).is_err());
 
     // And through the wire, which is the door that was walked past once before
-    // (D264): a derived `Deserialize` is a constructor nobody wrote.
+    //: a derived `Deserialize` is a constructor nobody wrote.
     let json = format!("{absurd}");
     assert!(
         serde_json::from_str::<Energy>(&json).is_err(),
@@ -120,12 +111,12 @@ fn at_the_corners(
         max_price,
         valid_from: None,
         valid_until: None,
+        feed_back: None,
     }
 }
 
-/// …and the bound arithmetic, which is the other place a figure is multiplied:
-/// `[OCPI 2.3.0 §mod_tariffs_pricelimit_class]` states one ceiling before taxes
-/// and one after, and answering both moves a limb through the VAT factor.
+/// The bound arithmetic multiplies too: a limit before and one after taxes
+/// `[OCPI 2.3.0 §mod_tariffs_pricelimit_class]`.
 #[test]
 fn a_price_limit_at_the_edge_is_answered_rather_than_fatal() {
     let extremes = [
@@ -164,8 +155,8 @@ fn a_price_limit_at_the_edge_is_answered_rather_than_fatal() {
     }
 }
 
-/// The whole claim, at the corners: the largest quantity the door admits,
-/// against prices from nothing to past what a decimal can multiply it by.
+/// The largest quantity `Energy` admits, against prices from nothing to past what a decimal can
+/// multiply.
 #[test]
 fn rate_answers_at_every_corner_of_what_the_doors_admit() {
     let quantities = [
@@ -202,8 +193,8 @@ fn rate_answers_at_every_corner_of_what_the_doors_admit() {
     }
 }
 
-/// …and where it refuses, the refusal is the loud kind. A dimension dropped
-/// silently is an invoice short by the whole session with nothing saying so.
+/// Where it refuses, a note says so: a dimension dropped silently would leave the invoice
+/// short.
 #[test]
 fn a_price_nothing_can_multiply_leaves_its_dimension_unbilled_and_says_so() {
     let rated = rate(&tariff(Decimal::MAX, 1), &session(Decimal::from(30)));

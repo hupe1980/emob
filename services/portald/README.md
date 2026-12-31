@@ -1,19 +1,47 @@
 # portald
 
-The customer portal for an eMSP's drivers, private payers and fleet billing delegates, in German and English.
+The customer portal of an e-mobility provider: drivers, private payers and fleet delegates see their charging agreements, receipts and what their car earned by feeding back, in German and English.
 
-Customers sign in to see their charging agreements and meter receipts. Each agreement links to its archived price and shows the status of a recorded withdrawal. Bills and the balance are the account system’s: the overview links to its portal (`[account_system].portal_url`). A driver grant opens only that driver’s agreements and receipts, including a charge at a partner’s point with its signed values for transparency software. A grant comes from an invitation code the desk makes and the signed-in customer redeems once, on the overview. The overview also shows the customer ID that support finds the person by.
+- **Agreements** with the price they were made at, and the state of a withdrawal.
+- **Receipts** of every charge, at your points and at a partner's, with the signed values for transparency software.
+- **Bills and balance** are the account system's: the portal links to `[account_system] portal_url`.
 
-Set `[portal].public_url` to the customer-facing origin. Use HTTPS on a dedicated hostname for deployment. For a local estate use `http://127.0.0.1:9589`. The listener uses `PORTALD_HTTP_BIND` and defaults to `127.0.0.1:9589`. The portal presents the customer's access token to `[services].empd` for the grants and to `[services].billd` for the charging history. Charging receipts and archived prices use the configured `[receipts].public_url`.
+A customer sees nothing until they redeem an invitation from the [desk](https://hupe1980.github.io/emob/docs/desk/). A driver's invitation opens that driver's agreements only. `portald` keeps no data: it asks `empd` for the agreements and `billd` for the history with the customer's own token, and both check it on each request. When `billd` does not answer, agreements are still shown; when `empd` does not, no customer data is.
 
-Customers sign in at the operator's OpenID Connect provider, named in `[portal.sign_in]`: `issuer`, `client_id`, `client_secret_env`, `audience` (an absolute URI, never the client id), and optionally `scopes`, `idle_minutes` (30) and `absolute_hours` (8). The portal is a confidential client: authorization code with PKCE `S256`, `state`, `nonce` and `resource`. Register `<public_url>/customer/callback` as the redirect address and `<public_url>/customer/backchannel-logout` for Back-Channel Logout. The provider must issue JWT access tokens (`typ` `at+jwt`) for the audience, put `sid` in the ID token and publish `code_challenge_methods_supported` with `S256`.
+## Configuration
 
-The browser holds one cookie, the session id: `__Host-emob_customer`, `Path=/`, `Secure`, `HttpOnly`, `SameSite=Lax`, no `Domain`. Tokens stay in the portal's memory; a restart signs everyone out. A session ends after its idle and its absolute time, at sign-out, when the provider refuses a refresh, and when the provider sends a logout token. A person holds at most five sessions: a sixth sign-in ends their idlest. While the provider does not answer, the portal says so and offers no other way in. Staff credentials and driver cards cannot sign in.
+| Variable | Default | Purpose |
+|---|---|---|
+| `EMOB_ESTATE` | `./estate.toml` | the keys below |
+| the variable in `[portal.sign_in] client_secret_env` | **required** | the portal's secret at your identity provider |
+| `PORTALD_HTTP_BIND` | `127.0.0.1:9589` | HTTP |
 
-`portald`'s feature `local-idp` builds an identity provider for the demo and the tests (`cargo xtask idp --listen 127.0.0.1:<port>`). It binds loopback only and is not part of a released build.
+| Estate key | Meaning |
+|---|---|
+| `[portal] public_url` | the address customers open: HTTPS on a hostname of its own, or loopback |
+| `[portal] imprint_url`, `privacy_url` | linked from every page `[DDG §5]`; `/readyz` names one that is missing |
+| `[portal.sign_in] issuer`, `client_id`, `audience` | your OpenID Connect provider; the audience is an absolute URI, not the client ID |
+| `[portal.sign_in] scopes`, `idle_minutes`, `absolute_hours` | optional; a session ends after 30 minutes without use and after 8 hours |
 
-Every page links the operator's imprint and privacy notice (`[portal].imprint_url`, `privacy_url`) and `/accessibility`, which describes the service, how it meets WCAG 2.2 AA and names the market-surveillance authority. `/readyz` names a link that is not set.
+## What the identity provider needs
 
-The provider daemon checks the access token on every request and owns the grants. Billing checks the current grants on every history request. If billing is unavailable, the customer can still inspect agreements. If the provider is unavailable, local pages show a retry action and withhold customer data.
+- Redirect address `<public_url>/customer/callback`, back-channel logout `<public_url>/customer/backchannel-logout`.
+- Authorization code with PKCE `S256`, announced in `code_challenge_methods_supported`.
+- JWT access tokens (`typ` `at+jwt`) for the audience, and `sid` in the ID token.
 
-Run `cargo test -p portald` for the browser boundary checks and `just e2e` for the standalone owner workflow.
+Tokens stay in `portald`'s memory and the browser holds one session cookie, so a restart signs everybody out. A person has at most five sessions. Staff accounts and driver cards cannot sign in. See [Sign-in](https://hupe1980.github.io/emob/docs/sign-in/).
+
+`/accessibility` states how the portal meets WCAG 2.2 AA and names the market surveillance authority.
+
+## Run it
+
+```console
+just demo    # the whole estate, with a customer to sign in as
+just up      # in containers, portald on localhost:8089
+```
+
+More: [Customer portal](https://hupe1980.github.io/emob/docs/run-the-estate/).
+
+## License
+
+MIT OR Apache-2.0

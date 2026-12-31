@@ -1,13 +1,11 @@
-//! Handing `empd`'s events to the subscribers that take them, until each has
-//! them.
+//! Handing `empd`'s events to the subscribers that take them, until each has them.
 //!
-//! The outbox is part of the journal. The fact that decides an event, such as
-//! an erasure or a received request, also owes its deliveries, and a
-//! [`Event::Settled`](crate::Event::Settled) fact ends each one. No restart can
-//! leave an erasure decided and owed nowhere (SR-113). Bodies are sealed under
-//! the provider's data key and kept in the journal's spool under the erasure
-//! they belong to; once the last delivery of it is settled, the bodies are
-//! erased — an answer that names a person does not outlive its delivery.
+//! The outbox is part of the journal. The fact that decides an event, such as an erasure
+//! or a received request, also owes its deliveries, and a
+//! [`Event::Settled`](crate::Event::Settled) fact ends each one, so no restart loses one.
+//! Bodies are sealed under the provider's data key and kept in the journal's spool under
+//! the erasure they belong to. Once its last delivery is settled they are erased: an
+//! answer that names a person does not outlive its delivery.
 //!
 //! The answer rules are `csmsd`'s:
 //!

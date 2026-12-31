@@ -5,12 +5,7 @@ use std::path::Path;
 
 use serde::de::DeserializeOwned;
 
-/// A configured value that must not reach a log line.
-///
-/// Every daemon here holds at least one: an OCPI credentials token, a webhook
-/// secret, a database URL with a password in it. The commonest way each of them
-/// escapes is not an attack — it is a `tracing::info!(?settings)` written while
-/// debugging something else and never taken out.
+/// A configured value that must not reach a log line: its `Debug` hides it.
 #[derive(Clone, PartialEq, Eq, serde::Deserialize)]
 #[serde(transparent)]
 pub struct Secret(String);
@@ -23,9 +18,6 @@ impl Secret {
     }
 
     /// The value, at the one call site that needs it.
-    ///
-    /// Deliberately verbose: a reader scanning for where a secret leaves the
-    /// type finds every place by grepping one name.
     #[must_use]
     pub fn expose(&self) -> &str {
         &self.0
@@ -83,27 +75,16 @@ pub enum ConfigError {
     },
 }
 
-/// Read a daemon's settings from a TOML file, then let the environment override
-/// them.
-///
-/// # The layering, and why it is this way round
-///
-/// The file is the reviewed artefact: it is in the repository, it is in the
-/// image, and a change to it is a change somebody approved. The environment is
-/// the deployment's, and it wins — because the one thing a deployment always
-/// has to change is the thing the file cannot know, which is where it is
-/// running.
+/// Read a daemon's settings from a TOML file, then let the environment override them.
 ///
 /// An override is `<PREFIX>_<FIELD>` in upper case, with a `__` for nesting:
-/// `CSMSD_BIND`, `CSMSD_WEBHOOK__SECRET`. A key that matches no field is
-/// **ignored**, deliberately — a process inherits an environment it does not
-/// own, and a daemon that refused to start because the orchestrator set
-/// `CSMSD_HOME` would be a daemon nobody could deploy.
+/// `CSMSD_BIND`, `CSMSD_WEBHOOK__SECRET`. A variable that matches no field is ignored,
+/// because a process inherits an environment it does not own.
 ///
 /// # Errors
 ///
-/// [`ConfigError`] when the file is absent, unreadable, malformed, or an
-/// override does not parse into the field it names.
+/// [`ConfigError`] when the file is absent, unreadable, malformed, or an override does
+/// not parse into the field it names.
 pub fn load<T: DeserializeOwned>(path: &Path, prefix: &str) -> Result<T, ConfigError> {
     let display = path.display().to_string();
     if !path.exists() {
@@ -122,16 +103,12 @@ pub fn load<T: DeserializeOwned>(path: &Path, prefix: &str) -> Result<T, ConfigE
     settle(value, &added, &display)
 }
 
-/// The same, from settings and variables a caller supplies.
-///
-/// What the tests use, and what a daemon embedding another one uses. `load`
-/// is this function with the filesystem and the process environment in front of
-/// it — so the layering is testable without either.
+/// [`load`] from a text and variables the caller supplies.
 ///
 /// # Errors
 ///
-/// [`ConfigError::Malformed`] when the text is not TOML or does not fit `T`,
-/// and [`ConfigError::BadOverride`] when an override does not parse.
+/// [`ConfigError::Malformed`] when the text is not TOML or does not fit `T`, and
+/// [`ConfigError::BadOverride`] when an override does not parse.
 pub fn load_from<T, I>(text: &str, prefix: &str, environment: I) -> Result<T, ConfigError>
 where
     T: DeserializeOwned,
@@ -147,12 +124,9 @@ where
 
 /// Deserialize the merged document.
 ///
-/// A struct with `#[serde(deny_unknown_fields)]` refuses a key it does not
-/// have, which is what catches a typo in the file. A key that only a variable
-/// added is different: the process inherited it, and a daemon that refused to
-/// start over `CSMSD_HTTP_BIND` (which [`crate::serve::bind_address`] reads,
-/// not the struct) would be one nobody could deploy. So a key the environment
-/// added and the struct calls unknown is dropped, and the rest is tried again.
+/// `#[serde(deny_unknown_fields)]` still refuses a typo in the file. A key that only the
+/// environment added and the struct does not know (`CSMSD_HTTP_BIND`, which
+/// [`crate::serve::bind_address`] reads) is dropped and the rest is tried again.
 fn settle<T: DeserializeOwned>(
     mut value: toml::Value,
     added: &[Vec<String>],
@@ -257,10 +231,8 @@ fn set(
         return Ok(());
     };
 
-    // The variable is text and the field has a type. `"9000"` has to reach a
-    // `u16` field as a number, and `"true"` a `bool` — so the value is parsed
-    // as TOML first and falls back to a string, which is what makes
-    // `CSMSD_BIND=0.0.0.0:9000` and `CSMSD_WORKERS=4` both work.
+    // Parsed as TOML first, then taken as a string, so that `CSMSD_WORKERS=4` is a number
+    // and `CSMSD_BIND=0.0.0.0:9000` a string.
     let parsed = raw
         .parse::<toml::Value>()
         .unwrap_or_else(|_| toml::Value::String(raw.to_owned()));
@@ -360,7 +332,7 @@ retries = 3
 
         assert_eq!(settings.bind, "0.0.0.0:9000");
         assert_eq!(settings.webhook.secret, "whsec_from-the-orchestrator");
-        // …and everything nobody overrode is still the reviewed value.
+        // What nobody overrode is the file's value.
         assert_eq!(settings.workers, 2);
         assert_eq!(settings.webhook.retries, 3);
     }
@@ -374,9 +346,6 @@ retries = 3
 
     #[test]
     fn a_variable_that_names_no_field_is_ignored_rather_than_fatal() {
-        // A process inherits an environment it does not own. A daemon that
-        // refused to start because the orchestrator set `CSMSD_HOME` would be a
-        // daemon nobody could deploy.
         let settings: Settings = load_from(
             TOML,
             "csmsd",

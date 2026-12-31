@@ -1,53 +1,23 @@
-//! Who is asking, what they may do, and **whose** records they may do it to.
+//! Who is asking, what they may do, and whose records they may do it to.
 //!
-//! # The failure this exists to prevent
+//! A roaming node holds several companies' sessions in one process, so a valid token is
+//! not enough: a route also asks who owns the record.
 //!
-//! A roaming node holds several companies' sessions in one process. The worst
-//! thing it can do is not lose one — it is serve party A's CDRs to party B: a
-//! competitor's charging volumes, its tariffs, and its drivers' movements, out
-//! of an endpoint that answered a perfectly valid token.
+//! - A credential answers **who**: a [`Token`] compared in constant time, or an access
+//!   token of the staff provider ([`Operators`], [`Agents`]).
+//! - [`Capabilities`] answer **what** they may do.
+//! - A [`PartyScope`] answers **whose** records they reach.
 //!
-//! That is not a deployment detail to be added later behind a reverse proxy,
-//! because the proxy does not know which party owns a record. Ownership is a
-//! field on the record — a [`PartyId`] — and the check belongs where that field
-//! is in scope.
+//! A route asks through a named method: [`Principal::may`], [`Principal::may_reach`], or
+//! [`Principal::may_act_for`], which asks both.
 //!
-//! # Three questions, and they stay separate
+//! A peer gets the one capability its route needs. A pattern is a name (`emob.cdr.read`)
+//! or a prefix at a segment boundary (`emob.cdr.*`), nothing else. A party's [`Role`] is
+//! what OCPI's `credentials` module exchanges; it is carried and is not the
+//! authorisation.
 //!
-//! A credential answers **who** (a constant-time token comparison), a set of
-//! [`Capabilities`] answers **what** they may do, and a [`PartyScope`] answers
-//! **whose records**. Collapsing any two produces the same bug: an endpoint that
-//! checks the token and not the ownership, which is every roaming data leak
-//! there has ever been.
-//!
-//! So each question a route asks is a **named method** here — [`Principal::may`],
-//! [`Principal::may_reach`], [`Principal::may_act_for`] — and a route that
-//! invents its own test is the bug rather than the exception.
-//!
-//! # Capabilities, not roles — because an agent has to hold less
-//!
-//! `mako`'s authorisation is built on Marktrollen (LF, NB, MSB) because `mako`
-//! *is* a market participant; `hems`'s is built on capabilities because a
-//! household energy manager is not. emob is a third thing: its principals are
-//! **OCPI parties**, which already have a role — and a role is not enough.
-//!
-//! An `agentd` specialist acting for an operator must be able to hold **less**
-//! than that operator: reading a CDR's findings without reading the token that
-//! names the driver. `Role::Cpo` delegated to an agent is still `Role::Cpo`. A
-//! capability set delegated to an agent is a subset, and
-//! [`Capabilities::within`] is what makes "no wider than its delegator"
-//! checkable rather than reviewable.
-//!
-//! Two pattern forms and no more — `emob.cdr.read`, or `emob.cdr.*` — because
-//! attenuation has to be decidable by **containment**, and a richer grammar
-//! (regex, negation) makes containment undecidable in general.
-//!
-//! # The role is still there, because OCPI asks
-//!
-//! A party's [`Role`] is what OCPI's `credentials` module exchanges and what
-//! decides which modules a peer may even call: a CPO pushes CDRs and an eMSP
-//! receives them. It is carried, and it is *not* the authorisation — a CPO's
-//! token does not thereby reach another CPO's records.
+//! Agents are not principals here. They are named in `[[agents]]`, sign their calls, and
+//! the service that owns the effect decides: see [`crate::agent`].
 
 use core::fmt;
 use std::collections::BTreeSet;
@@ -56,28 +26,23 @@ use emob_core::{PartyId, Role};
 
 use emob_events::actor::Actor;
 
+use crate::Clock;
+use crate::estate::Staff;
+use crate::oidc::{Access, Provider, Refused};
+
 /// A set of dotted capability patterns.
-///
-/// Deliberately in the shape `agentplane`'s scopes use, because that is the
-/// runtime `agentd` is built on and its authority model is the one emob has to
-/// compose with rather than duplicate.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "serde", serde(transparent))]
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
 pub struct Capabilities(BTreeSet<String>);
 
 impl Capabilities {
-    /// Everything — the root of a delegation chain, held by an operator.
+    /// Everything.
     #[must_use]
     pub fn root() -> Self {
         Self(BTreeSet::from(["*".to_owned()]))
     }
 
-    /// Nothing at all.
-    ///
-    /// Not an absent grant. An over-attenuated chain ends here, and it permits
-    /// no capability rather than every one — which is the direction a mistake
-    /// has to fall in.
+    /// Nothing at all: permits no capability.
     #[must_use]
     pub const fn none() -> Self {
         Self(BTreeSet::new())
@@ -94,42 +59,12 @@ impl Capabilities {
 
     /// Whether this set permits a concrete capability.
     ///
-    /// `emob.cdr.read` is permitted by itself, by `emob.cdr.*`, by `emob.*` and
-    /// by `*`. A pattern only ever widens at a **segment** boundary, so
-    /// `emob.cdr*` does not match `emob.cdrs.read` — a prefix match on
-    /// characters is how a capability grammar grows holes.
+    /// `emob.cdr.read` is permitted by itself, by `emob.cdr.*`, by `emob.*` and by `*`. A
+    /// pattern widens only at a segment boundary: `emob.cdr*` does not match
+    /// `emob.cdrs.read`.
     #[must_use]
     pub fn permits(&self, capability: &str) -> bool {
         self.0.iter().any(|pattern| matches(pattern, capability))
-    }
-
-    /// Whether this set admits **everything** `other` admits.
-    ///
-    /// The delegator's side of the question: `operator.covers(&agent)` asks
-    /// whether the operator may grant that agent set at all.
-    #[must_use]
-    pub fn covers(&self, other: &Self) -> bool {
-        other.0.iter().all(|pattern| {
-            self.0
-                .iter()
-                .any(|mine| mine == pattern || covers_pattern(mine, pattern))
-        })
-    }
-
-    /// Whether this set is **no wider** than `other` — the same question from
-    /// the delegate's side.
-    ///
-    /// Both directions exist, and that is deliberate. [`Self::covers`] is the
-    /// natural primitive and reads left-to-right as "the operator covers the
-    /// agent"; this one reads "the agent is within the operator" and matches
-    /// [`PartyScope::within`] exactly. [`Principal::attenuate`] uses **this**
-    /// one for both axes, because a check that reads in one direction on
-    /// capabilities and the other on tenancy is a check somebody will
-    /// eventually invert — in the one place in this workspace where inverting a
-    /// comparison hands a credential more than it was granted.
-    #[must_use]
-    pub fn within(&self, other: &Self) -> bool {
-        other.covers(self)
     }
 
     /// The patterns, in a stable order.
@@ -158,35 +93,15 @@ fn matches(pattern: &str, capability: &str) -> bool {
     )
 }
 
-/// Whether one pattern admits everything another admits.
-fn covers_pattern(wider: &str, narrower: &str) -> bool {
-    if wider == "*" {
-        return true;
-    }
-    let Some(prefix) = wider.strip_suffix(".*") else {
-        // A concrete pattern covers only itself, which `covers` already tested.
-        return false;
-    };
-    let candidate = narrower.strip_suffix(".*").unwrap_or(narrower);
-    candidate.starts_with(prefix) && candidate[prefix.len()..].starts_with('.')
-}
-
 /// Whose records a credential reaches.
-///
-/// The tenancy is a field on the principal rather than a layer above it,
-/// because "which party owns this record" is a field on the record and the two
-/// have to be compared somewhere that holds both.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PartyScope {
     /// Exactly these parties.
     These(BTreeSet<String>),
     /// Every party this deployment holds.
     ///
-    /// A single-tenant deployment writes this and has **said** so. It is a
-    /// separate variant rather than an empty set for that reason: an
-    /// accidentally empty configuration must not mean "everything".
+    /// Its own variant, so that an accidentally empty set does not mean "everything".
     Every,
 }
 
@@ -197,14 +112,6 @@ impl PartyScope {
         Self::These(BTreeSet::from([party.to_string()]))
     }
 
-    /// A scope over several.
-    pub fn over<'a, I>(parties: I) -> Self
-    where
-        I: IntoIterator<Item = &'a PartyId>,
-    {
-        Self::These(parties.into_iter().map(ToString::to_string).collect())
-    }
-
     /// Whether this scope reaches a party's records.
     #[must_use]
     pub fn reaches(&self, party: &PartyId) -> bool {
@@ -213,27 +120,9 @@ impl PartyScope {
             Self::These(parties) => parties.contains(&party.to_string()),
         }
     }
-
-    /// Whether this scope is **no wider** than `other` — the delegation test,
-    /// on the tenancy axis.
-    #[must_use]
-    pub fn within(&self, other: &Self) -> bool {
-        match (self, other) {
-            (_, Self::Every) => true,
-            (Self::Every, Self::These(_)) => false,
-            (Self::These(mine), Self::These(theirs)) => mine.is_subset(theirs),
-        }
-    }
 }
 
-/// A credential's bearer token, compared in constant time.
-///
-/// # Why the type exists rather than a `String`
-///
-/// A token compared with `==` leaks where two differ, one byte of timing at a
-/// time. That is a real attack on a long-lived OCPI `CREDENTIALS_TOKEN_C`, which
-/// a peer holds for months. It also refuses to print itself, because the second
-/// way a token escapes is a `Debug` line in an error report.
+/// A credential's bearer token, compared in constant time and never printed.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Token(Vec<u8>);
 
@@ -246,8 +135,7 @@ impl Token {
 
     /// Whether an offered token is this one.
     ///
-    /// Constant time in the length of the shorter of the two, and it compares
-    /// the lengths without branching on the contents.
+    /// Constant time in the length of the shorter of the two.
     #[must_use]
     pub fn verify(&self, offered: &str) -> bool {
         use subtle::ConstantTimeEq as _;
@@ -269,8 +157,7 @@ impl fmt::Debug for Token {
 }
 
 /// Who is asking.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Principal {
     /// The party this credential belongs to.
     pub party: PartyId,
@@ -283,24 +170,7 @@ pub struct Principal {
 }
 
 impl Principal {
-    /// A party acting for itself, with everything.
-    ///
-    /// The shape an operator's own daemon holds. A peer never gets this.
-    #[must_use]
-    pub fn operator(party: PartyId, role: Role) -> Self {
-        Self {
-            scope: PartyScope::just(&party),
-            party,
-            role,
-            capabilities: Capabilities::root(),
-        }
-    }
-
-    /// A roaming peer: its own party, its own role, and reaching **only** its
-    /// own records.
-    ///
-    /// The default that makes the leak unrepresentable. A deployment that wants
-    /// a hub to reach more says so by building the scope itself.
+    /// A roaming peer: its own party, its own role, and reaching only its own records.
     #[must_use]
     pub fn peer(party: PartyId, role: Role, capabilities: Capabilities) -> Self {
         Self {
@@ -311,7 +181,7 @@ impl Principal {
         }
     }
 
-    /// Whether this principal may perform a capability **at all**.
+    /// Whether this principal may perform a capability at all.
     #[must_use]
     pub fn may(&self, capability: &str) -> bool {
         self.capabilities.permits(capability)
@@ -323,48 +193,15 @@ impl Principal {
         self.scope.reaches(owner)
     }
 
-    /// Both questions at once — what a route actually asks.
-    ///
-    /// The two are separate methods *and* a joined one on purpose: a route that
-    /// asks only the first is the leak, and a route that has to remember to ask
-    /// both is a route that will forget.
+    /// Whether this principal has the capability and reaches `owner`'s records: what a
+    /// route on a record asks.
     #[must_use]
     pub fn may_act_for(&self, capability: &str, owner: &PartyId) -> bool {
         self.may(capability) && self.may_reach(owner)
     }
-
-    /// Attenuate: derive a principal that is **no wider** than this one.
-    ///
-    /// The operation an agent's delegation needs. Returns `None` when the
-    /// request would widen either axis, rather than silently clamping — a
-    /// delegation that quietly grants less than it was asked for is a bug that
-    /// surfaces as a permission error somewhere else entirely.
-    #[must_use]
-    pub fn attenuate(&self, capabilities: Capabilities, scope: PartyScope) -> Option<Self> {
-        // Both axes read the same direction — "the delegate is within the
-        // delegator" — because a check that read one way on capabilities and
-        // the other on tenancy is one somebody will eventually invert, and this
-        // is the one place in the workspace where inverting a comparison hands
-        // a credential more than it was granted.
-        if !capabilities.within(&self.capabilities) || !scope.within(&self.scope) {
-            return None;
-        }
-        Some(Self {
-            party: self.party.clone(),
-            role: self.role,
-            capabilities,
-            scope,
-        })
-    }
 }
 
 /// The capabilities this workspace names.
-///
-/// Constants rather than string literals at each call site, for the reason
-/// `mako-events` gives for its `CloudEvents` catalogue: a rename is a one-line
-/// change and a typo is a compile error rather than a route that silently
-/// permits nothing — or, worse, one that permits everything because the
-/// misspelling was in the *grant*.
 pub mod caps {
     /// Read a charge detail record.
     pub const CDR_READ: &str = "emob.cdr.read";
@@ -382,32 +219,17 @@ pub mod caps {
     pub const SESSION_READ: &str = "emob.session.read";
     /// Ask for an authorisation decision.
     pub const TOKEN_AUTHORIZE: &str = "emob.token.authorize";
-    /// Read the signed meter records behind a record.
+    /// Read the signed meter records behind a record `[MessEG §33]`.
     ///
-    /// Separate from [`CDR_READ`] because it is what `[MessEG §33]` gives a
-    /// customer and what an agent must be able to hold *without* holding the
-    /// token that names the driver.
+    /// Separate from [`CDR_READ`], so that a holder need not see the token that names the
+    /// driver.
     pub const EVIDENCE_READ: &str = "emob.evidence.read";
     /// Read an invoice.
     pub const INVOICE_READ: &str = "emob.invoice.read";
-    /// Issue an invoice or a collection.
+    /// Issue or cancel an invoice.
     pub const INVOICE_WRITE: &str = "emob.invoice.write";
 
-    /// Every capability this workspace names, in one place.
-    ///
-    /// # Why the list exists as well as the constants
-    ///
-    /// A constant is what a call site names; this is what something can
-    /// **enumerate**. `crate::policy` derives its whole Cedar schema from it —
-    /// one action per capability, one entity type per family — so the schema an
-    /// operator writes policies against cannot drift from the capabilities this
-    /// workspace actually checks. A hand-written schema would be a second list,
-    /// and a policy validating against an action nobody can be granted is a rule
-    /// that never matches: a `forbid` that fails open and a `permit` that fails
-    /// silently.
-    ///
-    /// A test asserts every constant above is in it, because the one way this
-    /// list goes wrong is a capability added beside it and not to it.
+    /// Every capability this workspace names.
     pub const ALL: [&str; 11] = [
         CDR_READ,
         CDR_WRITE,
@@ -461,65 +283,181 @@ impl OperatorAccess {
     }
 }
 
-/// The operators who may read a daemon's read models — a set of bearer
-/// tokens from the estate's `[[operators]]`.
+/// Why a bearer token opens nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum Denied {
+    /// No token came, or the estate names no provider.
+    #[error("no token")]
+    Nobody,
+    /// The provider did not issue it for this use, or it expired.
+    #[error("the token is not valid here")]
+    Token,
+    /// It is genuine, and names no role — or no agent — the estate lists.
+    #[error("no role here")]
+    NoRole,
+    /// The provider did not answer; nobody is let in on a guess.
+    #[error("the identity provider is away")]
+    Unavailable,
+}
+
+fn denied(refused: &Refused) -> Denied {
+    // The reason names the failed check, never the token.
+    match refused {
+        Refused::Provider(_) => {
+            tracing::warn!("staff sign-in: {refused}");
+            Denied::Unavailable
+        }
+        Refused::Token(_) => {
+            tracing::info!("staff sign-in: {refused}");
+            Denied::Token
+        }
+    }
+}
+
+struct Gate {
+    provider: Provider,
+    staff: Staff,
+    clock: Clock,
+}
+
+impl Gate {
+    async fn check(&self, offered: Option<&str>) -> Result<Access, Denied> {
+        let offered = offered.ok_or(Denied::Nobody)?;
+        self.provider
+            .access(offered, (self.clock)().unix_timestamp())
+            .await
+            .map_err(|refused| denied(&refused))
+    }
+}
+
+/// The operator's staff: whoever the provider of the estate's `[staff]` section signs in
+/// with a role the section lists.
 ///
-/// Every token is compared, in constant time, and the comparison does not stop
-/// at the first match: which of several operators a request belongs to is not
-/// something its timing should say. An **empty** set admits nobody — a
-/// deployment that forgot to configure an operator is the one nobody would
-/// notice answering everyone.
+/// Each daemon checks the access token itself [RFC 9068 §4]. A person is an
+/// [`Actor::Operator`] named by the digest of `iss` and `sub` ([`crate::oidc::subject`]):
+/// journal records and log lines hold that, never a name or the token.
 ///
-/// Each token is held with the operator it belongs to, as an
-/// [`Actor::Operator`] named after the estate's `[[operators]] name`: that name
-/// — never the token — is what a journal record and a log line say did it.
+/// Without a `[staff]` section it admits nobody.
 #[derive(Clone, Default)]
-pub struct Operators(std::sync::Arc<Vec<(Actor, Token, OperatorAccess)>>);
+pub struct Operators(Option<std::sync::Arc<Gate>>);
 
 impl Operators {
-    /// Read-only operators holding these tokens.
-    #[must_use]
-    pub fn new(tokens: Vec<(Actor, Token)>) -> Self {
-        Self::from_grants(
-            tokens
-                .into_iter()
-                .map(|(actor, token)| (actor, token, OperatorAccess::default()))
-                .collect(),
-        )
+    /// The staff of `[staff]`, judged by `clock`. The provider is first asked
+    /// when somebody comes, so a daemon starts without it.
+    ///
+    /// # Errors
+    ///
+    /// What [`Staff::validate`] refuses.
+    pub fn of(staff: Option<&Staff>, clock: Clock) -> Result<Self, crate::estate::EstateError> {
+        let Some(staff) = staff else {
+            return Ok(Self(None));
+        };
+        staff.validate()?;
+        Ok(Self(Some(std::sync::Arc::new(Gate {
+            provider: Provider::new(&staff.sign_in),
+            staff: staff.clone(),
+            clock,
+        }))))
     }
 
-    pub(crate) fn from_grants(grants: Vec<(Actor, Token, OperatorAccess)>) -> Self {
-        Self(std::sync::Arc::new(grants))
-    }
-
-    /// Resolve an operator bearer header to its named actor and access grant.
-    #[must_use]
-    pub fn admit(&self, authorization: Option<&str>) -> Option<(&Actor, OperatorAccess)> {
-        let offered = authorization.and_then(|value| value.strip_prefix("Bearer "))?;
-        self.identify(offered)
-    }
-
-    pub(crate) fn identify(&self, offered: &str) -> Option<(&Actor, OperatorAccess)> {
-        // Every token is compared; the loop does not stop at a match.
-        let mut found = None;
-        for (operator, token, access) in self.0.iter() {
-            if token.verify(offered) && found.is_none() {
-                found = Some((operator, *access));
-            }
-        }
-        found
-    }
-
-    /// Whether no operator is configured.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+    /// Who a bearer token is, and what they may do.
+    ///
+    /// # Errors
+    ///
+    /// [`Denied`], with the reason in the log.
+    pub async fn admit(&self, offered: Option<&str>) -> Result<(Actor, OperatorAccess), Denied> {
+        let gate = self.0.as_ref().ok_or(Denied::Nobody)?;
+        let access = gate.check(offered).await?;
+        let grant = gate
+            .staff
+            .grant(&access.values(&gate.staff.roles_claim))
+            .ok_or(Denied::NoRole)?;
+        let actor = Actor::operator(&access.subject).map_err(|_| Denied::Token)?;
+        Ok((actor, grant))
     }
 }
 
 impl fmt::Debug for Operators {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Operators({} token(s))", self.0.len())
+        write!(
+            f,
+            "Operators({})",
+            self.0
+                .as_ref()
+                .map_or("nobody", |gate| gate.provider.issuer())
+        )
+    }
+}
+
+/// The agents the estate lists, known by the client they are at the staff
+/// provider.
+#[derive(Clone, Default)]
+pub struct Agents(Option<std::sync::Arc<(Gate, std::collections::BTreeMap<String, Actor>)>>);
+
+impl Agents {
+    /// The agents `[[agents]]` lists, each `(client_id, actor)`, whose tokens
+    /// are for `staff.agent_audience`.
+    ///
+    /// # Errors
+    ///
+    /// Agents without a `[staff]` section or its `agent_audience`.
+    pub fn of(
+        staff: Option<&Staff>,
+        agents: impl IntoIterator<Item = (String, Actor)>,
+        clock: Clock,
+    ) -> Result<Self, crate::estate::EstateError> {
+        let agents: std::collections::BTreeMap<_, _> = agents.into_iter().collect();
+        if agents.is_empty() {
+            return Ok(Self(None));
+        }
+        let invalid = |reason: &str| crate::estate::EstateError::Invalid {
+            key: "staff.agent_audience".to_owned(),
+            reason: reason.to_owned(),
+        };
+        let staff = staff.ok_or_else(|| invalid("the estate lists agents and no [staff]"))?;
+        staff.validate()?;
+        let audience = staff
+            .agent_audience
+            .clone()
+            .ok_or_else(|| invalid("the estate lists agents: name the audience of their tokens"))?;
+        let provider = Provider::new(&crate::estate::SignIn {
+            audience,
+            ..staff.sign_in.clone()
+        });
+        Ok(Self(Some(std::sync::Arc::new((
+            Gate {
+                provider,
+                staff: staff.clone(),
+                clock,
+            },
+            agents,
+        )))))
+    }
+
+    /// Which agent a bearer token is.
+    ///
+    /// # Errors
+    ///
+    /// [`Denied`], with the reason in the log.
+    pub async fn admit(&self, offered: Option<&str>) -> Result<Actor, Denied> {
+        let (gate, agents) = &**self.0.as_ref().ok_or(Denied::Nobody)?;
+        let access = gate.check(offered).await?;
+        access
+            .client
+            .as_ref()
+            .and_then(|client| agents.get(client))
+            .cloned()
+            .ok_or(Denied::NoRole)
+    }
+}
+
+impl fmt::Debug for Agents {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "Agents({})",
+            self.0.as_ref().map_or(0, |gate| gate.1.len())
+        )
     }
 }
 
@@ -532,11 +470,24 @@ mod tests {
     }
 
     #[test]
+    fn every_capability_this_workspace_names_is_in_the_list() {
+        // One declared beside the list and not in it is one no test asks about.
+        let declared: Vec<&str> = include_str!("authority.rs")
+            .lines()
+            .filter_map(|line| {
+                let rest = line.trim().strip_prefix("pub const ")?;
+                let (_, value) = rest.split_once(": &str = ")?;
+                value.strip_prefix('"')?.strip_suffix("\";")
+            })
+            .collect();
+        assert_eq!(declared, caps::ALL);
+    }
+
+    #[test]
     fn a_pattern_widens_at_a_segment_boundary_and_nowhere_else() {
         let caps = Capabilities::of(["emob.cdr.*"]);
         assert!(caps.permits("emob.cdr.read"));
         assert!(caps.permits("emob.cdr.a.b"));
-        // A prefix match on characters is how a capability grammar grows holes.
         assert!(!caps.permits("emob.cdrs.read"));
         // …and a grant of the children is not a grant of the parent.
         assert!(!caps.permits("emob.cdr"));
@@ -547,8 +498,6 @@ mod tests {
 
     #[test]
     fn an_empty_set_permits_nothing_rather_than_everything() {
-        // The direction a misconfiguration has to fall in: a deployment where
-        // somebody forgot the grants is exactly the one nobody would notice.
         let nothing = Capabilities::none();
         assert!(nothing.is_empty());
         for capability in [caps::CDR_READ, caps::INVOICE_WRITE, "*"] {
@@ -557,50 +506,7 @@ mod tests {
     }
 
     #[test]
-    fn containment_is_what_makes_a_delegation_checkable() {
-        let operator = Capabilities::root();
-        let narrower = Capabilities::of(["emob.cdr.read", "emob.evidence.read"]);
-        assert!(operator.covers(&narrower));
-        assert!(!narrower.covers(&operator));
-
-        let family = Capabilities::of(["emob.cdr.*"]);
-        assert!(family.covers(&Capabilities::of(["emob.cdr.read"])));
-        assert!(family.covers(&Capabilities::of(["emob.cdr.a.*"])));
-        assert!(!family.covers(&Capabilities::of(["emob.tariff.read"])));
-        // A set covers itself, which is what makes re-delegation idempotent.
-        assert!(family.covers(&family));
-    }
-
-    #[test]
-    fn the_two_directions_are_the_same_question_and_never_disagree() {
-        // `attenuate` reads both axes as "the delegate is within the delegator".
-        // A pair that disagreed would be a security check somebody could invert
-        // by reading the wrong sibling's documentation.
-        let sets = [
-            Capabilities::root(),
-            Capabilities::none(),
-            Capabilities::of(["emob.cdr.*"]),
-            Capabilities::of(["emob.cdr.read"]),
-            Capabilities::of(["emob.cdr.read", "emob.tariff.read"]),
-        ];
-        for a in &sets {
-            for b in &sets {
-                assert_eq!(
-                    a.within(b),
-                    b.covers(a),
-                    "`within` and `covers` are one question from two sides"
-                );
-            }
-        }
-        // …and the direction is the one the names claim.
-        assert!(Capabilities::of(["emob.cdr.read"]).within(&Capabilities::root()));
-        assert!(!Capabilities::root().within(&Capabilities::of(["emob.cdr.read"])));
-    }
-
-    #[test]
     fn a_peer_reaches_its_own_records_and_no_others() {
-        // The worst thing a roaming node can do, made unrepresentable by the
-        // constructor rather than by a check somebody has to remember.
         let theirs = party("XYZ");
         let peer = Principal::peer(
             theirs.clone(),
@@ -610,44 +516,11 @@ mod tests {
 
         assert!(peer.may_act_for(caps::CDR_READ, &theirs));
         assert!(!peer.may_act_for(caps::CDR_READ, &party("ABC")));
-        // …and holding the capability is not holding the record.
+        // Holding the capability is not holding the record,
         assert!(peer.may(caps::CDR_READ));
         assert!(!peer.may_reach(&party("ABC")));
-        // …nor is reaching the record holding the capability.
+        // and reaching the record is not holding the capability.
         assert!(!peer.may_act_for(caps::CDR_WRITE, &theirs));
-    }
-
-    #[test]
-    fn an_agent_holds_less_than_the_operator_it_acts_for() {
-        // The property a closed set of roles cannot express: `Role::Cpo`
-        // delegated is still `Role::Cpo`, and a capability set delegated is a
-        // subset.
-        let operator = Principal::operator(party("ABC"), Role::Cpo);
-        let agent = operator
-            .attenuate(
-                Capabilities::of([caps::CDR_READ, caps::EVIDENCE_READ]),
-                PartyScope::just(&party("ABC")),
-            )
-            .expect("narrower on both axes");
-
-        assert_eq!(agent.role, Role::Cpo, "the role does not attenuate");
-        assert!(agent.may(caps::CDR_READ));
-        assert!(!agent.may(caps::CDR_WRITE));
-        assert!(!agent.may(caps::TOKEN_AUTHORIZE));
-
-        // …and it cannot widen either axis.
-        assert!(
-            agent
-                .attenuate(Capabilities::root(), PartyScope::just(&party("ABC")))
-                .is_none(),
-            "capabilities may not widen"
-        );
-        assert!(
-            agent
-                .attenuate(Capabilities::of([caps::CDR_READ]), PartyScope::Every)
-                .is_none(),
-            "tenancy may not widen"
-        );
     }
 
     #[test]
@@ -656,13 +529,6 @@ mod tests {
         let empty = PartyScope::These(BTreeSet::new());
         assert!(!empty.reaches(&party("ABC")));
         assert!(PartyScope::Every.reaches(&party("ABC")));
-
-        assert!(empty.within(&PartyScope::Every));
-        assert!(!PartyScope::Every.within(&PartyScope::just(&party("ABC"))));
-        assert!(
-            PartyScope::just(&party("ABC"))
-                .within(&PartyScope::over([&party("ABC"), &party("XYZ")]))
-        );
     }
 
     #[test]
@@ -672,48 +538,17 @@ mod tests {
         assert!(!token.verify("s3cr3t-credentials-token-d"));
         assert!(!token.verify("s3cr3t"));
         assert!(!token.verify(""));
-        // The second way a token escapes is a `Debug` line in an error report.
         assert_eq!(format!("{token:?}"), "Token(…)");
     }
 
     #[test]
     fn the_role_is_carried_and_is_not_the_authorisation() {
-        // A CPO's token does not thereby reach another CPO's records — which is
-        // exactly what a role-only model would permit.
+        // A CPO's token does not reach another CPO's records.
         let a = Principal::peer(party("AAA"), Role::Cpo, Capabilities::root());
         let b = party("BBB");
         assert_eq!(a.role, Role::Cpo);
         assert_eq!(Role::Cpo.as_str(), "CPO");
         assert!(a.may(caps::CDR_READ));
         assert!(!a.may_reach(&b));
-    }
-
-    #[test]
-    fn sr_034_an_operator_is_a_bearer_token_and_nobody_is_admitted_by_default() {
-        let one = Actor::operator("leitstelle").unwrap();
-        let two = Actor::operator("nachtschicht").unwrap();
-        let operators = Operators::new(vec![
-            (one, Token::new("ops-1")),
-            (two.clone(), Token::new("ops-2")),
-        ]);
-        // SR-101: the operator's name, never its token.
-        assert_eq!(
-            operators.admit(Some("Bearer ops-2")),
-            Some((&two, OperatorAccess::default()))
-        );
-        assert_eq!(two.to_string(), "operator:nachtschicht");
-        assert!(operators.admit(Some("Bearer ops-3")).is_none());
-        assert!(
-            operators.admit(Some("ops-1")).is_none(),
-            "the scheme is part of it"
-        );
-        assert!(operators.admit(None).is_none());
-
-        let nobody = Operators::default();
-        assert!(nobody.is_empty());
-        assert!(
-            nobody.admit(Some("Bearer ")).is_none(),
-            "an estate with no operator answers nobody, not everybody"
-        );
     }
 }

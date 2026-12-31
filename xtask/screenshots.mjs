@@ -9,12 +9,14 @@
 //   node xtask/screenshots.mjs <links-file> --a11y        # `just a11y`: checks, no images
 //   … --a11y --axe=<axe.min.js> --ui-shots=<dir>             # `just ui-check`: and axe, and the stack's screenshots
 //
+// Signs in at the demo's provider as Ada, who may do everything at the desk.
+//
 // The links file is the one `cargo xtask demo --links` writes (heute, token, receipt,
 // refused, inbox, and invoice once billd serves one). Fails if any page scrolls
 // sideways at 320 or 390 px, if an image is 200 kB or more, or if a page shows
-// the operator token or a receipt token (SR-079).
+// an access token or a receipt token.
 //
-// `--a11y` (spec 011) checks every page a person reads — Heute, the receipt
+// `--a11y` checks every page a person reads — Heute, the receipt
 // billed, refused and after "Selbst prüfen", the invoice page when there is
 // one — in light and dark, at 320 and 1280 px, through Chrome's own
 // accessibility tree and computed styles, since there is no npm and so no axe:
@@ -24,7 +26,7 @@
 // or ≥ 18.66 px bold) composited over the backgrounds behind it; targets of at
 // least 24×24 CSS px (WCAG 2.2 2.5.8 — a link inside a sentence is exempt);
 // and nothing past the right edge at 320 px. Each violation names the page,
-// the scheme, the width and the element (SR-135).
+// the scheme, the width and the element.
 //
 // `--part=journeys|pages` splits the checks into two runs at once; `--only=<regex>`
 // takes the pages whose name matches, for work on one of them.
@@ -119,7 +121,7 @@ await send("Accessibility.enable");
 await send("Emulation.setFocusEmulationEnabled", { enabled: true });
 await send("Emulation.setTimezoneOverride", { timezoneId: "Europe/Berlin" });
 await send("Emulation.setLocaleOverride", { locale: "de-DE" });
-// 061-every-answer-hardened SC-002: a script the policy blocks, or HTML written
+// A script the policy blocks, or HTML written
 // past Trusted Types, is a finding on the page that did it.
 await send("Page.addScriptToEvaluateOnNewDocument", { source: `window.__violations = [];
   document.addEventListener("securitypolicyviolation", (e) =>
@@ -127,7 +129,6 @@ await send("Page.addScriptToEvaluateOnNewDocument", { source: `window.__violatio
       (e.sample ? " (" + e.sample.slice(0, 60) + ")" : "")));` });
 
 const problems = [];
-const basic = { Authorization: `Basic ${Buffer.from(`demo:${links.token}`).toString("base64")}` };
 
 async function within(promise, label, milliseconds = 20000) {
   let timer;
@@ -149,8 +150,7 @@ async function until(expression, label) {
   throw new Error(`Timed out waiting for ${label}`);
 }
 
-async function open(url, metrics, scheme = "light", headers = {}, contrast = "no-preference") {
-  await send("Network.setExtraHTTPHeaders", { headers });
+async function open(url, metrics, scheme = "light", contrast = "no-preference") {
   await send("Emulation.setDeviceMetricsOverride", metrics);
   await send("Emulation.setEmulatedMedia", { features: [
     { name: "prefers-color-scheme", value: scheme }, { name: "prefers-reduced-motion", value: "reduce" },
@@ -160,7 +160,7 @@ async function open(url, metrics, scheme = "light", headers = {}, contrast = "no
   if (navigation.errorText) throw new Error(`Navigation failed: ${navigation.errorText}`);
   if (navigation.loaderId) await within(loaded, "document load");
   await within(js("document.fonts.ready.then(() => true)"), "document fonts");
-  if (onDesk(url)) await until(`!!document.querySelector("#workspace") && (location.pathname === "/gallery" || !document.querySelector(".skeleton"))`, "the desk's view");
+  if (onDesk(url)) await until(`location.pathname === "/signed-out" ? !!document.querySelector("h1") : !!document.querySelector("#workspace") && (location.pathname === "/gallery" || !document.querySelector(".skeleton"))`, "the desk's view");
   await sleep(300);
   // The site is served here from 127.0.0.1, so its absolute links to its real
   // origin are cross-origin only in this check.
@@ -199,10 +199,10 @@ const OVERFLOWING = `(() => {
   return found;
 })()`;
 
-// Sideways scroll at phone widths, and no secret on any page (SR-079).
-async function inspect(name, url, headers = {}) {
+// Sideways scroll at phone widths, and no secret on any page.
+async function inspect(name, url) {
   for (const width of [320, 390]) {
-    await open(url, { ...PHONE, width }, "light", headers);
+    await open(url, { ...PHONE, width });
     const overflow = await js("document.documentElement.scrollWidth - document.documentElement.clientWidth");
     if (overflow > 0) problems.push(`${name}: scrolls sideways by ${overflow} px at ${width} px`);
     for (const found of await js(OVERFLOWING)) problems.push(`${name}: ${found} at ${width} px`);
@@ -213,8 +213,8 @@ async function inspect(name, url, headers = {}) {
   }
 }
 
-async function shot(file, { url, metrics, scheme = "light", headers = {}, then }) {
-  await open(url, metrics, scheme, headers);
+async function shot(file, { url, metrics, scheme = "light", then }) {
+  await open(url, metrics, scheme);
   if (then) {
     if (typeof then === "function") {
       for (const problem of await then()) problems.push(`${file}: ${problem}`);
@@ -239,15 +239,15 @@ async function shot(file, { url, metrics, scheme = "light", headers = {}, then }
 const heute = `${links.heute}?lang=de`;
 const receipt = `${links.receipt}?lang=de`;
 const refused = `${links.refused}?lang=de`;
-// Spec 012: one station's page, the asset card — CP-3 runs 2.1 and bills.
+// One station's page, the asset card: CP-3 runs 2.1 and bills.
 const station = `${links.heute.replace(/\/$/, "")}/station/CP-3?lang=de`;
-// Spec 021: the onboarding form.
+// The onboarding form.
 const stationNew = `${links.heute.replace(/\/$/, "")}/stations/new?lang=de`;
-// Spec 022: changing a station, from its card.
+// Changing a station, from its card.
 const stationEdit = `${links.heute.replace(/\/$/, "")}/station/CP-3/edit?lang=de`;
-// Spec 015: a charge point's public price page — a driver's page, on a phone.
+// A charge point's public price page, on a phone.
 const price = `${new URL(links.receipt).origin}/p/DE*MUS*E00003?lang=de`;
-// SC-001: at 320 px without script, the price per kWh is the first heading,
+// At 320 px without script, the price per kWh is the first heading,
 // the largest text on the page and above the fold.
 const PRICE_FIRST = `(() => {
   const h1 = document.querySelector("h1");
@@ -265,7 +265,7 @@ const SELF_CHECK = `(async () => {
   })()`;
 
 
-// ── accessibility (spec 011) ────────────────────────────────────────────────
+// ── accessibility ────────────────────────────────────────────────
 // What runs inside the page: everything a computed style answers. Contrast is
 // the text's colour, alpha-composited over every background behind it up to
 // the canvas; a background image anywhere on the way is a finding of its own,
@@ -333,7 +333,7 @@ const PAGE_CHECKS = `(() => {
   for (const el of document.querySelectorAll(interactive)) {
     if (!visible(el) || el.classList.contains("skip")) continue;
     // A mark on a map is exempt as an "equivalent" (2.5.8): the table beside
-    // the map links every station it draws, at full size (spec 022).
+    // the map links every station it draws, at full size.
     if (el.closest("figure svg")) continue;
     const box = el.getBoundingClientRect();
     if (box.width >= 24 && box.height >= 24) continue;
@@ -418,8 +418,8 @@ async function axeFindings() {
   return violations ?? ["axe did not run"];
 }
 
-async function accessible(url, metrics, scheme, headers, then, contrast) {
-  await open(url, { ...metrics, deviceScaleFactor: 1 }, scheme, headers, contrast);
+async function accessible(url, metrics, scheme, then, contrast) {
+  await open(url, { ...metrics, deviceScaleFactor: 1 }, scheme, contrast);
   // A step to take first; when it answers with findings, they count too.
   const said = typeof then === "function" ? await then() : then ? await js(then) : null;
   if (then) await sleep(300);
@@ -431,8 +431,8 @@ async function accessible(url, metrics, scheme, headers, then, contrast) {
     await sleep(400);
   }
   const found = [...(Array.isArray(said) ? said : []), ...await js(PAGE_CHECKS), ...await treeFindings(), ...await axeFindings()];
-  // The desk's rail, or on a narrow screen the button that opens it.
-  if (onDesk(url) && !await js(`!!document.querySelector('nav[aria-label="Workspaces"], nav[aria-label="Arbeitsbereiche"], header button[aria-label="Open workspaces"], header button[aria-label="Bereiche öffnen"]')`))
+  // The desk's rail, or on a narrow screen the button that opens it; a page outside the desk has none.
+  if (onDesk(url) && !new URL(url).pathname.startsWith("/signed-out") && !await js(`!!document.querySelector('nav[aria-label="Workspaces"], nav[aria-label="Arbeitsbereiche"], header button[aria-label="Open workspaces"], header button[aria-label="Bereiche öffnen"]')`))
     found.push("the desk shows no way to its workspaces");
   if (metrics.width <= 320) {
     const overflow = await js("document.documentElement.scrollWidth - document.documentElement.clientWidth");
@@ -458,7 +458,7 @@ async function accessible(url, metrics, scheme, headers, then, contrast) {
   return found;
 }
 
-// Spec 017: the public site's verifier, when `zola build` has written it —
+// The public site's verifier, when `zola build` has written it —
 // served from site/public on loopback, the module included. Its step loads
 // the worked example and the tampered one and says what each answered.
 let verifyPage = null;
@@ -486,9 +486,15 @@ const VERIFY_EXAMPLE = `(async () => {
   return found;
 })()`;
 
-// Follow the refusal that this demo actually recorded. Never send the desk's
-// Authorization header to an origin supplied by the page.
-await open(heute, DESKTOP, "light", basic);
+// Ada signs in as a person does: the desk sends the browser to the provider,
+// her name there back to the page that was asked for.
+await send("Page.navigate", { url: heute });
+await until(`!!document.querySelector('button[name="sub"][value="ada"]')`, "the provider's sign-in page");
+await js(`document.querySelector('button[name="sub"][value="ada"]').click()`);
+await until(`location.href === ${JSON.stringify(heute)} && !!document.querySelector("#workspace")`, "the desk, signed in");
+
+// Follow the refusal that this demo actually recorded.
+await open(heute, DESKTOP);
 const sessionPath = await js(`document.querySelector('main a[href^="/sessions/"]')?.getAttribute("href")`);
 if (!/^\/sessions\/\d+$/.test(sessionPath ?? "")) {
   done();
@@ -714,7 +720,7 @@ async function enrolmentJourney(stage) {
 }
 
 if (A11Y) {
-  await open(session, DESKTOP, "light", basic);
+  await open(session, DESKTOP);
   await send("Emulation.setEmulatedMedia", { media: "print" });
   const printable = await js(`(() => {
     const timeline = document.querySelector(".timeline");
@@ -724,47 +730,50 @@ if (A11Y) {
   if (!printable) problems.push("printed session: missing timeline or visible navigation/actions");
   await send("Emulation.setEmulatedMedia", { media: "" });
   const pages = [
-    ["Heute", heute, basic],
-    ["search", at("/lookup?lang=de"), basic],
-    ["session evidence", session, basic],
-    ...["detail", "review", "result"].map((stage) => [`card ${stage}`, session, basic, () => cardJourney(stage)]),
-    ["withdrawal lookup", withdrawalDesk, basic],
-    ...["intake", "case", "review"].map((stage) => [`withdrawal ${stage}`, withdrawalDesk, basic, () => withdrawalJourney(stage)]),
-    ["handovers", at("/handovers?lang=en"), basic],
-    ["customer sign-in", portal.href, {}, () => customerJourney(false)],
-    ["customer overview", portal.href, {}, () => customerJourney(true)],
-    ["customer access", at("/customer-access?lang=en"), basic, async () => {
+    ["Heute", heute],
+    ["search", at("/lookup?lang=de")],
+    ["session evidence", session],
+    ...["detail", "review", "result"].map((stage) => [`card ${stage}`, session, () => cardJourney(stage)]),
+    ["withdrawal lookup", withdrawalDesk],
+    ...["intake", "case", "review"].map((stage) => [`withdrawal ${stage}`, withdrawalDesk, () => withdrawalJourney(stage)]),
+    ["handovers", at("/handovers?lang=en")],
+    ["signed out", at("/signed-out?why=failed")],
+    ["customer sign-in", portal.href, () => customerJourney(false)],
+    ["customer overview", portal.href, () => customerJourney(true)],
+    ["customer access", at("/customer-access?lang=en"), async () => {
       await fill({ subject: links.customer });
       await press("Open access");
       await see("PAYER-PRIVATE");
       return [];
     }],
-    ["driver contracts", contracts, basic],
-    ["month close", at("/retail-invoices?lang=en"), basic],
-    ["month review", at("/retail-invoices?lang=en"), basic, async () => {
+    ["driver contracts", contracts],
+    ["month close", at("/retail-invoices?lang=en")],
+    ["month review", at("/retail-invoices?lang=en"), async () => {
       await openMonth("PAYER-FLEET", "2025-01");
       await press("Review the charges");
       await see("PAYER-FLEET, January 2025");
       return await shows("Close the month") ? ["a held month offers to close"] : [];
     }],
-    ...["review", "receipt"].map((stage) => [`enrolment ${stage}`, contracts, basic, () => enrolmentJourney(stage)]),
-    ["roaming partners", at("/roaming?lang=en"), basic],
-    ["stations", at("/stations?lang=de"), basic],
-    ["station", station, basic],
-    ["monthly success", at("/reliability?month=2026-06&lang=en"), basic],
-    ["published months", `${new URL(links.receipt).origin}/reliability?lang=en`, {}],
-    ["palette from station", at("/station/CP-3?lang=en"), basic, paletteJourney],
-    ["stations and back", at("/stations?lang=en"), basic, fleetJourney],
-    ["station note handoff", at("/stations?lang=en"), basic, () => fleetJourney(true)],
-    ["new station", stationNew, basic],
-    ["change station", stationEdit, basic],
-    ["price", price, {}, PRICE_FIRST],
-    ["provider price", new URL("/p/DE*MUS*E00001/providers/DE*MSP/standard?lang=en", price).href, {},
+    ...["review", "receipt"].map((stage) => [`enrolment ${stage}`, contracts, () => enrolmentJourney(stage)]),
+    ["THG quota", at("/quota?lang=de")],
+    ["feeding back", at("/feed-back?lang=de")],
+    ["roaming partners", at("/roaming?lang=en")],
+    ["stations", at("/stations?lang=de")],
+    ["station", station],
+    ["monthly success", at("/reliability?month=2026-06&lang=en")],
+    ["published months", `${new URL(links.receipt).origin}/reliability?lang=en`],
+    ["palette from station", at("/station/CP-3?lang=en"), paletteJourney],
+    ["stations and back", at("/stations?lang=en"), fleetJourney],
+    ["station note handoff", at("/stations?lang=en"), () => fleetJourney(true)],
+    ["new station", stationNew],
+    ["change station", stationEdit],
+    ["price", price, PRICE_FIRST],
+    ["provider price", new URL("/p/DE*MUS*E00001/providers/DE*MSP/standard?lang=en", price).href,
       `(() => document.querySelector("h1")?.textContent === "Contract price" &&
         document.body.textContent.includes("6.30 EUR") && document.querySelector('a[href^="/p/offers/"]')
         ? [] : ["provider price: the gross example or historical reference is missing"])()`],
-    ...(verifyPage ? [["verifier (site)", verifyPage, {}, VERIFY_EXAMPLE]] : []),
-    ["receipt (billed)", receipt, {},
+    ...(verifyPage ? [["verifier (site)", verifyPage, VERIFY_EXAMPLE]] : []),
+    ["receipt (billed)", receipt,
       `(() => {
         const value = document.querySelector(".receipt-stats .value");
         if (!value?.textContent.includes("kWh")) return ["missing measured energy"];
@@ -773,17 +782,17 @@ if (A11Y) {
         return range.getClientRects().length === 1 ? [] : ["energy and unit occupy different lines"];
       })()`],
     ["receipt (refused)", refused],
-    ["receipt (checked)", receipt, {}, SELF_CHECK],
+    ["receipt (checked)", receipt, SELF_CHECK],
     ...(links.invoice ? [["invoice", `${links.invoice}?lang=de`]] : []),
-    ...["decided", "evidence", "credited"].map((stage) => [`withdrawal ${stage}`, withdrawalDesk, basic, () => withdrawalJourney(stage)]),
-    ["line credit", lineDesk, basic],
-    ...["lines", "review", "issued"].map((stage) => [`line credit ${stage}`, lineDesk, basic, () => lineJourney(stage)]),
-    ["erasure entry", erasureDesk, basic],
-    ...["status", "review", "receipt"].map((stage) => [`erasure ${stage}`, erasureDesk, basic, () => erasureJourney(stage)]),
+    ...["decided", "evidence", "credited"].map((stage) => [`withdrawal ${stage}`, withdrawalDesk, () => withdrawalJourney(stage)]),
+    ["line credit", lineDesk],
+    ...["lines", "review", "issued"].map((stage) => [`line credit ${stage}`, lineDesk, () => lineJourney(stage)]),
+    ["erasure entry", erasureDesk],
+    ...["status", "review", "receipt"].map((stage) => [`erasure ${stage}`, erasureDesk, () => erasureJourney(stage)]),
     // Every part in every state: the desk's gallery, and the stack design's on
     // every daemon that serves pages of its own.
     ...(AXE ? [
-      ["gallery (deskd)", at("/gallery?lang=de"), basic],
+      ["gallery (deskd)", at("/gallery?lang=de")],
       ["gallery (csmsd)", new URL("/ui/gallery?lang=en", links.receipt).href],
       ["gallery (portald)", new URL("/ui/gallery?lang=de", portal).href],
       ...(links.invoice ? [["gallery (billd)", new URL("/ui/gallery?lang=en", links.invoice).href]] : []),
@@ -795,17 +804,18 @@ if (A11Y) {
   const journey = /^(card|withdrawal|enrolment|line credit|erasure|customer) /;
   const wanted = pages.filter(([name]) => !PART || journey.test(name) === (PART === "journeys")).filter(([name]) => !flag("only") || new RegExp(flag("only")).test(name));
   let checked = 0;
-  for (const [name, url, headers = {}, then] of wanted) {
+  for (const [name, url, then] of wanted) {
     for (const scheme of ["light", "dark"]) {
       for (const metrics of [{ ...PHONE, width: 320 }, DESKTOP]) {
       for (const contrast of name.startsWith("gallery") ? ["no-preference", "more"] : ["no-preference"]) {
         const where = `${name} (${scheme}${contrast === "more" ? ", more contrast" : ""}, ${metrics.width} px)`;
         try {
-          for (const found of await within(accessible(url, metrics, scheme, headers, then, contrast), where, 45000)) {
+          for (const found of await within(accessible(url, metrics, scheme, then, contrast), where, 45000)) {
             problems.push(`${where}: ${found}`);
           }
         } catch (error) {
-          problems.push(`${where}: ${error.message}`);
+          const shown = await js("location.pathname + ' — ' + document.body.innerText.slice(0, 160).replaceAll('\\n', ' · ')").catch(() => "no page");
+          problems.push(`${where}: ${error.message}; the page: ${shown}`);
         }
         checked++;
       }
@@ -816,7 +826,7 @@ if (A11Y) {
     // The stack's platforms page: Heute at 1440×900, invented data, the demo's fixed clock.
     mkdirSync(UI_SHOTS, { recursive: true });
     for (const scheme of ["light", "dark"]) {
-      await open(heute, { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false }, scheme, basic);
+      await open(heute, { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false }, scheme);
       const { data } = await send("Page.captureScreenshot", { format: "png" });
       writeFileSync(join(UI_SHOTS, `heute-${scheme}.png`), Buffer.from(data, "base64"));
       console.log(`  ${join(UI_SHOTS, `heute-${scheme}.png`)}`);
@@ -829,8 +839,8 @@ if (A11Y) {
 }
 
 mkdirSync(dir, { recursive: true });
-await inspect("Heute", heute, basic);
-await inspect("station", station, basic);
+await inspect("Heute", heute);
+await inspect("station", station);
 await inspect("receipt", receipt);
 await inspect("refused receipt", refused);
 if (links.inbox) await inspect("partner inbox", links.inbox);
@@ -839,22 +849,14 @@ if (links.inbox) await inspect("partner inbox", links.inbox);
 // and dark. A page of the README, the site or a service README shows each one;
 // `heute-stack-*` is for the umbrella's site.
 const WIDE = { width: 1600, height: 1000, deviceScaleFactor: 1, mobile: false };
-const desk = { metrics: DESKTOP, headers: basic };
+const desk = { metrics: DESKTOP };
 const SHOTS = [
-  ["operator-workspaces-mobile", at("/station/CP-3?lang=en"), {
-    metrics: { ...PHONE, width: 320 }, headers: basic, then: async () => {
-      await press("Open workspaces", "header");
-      await until(`!!document.querySelector("dialog[open] nav")`, "the workspaces");
-      return [];
-    } }],
   ["heute-{scheme}", heute, desk],
-  ["heute-mobile-{scheme}", heute, { metrics: PHONE, headers: basic }],
-  ["heute-stack-{scheme}", heute, { metrics: WIDE, headers: basic }],
+  ["heute-mobile-{scheme}", heute, { metrics: PHONE }],
+  ["heute-stack-{scheme}", heute, { metrics: WIDE }],
   ["customer-overview-{scheme}", portal.href, { metrics: DESKTOP, then: () => customerJourney(true) }],
   ["handovers-{scheme}", at("/handovers?lang=en"), desk],
-  ["line-credit-review-{scheme}", lineDesk, { ...desk, then: () => lineJourney("review") }],
   ["erasure-review-{scheme}", erasureDesk, { ...desk, then: () => erasureJourney("review") }],
-  ["withdrawal-review-{scheme}", withdrawalDesk, { ...desk, then: () => withdrawalJourney("review") }],
   ["session-evidence-{scheme}", session, desk],
   ["enrolment-review-{scheme}", contracts, { ...desk, then: () => enrolmentJourney("review") }],
   ["card-review-{scheme}", session, { ...desk, then: () => cardJourney("review") }],
@@ -862,12 +864,6 @@ const SHOTS = [
   ["price-{scheme}", price, { metrics: PHONE }],
   ["receipt-{scheme}", receipt, { metrics: PHONE }],
   ["receipt-refused", refused, { metrics: PHONE }],
-  ["receipt-checked", receipt, { metrics: PHONE, then: `(async () => {
-    document.getElementById('self-check-run').click();
-    for (let i = 0; i < 50 && !document.querySelector('.check[data-status]'); i++) await new Promise((r) => setTimeout(r, 100));
-    document.querySelector('ol.values').scrollIntoView({ block: 'start' }); window.scrollBy(0, -72);
-    return true;
-  })()` }],
 ];
 const taken = new Set();
 for (const [name, url, view] of SHOTS) {

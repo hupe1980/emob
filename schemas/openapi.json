@@ -371,8 +371,8 @@
       ],
       "post": {
         "operationId": "callStationTool",
-        "summary": "Ask a station for one of the tools the agent's manifest grants",
-        "description": "The call is taken as sent, checked against the agent's manifest and the station's state, sent in the station's OCPP version and recorded as a run signed with the agent's key. Nothing a station wrote is returned.",
+        "summary": "Send a station one of the commands the agent's manifest grants",
+        "description": "The call is taken as sent, checked against the agent's signature, its manifest and the station's state, sent in the station's OCPP version and recorded in csmsd's signed journal. Nothing a station wrote is returned.",
         "x-mcp": [
           {
             "tool": "reset",
@@ -390,6 +390,46 @@
         "security": [
           {
             "agentBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "description": "A signed call that already sent a command under this key gets that command's answer again; nothing is sent.",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64
+            }
+          },
+          {
+            "name": "Content-Digest",
+            "in": "header",
+            "required": true,
+            "description": "The body's SHA-256 as RFC 9530 writes it: sha-256=:<base64>:",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Signature-Input",
+            "in": "header",
+            "required": true,
+            "description": "RFC 9421: sig=(\"@method\" \"@path\" \"content-digest\" \"idempotency-key\");created=<unix seconds>;keyid=\"<agent>\";alg=\"ed25519\". It counts for five minutes around created.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Signature",
+            "in": "header",
+            "required": true,
+            "description": "sig=:<base64>:, by the key whose public half the estate names. A call without a good signature is answered refused, with the reason.",
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "requestBody": {
@@ -468,6 +508,9 @@
                         "null"
                       ],
                       "enum": [
+                        "signature_missing",
+                        "signature_invalid",
+                        "signature_expired",
                         "malformed",
                         "repeated_key",
                         "no_case",
@@ -477,11 +520,13 @@
                         "unknown_station",
                         "offline",
                         "transaction_running",
+                        "fault_for_a_person",
                         "unsettled",
                         "limit",
+                        "estate_limit",
+                        "paused",
                         "message_not_allowed",
                         "manifest_changed",
-                        "key_changed",
                         null
                       ]
                     }
@@ -489,6 +534,9 @@
                 }
               }
             }
+          },
+          "400": {
+            "description": "The Idempotency-Key is missing, longer than 64 characters, not visible ASCII or given twice."
           },
           "401": {
             "description": "Not an agent's token, or the estate lists no agent."
@@ -501,6 +549,162 @@
           },
           "503": {
             "description": "The call could not be recorded; nothing was sent."
+          }
+        }
+      }
+    },
+    "/v1/csmsd/feed-back-plans/{site}": {
+      "servers": [
+        {
+          "url": "http://127.0.0.1:9001",
+          "x-emob-service": "csmsd",
+          "description": "csmsd"
+        }
+      ],
+      "parameters": [
+        {
+          "name": "site",
+          "in": "path",
+          "required": true,
+          "description": "The id of a [[feed_back]] site.",
+          "schema": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9-]{0,31}$"
+          }
+        }
+      ],
+      "get": {
+        "operationId": "readFeedBackSite",
+        "summary": "Read a feed-back site's cars and plan",
+        "description": "What each car says of itself, its state of charge, what it is asked to feed back or why not, and the plan in force.",
+        "security": [
+          {
+            "siteBearer": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The site now.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "id",
+                    "name",
+                    "plan",
+                    "points"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not this site's token."
+          }
+        }
+      },
+      "put": {
+        "operationId": "setFeedBackPlan",
+        "summary": "Set when the cars of a site feed energy back",
+        "description": "Replaces the site's plan. Every order derived from it ends within ten minutes unless renewed, and keeps the driver's departure, the lowest state of charge and a limit under § 14a EnWG.",
+        "security": [
+          {
+            "siteBearer": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "windows",
+                  "min_soc"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "min_soc": {
+                    "type": "integer",
+                    "minimum": 10,
+                    "maximum": 100,
+                    "description": "Percent; no car is taken below it."
+                  },
+                  "windows": {
+                    "type": "array",
+                    "maxItems": 48,
+                    "description": "None ends feeding back.",
+                    "items": {
+                      "type": "object",
+                      "required": [
+                        "from",
+                        "until",
+                        "kw"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "from": {
+                          "type": "string",
+                          "format": "date-time"
+                        },
+                        "until": {
+                          "type": "string",
+                          "format": "date-time"
+                        },
+                        "kw": {
+                          "type": "string",
+                          "pattern": "^[0-9]+(\\.[0-9]+)?$",
+                          "description": "The power each car feeds back."
+                        },
+                        "station": {
+                          "type": "string",
+                          "description": "One station; every one of the site without it."
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "204": {
+            "description": "The plan holds."
+          },
+          "401": {
+            "description": "Not this site's token."
+          },
+          "422": {
+            "description": "Refused; nothing changed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "field",
+                    "why"
+                  ],
+                  "properties": {
+                    "field": {
+                      "type": "string"
+                    },
+                    "why": {
+                      "type": "string",
+                      "enum": [
+                        "too_many",
+                        "period",
+                        "power",
+                        "overlap",
+                        "station",
+                        "min_soc"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
           }
         }
       }
@@ -808,6 +1012,43 @@
         }
       }
     },
+    "sessionRefused": {
+      "post": {
+        "operationId": "deliverSessionRefused",
+        "summary": "Announce a session that reached no billable record",
+        "security": [
+          {
+            "webhookSignature": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/webhookId"
+          },
+          {
+            "$ref": "#/components/parameters/webhookTimestamp"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/cloudevents+json": {
+              "schema": {
+                "$ref": "#/components/schemas/sessionRefused"
+              }
+            }
+          }
+        },
+        "responses": {
+          "2XX": {
+            "description": "Subscriber acknowledged this id."
+          },
+          "default": {
+            "$ref": "#/components/responses/deliveryFailed"
+          }
+        }
+      }
+    },
     "pointChanged": {
       "post": {
         "operationId": "deliverPointChanged",
@@ -1073,6 +1314,29 @@
           }
         ]
       },
+      "sessionRefused": {
+        "allOf": [
+          {
+            "$ref": "events/v1/envelope.json"
+          },
+          {
+            "properties": {
+              "type": {
+                "const": "de.emob.session.refused"
+              },
+              "dataschema": {
+                "const": "https://hupe1980.github.io/emob/schemas/events/v1/de.emob.session.refused.json"
+              },
+              "datacontenttype": {
+                "const": "application/json"
+              },
+              "data": {
+                "$ref": "events/v1/de.emob.session.refused.json"
+              }
+            }
+          }
+        ]
+      },
       "pointChanged": {
         "allOf": [
           {
@@ -1135,7 +1399,12 @@
       "agentBearer": {
         "type": "http",
         "scheme": "bearer",
-        "description": "Token configured by an [[agents]] entry's token_env. Good on this route only."
+        "description": "An agent's RFC 9068 access token from the staff provider, for the estate's agent_audience. Good on the agents' routes only."
+      },
+      "siteBearer": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "The token of the site's own energy management, named by feed_back.plan_token_env. It opens that site's plan and nothing else."
       }
     },
     "parameters": {

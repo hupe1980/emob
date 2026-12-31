@@ -1,128 +1,43 @@
 //! Turning a session into money.
 //!
-//! # A session is a sequence of periods, and that is not a detail
+//! # Periods and cuts
 //!
-//! Rating the whole session against one tariff element is the reading almost
-//! every implementation starts with, and it is wrong in a way that only shows
-//! up on tiered tariffs. "The first 10 kWh at 0.39, the rest at 0.59" is a
-//! restriction on *how much has been delivered so far* `[OCPI 2.3.0 §Tariff]`.
-//! Judged against the session total instead, a 50 kWh session reprices all
-//! 50 kWh at 0.59 — including the first ten, which the driver was quoted at
-//! 0.39.
+//! [`rate`] walks [`Chargeable::periods`] in order and carries the energy and time so far,
+//! because "the first 10 kWh at 0.39" restricts on what has been delivered *so far*
+//! `[OCPI 2.3.0 §Tariff]`. It cuts a period at every energy, duration and clock threshold
+//! inside it, so the total does not depend on how the caller sliced the session.
 //!
-//! So [`rate`] walks [`Chargeable::periods`] in order, carries the cumulative
-//! energy and duration, and asks which element applies **at the start of each
-//! period**. The quarter-hour slots the settlement layer already produces are
-//! exactly the right periods, so the split that conserves energy is also the
-//! input that prices it.
+//! Average power is the exception. A period does not say how its power varied, so nothing can
+//! be cut: the total depends on the periods passed, and [`RatingNote::PowerJudgedPerPeriod`]
+//! says so.
 //!
-//! # …and the period is cut at the threshold, not at the quarter hour
-//!
-//! Asking at the start of each period is not enough on its own. A period that
-//! delivers 15 kWh under "the first 10 kWh at 0.39, the rest at 0.59" begins
-//! in the first tier, so all fifteen would be priced at 0.39 — the same
-//! retroactive-repricing bug as before, moved down a level and made to depend
-//! on how finely the caller happened to slice the session.
-//!
-//! [`rate`] therefore **cuts every period at each threshold that falls inside
-//! it** before pricing anything. The energy is divided exactly at the
-//! threshold, because the energy is the quantity being tiered and the quantity
-//! being settled; the time is divided in proportion, to the second. Ten of the
-//! fifteen are charged at 0.39 and five at 0.59, and the answer no longer
-//! depends on whether the session arrived as one period or ninety-six.
-//!
-//! ## …except for the one restriction that carries no information to cut on
-//!
-//! That holds for every quantity that **accumulates** — energy delivered so
-//! far, seconds elapsed so far, the wall clock — and it holds for a reason
-//! worth stating: a period *contains* the fact about where the threshold was
-//! crossed. One period of 15 kWh says by construction that the tenth
-//! kilowatt-hour fell inside it, so the cut can be placed and the answer stops
-//! depending on the slicing.
-//!
-//! Average power is `energy / duration` over whatever window is asked about,
-//! and a period carries **no** information about the power inside it. A session
-//! delivering 60 kWh in an hour averages 60 kW; the same hour measured as two
-//! half-hours of 55 and 5 kWh averages 110 kW and 10 kW. Under "below 50 kW at
-//! 0.30, otherwise 0.60" those price differently, and no cut recovers the
-//! second reading from the first — the 60 kW figure does not contain it.
-//!
-//! The finer answer is therefore not a different answer to the same question.
-//! It is a **better measurement**, and the arithmetic is right either way; what
-//! it cannot do is make a low-resolution input behave like a high-resolution
-//! one. Rate the periods the meter produced — which is what
-//! `emob_session::Session::split` hands over — and the answer is stable.
-//! [`RatingNote::PowerJudgedPerPeriod`] says so on any tariff where it matters,
-//! because a partner's document may carry coarser periods than the meter did.
-//!
-//! # What is charged, and what it is charged against
+//! # What is charged
 //!
 //! | Dimension | Quantity | Unit |
 //! |---|---|---|
 //! | `Energy` | delivered energy | kWh |
 //! | `Time` | time in periods that were charging | hours |
-//! | `ParkingTime` | time in periods that were not | hours |
+//! | `ParkingTime` | time in periods in which the vehicle asked for no power | hours |
 //! | `Flat` | the session itself, once | once |
 //!
-//! # The element is chosen **per dimension**, not per period
+//! The element is chosen per dimension, not per period: the first in the list that prices the
+//! dimension and whose restrictions match `[OCPI 2.3.0 §Tariff]`. A quantity no element prices
+//! is free and reported as [`RatingNote::Unpriced`].
 //!
-//! `[OCPI 2.3.0 §Tariff]`: "the first Tariff Element with a Price Component
-//! **for that dimension** in the list with matching Tariff Restrictions will be
-//! used. Only one Price Component per dimension can be active at any point in
-//! time, but multiple Price Components for different dimensions can be active
-//! at once."
+//! The total is the sum of the [`Line`]s, one per distinct price, plus at most one
+//! [`Adjustment`].
 //!
-//! The shape that follows is the one partners send, because the specification
-//! recommends it: an unrestricted default per dimension after the restricted
-//! ones. A tariff written that way — `{FLAT 0.50}` then `{ENERGY 0.49}` — has
-//! two unrestricted elements, and an engine that stops at the first bills the
-//! session fee and *nothing else*: the kilowatt-hours vanish, no element failed
-//! to match, and no note is raised.
+//! # The clock
 //!
-//! So [`matching_component`] asks one dimension at a time, and
-//! [`RatingNote::Unpriced`] is per dimension too — the specification answers a
-//! dimension nothing matched with "there will be no costs for that Tariff
-//! Dimension", and the quantity that went unpriced is what a dispute turns on.
+//! Dates, weekdays and times of day are read on the wall clock of [`Tariff::time_zone`]
+//! `[OCPI 2.3.0 §mod_tariffs_tariffrestrictions_class]`, not on the offset a timestamp carries:
+//! a partner's session usually arrives in UTC. See [`emob_core::TimeZone::instants_at`] for the
+//! days on which a civil time occurs twice or not at all.
 //!
-//! # Every number the total is made of is kept
+//! # Rounding
 //!
-//! [`rate`] returns a [`Rated`] carrying one [`Line`] per *distinct price* that
-//! applied — so a tiered session yields two energy lines at two prices, which
-//! is what a tiered invoice has to show. The total is the sum of the lines plus
-//! at most one [`Adjustment`], and nothing else: there is no term in the total
-//! that is not one of those two things, so "why is this €14.46" is answerable
-//! by reading the structure rather than by re-deriving it.
-//!
-//! # The wall clock is read in the tariff's own zone
-//!
-//! "0.30 from 22:00" is a statement about **local civil time at the charge
-//! point** `[OCPI 2.3.0 §mod_tariffs_tariffrestrictions_class]`, and OCPI
-//! carries the zone it is read in on the Location, where it is mandatory
-//! `[OCPI 2.3.0 §mod_locations_location_object]`. So a [`Tariff`] carries one
-//! too — [`Tariff::time_zone`] — and every date, weekday and time-of-day
-//! restriction is judged against the wall clock that zone puts the period's
-//! start on.
-//!
-//! **Not against the offset the timestamps happen to carry.** An offset is what
-//! a clock was written with; a zone is the rule that decides the offset. Judged
-//! against the offset, one physical session priced under a German night tariff
-//! costs €6.00 when its readings are stamped `+01:00` and €9.00 when the same
-//! instants are stamped `Z` — which is the ordinary case, because every session
-//! an eMSP re-rates from a roaming partner arrives in UTC.
-//!
-//! The zone also decides where the *cuts* go, and it knows about the two days a
-//! year a civil time is not an instant: a spring gap swallows an hour, so the
-//! wall clock passes 02:30 once, at the transition; an autumn fold repeats one,
-//! so it passes 02:30 **twice** and both are cut. See
-//! [`emob_core::TimeZone::instants_at`].
-//!
-//! # Rounding happens once, at the end
-//!
-//! Each line is computed exactly and kept exact. Only [`Rated::total`] and the
-//! tax breakdown round, to the currency's minor unit, half away from zero.
-//! Rounding per line and then summing gives a different answer, and which of
-//! the two is correct is a tax question rather than an arithmetic one — so the
-//! exact figures survive and the caller can do either.
+//! Lines stay exact. Only [`Rated::total`] and the tax breakdown round, to the currency's minor
+//! unit, half away from zero.
 
 use emob_core::quantity::{Currency, Money};
 use emob_core::{APPORTIONED_SCALE, Activity, ClockResolution, Energy, Local, TimeZone, apportion};
@@ -139,10 +54,9 @@ const HUNDRED: Decimal = Decimal::from_parts(100, 0, 0, false, 0);
 
 /// One slice of a session, in the terms a tariff prices.
 ///
-/// [`Self::activity`] is the distinction `[AFIR Art. 5(4)]` turns on: an
-/// occupancy fee is a price for a vehicle that has stopped asking, and folding
-/// that together with "no energy flowed" is how a fast charger bills a driver
-/// for its own curtailment. See [`Activity`].
+/// [`Self::activity`] is stated, not derived from the energy: an occupancy fee is for a vehicle
+/// that stopped asking for power `[AFIR Art. 5(4)]`, not for one the operator curtailed. See
+/// [`Activity`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Period {
@@ -174,7 +88,7 @@ impl Period {
         }
     }
 
-    /// A period in which the **vehicle** stopped asking for power.
+    /// A period in which the vehicle stopped asking for power.
     #[must_use]
     pub const fn parked(start: time::OffsetDateTime, end: time::OffsetDateTime) -> Self {
         Self {
@@ -185,7 +99,7 @@ impl Period {
         }
     }
 
-    /// A period in which the **operator** stopped offering power while the
+    /// A period in which the operator stopped offering power while the
     /// vehicle was still asking for it.
     #[must_use]
     pub const fn withheld(start: time::OffsetDateTime, end: time::OffsetDateTime) -> Self {
@@ -218,31 +132,20 @@ impl Period {
     }
 }
 
-/// What a session did, period by period — and how finely its clock could
-/// tell.
+/// What a session did, period by period, and how finely its clock could tell.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct Chargeable {
     periods: Vec<Period>,
-    /// The shortest span the station's clock may be billed for.
+    /// The shortest span the station's clock may be billed for `[REA 6-A §3.1]`.
     ///
-    /// `[REA 6-A §3.1]`: "Messwerte unterhalb der kürzest möglichen Zeitspanne
-    /// werden nicht für Abrechnungszwecke verwendet." A duration is a measured
-    /// value, and the measuring instrument's resolution is a fact about the
-    /// session rather than about the tariff — so it travels here, and [`rate`]
-    /// reads it. The default is the regulation's cap of sixty seconds, because
-    /// a platform that has not read the type approval has not been told the
-    /// device is better than the worst case the regulation permits.
+    /// The default is the regulation's cap of sixty seconds; a type approval may state better.
     #[cfg_attr(feature = "serde", serde(default))]
     clock: ClockResolution,
 }
 
-/// Read back through [`Chargeable::new`], because the ordering and the absence
-/// of overlap are what stop a minute being charged twice.
-///
-/// A derived `Deserialize` restored the periods and asked neither question, so a
-/// session read from a store or a partner's document could overlap itself — and
-/// [`rate`] prices every period it is given (D264).
+/// Read back through [`Chargeable::new`], so that a stored or a partner's session cannot hold
+/// overlapping periods and be charged twice for a minute.
 #[cfg(feature = "serde")]
 impl<'de> serde::Deserialize<'de> for Chargeable {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -267,9 +170,7 @@ impl Chargeable {
     ///
     /// # Errors
     ///
-    /// [`ChargeableError`] when there are no periods, or when one ends before
-    /// it starts, or when two overlap — all of which would let the same minute
-    /// be charged twice.
+    /// [`ChargeableError`] when there are no periods, one ends before it starts, or two overlap.
     pub fn new(mut periods: Vec<Period>) -> Result<Self, ChargeableError> {
         if periods.is_empty() {
             return Err(ChargeableError::Empty);
@@ -354,14 +255,14 @@ impl Chargeable {
         self.seconds_where(|a| a == Activity::Charging)
     }
 
-    /// Seconds the **vehicle** spent not asking for power — what an occupancy
+    /// Seconds the vehicle spent not asking for power — what an occupancy
     /// fee prices, and nothing else.
     #[must_use]
     pub fn parking_seconds(&self) -> u64 {
         self.seconds_where(|a| a == Activity::Parked)
     }
 
-    /// Seconds the **operator** spent not offering power to a vehicle that was
+    /// Seconds the operator spent not offering power to a vehicle that was
     /// asking for it. Priced by nothing; reported so it is not lost.
     #[must_use]
     pub fn withheld_seconds(&self) -> u64 {
@@ -400,11 +301,10 @@ pub enum ChargeableError {
     },
 }
 
-/// What the session had done when a period began — what the restrictions read.
+/// What the session had done when a period began: what the restrictions read.
 ///
-/// Built with [`SessionState::new`] so that [`Self::local`] and [`Self::at`]
-/// cannot disagree: the wall clock a restriction is judged against is derived
-/// from the instant, in the tariff's own zone, once.
+/// Built with [`SessionState::new`], which derives [`Self::local`] from [`Self::at`] in the
+/// tariff's zone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionState {
     /// Energy delivered before this period.
@@ -420,14 +320,10 @@ pub struct SessionState {
     pub local: Local,
     /// The average power across this period, if it has a duration.
     pub power_kw: Option<Decimal>,
-    /// What is being priced: a charging session (`None`), or a **reservation**
-    /// and how it ended.
+    /// What is being priced: a charging session (`None`), or a reservation and how it ended.
     ///
-    /// `[OCPI 2.3.0 §mod_tariffs_tariffrestrictions_class]` keeps the two apart
-    /// with a restriction rather than a dimension, so an element carrying one
-    /// never prices a session and an element carrying none never prices a
-    /// reservation. Without this field the two are indistinguishable and the
-    /// per-dimension rule silently drops one of them — see
+    /// An element restricted to a reservation never prices a session, and any other never prices a
+    /// reservation `[OCPI 2.3.0 §mod_tariffs_tariffrestrictions_class]`. See
     /// [`crate::rate_reservation`].
     pub reserving: Option<ReservationOutcome>,
 }
@@ -441,20 +337,15 @@ pub enum ReservationOutcome {
     /// The driver started charging on the reserved point. The reservation ran
     /// from when it was made until the session began.
     Honoured,
-    /// It expired unused, and there is no charging session at all — which is
-    /// the one case `[OCPI 2.3.0 §mod_cdrs_cdr_object]` lets a CDR omit its
-    /// `session_id` for.
+    /// It expired unused, and there is no charging session: the one case in which a CDR may omit
+    /// its `session_id` `[OCPI 2.3.0 §mod_cdrs_cdr_object]`.
     Expired,
 }
 
 /// A reservation, in the terms a tariff prices.
 ///
-/// Its window is not the session's: it *"starts when the reservation is made,
-/// and ends when the driver starts charging on the reserved EVSE/Location, or
-/// when the reservation expires"* `[OCPI 2.3.0
-/// §mod_tariffs_tariffrestrictions_class]`. So it has already run before any
-/// session begins, and on [`ReservationOutcome::Expired`] there is no session
-/// for it to have run before.
+/// Its window runs from the reservation until charging starts or the reservation expires
+/// `[OCPI 2.3.0 §mod_tariffs_tariffrestrictions_class]`, so it ends before any session begins.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Reservation {
@@ -497,11 +388,8 @@ impl Reservation {
 }
 
 impl SessionState {
-    /// The state at the start of a session, in a tariff's zone.
-    ///
-    /// Zero energy, zero elapsed time, no power yet — what
-    /// [`crate::display::describe`] asks about and what the first period of a
-    /// rating begins from.
+    /// The state at the start of a session, in a tariff's zone: no energy, no elapsed time, no
+    /// power.
     #[must_use]
     pub fn new(zone: &TimeZone, at: time::OffsetDateTime) -> Self {
         Self {
@@ -531,7 +419,7 @@ impl SessionState {
         self
     }
 
-    /// The same state, pricing a **reservation** rather than a session.
+    /// The same state, pricing a reservation rather than a session.
     #[must_use]
     pub const fn reserving(mut self, outcome: ReservationOutcome) -> Self {
         self.reserving = Some(outcome);
@@ -541,44 +429,21 @@ impl SessionState {
 
 /// One priced line of a session: one dimension at one price.
 ///
-/// # Two quantities, because one of them cannot be exact
-///
-/// [`Self::quantity`] is in the unit the price is quoted in — kWh, hours, one
-/// session — which is what an invoice line and a driver read. For the two time
-/// dimensions that unit is the hour, and **a duration in hours is usually not a
-/// decimal**: 3600 has two factors of three, so twenty-five minutes is
-/// `0.41666…` and no scale states it. The same arithmetic makes an occupancy
-/// fee of €2.50 an hour unshowable per minute under `[AFIR Art. 5(4)]`, met
-/// from the other side.
-///
-/// So [`Self::amount`] is *not* computed from that figure. It is computed from
-/// [`Self::base_quantity`] — whole seconds — multiplied by the price before it
-/// is divided by 3600, which is exact wherever the arithmetic allows and is
-/// what makes €6.00 an hour for twenty-five minutes come out as €2.50 rather
-/// than €2.5000000000000000000000000002.
-///
-/// **The identity that holds is `base_quantity × unit_price / base_units_per_unit
-/// == amount`**, and [`Self::reconciles`] checks it. `quantity × unit_price`
-/// reproduces the amount only where the conversion terminates, so a billing
-/// layer that has to show a quantity and a unit price whose product is the line
-/// total has to quote the seconds.
+/// [`Self::quantity`] is in the unit of the price, which for time is the hour. Most durations
+/// have no exact decimal in hours: 25 minutes are `0.41666…`. [`Self::amount`] is therefore
+/// computed from [`Self::base_quantity`], in whole seconds, and the identity that holds is
+/// `base_quantity × unit_price / base_units_per_unit == amount`. [`Self::reconciles`] checks
+/// it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Line {
     /// What was charged for.
     pub dimension: Dimension,
-    /// How much of it, in the unit [`Self::unit_price`] is quoted in — kWh,
-    /// hours, one session — after any block rounding.
-    ///
-    /// Carried at the arithmetic's full precision rather than rounded, because
-    /// rounding a quantity silently is how a line stops explaining its own
-    /// amount. See the type documentation for why it may not be exact.
+    /// How much of it, in the unit [`Self::unit_price`] is quoted in (kWh, hours, one session),
+    /// after any block rounding. Not rounded otherwise, and for time not always exact.
     pub quantity: Decimal,
-    /// The same quantity in the dimension's **base** unit: kWh for energy,
-    /// whole seconds for the two time dimensions, one for a flat fee.
-    ///
-    /// Exact by construction, and the figure [`Self::amount`] was computed
-    /// from.
+    /// The same quantity in the dimension's base unit: kWh for energy, whole seconds for time, one
+    /// for a flat fee. Exact, and what [`Self::amount`] was computed from.
     pub base_quantity: Decimal,
     /// The price per unit that was applied, in the unit [`Self::quantity`] is
     /// stated in.
@@ -600,12 +465,7 @@ impl Line {
         }
     }
 
-    /// Whether the line's own numbers reproduce its amount.
-    ///
-    /// The invariant a receiving party checks before it disputes a total: the
-    /// amount is the base quantity at the unit price, exactly. Asserted in the
-    /// crate's tests over every line it produces, because a line that does not
-    /// explain its own amount is a line an invoice cannot be built from.
+    /// Whether the base quantity at the unit price is exactly the amount.
     #[must_use]
     pub fn reconciles(&self) -> bool {
         self.base_quantity * self.unit_price / Self::base_units_per_unit(self.dimension)
@@ -624,13 +484,10 @@ pub struct Adjustment {
     /// The signed amount added to reach the bound. Positive for a minimum,
     /// negative for a maximum.
     pub amount: Decimal,
-    /// The VAT rate applied to it.
+    /// The VAT rate applied to it: that of the largest line by amount.
     ///
-    /// Inherited from the largest line by amount, because a minimum charge is
-    /// economically more of whatever the session mostly was. It is a choice
-    /// rather than a derivation, which is why it is a field a reader can see
-    /// and an accountant can argue with, rather than an assumption buried in a
-    /// sum.
+    /// This is a choice, not a derivation. A minimum charge is economically more of whatever the
+    /// session mostly was.
     pub vat: Option<Decimal>,
 }
 
@@ -660,26 +517,15 @@ pub enum AdjustmentKind {
 
 /// Something the rating had to assume, or refused to assume.
 ///
-/// Serialisable, and that is deliberate: a note travels with the record to the
-/// partner who settles against it. "This total was rounded up to a block size"
-/// and "this element could not be evaluated" are exactly the facts a settlement
-/// dispute turns on, and a note that stays behind in the process that produced
-/// it is a note nobody can invoke.
+/// Serialisable, because a note travels with the record to the partner who settles against it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum RatingNote {
-    /// A price the session's own quantity cannot be multiplied by.
+    /// A price the session's quantity cannot be multiplied by.
     ///
-    /// `Decimal` panics on overflow rather than saturating, and a tariff
-    /// arrives from a partner over OCPI. [`Energy`] is bounded at its own door
-    /// — no measurement is near the limit — so this is a *price* nobody meant,
-    /// and the dimension is left unbilled rather than billed at a number the
-    /// arithmetic invented or not billed at all because the process died
-    /// (D305).
-    ///
-    /// Nothing is charged for the dimension. Under-billing is the direction a
-    /// refusal falls in here, and the note is what stops it being silent.
+    /// `Decimal` panics on overflow, and a tariff can come from a partner. Nothing is charged for
+    /// the dimension, and this note says so.
     PriceOutOfRange {
         /// Which dimension went unpriced.
         dimension: Dimension,
@@ -689,15 +535,11 @@ pub enum RatingNote {
         unit_price: Decimal,
     },
 
-    /// A published bound whose own figures the arithmetic cannot carry.
+    /// A published bound whose figures the arithmetic cannot carry.
     ///
-    /// `[OCPI 2.3.0 §mod_tariffs_pricelimit_class]` puts no ceiling on a
-    /// `PriceLimit`, and answering one moves a total through the VAT factor. A
-    /// limit near `Decimal::MAX` therefore reaches the tax split as an amount
-    /// nothing can gross up, where `Decimal` panics rather than saying so. The
-    /// total is left **unadjusted** and both limits go unanswered, because an
-    /// adjustment computed against half a pair is a price nobody published
-    /// (D305).
+    /// OCPI sets no ceiling on a `PriceLimit` `[OCPI 2.3.0 §mod_tariffs_pricelimit_class]`, and one
+    /// near `Decimal::MAX` would overflow in the tax split. The total stays unadjusted and both
+    /// limits are left unapplied.
     LimitOutOfRange {
         /// Which of the two limits could not be carried.
         kind: AdjustmentKind,
@@ -707,15 +549,8 @@ pub enum RatingNote {
 
     /// A quantity the tariff did not price.
     ///
-    /// No element carrying this dimension had restrictions matching the
-    /// period — which `[OCPI 2.3.0 §Tariff]` answers with "there will be no
-    /// costs for that Tariff Dimension", so it is a price of zero rather than
-    /// an error. What makes it worth a note is the amount: a session that
-    /// delivered 40 kWh and priced 12 of them is a settlement dispute, and the
-    /// number that starts it belongs on the record.
-    ///
-    /// One note per dimension, however many periods it covered, because
-    /// ninety-six identical notes are the same fact reported ninety-six times.
+    /// No element with this dimension matched, and then there are "no costs for that Tariff
+    /// Dimension" `[OCPI 2.3.0 §Tariff]`. One note per dimension, however many periods it covered.
     Unpriced {
         /// Which dimension went unpriced.
         dimension: Dimension,
@@ -724,27 +559,15 @@ pub enum RatingNote {
         at: time::OffsetDateTime,
         /// How many periods it covered.
         periods: usize,
-        /// How much went unpriced, in the dimension's **base** unit — kWh,
+        /// How much went unpriced, in the dimension's base unit — kWh,
         /// whole seconds, one session — which is exact.
         base_quantity: Decimal,
     },
-    /// An element restricts on **average power**, so this total is a function of
-    /// the session *at the resolution its periods carry* rather than of the
-    /// session alone.
+    /// An element restricts on average power, so the total depends on the periods passed.
     ///
-    /// Not an error in the arithmetic. Every other restriction reads a quantity
-    /// that accumulates, and a period *contains* the fact about where the
-    /// threshold was crossed — so [`rate`] can cut there. Average power is
-    /// `energy / duration` over whatever window is asked about, and a period
-    /// carries no information about the power inside it: 60 kWh in an hour
-    /// averages 60 kW, and the same hour as two halves of 55 and 5 kWh averages
-    /// 110 and 10. Both are right; the finer one is the better measurement, and
-    /// no cut recovers it from the coarser. See the module documentation.
-    ///
-    /// Reported rather than refused, because `[OCPI 2.3.0 §Tariff]` defines the
-    /// restriction and a partner's tariff may carry one. Raised once per
-    /// element, from the tariff rather than the session: it is true of the
-    /// document before a session arrives.
+    /// 60 kWh in an hour averages 60 kW; the same hour as two halves of 55 and 5 kWh averages 110
+    /// and
+    /// 10. Raised once per element, from the tariff alone.
     PowerJudgedPerPeriod {
         /// Which element, by position.
         index: usize,
@@ -753,30 +576,18 @@ pub enum RatingNote {
         /// The upper bound, when it carries one.
         max_kw: Option<Decimal>,
     },
-    /// An element was skipped because it carries a restriction this build
-    /// cannot evaluate.
-    ///
-    /// Never silently treated as unrestricted: an element whose conditions
-    /// cannot be checked is one whose prices must not be applied.
+    /// An element was skipped because this build cannot evaluate one of its restrictions. It is
+    /// never applied as if it were unrestricted.
     UnevaluableRestriction {
         /// Which element, by position.
         index: usize,
         /// The restrictions that could not be judged.
         restrictions: Vec<String>,
     },
-    /// A duration was charged for, and the station's clock cannot resolve a
-    /// span that short — so it was **not** billed `[REA 6-A §3.1]`.
+    /// A duration was charged for that the station's clock cannot resolve, so it was not billed
+    /// `[REA 6-A §3.1]`.
     ///
-    /// "Messwerte unterhalb der kürzest möglichen Zeitspanne werden nicht für
-    /// Abrechnungszwecke verwendet." The measured value is the duration, and
-    /// below the clock's resolution it is not a number an invoice may use, so
-    /// the line is dropped rather than the record refused: the energy is
-    /// unaffected, and a thirty-second wait before a charge begins — the
-    /// ordinary shape of a transaction that opens `EVConnected` — must not
-    /// make fifteen kilowatt-hours unbillable over five cents of occupancy.
-    ///
-    /// The mirror of an unsynchronised clock, arriving from the other end:
-    /// there the clock cannot be *placed*, here the span cannot be *resolved*.
+    /// Only this line is dropped. The energy still bills.
     DurationBelowResolution {
         /// Which time dimension.
         dimension: Dimension,
@@ -785,15 +596,10 @@ pub enum RatingNote {
         /// The shortest span the clock may be billed for, in seconds.
         shortest_seconds: Decimal,
     },
-    /// The operator withheld power from a vehicle that was asking for it, and
-    /// those seconds were priced by nothing.
+    /// The operator withheld power from a vehicle that asked for it, and no dimension prices those
+    /// seconds `[OCPI 2.3.0 §mod_cdrs_chargingperiod_class]`.
     ///
-    /// Not a fault and not a refusal — it is the correct answer
-    /// `[OCPI 2.3.0 §mod_cdrs_chargingperiod_class]` gives, and it is reported
-    /// because a session whose clock ran for an hour and whose invoice prices
-    /// forty minutes is one somebody will ask about. It is also the number a
-    /// `[EnWG §14a]` dimming or a load-management ceiling costs the operator in
-    /// time revenue, which is a figure worth having.
+    /// Reported because the session's clock ran on while the invoice prices less.
     WithheldNotPriced {
         /// How long, in whole seconds.
         seconds: Decimal,
@@ -802,20 +608,9 @@ pub enum RatingNote {
     },
     /// A quantity was rounded up to the component's block size.
     ///
-    /// # The figures are in the dimension's **base** unit
-    ///
-    /// kWh for energy, whole seconds for the two time dimensions — the unit
-    /// [`Line::base_quantity`] is stated in, and the one the difference between
-    /// them is exact in. Quoted in the *displayed* unit they were not: a block of
-    /// 2100 seconds is `0.5833…` hours, no scale states it, and a reader
-    /// reconciling "what was billed" against "what was delivered" was subtracting
-    /// two rounded quotients. The one consumer of this note does exactly that
-    /// subtraction — `emob_cdr::validate` asks whether the excess over the
-    /// record's own quantity is the block this note declares — and an
-    /// approximate answer there is a settlement dispute waved through.
-    ///
-    /// [`Display`](core::fmt::Display) converts to the unit a driver reads, which
-    /// is where the division belongs.
+    /// The figures are in the dimension's base unit, kWh or whole seconds, as in
+    /// [`Line::base_quantity`]: `emob_cdr::validate` subtracts them, and hours are not always
+    /// exact. [`Display`](core::fmt::Display) converts to the unit a driver reads.
     RoundedToBlock {
         /// Which dimension.
         dimension: Dimension,
@@ -826,20 +621,10 @@ pub enum RatingNote {
     },
     /// The total was moved by a minimum or maximum.
     Adjusted(Adjustment),
-    /// The tariff's minimum and its maximum both bind on this session, and
-    /// they ask for opposite movements.
+    /// The minimum and the maximum both bind on this session and ask for opposite movements.
     ///
-    /// `[OCPI 2.3.0 §mod_tariffs_tariff_object]` states both as bounds on
-    /// *"a Charging Session with this tariff"*, and a session that is at once
-    /// below the floor and above the ceiling is a session the tariff has no
-    /// price for. It is a fault in the **document** rather than in the session:
-    /// the two figures were written by whoever published the tariff, and no
-    /// arithmetic here can reconcile them.
-    ///
-    /// The maximum is the one applied, because it is the number the driver was
-    /// shown as a ceiling and lifting a total above a published ceiling is the
-    /// error `[AFIR Art. 5(4)]` and `[PAngV]` exist to prevent. The lift the
-    /// minimum asked for is reported so the operator can see what it published.
+    /// The maximum is applied, because it is the ceiling the driver was shown `[AFIR Art. 5(4)]`.
+    /// The lift the minimum asked for is reported.
     LimitsContradict {
         /// What the lines came to before either bound.
         lines_total: Decimal,
@@ -848,34 +633,20 @@ pub enum RatingNote {
         /// The cut the maximum asked for, in the same basis. Negative.
         maximum_asks: Decimal,
     },
-    /// A maximum asked for a cut deeper than the session's own total, and the
-    /// total was held at zero.
-    ///
-    /// A cap below what the session cost is a discount; a cap below **nothing**
-    /// is a payment to the driver, which no tariff states and this crate will
-    /// not invent. The figure the tariff asked for is reported beside the one
-    /// that was applied.
+    /// A maximum asked for a cut deeper than the session's own total, and the total was held at
+    /// zero: below it would be a payment to the driver.
     AdjustmentClampedAtZero {
         /// What the lines came to.
         lines_total: Decimal,
         /// The movement the bound asked for.
         asked: Decimal,
     },
-    /// The bound was deeper than the category it is attributed to, so it is
-    /// drawn from more than one.
+    /// The bound was deeper than the tax category it is attributed to, so it is drawn from more
+    /// than one.
     ///
-    /// EN 16931 gives **one** allowance one tax category — BT-95 and BT-96 —
-    /// and `[BR-S-08]` subtracts the whole of it from that category's taxable
-    /// amount. A cut deeper than the category holds would take that amount
-    /// negative, which no partner and no tax office accepts, so the bound
-    /// continues into the next category: BG-20 is repeatable, and
-    /// [`Rated::adjustment_parts`] is where the split is stated.
-    ///
-    /// Reported because it is a **settlement** fact rather than a fault. Which
-    /// supplies a cap reduces decides how much tax is due, so a partner
-    /// reconciling the record — and an accountant reading the invoice — is
-    /// entitled to see that the tariff's own category could not hold it and
-    /// which order the rest was drawn in.
+    /// An EN 16931 allowance has one tax category (BT-95, BT-96), and `[BR-S-08]` subtracts it from
+    /// that category's taxable amount, which must not go negative. [`Rated::adjustment_parts`]
+    /// states the split. Reported because the split decides how much tax is due.
     AdjustmentSpread {
         /// The rate the bound is attributed to — the one drawn from first.
         vat: Option<Decimal>,
@@ -888,10 +659,8 @@ pub enum RatingNote {
     },
     /// A reservation's window ends before it starts.
     ///
-    /// A fault in the document rather than in the arithmetic: nothing here can
-    /// know how long the point was actually held. The window is collapsed to
-    /// its start, so no minutes are priced and a `FLAT` reservation fee — which
-    /// has no duration in it — is still charged.
+    /// The window is taken as empty: no minutes are priced, and a `FLAT` reservation fee is still
+    /// charged.
     ReservationWindowReversed {
         /// When the record says the reservation was made.
         #[cfg_attr(feature = "serde", serde(with = "time::serde::rfc3339"))]
@@ -900,26 +669,11 @@ pub enum RatingNote {
         #[cfg_attr(feature = "serde", serde(with = "time::serde::rfc3339"))]
         to: time::OffsetDateTime,
     },
-    /// A component carries a VAT rate no net-and-tax split can be computed
-    /// from.
+    /// A component carries a VAT rate of −100 % or below, from which no net-and-tax split can be
+    /// computed.
     ///
-    /// A gross amount is `net × (1 + rate/100)`, so a rate of −100 % or below
-    /// makes that factor zero or negative — and there is then no *positive*
-    /// gross for a positive net. The amount is still charged, because the price
-    /// is the price, but every figure derived from it is a document nobody can
-    /// file: a taxable amount with a negative tax beside it, or a gross of zero
-    /// under a positive net. A tariff from a roaming partner is somebody else's
-    /// document, so the rate is data rather than a promise.
-    ///
-    /// # Both bases, and it used to be one
-    ///
-    /// This was raised only for a [`TaxIncluded::Yes`] tariff, on the reasoning
-    /// that the factor is a divisor there and *"net prices multiply by it and
-    /// zero multiplies fine"*. The multiplication is fine and the consequence is
-    /// not: on net prices the factor is the **slope** by which a movement
-    /// reaches the gross, and at zero the gross does not move at all — so a
-    /// gross `min_price` the operator published could not be reached, silently
-    /// (D295). One reading of the field, on every basis that reads it.
+    /// A gross amount is `net × (1 + rate/100)`. At zero or below, no positive gross corresponds to
+    /// a positive net. The amount is still charged. Raised whether prices are quoted net or gross.
     VatRateNotUsable {
         /// Which dimension carried it.
         dimension: Dimension,
@@ -927,24 +681,15 @@ pub enum RatingNote {
         rate: Decimal,
     },
 
-    /// A limit the tariff publishes in the basis its prices are **not** quoted
-    /// in, which this rating could not solve for.
+    /// A limit published in the basis the prices are not quoted in, which this rating could not
+    /// solve for.
     ///
-    /// `[OCPI 2.3.0 §mod_tariffs_pricelimit_class]` states a bound before taxes
-    /// and one after, and *"as a rule, they both apply"*. The limb in the
-    /// tariff's own basis is a subtraction and always binds; reaching the other
-    /// one is an inversion, and two shapes have no answer:
+    /// A bound has a figure before taxes and one after, and both apply
+    /// `[OCPI 2.3.0 §mod_tariffs_pricelimit_class]`. The one in the tariff's own basis always
+    /// binds. The other has no answer where:
     ///
-    /// - **The other basis does not move.** A lift lands in one VAT category
-    ///   ([`Adjustment::vat`]), and where that category's rate makes the other
-    ///   basis's slope zero, no amount added there reaches the target.
-    /// - **The other basis moves the wrong way.** A rate below −100 % makes the
-    ///   gross *fall* as a net cut deepens, and an inversion of a function that
-    ///   is not monotone has no unique answer.
-    ///
-    /// Reported rather than swallowed, because a reader otherwise cannot tell a
-    /// session that was **inside** a bound from one whose bound could not be
-    /// computed — and the two are a compliant price and a document fault.
+    /// - the VAT rate of the category a lift lands in makes the other basis stand still, or
+    /// - a rate below −100 % makes the gross fall as the net rises.
     BoundUnreachable {
         /// Which limit it was.
         kind: AdjustmentKind,
@@ -954,23 +699,19 @@ pub enum RatingNote {
 }
 
 impl RatingNote {
-    /// Whether this note is a term of the price **the payer is being asked to
-    /// pay**, rather than a report to the operator about their own document.
+    /// Whether this note belongs on the payer's bill, or only in a report to the operator.
     ///
-    /// A note concerns the payer exactly when it says **a quantity was billed
-    /// differently from how it was measured** — what `[AFIR Art. 5(4)]` and
-    /// `[PAngV]` entitle a driver to reconcile, and what a partner disputes.
-    /// Everything else is a fault in a document the payer did not write and
-    /// cannot act on, and a driver's bill is not where it belongs (D253).
+    /// It concerns the payer when a quantity was billed differently from how it was measured
+    /// `[AFIR Art. 5(4)]`. Everything else is a fault in the tariff or the record.
     ///
     /// | Note | Audience |
     /// |---|---|
-    /// | [`Self::Unpriced`] | payer — delivered and not charged for |
-    /// | [`Self::RoundedToBlock`] | payer — **more** billed than delivered |
-    /// | [`Self::DurationBelowResolution`] | payer — a line dropped, and the clock is why |
-    /// | [`Self::WithheldNotPriced`] | payer — session time that is not billing time |
-    /// | [`Self::Adjusted`] | neither: already an EN 16931 allowance or charge, with its own amount and reason |
-    /// | every other variant | operator — a fault in the tariff or the record |
+    /// | [`Self::Unpriced`] | payer: delivered and not charged for |
+    /// | [`Self::RoundedToBlock`] | payer: more billed than delivered |
+    /// | [`Self::DurationBelowResolution`] | payer: a line dropped |
+    /// | [`Self::WithheldNotPriced`] | payer: session time that is not billed |
+    /// | [`Self::Adjusted`] | neither: already an EN 16931 allowance or charge |
+    /// | every other variant | operator |
     #[must_use]
     pub const fn concerns_the_payer(&self) -> bool {
         matches!(
@@ -1127,12 +868,7 @@ impl core::fmt::Display for RatingNote {
     }
 }
 
-/// One VAT category of a rated session.
-///
-/// EN 16931 wants the breakdown, not one number: a session whose electricity
-/// and whose service fee sit in different categories has two taxable amounts
-/// and two tax amounts, and an invoice that states only the gross cannot be
-/// checked.
+/// One VAT category of a rated session. EN 16931 needs a taxable and a tax amount per rate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct TaxLine {
@@ -1159,8 +895,7 @@ pub struct Rated {
     pub tax_included: TaxIncluded,
     /// The minimum or maximum that moved the total, if one did.
     pub adjustment: Option<Adjustment>,
-    /// Anything the rating had to assume, or refused to. Travels with the
-    /// record.
+    /// Anything the rating had to assume, or refused to.
     pub notes: Vec<RatingNote>,
 }
 
@@ -1178,31 +913,18 @@ impl Rated {
         Money::new(self.lines_total() + adjustment, self.currency)
     }
 
-    /// The total, rounded to the currency's minor unit.
+    /// The total, rounded once to the currency's minor unit: gross for [`TaxIncluded::Yes`], net
+    /// for [`TaxIncluded::No`].
     ///
-    /// In the basis the tariff states: gross when
-    /// [`TaxIncluded::Yes`], net when [`TaxIncluded::No`]. Use
-    /// [`Self::gross`] when the number has to be what the driver pays.
-    ///
-    /// # This is the tariff's total, not the invoice's
-    ///
-    /// It rounds **once**, at the end. [`Self::gross`] rounds each VAT category
-    /// and sums, because EN 16931 states a taxable and a tax amount per rate
-    /// and an invoice's total has to be the sum of what it shows. With one VAT
-    /// rate the two agree; with several they can differ by a minor unit, and
-    /// the invoice's figure is the one that has to reconcile — so a billing
-    /// layer reads [`Self::gross`] and this is what a price quote uses.
+    /// An invoice uses [`Self::gross`], which rounds each VAT category and sums. With several rates
+    /// the two can differ by a minor unit.
     #[must_use]
     pub fn total(&self) -> Money {
         self.exact_total().round_to_minor_unit()
     }
 
-    /// Whether the lines sum to the total.
-    ///
-    /// False exactly when a minimum or maximum moved it, and then
-    /// [`Self::adjustment`] says by how much. There is no other way for the two
-    /// to differ: the invariant is that **every term of the total is a line or
-    /// the adjustment**.
+    /// Whether the lines sum to the total. False exactly when a minimum or maximum moved it; then
+    /// [`Self::adjustment`] says by how much.
     #[must_use]
     pub fn lines_sum_to_total(&self) -> bool {
         self.adjustment.is_none()
@@ -1236,12 +958,8 @@ impl Rated {
             .sum()
     }
 
-    /// The same, in the dimension's **base** unit — kWh, whole seconds, one —
-    /// which is exact.
-    ///
-    /// What a billing layer aggregates on. Summing [`Self::quantity_for`] over
-    /// several time lines accumulates the error of a division by 3600 once per
-    /// line; this does not, because there is no division in it.
+    /// The same in the dimension's base unit (kWh, whole seconds, one), which is exact. Sum this
+    /// over several lines, not [`Self::quantity_for`].
     #[must_use]
     pub fn base_quantity_for(&self, dimension: Dimension) -> Decimal {
         self.lines
@@ -1251,45 +969,25 @@ impl Rated {
             .sum()
     }
 
-    /// What this rating says was **delivered** in one dimension, in the
-    /// dimension's base unit — kWh, whole seconds, one session.
+    /// What this rating says was delivered in one dimension, in its base unit:
+    /// `base_quantity − block surplus + unpriced`.
     ///
-    /// # The identity a price is checked against its record with
-    ///
-    /// A rating charges for a quantity, and two lawful things stand between that
-    /// quantity and the one the meter measured:
-    ///
-    /// - a `step_size` bills **up to one block more** than was delivered
-    ///   `[OCPI 2.3.0 §mod_cdrs_step_size]`, and says so in
-    ///   [`RatingNote::RoundedToBlock`];
-    /// - a dimension nothing matched is charged **nothing at all** — *"there
-    ///   will be no costs for that Tariff Dimension"* `[OCPI 2.3.0 §Tariff]` —
-    ///   and says so in [`RatingNote::Unpriced`].
-    ///
-    /// So the quantity a record has to agree with is neither the billed one nor
-    /// the priced one. It is
-    /// `base_quantity − block surplus + unpriced`, and this is that figure.
-    /// A promotional first tier gives ten kilowatt-hours away and a block size
-    /// rounds fifty watt-hours up; both are stated on the record, both are in
-    /// this sum, and what is left over is a price computed for a **different
-    /// session** — which is what `emob_cdr::validate` blocks and the only thing
-    /// it should (D258).
-    ///
-    /// Exact, because every term is in the base unit: an hour is 3600 seconds
-    /// and most durations have no decimal in hours at all.
+    /// This is the figure to compare with a record. A `step_size` bills up to one block more than
+    /// was delivered `[OCPI 2.3.0 §mod_cdrs_step_size]` ([`RatingNote::RoundedToBlock`]), and a
+    /// dimension nothing matched is free `[OCPI 2.3.0 §Tariff]` ([`RatingNote::Unpriced`]). Any
+    /// difference left means the price was computed for another session, which `emob_cdr::validate`
+    /// blocks.
     #[must_use]
     pub fn accounted_quantity_for(&self, dimension: Dimension) -> Decimal {
         self.base_quantity_for(dimension) - self.block_surplus_for(dimension)
             + self.unpriced_for(dimension)
     }
 
-    /// How much a `step_size` added to one dimension's billed quantity, in the
-    /// dimension's base unit. Zero where no block applied.
+    /// How much a `step_size` added to one dimension's billed quantity, in its base unit. Zero
+    /// where no block applied.
     ///
-    /// Read off [`RatingNote::RoundedToBlock`], which is where the rating states
-    /// it — rather than re-derived from the tariff, because the block that
-    /// applied is the last relevant component's and a reader of the record does
-    /// not have the tariff.
+    /// Read off [`RatingNote::RoundedToBlock`], because a reader of the record need not have the
+    /// tariff.
     #[must_use]
     pub fn block_surplus_for(&self, dimension: Dimension) -> Decimal {
         self.notes
@@ -1322,13 +1020,8 @@ impl Rated {
             .sum()
     }
 
-    /// Whether every line reproduces its own amount from its own numbers.
-    ///
-    /// True by construction. Re-checkable, because a [`Rated`] can arrive over
-    /// the wire inside a CDR somebody else built — and it **is** checked there:
-    /// `emob_cdr::validate` asks it of each line rather than of the whole, so
-    /// the finding names the line that does not add up. This is the one-line
-    /// question, for a caller that only wants the answer.
+    /// Whether every line reproduces its own amount. Always true for a rating made here; a
+    /// [`Rated`] inside a partner's CDR has to be checked.
     #[must_use]
     pub fn lines_reconcile(&self) -> bool {
         self.lines.iter().all(Line::reconciles)
@@ -1349,21 +1042,12 @@ impl Rated {
         )
     }
 
-    /// The same breakdown for **one dimension's** lines.
+    /// The same breakdown for one dimension's lines, for a wire that states a cost per dimension
+    /// (OCPI's `total_energy_cost`).
     ///
-    /// What a wire that states a cost per dimension needs — OCPI's
-    /// `total_energy_cost` and its siblings each carry their own tax list. It
-    /// is a breakdown rather than one rate for the same reason the whole
-    /// summary is: one dimension can be charged at two prices, and a tiered
-    /// tariff whose tiers sit in different VAT categories has two taxable
-    /// amounts under one heading. Reading the rate off the first line and
-    /// applying it to the sum quietly taxes the second tier at the first
-    /// tier's rate.
-    ///
-    /// The adjustment is **not** included. A minimum charge is a term of the
-    /// total rather than of any one dimension — [`Adjustment::vat`] records
-    /// which category it landed in — and attributing it to a heading here
-    /// would make the headings sum to more than the record's own lines.
+    /// One dimension can be charged at two VAT rates, so it is a breakdown and not one rate. The
+    /// adjustment is not included: it belongs to the total, and [`Adjustment::vat`] records its
+    /// category.
     #[must_use]
     pub fn tax_summary_for(&self, dimension: Dimension) -> Vec<TaxLine> {
         self.grouped_by_rate(
@@ -1376,32 +1060,12 @@ impl Rated {
 
     /// Where the [`Adjustment`] lands, category by category.
     ///
-    /// # A bound is not always one amount in one category
+    /// An EN 16931 allowance has one tax category (BT-95, BT-96) and may be repeated (BG-20). A
+    /// maximum deeper than its category is therefore split: a cap of € 3.00 on € 5.00 of energy at
+    /// 19 % and a € 20.00 fee at 7 % takes € 22.00, more than the fee's category holds.
     ///
-    /// [`Adjustment::vat`] answers *which* category a bound belongs to — the
-    /// largest line's, because a bound is economically more of whatever the
-    /// session mostly was. That holds wherever the category has room for it,
-    /// which is every single-rate tariff and most others.
-    ///
-    /// A **maximum** need not have room. A cap of € 3.00 on a session made of
-    /// € 5.00 of energy at 19 % and a € 20.00 fee at 7 % takes € 22.00 out of a
-    /// category holding € 20.00. As one allowance that category's taxable
-    /// amount is **−2.00** — a negative BT-116 under a positive invoice, which
-    /// every one of EN 16931's 317 rules accepts and no tax office does (D283).
-    ///
-    /// The standard's own answer is that BG-20 is **repeatable**: each allowance
-    /// carries one category and one rate (BT-95, BT-96), so a bound deeper than
-    /// one category is several allowances. This is that split.
-    ///
-    /// # It is the same order the price was computed against
-    ///
-    /// The chosen category takes as much as it holds, then the rest in
-    /// descending order of what they hold — the same walk the rating solves the
-    /// movement along in the first place. A split that used a different order
-    /// would state a document the price does not match (D284).
-    ///
-    /// A **minimum** is always one part: adding to a category cannot drive it
-    /// negative.
+    /// The category of [`Adjustment::vat`] takes as much as it holds, then the others, largest
+    /// first. That is the order the rating computed the bound in. A minimum is always one part.
     ///
     /// ```
     /// # use emob_tariff::{Chargeable, Dimension, Period, PriceComponent, PriceLimit};
@@ -1424,7 +1088,7 @@ impl Rated {
     /// #     min_price: None,
     /// #     max_price: Some(PriceLimit { before_taxes: Some(dec("3.00")), after_taxes: None }),
     /// #     valid_from: None,
-    /// #     valid_until: None,
+    /// #     valid_until: None, feed_back: None,
     /// # };
     /// # let session = Chargeable::new(vec![Period::charging(
     /// #     datetime!(2026-06-01 10:00 +2),
@@ -1446,9 +1110,7 @@ impl Rated {
         let Some(adjustment) = self.adjustment else {
             return Vec::new();
         };
-        // A minimum only adds, and adding to a category never drives it
-        // negative. It is also the one case that arrives with no lines at all,
-        // which the walk below would answer with an empty list.
+        // A minimum only adds, so no category gets negative. It can also arrive without any lines.
         if !adjustment.amount.is_sign_negative() {
             return vec![AdjustmentPart {
                 vat: adjustment.vat,
@@ -1469,12 +1131,9 @@ impl Rated {
             parts.push(AdjustmentPart { vat, amount: -take });
             remaining -= take;
         }
-        // `bound` clamps a cut at the lines' own total, so nothing is left over
-        // for any rating this crate produces. A `Rated` **deserialised** from a
-        // partner went through no such clamp (rule 13), and a term that went
-        // missing would be a document quietly charging more than it says — so
-        // the remainder stays with the category the adjustment names, where
-        // `emob-billing` refuses it by name.
+        // Never the case for a rating made here, because `bound` stops a cut at the lines' total. A
+        // partner's `Rated` may say otherwise: the rest stays with the named category, and
+        // `emob-billing` refuses it.
         if remaining > Decimal::ZERO {
             match parts.first_mut() {
                 Some(first) => first.amount -= remaining,
@@ -1515,17 +1174,9 @@ impl Rated {
 
     /// Split one group's amount into net, tax and gross.
     ///
-    /// # The rate that has no split
-    ///
-    /// A gross amount is `net × (1 + rate/100)`, so recovering the net divides
-    /// by that factor — and at a rate of exactly −100 % the factor is zero.
-    /// There is no net that grosses up to a non-zero amount at −100 %, so the
-    /// question has no answer, and `Decimal`'s division **panics** rather than
-    /// saying so. A tariff arriving from a roaming partner is not a document
-    /// this crate wrote, so the rate has to be treated as untrusted input: the
-    /// amount is reported unsplit, and [`rate`] has already recorded a
-    /// [`RatingNote::VatRateNotUsable`] beside it so the fact travels with the
-    /// record rather than being swallowed here.
+    /// At a rate of exactly −100 % the factor `1 + rate/100` is zero and the division would panic.
+    /// The amount is then reported unsplit, beside the [`RatingNote::VatRateNotUsable`] that
+    /// [`rate`] raised.
     fn split_tax(&self, rate: Decimal, amount: Decimal) -> TaxLine {
         let round = |d: Decimal| Money::new(d, self.currency).round_to_minor_unit().amount();
         let factor = Decimal::ONE + rate / HUNDRED;
@@ -1534,7 +1185,7 @@ impl Rated {
             TaxIncluded::Yes if !factor.is_zero() => (round(amount / factor), round(amount)),
             // The amounts are net: add the tax on.
             TaxIncluded::No => (round(amount), round(amount * factor)),
-            // …and the rate that cannot be split, reported whole.
+            // The rate that cannot be split, reported whole.
             TaxIncluded::Yes | TaxIncluded::NotApplicable => (round(amount), round(amount)),
         };
         TaxLine {
@@ -1545,22 +1196,10 @@ impl Rated {
         }
     }
 
-    /// The net and gross totals of the lines, **before** anything is rounded to
-    /// the minor unit.
+    /// The net and gross totals of the lines, not rounded.
     ///
-    /// [`Self::tax_summary`] is the figure a *document* states, and it rounds
-    /// each category, because an invoice's total has to be the sum of the
-    /// amounts it prints. That is the wrong input for a computation whose
-    /// output is itself a term of the exact total: rounding a category to the
-    /// nearest cent turns a difference of 10⁻²⁷ in a line into a difference of
-    /// a whole cent in what a cap takes off, so the same physical session
-    /// priced from a coarser and a finer set of periods comes to two prices
-    /// (D245). A price that depends on the granularity of the input is not a
-    /// price — the property the whole of [`subdivide_at_thresholds`] exists to
-    /// keep — and it was this function's absence that broke it.
-    ///
-    /// No grouping is needed: the factor is a function of the rate alone, so
-    /// summing per line and summing per category are the same sum.
+    /// [`Self::tax_summary`] rounds each category, as a document must. A bound computed from those
+    /// figures could differ by a cent between two slicings of one session.
     fn exact_bases(&self) -> (Decimal, Decimal) {
         let mut net = Decimal::ZERO;
         let mut gross = Decimal::ZERO;
@@ -1576,8 +1215,8 @@ impl Rated {
             };
             let factor = Decimal::ONE + rate / HUNDRED;
             match self.tax_included {
-                // Gross amounts: strip the tax out. The rate with no split is
-                // the one `split_tax` reports rather than dividing into.
+                // Gross amounts: strip the tax out. At −100 % there is no split, and `split_tax`
+                // reports the amount whole.
                 TaxIncluded::Yes if !factor.is_zero() => {
                     net += amount / factor;
                     gross += amount;
@@ -1595,11 +1234,8 @@ impl Rated {
         (net, gross)
     }
 
-    /// The taxable amount across every category.
-    ///
-    /// Every term is already rounded to the minor unit; the rounding here only
-    /// sets the scale, so a session with no lines at all reads `0.00 EUR`
-    /// rather than `0 EUR`.
+    /// The taxable amount across every category. The rounding here only sets the scale, so a
+    /// session without lines reads `0.00 EUR`.
     #[must_use]
     pub fn net(&self) -> Money {
         Money::new(
@@ -1669,35 +1305,15 @@ pub fn rate(tariff: &Tariff, session: &Chargeable) -> Rated {
     rate_with(tariff, session, None)
 }
 
-/// Rate a **reservation** against a tariff.
+/// Rate a reservation against a tariff.
 ///
-/// # A reservation is not a session, and is not priced like one
+/// Separate from [`rate`] because a reservation ends before the session begins, and its `TIME`
+/// would compete with the session's for one dimension `[OCPI 2.3.0 §Tariff]`. Only `FLAT` and
+/// `TIME` may price it `[OCPI 2.3.0 §mod_tariffs_tariffrestrictions_class]`.
 ///
-/// It *"starts when the reservation is made, and ends when the driver starts
-/// charging on the reserved EVSE/Location, or when the reservation expires"*
-/// `[OCPI 2.3.0 §mod_tariffs_tariffrestrictions_class]`, so its clock has
-/// already run before any session begins. Only `FLAT` and `TIME` may price it.
-///
-/// It is a **separate entry point** rather than a period of the session because
-/// of the per-dimension rule: a tariff whose unrestricted element prices `TIME`
-/// and whose reservation element also prices `TIME` would have the two
-/// competing for one slot, and `[OCPI 2.3.0 §Tariff]` would drop one of them
-/// without anything failing. The specification keeps them apart with a
-/// restriction and a separate `total_reservation_cost`, and so does this.
-///
-/// # Which elements price it
-///
-/// A reservation the driver used is priced by the `RESERVATION` elements. One
-/// that expired is priced by **both** kinds, in list order, so
-/// `RESERVATION_EXPIRES` takes a dimension it states and `RESERVATION` supplies
-/// the rest — the specification's own note.
-///
-/// An expired reservation is priced by the reservation elements and **nothing
-/// else**: there is no charging session, so a session fee and a price per kWh
-/// have no subject. Its worked example bills € 9.00 and not € 9.50.
-///
-/// `min_price` and `max_price` do not apply either: they bound *"a Charging
-/// Session with this tariff"*, and on an expiry there is no session at all.
+/// A reservation the driver used is priced by the `RESERVATION` elements. One that expired is
+/// priced by both kinds in list order, and by nothing else: there is no session, so no session
+/// fee. `min_price` and `max_price` bound a charging session and do not apply.
 ///
 /// ```
 /// use emob_tariff::{Dimension, PriceComponent, Reservation, Restrictions};
@@ -1725,7 +1341,7 @@ pub fn rate(tariff: &Tariff, session: &Chargeable) -> Rated {
 ///     min_price: None,
 ///     max_price: None,
 ///     valid_from: None,
-///     valid_until: None,
+///     valid_until: None, feed_back: None,
 /// };
 ///
 /// // Reserved at 10:00, plugged in at 10:15.
@@ -1738,15 +1354,8 @@ pub fn rate(tariff: &Tariff, session: &Chargeable) -> Rated {
 /// ```
 #[must_use]
 pub fn rate_reservation(tariff: &Tariff, reservation: &Reservation) -> Rated {
-    // A window that ends before it starts is a fault in whoever wrote the
-    // record, and it is the one input `Chargeable::new` refuses here — a
-    // reservation of *no* duration is well-formed and still owes a flat fee.
-    //
-    // Rated over the collapsed window rather than returned empty: a reversed
-    // window prices no minutes, but a `FLAT` reservation fee has no duration in
-    // it and is owed either way, and returning an empty `Rated` charged nothing
-    // and said nothing — a silent zero for a document that is visibly broken
-    // (D250). The note travels with the record so the fault is answerable.
+    // A window that ends before it starts is rated as empty, with a note: no minutes, but a `FLAT`
+    // fee is still owed.
     let mut reversed = None;
     let window = if reservation.to < reservation.from {
         reversed = Some(RatingNote::ReservationWindowReversed {
@@ -1758,9 +1367,7 @@ pub fn rate_reservation(tariff: &Tariff, reservation: &Reservation) -> Rated {
         reservation.to
     };
 
-    // One interval, no energy, and `Activity::Charging` so that the `TIME`
-    // dimension is the one it feeds — `PARKING_TIME` is the vehicle's own
-    // demand and a reservation has no vehicle on it yet.
+    // One interval without energy, as `Activity::Charging`, so that it feeds the `TIME` dimension.
     let Ok(window) = Chargeable::new(vec![Period::charging(
         reservation.from,
         window,
@@ -1781,35 +1388,19 @@ pub fn rate_reservation(tariff: &Tariff, reservation: &Reservation) -> Rated {
     rated
 }
 
-/// One [`Line`] per accumulator that priced anything, and a note for each that
-/// could not.
-///
-/// Split out of [`rate_with`] because it is where the crate's one *arithmetic*
-/// door lives — see [`usable_amount`] — rather than because of its length.
+/// One [`Line`] per accumulator that priced anything, and a note for each that could not.
 fn lines_of(accumulators: Vec<Accumulator>, notes: &mut Vec<RatingNote>) -> Vec<Line> {
     accumulators
         .into_iter()
         .filter(|acc| !acc.quantity.is_zero())
         .filter_map(|acc| {
-            // Multiply, then divide. `price × seconds / 3600` is exact wherever
-            // the arithmetic allows it to be; `price × (seconds / 3600)` has
-            // already lost the last digits to a repeating decimal — which is
-            // why `base_quantity` is the figure the amount comes from and
-            // `quantity` is the one a driver reads.
+            // Multiply, then divide: `price × seconds / 3600` is exact wherever it can be,
+            // `price × (seconds / 3600)` is not.
             let per_display_unit = Line::base_units_per_unit(acc.dimension);
             let billed = acc.quantity;
-            // …and checked, because `Decimal` **panics** on overflow rather
-            // than saturating. `Energy` is bounded at its own door, so the
-            // quantity here is a measurement; a price is not a measurement, has
-            // no natural bound, and arrives on a partner's tariff (D305).
-            //
-            // The check is on what the line *feeds*, not only on the product:
-            // every figure this crate derives afterwards is an amount times its
-            // own VAT factor — `exact_bases` multiplies, `split_tax` divides,
-            // `bound` moves a limb by it — and the totals are sums of at most
-            // one line per [`Dimension`]. So a line is one this crate can carry
-            // when its **gross** leaves room for the other three, and that is
-            // provable here rather than hoped for downstream.
+            // `Decimal` panics on overflow, and a partner's price has no natural bound.
+            // `usable_amount` leaves room for the VAT factor and for the lines of the other three
+            // dimensions, so no later sum overflows.
             let Some(amount) = usable_amount(billed, acc.price, acc.vat) else {
                 notes.push(RatingNote::PriceOutOfRange {
                     dimension: acc.dimension,
@@ -1831,11 +1422,6 @@ fn lines_of(accumulators: Vec<Accumulator>, notes: &mut Vec<RatingNote>) -> Vec<
 }
 
 /// The rating, over a session or over a reservation.
-///
-/// One function because the arithmetic is one arithmetic — the per-dimension
-/// selection, the thresholds, `step_size`, the tax breakdown. Two spellings of
-/// it would eventually be two answers, which is the drift this crate exists to
-/// prevent.
 fn rate_with(
     tariff: &Tariff,
     session: &Chargeable,
@@ -1866,17 +1452,12 @@ fn rate_with(
         let seconds = Decimal::from(period.seconds());
 
         for &dimension in &dimensions {
-            // In the dimension's *base* unit: kWh for energy, whole seconds for
-            // the two time dimensions, one for a flat fee. Time is accumulated
-            // in seconds rather than hours so that the division by 3600 happens
-            // once, after the multiplication by the price — 35 minutes at
-            // 6.00/h is 3.50 exactly that way and 3.4999999999999999999999999998
-            // the other.
+            // In the dimension's base unit. Time is summed in seconds and divided by 3600 once,
+            // after the price is applied: 35 minutes at 6.00/h are 3.50 exactly.
             let quantity = match dimension {
                 Dimension::Energy => period.energy.kwh(),
-                // Which of the two time dimensions a period feeds — and the
-                // one case where it feeds neither, because the operator was
-                // the party not delivering. See `Activity`.
+                // Which time dimension a period feeds. Neither when the operator withheld the
+                // power; see `Activity`.
                 Dimension::Time | Dimension::ParkingTime => {
                     if Dimension::pricing(period.activity) == Some(dimension) {
                         seconds
@@ -1891,10 +1472,7 @@ fn rate_with(
                 continue;
             }
 
-            // The per-dimension question `[OCPI 2.3.0 §Tariff]` asks, rather
-            // than "which element matches" — see the module documentation for
-            // the tariff shape that makes the difference the whole session's
-            // energy.
+            // Per dimension, not per element `[OCPI 2.3.0 §Tariff]`; see the module documentation.
             if let Some((_, component)) = matching_component(tariff, dimension, &state) {
                 if dimension == Dimension::Flat {
                     flat_charged = true;
@@ -1909,8 +1487,8 @@ fn rate_with(
         elapsed_seconds += period.seconds();
     }
 
-    // A flat fee that went unmatched early and matched later was charged, so
-    // the tally is a period that was overtaken rather than a fee that was lost.
+    // A flat fee that matched only in a later period was charged, so it is not reported as
+    // unpriced.
     if flat_charged {
         unpriced.retain(|tally| tally.dimension != Dimension::Flat);
     }
@@ -1921,17 +1499,8 @@ fn rate_with(
         base_quantity: tally.base_quantity,
     }));
 
-    // The minutes the operator withheld. Named rather than absent: see
-    // `RatingNote::WithheldNotPriced`.
-    //
-    // Counted off the session's **own** periods rather than off the subdivided
-    // ones, and through `Chargeable::withheld_seconds` rather than beside it. A
-    // threshold cut divides a period; it does not change what the record says
-    // happened in it, so "across how many periods" is a fact about the record
-    // and not about this function's working list. The figure had two spellings
-    // — the method, which said what it meant and had no caller, and this loop,
-    // which had the caller and said it again — and two spellings of one rule is
-    // the drift the whole crate exists to prevent (D261).
+    // The minutes the operator withheld, counted over the session's own periods: a threshold cut
+    // does not change how many there were.
     let withheld_periods = session
         .periods()
         .iter()
@@ -1944,37 +1513,24 @@ fn rate_with(
         });
     }
 
-    // `[REA 6-A §3.1]` bounds a **measured value**, and the instrument that
-    // measures it is the station's clock. A reservation's window is not one: it
-    // ran before the cable went in, no meter observed it, and what stands behind
-    // it is the operator's own record of when the point was held. `emob_cdr`
-    // already says so where it declines to gate the reservation on the evidence
-    // — *"no meter measured it, and the Eichrecht gates are about measured
-    // values"* — and this is the same sentence, kept here rather than
-    // contradicted: a two-minute reservation was losing its `TIME` line to a
-    // sixty-second floor, over a regulation that does not reach it, with a note
-    // telling the payer the station's clock was why (D257).
+    // `[REA 6-A §3.1]` bounds what the station's clock measures. A reservation is timed by the
+    // operator's own record, so the floor does not apply to it.
     if reserving.is_none() {
         drop_durations_below_resolution(&mut accumulators, session.clock, &mut notes);
     }
 
-    // `step_size` is a property of the **session**, once per family, and it is
-    // applied here rather than per line for that reason
-    // `[OCPI 2.3.0 §mod_cdrs_step_size]`. Rounding each price up to its own
-    // block over-bills every tiered tariff; rounding each *period* up would
-    // bill a two-hour session eight times over. See `apply_step_sizes`.
+    // `step_size` applies once per session and family, not per price or period
+    // `[OCPI 2.3.0 §mod_cdrs_step_size]`.
     apply_step_sizes(&mut accumulators, &mut notes);
 
     let mut lines = lines_of(accumulators, &mut notes);
-    // Stable, so a tier keeps the order it was first charged in, inside the
-    // dimension order `[AFIR Art. 5(4)]` prescribes.
+    // Stable, so a tier keeps the order it was first charged in, inside the order of
+    // `[AFIR Art. 5(4)]`.
     lines.sort_by_key(|l| l.dimension);
 
-    // The bound is computed against the record that already exists, because
-    // `[OCPI 2.3.0 §mod_tariffs_pricelimit_class]` states one ceiling before
-    // taxes and one after and both bind — so answering it needs the tax
-    // breakdown, which is a property of the lines. Built unadjusted, then
-    // adjusted: there is no order in which the two can be computed together.
+    // Built unadjusted first: the bounds before and after taxes both bind
+    // `[OCPI 2.3.0 §mod_tariffs_pricelimit_class]`, and answering them needs the tax breakdown of
+    // the lines.
     let mut rated = Rated {
         lines,
         currency: tariff.currency,
@@ -1996,17 +1552,10 @@ fn rate_with(
     rated
 }
 
-/// Drop a time dimension the station's own clock cannot resolve.
+/// Drop a time dimension the station's own clock cannot resolve `[REA 6-A §3.1]`.
 ///
-/// A duration below the shortest billable span is not a measured value an
-/// invoice may use `[REA 6-A §3.1]`: *"Messwerte unterhalb der kürzest
-/// möglichen Zeitspanne werden nicht für Abrechnungszwecke verwendet."*
-///
-/// Judged per dimension over what was actually charged for — half a minute of
-/// occupancy after a half-hour charge is half a minute, not the session's whole
-/// length — and judged on the whole of it rather than per period, because the
-/// floor is on the measurement and a session sampled every second still
-/// measured its minutes.
+/// Judged per dimension on everything charged for, not per period: a session sampled every
+/// second still measured its minutes.
 fn drop_durations_below_resolution(
     accumulators: &mut Vec<Accumulator>,
     clock: ClockResolution,
@@ -2030,7 +1579,7 @@ fn drop_durations_below_resolution(
     }
 }
 
-/// What is worth saying about a tariff **before** a session is touched — facts
+/// What is worth saying about a tariff before a session is touched — facts
 /// about the document rather than about the arithmetic.
 fn preflight(tariff: &Tariff) -> Vec<RatingNote> {
     let mut notes = Vec::new();
@@ -2042,8 +1591,8 @@ fn preflight(tariff: &Tariff) -> Vec<RatingNote> {
                 restrictions: element.restrictions.unevaluable.clone(),
             });
         }
-        // The one restriction whose answer is not a function of the session.
-        // See `RatingNote::PowerJudgedPerPeriod`.
+        // The answer to this restriction depends on the slicing. See
+        // `RatingNote::PowerJudgedPerPeriod`.
         if element.restrictions.min_power_kw.is_some()
             || element.restrictions.max_power_kw.is_some()
         {
@@ -2053,17 +1602,8 @@ fn preflight(tariff: &Tariff) -> Vec<RatingNote> {
                 max_kw: element.restrictions.max_power_kw,
             });
         }
-        // A rate at or below −100 % makes the gross-to-net factor zero or
-        // negative, so no *positive* gross corresponds to a positive net. Said
-        // once here, rather than discovered by `tax_summary` where there is
-        // nowhere to put it.
-        //
-        // On **both** bases that read a rate. It used to be gross tariffs only,
-        // on the argument that the factor is a divisor there — true, and beside
-        // the point: on net prices the same factor is the slope by which a
-        // movement reaches the gross, and at zero the gross does not move, so a
-        // gross bound the operator published could not be reached (D295). A
-        // party outside a tax regime never reads the rate at all.
+        // A rate at or below −100 % has no net-and-tax split, on net and on gross prices alike. A
+        // party outside a tax regime never reads the rate.
         if tariff.tax_included != TaxIncluded::NotApplicable {
             for component in &element.components {
                 if let Some(rate) = component.vat
@@ -2114,18 +1654,9 @@ impl Thresholds {
                 .extend(r.min_duration_s.into_iter().chain(r.max_duration_s));
             out.clock.extend(r.start_time.into_iter().chain(r.end_time));
             out.date.extend(r.start_date.into_iter().chain(r.end_date));
-            // A weekday restriction changes which element applies at **local
-            // midnight**, on every day the period spans — and unlike a
-            // `start_date`, it names no date to cut at. Without this a session
-            // running from Friday 23:00 to Saturday 01:00 in one period is
-            // priced for two hours at Friday's rate under a weekday tariff —
-            // the one threshold with no value in the tariff to cut at, and
-            // invisible, because nothing fails to match.
-            //
-            // Midnight is a `start_time`-shaped cut rather than a date-shaped
-            // one, so it goes in with the clock thresholds and the day walk in
-            // `clock_cut_offsets` puts one at the start of every day the period
-            // touches.
+            // A weekday restriction changes at local midnight and names no date to cut at, so
+            // midnight is added as a clock threshold: `clock_cut_offsets` then cuts every day the
+            // period touches.
             if !r.days_of_week.is_empty() {
                 out.clock.push(time::Time::MIDNIGHT);
             }
@@ -2134,58 +1665,19 @@ impl Thresholds {
     }
 }
 
-/// Cut every period wherever a tariff threshold falls inside it.
+/// Cut every period wherever a tariff threshold falls inside it, so that the price does not
+/// depend on how the session was sliced.
 ///
-/// # Why this is not the caller's job
+/// Thresholds are energy, duration, [`Restrictions::start_time`], [`Restrictions::end_time`],
+/// the midnights of [`Restrictions::start_date`] and [`Restrictions::end_date`], and every
+/// local midnight where [`Restrictions::days_of_week`] is set.
 ///
-/// A tariff's energy and duration restrictions are read against what the
-/// session has done **so far**, which is what makes tiers tier. Judged only at
-/// the start of each period, the tier boundary lands wherever the caller's
-/// periods happen to land: hand [`rate`] one period of 15 kWh under "the first
-/// 10 kWh at 0.39, the rest at 0.59" and all fifteen are charged at 0.39, and
-/// hand it the same session as three periods of five and it charges ten and
-/// five correctly. A price that depends on the granularity of the input is not
-/// a price.
+/// Energy is exact at an energy threshold, time is exact at a clock threshold, and the other
+/// quantity is apportioned assuming constant power. The pieces are differences of cumulative
+/// values and add up to the original exactly.
 ///
-/// So the thresholds themselves become the cut points, and the answer stops
-/// depending on how the session was sliced.
-///
-/// **The wall clock is one of them**, and in this market the common one: "0.30
-/// from 22:00" restricts *when the period is* and fails the same way judged only
-/// at a period's start. [`Restrictions::start_time`], [`Restrictions::end_time`],
-/// the midnight a [`Restrictions::start_date`] or [`Restrictions::end_date`]
-/// turns on, and — because a weekday changes at midnight and names no date to
-/// cut at — every local midnight a [`Restrictions::days_of_week`] period spans,
-/// all cut on equal footing with the kilowatt-hours. Read off the local clock
-/// the period carries, because that is the frame [`matches_restrictions`] judges
-/// them in, and on every day the period spans.
-///
-/// # What is divided exactly, and what is divided proportionally
-///
-/// **Energy is exact at an energy threshold.** A cut at a 10 kWh threshold puts
-/// exactly 10 kWh before it, whatever the arithmetic of the surrounding period —
-/// and the sub-periods' energies are differences of cumulative values, so they
-/// telescope back to the original total to the last digit, the same construction
-/// the quarter-hour split uses.
-///
-/// **Time is exact at a clock threshold**, for the mirror-image reason: a 22:00
-/// boundary is 22:00, and it is the energy either side of it that is
-/// apportioned. Splitting a quarter hour at a kilowatt-hour boundary — or a
-/// kilowatt-hour at a clock boundary — assumes constant power across it, which a
-/// tapering charge curve does not deliver; the residual is under a second of a
-/// per-minute fee, and the alternative — sub-second period boundaries — would
-/// lose whole seconds to `whole_seconds()` and stop the durations summing.
-///
-/// **And the energy is exact even where the second is not there to hold it.** A
-/// period can be shorter than the time it takes to cross a threshold — a second
-/// of a 350 kW charge is a tenth of a kilowatt-hour — and then the instant the
-/// register passes it rounds onto the period's own start or end. The cut is
-/// placed anyway, on the register: the slice it opens is degenerate in time and
-/// exact in kilowatt-hours, because the energy is the quantity being tiered and
-/// a boundary dropped for want of a second reprices the whole slice in the tier
-/// it began in (D221). Where the period has an interior second the cut takes it,
-/// so both pieces keep a duration and an average power a restriction can be
-/// judged against.
+/// A period can be too short to hold a threshold in whole seconds. The cut is made all the
+/// same: one piece then has no duration and the exact energy.
 fn subdivide_at_thresholds(tariff: &Tariff, periods: &[Period]) -> Vec<Period> {
     let thresholds = Thresholds::of(tariff);
     if thresholds.is_empty() {
@@ -2216,17 +1708,10 @@ fn subdivide_at_thresholds(tariff: &Tariff, periods: &[Period]) -> Vec<Period> {
         elapsed_seconds += seconds;
     }
 
-    // The property the whole function rests on: cutting a session divides it,
-    // it does not change it.
+    // Cutting a session divides it and does not change it.
     //
-    // Compared at `APPORTIONED_SCALE`, and the reason is `Decimal`'s own
-    // mantissa rather than this arithmetic. Every energy the workspace produces
-    // is quoted to that scale or coarser — `emob_core::apportion` is what makes
-    // that true — and there the two sums are equal digit for digit. A caller
-    // may hand over a period whose energy already spends all ninety-six bits on
-    // a repeating fraction, and two of *those* cannot be added exactly by any
-    // arithmetic: the pieces would then differ from the whole in the last place
-    // and no code here would be at fault.
+    // Compared at `APPORTIONED_SCALE`: a caller may pass an energy that already uses all
+    // ninety-six bits of `Decimal`, and two such values cannot be added exactly.
     debug_assert_eq!(
         out.iter()
             .map(|p| p.energy)
@@ -2244,12 +1729,8 @@ fn subdivide_at_thresholds(tariff: &Tariff, periods: &[Period]) -> Vec<Period> {
     out
 }
 
-/// Every threshold that falls inside one period, as an offset in whole seconds
-/// from its start and the cumulative register value there.
-///
-/// Unsorted and unfiltered — two thresholds can land in the same second and
-/// disagree about how much had been delivered by it, which is [`usable_cuts`]'s
-/// business.
+/// Every threshold inside one period, as an offset in whole seconds from its start and the
+/// cumulative register value there. Unsorted and unfiltered; see [`usable_cuts`].
 fn cuts_inside(
     tariff: &Tariff,
     thresholds: &Thresholds,
@@ -2267,9 +1748,8 @@ fn cuts_inside(
         return cuts;
     }
 
-    // A duration threshold and a wall-clock threshold are the same kind of cut
-    // — an offset into the period — and the energy at either is apportioned the
-    // same way.
+    // A duration threshold and a wall-clock threshold are both offsets into the period, and the
+    // energy at either is apportioned the same way.
     let by_offset = |offset: u64, cuts: &mut Vec<(u64, Decimal)>| {
         if offset > 0 && offset < seconds {
             cuts.push((
@@ -2305,46 +1785,15 @@ fn cuts_inside(
     cuts
 }
 
-/// The cuts that leave both the clock and the register running forwards, in
-/// order, each dividing something.
+/// The cuts that leave both the clock and the register running forwards, in order, each
+/// dividing something.
 ///
-/// An energy threshold and a duration threshold can land in the same second and
-/// disagree about how much had been delivered by it, and a piece whose energy
-/// ran backwards would be a negative quantity — so the sweep keeps the first of
-/// any such pair and drops the rest. The window it gives up is under a second
-/// either way.
+/// An energy and a duration threshold can land in the same second and disagree about the energy
+/// delivered by then; the first of the two is kept. A cut that divides the energy is kept even
+/// where it divides no whole second.
 ///
-/// # The clock may stand still where the register does not
-///
-/// An energy threshold falls at an instant, and in a period short enough — a
-/// second of a 350 kW charge, a slice cut at a state change — that instant
-/// rounds onto the period's own start or end. Requiring the cut to advance the
-/// clock dropped it, and the whole period was then priced in the tier it began
-/// in: a two-second slice carrying the fourth kilowatt-hour of "the first 4 kWh
-/// at 0.30" charged all of it at 0.30, and the same session sliced more coarsely
-/// did not — a price that depends on the granularity of the input, which is the
-/// failure the cuts exist to remove (D221).
-///
-/// So a cut that divides the *energy* is kept even where it divides no second,
-/// and the slice it opens is degenerate in time and exact in kilowatt-hours. The
-/// energy is the quantity being tiered; the second it fell in is not one the
-/// period can resolve, and rounding it away is the residual `[REA 6-A §3.1]`
-/// already bounds.
-///
-/// # …and what such a slice cannot be priced by
-///
-/// A slice with no duration has no average power, so an element restricting on
-/// one cannot price it — [`matches_restrictions`] refuses rather than guessing,
-/// and the energy is reported as [`RatingNote::Unpriced`] with its quantity and
-/// its instant.
-///
-/// That is the trade taken deliberately. The alternative is the behaviour this
-/// replaced: drop the cut for want of a second, and price the whole period in
-/// the tier it began in — silently, at a total that depends on how finely the
-/// input happened to be sliced. A quantity nobody priced is a line somebody
-/// answers for; a quantity priced in the wrong tier is not, and the note beside
-/// it (`RatingNote::PowerJudgedPerPeriod`) already says that a power restriction
-/// makes the total a function of the resolution.
+/// A piece without a duration has no average power, so an element that restricts on power
+/// cannot price it. Its energy is reported as [`RatingNote::Unpriced`].
 fn usable_cuts(
     cuts: &[(u64, Decimal)],
     seconds: u64,
@@ -2374,12 +1823,9 @@ fn usable_cuts(
 
 /// One period as the slices its cuts divide it into.
 ///
-/// The energies are **differences of cumulative values**, so the pieces
-/// telescope back to the period's own energy exactly. The last piece ends at the
-/// period's own end rather than at a whole-second offset, for the same reason —
-/// and a period nothing cuts is passed through untouched, because `seconds`
-/// truncates and rebuilding a whole period out of whole seconds would lose the
-/// sub-second remainder of one that has one.
+/// The energies are differences of cumulative values and add up exactly. The last piece ends at
+/// the period's own end, and an uncut period is passed through, because whole seconds would
+/// lose a sub-second remainder.
 fn divide(
     period: &Period,
     cuts: &[(u64, Decimal)],
@@ -2416,24 +1862,12 @@ fn divide(
     });
 }
 
-/// The offsets, in whole seconds from the period's start, at which a wall-clock
-/// restriction changes which element applies.
+/// The offsets, in whole seconds from the period's start, at which a wall-clock restriction
+/// changes which element applies.
 ///
-/// Computed in the **tariff's own zone**, because that is the frame
-/// [`matches_restrictions`] judges the times and dates in — a cut in any other
-/// would split a period into two pieces that price identically and leave the
-/// real boundary uncut. Every local day the period spans is walked: an
-/// overnight session crosses `22:00` and `06:00` on different dates.
-///
-/// # A clock change is not an edge case here, it is a Sunday
-///
-/// A civil time is not an instant. On the autumn fold the wall clock passes
-/// `02:30` twice, an hour apart, and a night tariff switching there switches
-/// twice — so [`TimeZone::instants_at`] returns both and both are cut. On the
-/// spring gap it passes once, at the transition itself. Getting this wrong
-/// leaves an hour of one Sunday a year priced at the wrong rate, which is the
-/// kind of error that is never found because nobody re-reads a bill from the
-/// last weekend in October.
+/// Computed in the tariff's zone for every local day the period spans. When the clocks go back,
+/// `02:30` occurs twice and both are cut; when they go forward, the cut is at the transition.
+/// See [`TimeZone::instants_at`].
 fn clock_cut_offsets(
     zone: &TimeZone,
     times: &[time::Time],
@@ -2450,11 +1884,12 @@ fn clock_cut_offsets(
 
     let mut out = Vec::new();
     let mut push_if_inside = |candidate: time::OffsetDateTime| {
-        if candidate > period.start
-            && candidate < period.end
-            && let Ok(seconds) = u64::try_from((candidate - period.start).whole_seconds())
-        {
-            out.push(seconds);
+        if candidate > period.start && candidate < period.end {
+            // Up to the next whole second: a cut before the boundary leaves the
+            // piece after it starting in the old price, and that is what is matched.
+            let into = candidate - period.start;
+            let up = i64::from(into.subsec_nanoseconds() > 0);
+            out.extend(u64::try_from(into.whole_seconds() + up));
         }
     };
 
@@ -2488,17 +1923,8 @@ fn clock_cut_offsets(
 
 /// How many whole seconds into a period `delta` kWh of its `energy` lands.
 ///
-/// Kept **inside** the period wherever the period has an inside — a whole
-/// second strictly between its ends. The caller has already established that
-/// the threshold falls within the period's energy, so the boundary is real; it
-/// is the second it fell in that a coarse clock cannot name, and pushing it to
-/// the nearest interior one moves the boundary by under a second while leaving
-/// both pieces with a duration, and therefore with an average power a
-/// restriction can be judged against.
-///
-/// A period of one second or less has no interior, and there the answer is 0 or
-/// `seconds`: the piece is degenerate in time and exact in kilowatt-hours, which
-/// is the trade the cut is worth making (D221).
+/// Kept strictly between the period's ends where it has a whole second between them, so both
+/// pieces keep a duration and an average power. Otherwise the answer is 0 or `seconds`.
 fn seconds_for(delta: Decimal, energy: Decimal, seconds: u64) -> u64 {
     use rust_decimal::prelude::ToPrimitive as _;
     let offset = (Decimal::from(seconds) * delta / energy)
@@ -2522,10 +1948,8 @@ fn i64_of(seconds: u64) -> i64 {
 
 /// A dimension charged at one price, accumulating across periods.
 ///
-/// `quantity` is in the dimension's **base** unit — kWh for energy, seconds for
-/// the two time dimensions, one for a flat fee — which is also the unit
-/// `step_size` is expressed in for time. The conversion to the displayed unit
-/// happens once, at the end, after the multiplication by the price.
+/// `quantity` is in the dimension's base unit: kWh, seconds or one. That is also the unit
+/// `step_size` has for time.
 struct Accumulator {
     dimension: Dimension,
     price: Decimal,
@@ -2534,10 +1958,9 @@ struct Accumulator {
     quantity: Decimal,
     /// The index of the last period that fed this accumulator.
     ///
-    /// `[OCPI 2.3.0 §mod_cdrs_step_size]` rounds a session's total with the
-    /// step size of "the last relevant Price Component", which on a tariff that
-    /// switches back — day, night, day again — is not the last accumulator in
-    /// this list. So the order is recorded rather than inferred from position.
+    /// A session's total is rounded with the step size of "the last relevant Price Component"
+    /// `[OCPI 2.3.0 §mod_cdrs_step_size]`. On a tariff that switches back (day, night, day) that is
+    /// not the last accumulator in the list.
     last_period: usize,
 }
 
@@ -2600,28 +2023,11 @@ fn accumulate(
     }
 }
 
-/// The VAT rate a minimum or maximum inherits.
+/// The VAT rate a minimum or maximum inherits: that of the largest line by amount.
 ///
-/// # Two cases, and the second is the one that bites
-///
-/// Normally it is the rate of the **largest line by amount**, because a minimum
-/// charge is economically more of whatever the session mostly was. That is a
-/// choice rather than a derivation, which is why [`Adjustment::vat`] is a field
-/// a reader can see and an accountant can argue with.
-///
-/// But a minimum charge is at its most load-bearing on a session with **no
-/// lines at all** — a driver who plugged in, drew nothing and left — and there
-/// the largest line does not exist. Falling back to `None` there put the whole
-/// minimum charge in the zero-rate group: a €0.50 minimum on a 19 % tariff came
-/// out as €0.50 net and €0.00 tax, which is an invoice that under-declares its
-/// own VAT.
-///
-/// So with no lines the rate comes from the tariff's own components, when they
-/// agree on one — [`Tariff::vat_basis`], which is the same question the OCPI and
-/// OCPP crossings ask, asked through the same function rather than reimplemented
-/// here. Where the components state nothing, or disagree, there is no rate
-/// anybody wrote down and `None` is the honest answer: a tariff mixing rates and
-/// charging a minimum for nothing has a question for its author.
+/// Without lines, as when a driver plugs in and draws nothing, it is the one rate all of the
+/// tariff's components agree on ([`Tariff::vat_basis`]). Where they state none or disagree,
+/// there is no rate and the answer is `None`.
 fn adjustment_vat(tariff: &Tariff, lines: &[Line]) -> Option<Decimal> {
     if let Some(largest) = lines.iter().max_by_key(|l| l.amount.abs()) {
         return largest.vat;
@@ -2629,15 +2035,11 @@ fn adjustment_vat(tariff: &Tariff, lines: &[Line]) -> Option<Decimal> {
     tariff.vat_basis().stated()
 }
 
-/// The categories a bound is drawn from, **largest first**, with the one
-/// [`adjustment_vat`] chose at the front.
+/// The categories a bound is drawn from: the one [`adjustment_vat`] chose, then the others,
+/// largest first.
 ///
-/// One walk, shared by the two things that must agree about it: [`bound`], which
-/// solves how far a limit moves the total, and [`Rated::adjustment_parts`],
-/// which says where the movement lands. Two spellings of this order would be a
-/// document that states a different split from the one the price was computed
-/// against — the drift this crate exists to prevent, at the last seam it has
-/// left (D284).
+/// Shared by [`bound`], which solves how far a limit moves the total, and
+/// [`Rated::adjustment_parts`], which says where the movement lands.
 fn categories_for_bound(
     lines: &[Line],
     chosen: Option<Decimal>,
@@ -2660,54 +2062,18 @@ fn categories_for_bound(
     held
 }
 
-/// What one unit of movement in the lines' own basis does to the **other**
-/// basis, for a movement that lands in the category `vat` names.
-///
-/// `None` where the question has no answer: a gross amount is
-/// `net × (1 + rate/100)`, so at exactly −100 % the factor is zero and no net
-/// grosses up to it. The limb that needed it does not bind, which is what this
-/// function returning `None` makes the caller do — the same hole
-/// [`Rated::split_tax`] reports rather than dividing into.
-/// Whether a VAT rate has a net-and-tax split at all.
-///
-/// A gross amount is `net × (1 + rate/100)`. The factor is what every figure in
-/// this module is derived through — `split_tax` divides by it, `exact_bases`
-/// multiplies by it, and [`per_unit_in_other_basis`] is it — so the one
-/// predicate worth stating is whether it is **strictly positive**. At zero no
-/// positive gross corresponds to a positive net; below zero the correspondence
-/// runs backwards. Either way the document is one nobody can file, and
-/// [`RatingNote::VatRateNotUsable`] says so.
-///
-/// One function, because the alternative is what this module keeps finding: two
-/// readings of one field, and the stricter one living wherever somebody
-/// remembered to write it.
 /// The largest figure this module lets any total reach.
 ///
-/// # Why there is one at all
-///
-/// `Decimal` **panics** on overflow rather than saturating, and both operands of
-/// every multiplication here arrive from a partner: the quantity on a charge
-/// detail record, the price and the published limits on a tariff. A figure near
-/// `Decimal::MAX` does not produce a wrong invoice, it takes the process down
-/// mid-settlement (D305).
-///
-/// # Why a quarter
-///
-/// A [`Rated`] holds at most one line per [`Dimension`] and there are four of
-/// them, and every total this module states is a sum of those lines in one
-/// basis or the other — the widest being the gross, each line's amount at its
-/// own VAT factor. A figure under `Decimal::MAX / 4` can therefore be summed
-/// with any three others of its kind, which is what lets the check live at the
-/// two doors below rather than at every multiplication downstream of them.
+/// `Decimal` panics on overflow, and quantities, prices and limits can come from a partner. A
+/// [`Rated`] has at most one line per [`Dimension`], of which there are four, so figures under
+/// `Decimal::MAX / 4` can always be summed.
 fn headroom() -> Decimal {
     const DIMENSIONS: u64 = 4;
     Decimal::MAX / Decimal::from(DIMENSIONS)
 }
 
-/// A line's amount, where every figure derived from it is representable.
-///
-/// [`None`] where it is not, which is the whole of what the caller needs: the
-/// dimension goes unbilled and [`RatingNote::PriceOutOfRange`] says why.
+/// A line's amount, where every figure derived from it can be represented. With [`None`] the
+/// dimension is not billed and [`RatingNote::PriceOutOfRange`] says why.
 fn usable_amount(base_quantity: Decimal, price: Decimal, vat: Option<Decimal>) -> Option<Decimal> {
     let amount = base_quantity.checked_mul(price)?;
     (fits(amount, vat)).then_some(amount)
@@ -2723,9 +2089,7 @@ fn fits(amount: Decimal, vat: Option<Decimal>) -> bool {
 
 /// Whether either published bound is one this crate cannot answer, noting it.
 ///
-/// Refusing **both** limits where one is unanswerable is deliberate: an
-/// adjustment computed against half a pair of bounds is a price neither the
-/// operator nor the partner published (D305).
+/// Both limits are then left unapplied: half a pair of bounds is a price nobody published.
 fn refuses_its_own_limits(
     tariff: &Tariff,
     vat: Option<Decimal>,
@@ -2746,13 +2110,9 @@ fn refuses_its_own_limits(
     refused
 }
 
-/// Whether a published bound is one this crate can answer.
-///
-/// The second door, and the same argument as the first. A `PriceLimit` is a
-/// figure a *partner* publishes, `[OCPI 2.3.0 §mod_tariffs_pricelimit_class]`
-/// puts no ceiling on it, and answering one moves a total through the VAT
-/// factor — so a limit near `Decimal::MAX` reaches `split_tax` as an amount
-/// nothing can gross up, and `Decimal` panics rather than saying so.
+/// Whether a published bound is one this crate can answer. OCPI sets no ceiling on it
+/// `[OCPI 2.3.0 §mod_tariffs_pricelimit_class]`, and one near `Decimal::MAX` would overflow in
+/// `split_tax`.
 fn is_carryable_limit(limit: crate::tariff::PriceLimit, vat: Option<Decimal>) -> bool {
     [limit.before_taxes, limit.after_taxes]
         .into_iter()
@@ -2764,66 +2124,32 @@ fn is_usable_vat(rate: Decimal) -> bool {
     Decimal::ONE + rate / HUNDRED > Decimal::ZERO
 }
 
+/// How far one unit in the basis the lines are quoted in moves the other basis.
 fn per_unit_in_other_basis(basis: TaxIncluded, vat: Option<Decimal>) -> Decimal {
     let factor = Decimal::ONE + vat.unwrap_or(Decimal::ZERO) / HUNDRED;
     match basis {
-        // Net lines: one net unit moves the gross by the factor — for **any**
+        // Net lines: one net unit moves the gross by the factor — for any
         // factor, including zero, because a multiplication has no hole in it.
         TaxIncluded::No => factor,
         // Gross lines: one gross unit moves the net by its reciprocal.
         TaxIncluded::Yes if !factor.is_zero() => Decimal::ONE / factor,
-        // …and the one rate that has no reciprocal is the one
-        // [`Rated::split_tax`] reports **whole** rather than dividing into: at
-        // exactly −100 % no net grosses up to a non-zero amount, so the amount
-        // is its own net and a unit of one basis moves the other by one. Said
-        // here the same way it is said there, because two readings of one field
-        // is what this whole module is built to prevent.
+        // At exactly −100 % the amount is its own net, as in [`Rated::split_tax`], so one unit
+        // moves the other basis by one.
         TaxIncluded::Yes | TaxIncluded::NotApplicable => Decimal::ONE,
     }
 }
 
-/// How far the total has to move, in the lines' **own** basis, to move the
-/// *other* basis by `wanted`.
+/// How far the total has to move, in the lines' own basis, to move the other basis by `wanted`.
+/// A lift is positive, a cut negative.
 ///
-/// Signed the way the movement is: a lift is positive, a cut negative.
+/// A lift lands in one category ([`adjustment_vat`]), so it is a division by that category's
+/// factor. Where that factor is not positive there is no answer.
 ///
-/// # A lift is one factor and a cut is a walk
-///
-/// A lift lands entirely in the category the bound is attributed to
-/// ([`adjustment_vat`]), because adding to a category can never take it below
-/// zero — so one factor answers it, which is the division this used to be.
-///
-/// A cut deeper than that category's own lines continues into the next, and the
-/// next has a different rate. The other basis is therefore **piecewise-linear**
-/// in how deep the cut goes, with a slope change at each category boundary, and
-/// the inversion walks [`categories_for_bound`] spending each category's room
-/// until the remainder fits inside the one it has reached. That is the same
-/// walk [`Rated::adjustment_parts`] then places the movement along, so the
-/// price and the document are computed against one order (D284).
-///
-/// # …and what it refuses to invert
-///
-/// The walk is an inversion, and an inversion needs the function to be
-/// **monotone**. A VAT rate below −100 % makes the other basis move the *other
-/// way* as the cut deepens — cut further and the gross goes up — and a
-/// piecewise function with a descending segment has no unique answer to "how
-/// deep a cut reaches this target". That limb does not bind, and the ordinary
-/// one in the tariff's own basis still does.
-///
-/// A rate of exactly −100 % is **not** that case and used to be treated as it.
-/// On net lines the gross is `net × 0`, which is a multiplication with no hole
-/// in it: the walk spends that category and moves on, because cutting there
-/// changes the gross by nothing. Refusing it dropped the whole limb — so a
-/// tariff quoting net prices, carrying one component at −100 % and publishing a
-/// gross `max_price`, was **not capped at all** and charged a driver above a
-/// ceiling the operator had published, which is the failure this function exists
-/// to prevent (D295). [`preflight`] never raised a note about it either, on the
-/// same reasoning that makes the arithmetic fine: net prices multiply, and zero
-/// multiplies.
-///
-/// A **lift** still needs a strictly positive slope, because it is a division
-/// and it lands in one category: adding to a category whose gross slope is zero
-/// never reaches a gross target, whatever is added.
+/// A cut deeper than its category continues into the next, which has another rate. The walk
+/// along [`categories_for_bound`] spends each category until the rest fits, as
+/// [`Rated::adjustment_parts`] does. A category at exactly −100 % on net prices is spent
+/// without effect. One below −100 % would move the other basis the wrong way, and then there is
+/// no answer.
 fn movement_reaching(
     wanted: Decimal,
     basis: TaxIncluded,
@@ -2834,7 +2160,7 @@ fn movement_reaching(
         let per = per_unit_in_other_basis(basis, chosen);
         return (per > Decimal::ZERO).then(|| wanted / per);
     }
-    // A descending segment makes the inversion ambiguous. Asked of **every**
+    // A descending segment makes the inversion ambiguous. Asked of every
     // category rather than of the one a solve happens to stop in, because which
     // it stops in is what the solve is for.
     if categories
@@ -2862,16 +2188,11 @@ fn movement_reaching(
         movement += available;
         remaining -= segment;
     }
-    // Cutting everything does not reach the target. The deepest cut there is,
-    // which the caller's clamp then reads as "the whole of the lines".
+    // Cutting everything does not reach the target, so this is the deepest cut there is.
     Some(-movement)
 }
 
 /// One limit, and everything solving its two limbs needs.
-///
-/// A struct rather than eight arguments, because `clippy::too_many_arguments` is
-/// right about this one: `lines_total` and `other_total` are two decimals that
-/// mean opposite things and would sit next to each other in the call.
 struct LimbContext<'a> {
     /// The limit being solved.
     limit: crate::tariff::PriceLimit,
@@ -2881,7 +2202,7 @@ struct LimbContext<'a> {
     own_is_net: bool,
     /// The lines' own total, in their own basis.
     lines_total: Decimal,
-    /// The same session in the basis the lines are **not** quoted in.
+    /// The same session in the basis the lines are not quoted in.
     other_total: Decimal,
     /// Which basis that is.
     basis: TaxIncluded,
@@ -2891,19 +2212,11 @@ struct LimbContext<'a> {
     vat: Option<Decimal>,
 }
 
-/// What one limit's limbs ask for, in the lines' own basis.
-///
-/// Both limbs of a limit are bounds on the same number — the movement the total
-/// needs — so they are returned together and the caller takes the extreme of
+/// What one limit's limbs ask for, in the lines' own basis. The caller takes the extreme of
 /// them.
 ///
-/// A limb with **no answer** is not returned and is not silent: a bound the
-/// tariff publishes and this rating cannot apply is reported as
-/// [`RatingNote::BoundUnreachable`], because swallowing it made that
-/// indistinguishable from a session that was simply inside the bound (D295).
-/// Only where the limb had somewhere to go — a maximum the session is already
-/// under, and a minimum it is already over, ask for no movement at all, and a
-/// note about those would fire on a compliant session.
+/// A limb that asks for a movement and has no answer is reported as
+/// [`RatingNote::BoundUnreachable`].
 fn limb_movements(context: &LimbContext<'_>, notes: &mut Vec<RatingNote>) -> Vec<Decimal> {
     let &LimbContext {
         limit,
@@ -2939,12 +2252,8 @@ fn limb_movements(context: &LimbContext<'_>, notes: &mut Vec<RatingNote>) -> Vec
     out
 }
 
-/// Whether a limit's limb asks for a movement at all.
-///
-/// A maximum binds by **cutting** and a minimum by **lifting**, so a maximum the
-/// session is already under and a minimum it is already over each ask for
-/// nothing. Which of the two a `wanted` of zero is does not matter: neither
-/// moves.
+/// Whether a limit's limb asks for a movement at all: a maximum binds by cutting, a minimum by
+/// lifting.
 const fn binds(kind: AdjustmentKind, wanted: Decimal) -> bool {
     match kind {
         AdjustmentKind::Maximum => wanted.is_sign_negative() && !wanted.is_zero(),
@@ -2952,49 +2261,14 @@ const fn binds(kind: AdjustmentKind, wanted: Decimal) -> bool {
     }
 }
 
-/// Apply the tariff's minimum and maximum, **in both bases**.
+/// Apply the tariff's minimum and maximum, before and after taxes.
 ///
-/// # Two ceilings, not one ceiling in two spellings
+/// Both figures of a limit bind `[OCPI 2.3.0 §mod_tariffs_pricelimit_class]`. With two VAT
+/// rates they are not proportional, and applying one alone can exceed the published maximum of
+/// the other.
 ///
-/// `[OCPI 2.3.0 §mod_tariffs_pricelimit_class]` states a bound before taxes and
-/// a bound after taxes, and says they bind separately:
-///
-/// > As the taxes on a Charging Session might be different for different parts
-/// > of the Session, there might be situations where the maximum cost after
-/// > taxes is reached earlier or later than the maximum price before taxes. So
-/// > as a rule, **they both apply**.
-///
-/// A tariff with one VAT rate makes the two proportional and the distinction
-/// invisible. A tariff with two — a session fee at the standard rate beside
-/// energy at a reduced one — does not, and then a single net ceiling lets the
-/// gross total past the gross ceiling. On the specification's own `max_price`
-/// example that is five cents over a maximum the operator published.
-///
-/// So each limb is turned into the movement it needs **in the basis the lines
-/// are quoted in**, and the binding one is the largest movement for a minimum
-/// and the smallest for a maximum. The limb that matches the tariff's own basis
-/// is exact, because it is a subtraction.
-///
-/// # …and the other limb is a *piecewise* conversion, not a division
-///
-/// Reaching the other basis needs to know what a unit of movement does to it,
-/// and that is a property of the **category the movement lands in**. A lift
-/// lands in one — [`adjustment_vat`]'s answer, a field a reader can see — so
-/// one factor answers it.
-///
-/// A **cut** need not. Where it is deeper than that category's own lines it
-/// continues into the next, and the next one has a different rate: the gross
-/// effect of a net cut is piecewise-linear in how deep the cut goes, with a
-/// slope change at each category boundary. Dividing by one factor there answers
-/// a gross ceiling with a movement that does not reach it — a price above a
-/// maximum the operator published, which is the failure this whole function
-/// exists to prevent, one layer down (D284).
-///
-/// So the other limb is **inverted along [`categories_for_bound`]** — the same
-/// walk [`Rated::adjustment_parts`] then uses to place the movement, so the
-/// price and the document are computed against one order rather than two. With
-/// a single VAT rate, or a cut that fits in its own category, the walk has one
-/// segment and the arithmetic is the division it always was.
+/// Each limb becomes a movement in the basis the lines are quoted in. The one in the tariff's
+/// own basis is a subtraction; the other is solved by [`movement_reaching`].
 fn bound(tariff: &Tariff, rated: &Rated, notes: &mut Vec<RatingNote>) -> Option<Adjustment> {
     let lines_total = rated.lines_total();
     let vat = adjustment_vat(tariff, &rated.lines);
@@ -3003,12 +2277,8 @@ fn bound(tariff: &Tariff, rated: &Rated, notes: &mut Vec<RatingNote>) -> Option<
         return None;
     }
 
-    // The totals the two limbs are read against, before any adjustment.
-    // `rated.adjustment` is `None` here by construction.
-    //
-    // Exact rather than the document's rounded categories: what this function
-    // returns is a term of the exact total, and a cent of category rounding on
-    // the way in is a cent on the price. See `Rated::exact_bases`.
+    // The totals before any adjustment, and not rounded: a cent of category rounding here would be
+    // a cent on the price. See `Rated::exact_bases`.
     let (net, gross) = rated.exact_bases();
 
     // Which limb the lines are already quoted in — that one is exact, because
@@ -3040,23 +2310,10 @@ fn bound(tariff: &Tariff, rated: &Rated, notes: &mut Vec<RatingNote>) -> Option<
         )
     };
 
-    // # Every limb is a bound on the movement itself
-    //
-    // Each limb states a target for a total, and every total here is the lines'
-    // own total plus the movement times a constant — so "reach this target" is
-    // "move by at least/at most this much", and the four limbs of the two
-    // limits are four bounds on one number. The minimum's limbs give a **floor**
-    // on the movement, the maximum's a **ceiling**, and the answer is the
-    // movement closest to zero inside the interval they leave.
-    //
-    // Written this way the two are answered together. They used to be answered
-    // in order — a minimum that lifted returned before the maximum was looked
-    // at, and a maximum that cut returned without the minimum being read — and
-    // each was right about its own limb while the pair was a price the tariff
-    // does not state: a session lifted **above** the published maximum, or cut
-    // **below** the minimum it charges (D247). Sign-filtering each limit's
-    // limbs hid the second case entirely, because a floor only shows itself as
-    // a lift once the cut has already been taken.
+    // Each limb bounds one number, the movement of the total. The minimum's limbs give a floor,
+    // the maximum's a ceiling, and the answer is the movement closest to zero between them. They
+    // are solved together, so that a lift cannot exceed the maximum nor a cut fall below the
+    // minimum.
     let floor = tariff
         .min_price
         .and_then(|limit| movements(limit, AdjustmentKind::Minimum).into_iter().max());
@@ -3064,9 +2321,8 @@ fn bound(tariff: &Tariff, rated: &Rated, notes: &mut Vec<RatingNote>) -> Option<
         .max_price
         .and_then(|limit| movements(limit, AdjustmentKind::Maximum).into_iter().min());
 
-    // An interval with nothing in it is a tariff contradicting itself, and the
-    // reading that stands is the one that is not against the customer: a
-    // published ceiling is never raised.
+    // A tariff whose limits contradict each other: the published ceiling stands, in the customer's
+    // favour.
     if let (Some(floor), Some(ceiling)) = (floor, ceiling)
         && floor > ceiling
     {
@@ -3088,10 +2344,7 @@ fn bound(tariff: &Tariff, rated: &Rated, notes: &mut Vec<RatingNote>) -> Option<
         _ => return None,
     };
 
-    // A session cannot cost less than nothing. A maximum below what the other
-    // tax categories alone come to would otherwise take the total negative,
-    // which is not a discount — it is a payment to the driver that no tariff
-    // asked for.
+    // A session cannot cost less than nothing: a negative total would be a payment to the driver.
     let amount = if lines_total + amount < Decimal::ZERO {
         notes.push(RatingNote::AdjustmentClampedAtZero {
             lines_total,
@@ -3105,11 +2358,8 @@ fn bound(tariff: &Tariff, rated: &Rated, notes: &mut Vec<RatingNote>) -> Option<
         return None;
     }
 
-    // Where the category the bound is attributed to cannot hold the whole of
-    // it, the rest is drawn from the next — `adjustment_parts`, walking the
-    // order this function has just solved against. That is a settlement fact
-    // rather than a fault, and it travels with the record because which
-    // supplies a cap reduces decides how much tax is due.
+    // Where one category cannot hold the whole bound, the rest is drawn from the next one. The
+    // note says so, because it decides how much tax is due.
     let in_category: Decimal = rated
         .lines
         .iter()
@@ -3117,9 +2367,7 @@ fn bound(tariff: &Tariff, rated: &Rated, notes: &mut Vec<RatingNote>) -> Option<
         .map(|line| line.amount)
         .sum();
     if (in_category + amount).is_sign_negative() {
-        // Counted off the same walk rather than re-derived: the split is one
-        // rule, and a note that counted categories its own way would be a
-        // second reading of it.
+        // Counted with `adjustment_parts`, so the note and the split agree.
         let spread = Rated {
             adjustment: Some(Adjustment {
                 kind: AdjustmentKind::Maximum,
@@ -3152,30 +2400,12 @@ fn bound(tariff: &Tariff, rated: &Rated, notes: &mut Vec<RatingNote>) -> Option<
     })
 }
 
-/// Apply `step_size` the way `[OCPI 2.3.0 §mod_cdrs_step_size]` says it is
-/// applied: **once per session per family**, never once per price.
+/// Apply `step_size` once per session for `ENERGY` and once for `TIME` and `PARKING_TIME`
+/// combined `[OCPI 2.3.0 §mod_cdrs_step_size]`.
 ///
-/// > When calculating the cost of a charging session, `step_size` SHALL only be
-/// > taken into account **once per session** for the `TariffDimensionType`
-/// > `ENERGY` and **once for `PARKING_TIME` and `TIME` combined**.
-///
-/// Two families, then. Rounding each *price* up to its own block is the reading
-/// a tiered tariff makes expensive: the specification's own worked example —
-/// 4.3 kWh at € 0.20 and 1.1 at € 0.27, both in 500 Wh blocks — costs €1.31 that
-/// way and €1.18 this way, an eleven per cent over-charge in the direction
-/// `[AFIR Art. 5(4)]` and `[PAngV]` care about.
-///
-/// Within a family the total takes the block of *"the last relevant Price
-/// Component"*, and the surplus is billed at that component's **price** rather
-/// than spread — which makes the worked session 25 minutes at €1.20 and 20 at
-/// €2.40 rather than 30 and 30.
-///
-/// The time family carries one more rule: where `TIME` and `PARKING_TIME` are
-/// both used, `step_size` applies *"only … for the total parking duration"*,
-/// because the charging time "is not rounded up, as it is followed by another
-/// time based period". So the family rounds the dimension it **ended** on — and
-/// that is why this takes the accumulators rather than one quantity, and why
-/// they carry the period they were last fed by.
+/// The family's total is rounded with the block of "the last relevant Price Component", and the
+/// surplus is billed at that component's price. Where both time dimensions occur, only the one
+/// the session ended on is rounded.
 fn apply_step_sizes(accumulators: &mut [Accumulator], notes: &mut Vec<RatingNote>) {
     round_family(accumulators, &[Dimension::Energy], notes);
     round_family(
@@ -3222,21 +2452,8 @@ fn round_family(
         .map(|a| a.quantity)
         .sum();
 
-    // # A block boundary is not crossed by arithmetic noise
-    //
-    // The ceiling is the one step in this crate that turns an arbitrarily small
-    // difference into an arbitrarily large one: a quantity a hair above a whole
-    // number of blocks is billed a whole block more than one exactly on it. And
-    // the hair is there — `subdivide_at_thresholds` divides a period's energy at
-    // a threshold, and `Decimal` carries ninety-six bits, so the same physical
-    // session summed from a coarser and a finer set of periods lands 10⁻²⁷ kWh
-    // apart. Fed to `ceil` unrounded that is 51 Wh on the invoice, charged
-    // against the customer, for a difference no meter could state (D246).
-    //
-    // So the ceiling is taken on the quantity at `APPORTIONED_SCALE` — a
-    // nanowatt-hour, the scale at which this crate already declares two
-    // slicings of one session to be the same session, and nine orders of
-    // magnitude finer than the milliwatt-hour an OCMF register states.
+    // Rounded to `APPORTIONED_SCALE`, a nanowatt-hour, before the ceiling. Two slicings of one
+    // session can differ by 10⁻²⁷ kWh, and the ceiling would turn that into a whole block.
     let measured = exact.round_dp(APPORTIONED_SCALE);
     let step = Decimal::from(step_size);
     let billed = (measured * per_base_unit / step).ceil() * step / per_base_unit;
@@ -3244,15 +2461,12 @@ fn round_family(
         return;
     }
 
-    // The surplus is billed at the last price, not spread across the tiers —
-    // and it is measured from `exact`, so the family's billed total is the
-    // whole number of blocks `billed` names and carries no residue forward.
+    // The surplus is billed at the last price. It is measured from `exact`, so the billed total is
+    // a whole number of blocks.
     accumulators[last].quantity += billed - exact;
 
-    // The note carries the **base** unit — kWh, whole seconds — because the
-    // difference between the two figures is what a reader reconciles against,
-    // and 2100 seconds is `0.5833…` hours in every scale there is. `Display`
-    // converts to the unit a driver reads.
+    // In the base unit, because a reader subtracts the two figures and 2100 seconds have no exact
+    // decimal in hours.
     notes.push(RatingNote::RoundedToBlock {
         dimension,
         actual: measured,
@@ -3260,19 +2474,11 @@ fn round_family(
     });
 }
 
-/// The price component that prices one dimension in a given session state, and
-/// the index of the element it came from.
+/// The price component that prices one dimension in a given session state, and the index of its
+/// element: the first element with the dimension whose restrictions match
+/// `[OCPI 2.3.0 §Tariff]`.
 ///
-/// `[OCPI 2.3.0 §Tariff]`: "the first Tariff Element with a Price Component for
-/// that dimension in the list with matching Tariff Restrictions will be used".
-/// Elements that price other dimensions are stepped over rather than stopped
-/// at — which is the difference between reading a two-element `{FLAT}`,
-/// `{ENERGY}` tariff correctly and billing a session's fee without its
-/// kilowatt-hours.
-///
-/// Public so [`crate::display`] selects by *this* rule rather than a parallel
-/// one. Two implementations of "which price applies" is exactly the drift this
-/// crate exists to prevent, one level down.
+/// Public so that [`crate::display`] and the OCPP tariff select by the same rule.
 #[must_use]
 pub fn matching_component<'a>(
     tariff: &'a Tariff,
@@ -3288,11 +2494,8 @@ pub fn matching_component<'a>(
     })
 }
 
-/// Whether an element's restrictions admit a session state.
-///
-/// Public so [`crate::display`] selects the element by *this* rule rather than
-/// a parallel one. Two implementations of "which element applies" is exactly
-/// the drift this crate exists to prevent, one level down.
+/// Whether an element's restrictions admit a session state. Public so that [`crate::display`]
+/// selects by the same rule.
 #[must_use]
 pub fn element_matches(element: &TariffElement, state: &SessionState) -> bool {
     matches_restrictions(&element.restrictions, state)
@@ -3306,10 +2509,8 @@ fn matches_restrictions(r: &Restrictions, state: &SessionState) -> bool {
         return false;
     }
 
-    // Asked before anything else, because it decides *what* is being priced
-    // rather than *when*. `[OCPI 2.3.0 §mod_tariffs_tariffrestrictions_class]`:
-    // "When this field is present, the Tariff Element describes reservation
-    // costs" — so the two populations do not overlap in either direction.
+    // First, because it decides what is being priced: "When this field is present, the Tariff
+    // Element describes reservation costs" `[OCPI 2.3.0 §mod_tariffs_tariffrestrictions_class]`.
     #[allow(
         clippy::match_same_arms,
         reason = "one arm per rule of the specification; collapsing them by \
@@ -3318,20 +2519,14 @@ fn matches_restrictions(r: &Restrictions, state: &SessionState) -> bool {
     match (r.reservation, state.reserving) {
         // An ordinary session, priced by ordinary elements.
         (None, None) => {}
-        // A reservation element never prices a session, and a session element
-        // never prices a reservation: a tariff whose unrestricted element
-        // carries `TIME` would otherwise have the reservation's minutes and the
-        // session's charging minutes compete for one dimension.
+        // A reservation element never prices a session, nor a session element a reservation.
         (Some(_), None) | (None, Some(_)) => return false,
         // A reservation the driver used is priced by `RESERVATION` only.
         (
             Some(crate::tariff::ReservationRestriction::ReservationExpires),
             Some(ReservationOutcome::Honoured),
         ) => return false,
-        // …and one that expired is priced by both kinds, in list order, so
-        // `RESERVATION_EXPIRES` takes the dimension where a tariff states both:
-        // "then the time based cost of an expired reservation will be
-        // calculated based on the `RESERVATION_EXPIRES` Tariff Element".
+        // An expired reservation is priced by both kinds, in list order.
         (Some(_), Some(_)) => {}
     }
 
@@ -3366,10 +2561,7 @@ fn matches_restrictions(r: &Restrictions, state: &SessionState) -> bool {
         }
     }
 
-    // Every one of these is a statement about the wall clock at the charge
-    // point, so every one of them reads the local civil value the tariff's own
-    // zone puts this instant at — never the offset the timestamp was written
-    // with. See the module documentation.
+    // All of these read the wall clock of the tariff's zone, never the timestamp's offset.
     let date = state.local.date;
     if r.start_date.is_some_and(|from| date < from) || r.end_date.is_some_and(|to| date >= to) {
         return false;
@@ -3379,16 +2571,8 @@ fn matches_restrictions(r: &Restrictions, state: &SessionState) -> bool {
         return false;
     }
 
-    // `end_time` is exclusive, and midnight is the one value where that reading
-    // is wrong: `[OCPI 2.3.0 §mod_tariffs_tariffrestrictions_class]` says "to
-    // stop at end of the day use: 00:00". Read as an exclusive instant, `00:00`
-    // ends the window before it opens and the element matches nothing at all —
-    // and an element that matches nothing prices nothing, silently, on a tariff
-    // whose author wrote what the specification told them to write.
-    //
-    // So `00:00` as an *end* means the end of the day. With a `start_time` the
-    // wrap-around arm already reached that answer; alone it did not, and a
-    // `{end_time: "00:00"}` element left a whole session `Unpriced`.
+    // `end_time` is exclusive, but `00:00` means the end of the day: "to stop at end of the day
+    // use: 00:00" `[OCPI 2.3.0 §mod_tariffs_tariffrestrictions_class]`.
     let ends_at_midnight = r.end_time == Some(time::Time::MIDNIGHT);
     let clock = state.local.time;
     match (r.start_time, r.end_time) {
@@ -3406,8 +2590,7 @@ fn matches_restrictions(r: &Restrictions, state: &SessionState) -> bool {
             }
         }
         (Some(from), Some(to)) => {
-            // A window that wraps midnight — 22:00 to 06:00. Treating this as
-            // an empty range is the classic night-tariff bug.
+            // A window that wraps midnight, such as 22:00 to 06:00.
             if clock < from && clock >= to {
                 return false;
             }
@@ -3425,9 +2608,7 @@ mod tests {
 
     #[test]
     fn a_reversed_reservation_window_still_owes_its_flat_fee_and_says_so() {
-        // A partner's record with `to` before `from`. This used to return an
-        // empty `Rated`: no fee, no note, and a total of zero on a document
-        // that is visibly broken.
+        // A partner's record with `to` before `from`: the flat fee is owed and the fault is noted.
         let tariff = Tariff {
             id: "r".parse().unwrap(),
             currency: Currency::EUR,
@@ -3448,6 +2629,7 @@ mod tests {
             max_price: None,
             valid_from: None,
             valid_until: None,
+            feed_back: None,
         };
 
         let reversed = Reservation::honoured(
@@ -3515,6 +2697,7 @@ mod tests {
             max_price: None,
             valid_from: None,
             valid_until: None,
+            feed_back: None,
         }
     }
 
@@ -3536,11 +2719,8 @@ mod tests {
 
     #[test]
     fn a_span_the_clock_cannot_resolve_is_not_billed_and_the_energy_is() {
-        // `[REA 6-A §3.1]`: "Messwerte unterhalb der kürzest möglichen
-        // Zeitspanne werden nicht für Abrechnungszwecke verwendet." Thirty
-        // seconds of occupancy against the regulation's sixty-second cap is a
-        // measured value an invoice may not use, so the line goes and the
-        // kilowatt-hours stay.
+        // Thirty seconds of occupancy are below the sixty-second cap `[REA 6-A §3.1]`: that line
+        // goes, the kilowatt-hours stay.
         let t = ad_hoc(vec![
             PriceComponent::new(Dimension::Energy, dec("0.49")),
             PriceComponent::new(Dimension::ParkingTime, dec("6.00")),
@@ -3573,8 +2753,7 @@ mod tests {
         assert_eq!(r.amount_for(Dimension::ParkingTime), Some(dec("0.05")));
         assert!(r.notes.is_empty(), "{:?}", r.notes);
 
-        // …and the floor is on the measurement as a whole, not on each period:
-        // sixty seconds measured as two half-minutes is still a minute.
+        // The floor applies to the measurement as a whole: two half-minutes are a minute.
         let sampled = Chargeable::new(vec![
             Period::charging(at(0), at(30), kwh("15")),
             Period::parked(at(30), at(30) + time::Duration::seconds(30)),
@@ -3590,10 +2769,8 @@ mod tests {
     #[cfg(feature = "serde")]
     #[test]
     fn a_session_arrives_through_the_constructor_that_refuses_an_overlap() {
-        // Two periods covering one minute is that minute charged twice, and
-        // `Chargeable::new` refuses it. A derived `Deserialize` restored the
-        // list and asked nothing, and `rate` prices every period it is given
-        // (D264).
+        // Two periods covering one minute would charge it twice, so `Deserialize` goes through
+        // `Chargeable::new`.
         let overlapping = r#"{"periods":[
             {"start":"2026-01-02T10:00:00+01:00","end":"2026-01-02T10:30:00+01:00",
              "energy":"10.000","activity":"charging"},
@@ -3602,8 +2779,7 @@ mod tests {
         assert!(serde_json::from_str::<Chargeable>(overlapping).is_err());
         assert!(serde_json::from_str::<Chargeable>(r#"{"periods":[]}"#).is_err());
 
-        // …and an ordinary session still reads, with the clock its record
-        // states — the figure a replay may not be told a different one of.
+        // An ordinary session still reads, with the clock its record states.
         let ordinary = r#"{"periods":[
             {"start":"2026-01-02T10:00:00+01:00","end":"2026-01-02T10:30:00+01:00",
              "energy":"10.000","activity":"charging"}],"clock":10}"#;
@@ -3617,13 +2793,8 @@ mod tests {
 
     #[test]
     fn a_reservation_is_not_judged_against_the_stations_metering_clock() {
-        // `[REA 6-A §3.1]` bounds a **measured value**, and the instrument is
-        // the station's clock. A reservation ran before the cable went in and no
-        // meter observed it — `emob_cdr` says so where it declines to gate the
-        // reservation on the evidence — so the sixty-second floor does not reach
-        // it. It was reaching it: a driver who reserved a point and plugged in
-        // forty-five seconds later had the whole `TIME` line dropped, with a note
-        // telling them the station's clock was why (D257).
+        // `[REA 6-A §3.1]` bounds what the station's clock measures, and no meter observes a
+        // reservation. Forty-five seconds of one are billed.
         let t = Tariff {
             id: "with-reservation".parse().unwrap(),
             currency: Currency::EUR,
@@ -3641,6 +2812,7 @@ mod tests {
             max_price: None,
             valid_from: None,
             valid_until: None,
+            feed_back: None,
         };
 
         let brief = Reservation::honoured(at(0), at(0) + time::Duration::seconds(45));
@@ -3659,8 +2831,7 @@ mod tests {
             rated.notes
         );
 
-        // …and the floor still governs the session beside it, on the same
-        // tariff object, because that duration *is* a measured value.
+        // The floor still governs the session beside it, on the same tariff.
         let session = Chargeable::new(vec![
             Period::charging(at(0), at(30), kwh("15")),
             Period::parked(at(30), at(30) + time::Duration::seconds(45)),
@@ -3683,11 +2854,8 @@ mod tests {
 
     #[test]
     fn a_block_rounding_states_its_figures_in_the_unit_a_difference_is_exact_in() {
-        // The note is read by `emob_cdr::validate`, which subtracts the block
-        // from what was billed to find out what was delivered. In hours that
-        // subtraction is two rounded quotients — 2100 s is `0.5833…` h in every
-        // scale there is — so the figures are base units and the division to the
-        // unit a driver reads happens in `Display` (D258).
+        // `emob_cdr::validate` subtracts the block from what was billed, so the figures are in the
+        // base unit: 2100 s have no exact decimal in hours.
         let t = Tariff::simple(
             "blocks".parse().unwrap(),
             Currency::EUR,
@@ -3719,8 +2887,7 @@ mod tests {
             rated.reasons().collect::<Vec<_>>()
         );
 
-        // The identity the record is checked against: what was billed, less the
-        // block, plus what nothing priced, is what was there.
+        // What was billed, less the block, plus what nothing priced, is what was delivered.
         assert_eq!(
             rated.accounted_quantity_for(Dimension::ParkingTime),
             dec("2100")
@@ -3729,16 +2896,8 @@ mod tests {
 
     #[test]
     fn what_a_rating_says_was_delivered_is_what_it_charged_plus_what_it_gave_away() {
-        // "The first 10 kWh are free, then 0.49" — written the way `[OCPI 2.3.0
-        // §Tariff]`'s per-dimension rule invites, with no unrestricted energy
-        // element behind it. The rating charges twenty of thirty kilowatt-hours
-        // and reports the ten it did not, and the sum of the two is the session.
-        //
-        // Before this identity existed, `emob_cdr::validate` compared the billed
-        // figure alone against the record and **blocked** it — so a lawful
-        // promotional tariff produced a record the builder emitted and the
-        // validator refused, and `emob-billing` would not invoice the month
-        // (D258).
+        // "The first 10 kWh are free, then 0.49", written without an energy element for the first
+        // ten. The rating charges twenty of thirty and reports ten; together they are the session.
         let t = Tariff {
             id: "promo".parse().unwrap(),
             currency: Currency::EUR,
@@ -3756,6 +2915,7 @@ mod tests {
             max_price: None,
             valid_from: None,
             valid_until: None,
+            feed_back: None,
         };
         let s = Chargeable::energy_only(kwh("30.000"), at(0), at(60)).unwrap();
         let rated = rate(&t, &s);
@@ -3773,9 +2933,8 @@ mod tests {
 
     #[test]
     fn a_tiered_tariff_charges_each_tier_at_its_own_price() {
-        // "The first 10 kWh at 0.39, the rest at 0.59" — rated against the
-        // session total, a 30 kWh session would be repriced entirely at 0.59,
-        // including the ten kilowatt-hours the driver was quoted at 0.39.
+        // "The first 10 kWh at 0.39, the rest at 0.59": a 30 kWh session pays 0.39 for ten and 0.59
+        // for twenty.
         let t = tiered(vec![
             TariffElement {
                 components: vec![PriceComponent::new(Dimension::Energy, dec("0.39"))],
@@ -3812,10 +2971,7 @@ mod tests {
 
     #[test]
     fn a_tier_boundary_inside_a_period_is_cut_at_the_threshold() {
-        // The whole session as one period. Asking only at the start of it, the
-        // first tier matches and all thirty kilowatt-hours are charged at 0.39
-        // — a price that depends on how the caller happened to slice the
-        // session, which is not a price.
+        // One period of thirty kilowatt-hours still pays 0.39 for the first ten.
         let t = tiered(vec![
             TariffElement {
                 components: vec![PriceComponent::new(Dimension::Energy, dec("0.39"))],
@@ -3897,10 +3053,7 @@ mod tests {
 
     #[test]
     fn a_time_of_day_boundary_inside_a_period_is_cut_too() {
-        // A night rate that begins at 22:00 begins at 22:00, whatever periods
-        // the caller hands over. Judged only at a period's start, one period
-        // running 21:00 to 23:00 takes the day rate throughout — a quarter of
-        // the session, decided by slicing.
+        // A night rate begins at 22:00 also inside one period from 21:00 to 23:00.
         let t = tiered(vec![
             TariffElement {
                 components: vec![PriceComponent::new(Dimension::Energy, dec("0.30"))],
@@ -3938,6 +3091,30 @@ mod tests {
             dec("20"),
             "the cut divides the session, it does not change it"
         );
+    }
+
+    #[test]
+    fn a_clock_boundary_is_met_by_a_session_that_starts_within_a_second() {
+        // Cut a fraction early, the piece after 22:00 would start at 21:59:59.4 and take the day
+        // rate.
+        let t = tiered(vec![
+            TariffElement {
+                components: vec![PriceComponent::new(Dimension::Energy, dec("0.30"))],
+                restrictions: Restrictions {
+                    start_time: Some(time::macros::time!(22:00)),
+                    end_time: Some(time::macros::time!(06:00)),
+                    ..Restrictions::default()
+                },
+            },
+            TariffElement::unrestricted(vec![PriceComponent::new(Dimension::Energy, dec("0.50"))]),
+        ]);
+        let session = Chargeable::new(vec![Period::charging(
+            datetime!(2026-01-02 21:00:00.4 +1),
+            datetime!(2026-01-02 23:00:00.4 +1),
+            kwh("20"),
+        )])
+        .unwrap();
+        assert_eq!(rate(&t, &session).exact_total().amount(), dec("8.00"));
     }
 
     #[test]
@@ -4002,8 +3179,7 @@ mod tests {
 
     #[test]
     fn a_duration_threshold_inside_a_period_is_cut_too() {
-        // "The first thirty minutes are free" has the same shape as an energy
-        // tier and the same failure without the cut.
+        // "The first thirty minutes are free" needs a cut inside the period, like an energy tier.
         let t = tiered(vec![
             TariffElement {
                 components: vec![PriceComponent::new(Dimension::Time, dec("0.00"))],
@@ -4036,10 +3212,8 @@ mod tests {
 
     #[test]
     fn thresholds_landing_in_the_same_second_do_not_produce_negative_energy() {
-        // An energy threshold and a duration threshold can land in the same
-        // second and disagree about how much had been delivered by it. Emitting
-        // both would give one piece a negative quantity; the sweep keeps the
-        // first and the session still conserves.
+        // An energy and a duration threshold in the same second can disagree about the energy
+        // delivered. The first is kept, so no piece has a negative quantity.
         let t = tiered(vec![
             TariffElement {
                 components: vec![PriceComponent::new(Dimension::Energy, dec("0.39"))],
@@ -4087,8 +3261,7 @@ mod tests {
 
     #[test]
     fn cutting_a_period_conserves_its_energy_and_its_duration() {
-        // Awkward on purpose: thresholds that do not land on a whole second,
-        // and a total that does not divide.
+        // Thresholds that do not land on a whole second, and a total that does not divide.
         let t = tiered(vec![
             TariffElement {
                 components: vec![PriceComponent::new(Dimension::Energy, dec("0.39"))],
@@ -4266,11 +3439,8 @@ mod tests {
 
     #[test]
     fn a_minimum_on_a_session_with_no_lines_still_carries_its_tax() {
-        // The case a minimum charge exists *for*: a driver plugged in, drew
-        // nothing and left. There is no largest line to inherit a rate from, and
-        // falling back to none put the whole charge in the zero-rate group —
-        // €0.50 net, €0.00 tax, on a tariff that is 19 % throughout. An invoice
-        // built from that under-declares its own VAT.
+        // A driver plugged in, drew nothing and left. There is no line to inherit a rate from, so
+        // the minimum takes the tariff's own 19 %.
         let mut t = ad_hoc(vec![
             PriceComponent::new(Dimension::Energy, dec("0.49")).with_vat(dec("19")),
         ]);
@@ -4294,8 +3464,7 @@ mod tests {
 
     #[test]
     fn a_minimum_under_rates_that_disagree_inherits_none_rather_than_guessing() {
-        // The honest half of the same rule. Two components at two rates and no
-        // line to choose between them is a question for the tariff's author.
+        // Two components at two rates and no line to choose between them: no rate is assumed.
         let mut t = ad_hoc(vec![
             PriceComponent::new(Dimension::Energy, dec("0.49")).with_vat(dec("19")),
             PriceComponent::new(Dimension::ParkingTime, dec("6.00")).with_vat(dec("7")),
@@ -4311,11 +3480,8 @@ mod tests {
 
     #[test]
     fn a_vat_rate_with_no_split_is_reported_rather_than_a_panic() {
-        // `net × (1 + rate/100)` is the gross, so at exactly −100 % the factor
-        // is zero and no net grosses up to a non-zero amount. `Decimal` answers
-        // a division by zero with a panic; a tariff from a roaming partner is
-        // somebody else's document, so the rate is untrusted input and the
-        // rating has to survive it.
+        // At exactly −100 % the factor `1 + rate/100` is zero, and `Decimal` panics on a division
+        // by it.
         let t = ad_hoc(vec![
             PriceComponent::new(Dimension::Energy, dec("0.49")).with_vat(dec("-100")),
         ]);
@@ -4336,15 +3502,8 @@ mod tests {
 
     #[test]
     fn the_unsplittable_rate_is_reported_on_every_basis_that_reads_one() {
-        // This asserted the opposite for four milestones, on the argument that
-        // the factor is a *divisor* only when the prices are gross — that on a
-        // net tariff it is a multiplier and "zero multiplies fine". The
-        // multiplication is fine. What it produces is not: a taxable amount of
-        // €4.90 with a **negative tax of €4.90** beside it, which is not a
-        // breakdown "computed exactly", it is a document nobody can file. And
-        // one field further on it is what stopped a published gross bound being
-        // reached at all, because that same zero is the slope by which a
-        // movement reaches the gross (D295).
+        // On net prices too, −100 % gives a taxable amount of €4.90 with a tax of −€4.90, which
+        // nobody can file.
         let mut t = ad_hoc(vec![
             PriceComponent::new(Dimension::Energy, dec("0.49")).with_vat(dec("-100")),
         ]);
@@ -4362,8 +3521,7 @@ mod tests {
         assert_eq!(summary[0].net, dec("4.90"));
         assert_eq!(summary[0].gross, Decimal::ZERO);
 
-        // …and a rate *below* −100 % is the same fault: the gross runs backwards
-        // from the net rather than merely standing still.
+        // Below −100 % the gross falls as the net rises, which is the same fault.
         let mut steeper = t.clone();
         steeper.elements[0].components[0].vat = Some(dec("-150"));
         assert!(
@@ -4372,7 +3530,7 @@ mod tests {
                 .any(|note| note.contains("no net and tax"))
         );
 
-        // …and a party outside a tax regime never reads the rate at all.
+        // A party outside a tax regime never reads the rate at all.
         t.tax_included = TaxIncluded::NotApplicable;
         assert!(
             !rate(&t, &session("10"))
@@ -4383,12 +3541,7 @@ mod tests {
 
     #[test]
     fn a_published_gross_maximum_binds_on_net_lines_at_a_dead_rate() {
-        // The defect this pair of readings produced. A tariff quotes net prices,
-        // one component carries −100 %, and the operator publishes a **gross**
-        // ceiling. Reaching it is an inversion through the tax, and the
-        // conversion refused a factor of zero on both bases — so the limb was
-        // dropped and the ceiling was not applied at all, silently, which is the
-        // one failure `bound` exists to prevent (D295).
+        // Net prices, one component at −100 % and a gross ceiling: the ceiling still applies.
         let mut t = ad_hoc(vec![
             PriceComponent::new(Dimension::Energy, dec("0.50")).with_vat(dec("-100")),
             PriceComponent::new(Dimension::Flat, dec("2.00")).with_vat(dec("19")),
@@ -4410,11 +3563,8 @@ mod tests {
 
     #[test]
     fn a_bound_the_rating_cannot_solve_for_is_named_rather_than_dropped() {
-        // A gross **minimum** on net lines whose only category carries −100 %:
-        // the gross does not move however much net is added, so no lift reaches
-        // it. That is a document fault rather than an arithmetic one, and a
-        // reader otherwise cannot tell it from a session that was simply above
-        // the floor.
+        // The only category carries −100 %, so no net lift moves the gross and the gross minimum
+        // cannot be reached. The note says so.
         let mut t = ad_hoc(vec![
             PriceComponent::new(Dimension::Energy, dec("0.50")).with_vat(dec("-100")),
         ]);
@@ -4433,8 +3583,7 @@ mod tests {
             "{:?}",
             r.reasons().collect::<Vec<_>>()
         );
-        // …and the limb in the tariff's own basis still binds, so a tariff that
-        // publishes both is not left unbounded.
+        // The figure in the tariff's own basis still binds.
         t.min_price = Some(PriceLimit::net_and_gross(dec("9.00"), dec("5.00")));
         assert_eq!(rate(&t, &session("10")).net().amount(), dec("9.00"));
     }
@@ -4539,7 +3688,7 @@ mod tests {
 
     #[test]
     fn a_night_tariff_that_wraps_midnight_works() {
-        // The classic bug: 22:00–06:00 read as an empty range.
+        // 22:00–06:00 wraps midnight and is not an empty range.
         let night = TariffElement {
             components: vec![PriceComponent::new(Dimension::Energy, dec("0.29"))],
             restrictions: Restrictions {
@@ -4660,8 +3809,7 @@ mod tests {
 
     #[test]
     fn an_element_with_an_unevaluable_restriction_is_skipped_not_assumed_open() {
-        // A partner sends a restriction this build has never heard of. Treating
-        // it as absent applies the price under conditions nobody checked.
+        // An unknown restriction from a partner: ignoring it would apply the price too widely.
         let unknown = TariffElement {
             components: vec![PriceComponent::new(Dimension::Energy, dec("0.19"))],
             restrictions: Restrictions {
@@ -4712,10 +3860,7 @@ mod tests {
 
     #[test]
     fn a_session_crossing_midnight_is_cut_at_the_weekday_boundary() {
-        // A weekday changes at local midnight and names no date to cut at, so
-        // a period that spans one would otherwise be priced end to end at the
-        // day it started in.
-        // Friday 23:00 to Saturday 01:00 is one hour of each.
+        // Friday 23:00 to Saturday 01:00 is one hour of each day, also in one period.
         let weekend = TariffElement {
             components: vec![PriceComponent::new(Dimension::Energy, dec("0.29"))],
             restrictions: Restrictions {
@@ -4755,7 +3900,7 @@ mod tests {
             "and the cut conserves, like every other one"
         );
 
-        // …and the answer does not depend on how the caller sliced it.
+        // The answer does not depend on how the caller sliced it.
         let sliced = Chargeable::new(
             (0..8)
                 .map(|i| {
@@ -4800,10 +3945,7 @@ mod tests {
 
     #[test]
     fn one_dimension_charged_at_two_vat_rates_is_two_taxable_amounts() {
-        // A tiered tariff whose tiers sit in different tax categories. Reading
-        // one rate off the first line and applying it to the summed amount —
-        // the shape a per-dimension cost on the wire invites — taxes the second
-        // tier at the first tier's rate.
+        // Two tiers at two VAT rates: each is taxed at its own.
         let t = tiered(vec![
             TariffElement {
                 components: vec![
@@ -4829,8 +3971,7 @@ mod tests {
         assert_eq!(energy[1].net, dec("10.00")); // 10 × 1.19 gross
         assert_eq!(energy[1].tax, dec("1.90"));
 
-        // …and it agrees with the whole-record summary, which has no other
-        // dimension to add.
+        // It agrees with the whole-record summary, which has no other dimension to add.
         assert_eq!(energy, r.tax_summary());
     }
 
@@ -4859,8 +4000,7 @@ mod tests {
 
     #[test]
     fn one_note_per_dimension_however_many_periods_went_unpriced() {
-        // Ninety-six identical notes are the same fact reported ninety-six
-        // times, and a record that carries them is one nobody reads.
+        // One note per dimension, not one per period.
         let t = tiered(vec![TariffElement {
             components: vec![PriceComponent::new(Dimension::Energy, dec("0.49"))],
             restrictions: Restrictions {
@@ -4888,11 +4028,7 @@ mod tests {
 
     #[test]
     fn a_price_component_is_chosen_per_dimension_not_per_element() {
-        // The shape `[OCPI 2.3.0 §Tariff]` recommends and every partner sends:
-        // one unrestricted default element per dimension. Read as "the first
-        // element that matches, then all of its components", this bills the
-        // session fee and silently drops every kilowatt-hour — no element
-        // failed to match, so nothing is even reported.
+        // One unrestricted element per dimension, as `[OCPI 2.3.0 §Tariff]` recommends. Both apply.
         let t = tiered(vec![
             TariffElement::unrestricted(vec![PriceComponent::new(Dimension::Flat, dec("0.50"))]),
             TariffElement::unrestricted(vec![PriceComponent::new(Dimension::Energy, dec("0.49"))]),
@@ -4929,7 +4065,7 @@ mod tests {
         assert_eq!(day.amount_for(Dimension::Energy), Some(dec("4.90")));
         assert_eq!(day.amount_for(Dimension::Flat), Some(dec("0.50")));
 
-        // …and at 23:00 the same tariff takes the night rate, still with the fee.
+        // At 23:00 the same tariff takes the night rate, still with the fee.
         let night = Chargeable::energy_only(
             kwh("10"),
             datetime!(2026-01-02 23:00 +1),
@@ -5017,8 +4153,8 @@ mod tests {
 
     #[test]
     fn an_element_pricing_the_same_dimension_twice_charges_it_once() {
-        // Malformed — `[OCPI 2.3.0 §Tariff]` allows one active component per
-        // dimension — and charging both would double-bill the energy.
+        // Only one component per dimension is active `[OCPI 2.3.0 §Tariff]`; charging both would
+        // bill the energy twice.
         let t = tiered(vec![TariffElement::unrestricted(vec![
             PriceComponent::new(Dimension::Energy, dec("0.49")),
             PriceComponent::new(Dimension::Energy, dec("0.59")),
@@ -5086,16 +4222,14 @@ mod tests {
             max_price: None,
             valid_from: None,
             valid_until: None,
+            feed_back: None,
         }
     }
 
     #[test]
     fn one_instant_is_one_price_however_its_clock_was_spelled() {
-        // The whole reason a tariff carries a zone. These are the *same two
-        // hours* — 22:00 to midnight in Berlin — written three ways. Judged
-        // against the offset each timestamp happens to carry, the UTC spelling
-        // prices the first hour at the day rate and the session costs fifty per
-        // cent more; judged in the tariff's zone, all three agree.
+        // The same two hours, 22:00 to midnight in Berlin, written with three offsets, cost the
+        // same.
         let night = night_tariff("Europe/Berlin");
         let spellings = [
             (
@@ -5130,9 +4264,8 @@ mod tests {
 
     #[test]
     fn the_zone_and_not_the_timestamp_decides_where_the_night_begins() {
-        // One session, one set of instants, two zones. Lisbon is an hour behind
-        // Berlin, so 21:00–23:00 UTC is 22:00–00:00 in Berlin — all night — and
-        // 21:00–23:00 in Lisbon, of which only the last hour is.
+        // One session, two zones. 21:00–23:00 UTC is 22:00–00:00 in Berlin, all night, and
+        // 21:00–23:00 in Lisbon, where only the last hour is.
         let session = Chargeable::energy_only(
             kwh("20"),
             datetime!(2026-01-02 21:00 +0),
@@ -5182,12 +4315,9 @@ mod tests {
 
     #[test]
     fn a_clock_change_moves_the_boundary_rather_than_the_price() {
-        // Europe/Berlin springs forward at 02:00 local on 2026-03-29, so the
-        // 06:00 end of the night window falls an hour earlier in UTC than it
-        // does on any other day: 04:00 rather than 05:00. Six hours of a
-        // constant 10 kWh/h therefore split four/two across the change, and
-        // five/one the day before — the same tariff, the same session length,
-        // a different answer, and the zone is the only thing that knows.
+        // Europe/Berlin springs forward at 02:00 on 2026-03-29, so the 06:00 end of the night falls
+        // at 04:00 UTC instead of 05:00: six hours split four to two, and five to one the day
+        // before.
         let night = night_tariff("Europe/Berlin");
         let six_hours_from = |from: time::OffsetDateTime| {
             rate(
@@ -5208,10 +4338,8 @@ mod tests {
 
     #[test]
     fn the_hour_that_happens_twice_is_cut_twice() {
-        // Europe/Berlin falls back at 03:00 local on 2026-10-25, so the wall
-        // clock passes 02:30 twice. A tariff whose night window *ends* at 02:30
-        // therefore ends twice: the day rate applies from the first crossing,
-        // and the second crossing is inside the repeated hour.
+        // Europe/Berlin falls back at 03:00 on 2026-10-25, so a night window that ends at 02:30
+        // ends twice.
         let mut tariff = night_tariff("Europe/Berlin");
         tariff.elements[0].restrictions.end_time = Some(time::macros::time!(02:30));
         // 00:00 UTC (02:00 local, summer time) to 02:00 UTC (03:00 local).
@@ -5235,11 +4363,8 @@ mod tests {
 
     #[test]
     fn a_line_reproduces_its_own_amount_from_its_own_numbers() {
-        // Twenty-five minutes at 6.00 an hour is 2.50 exactly — and 25/60 of an
-        // hour is 0.41666… to the decimal's last digit, so a line whose amount
-        // came from *that* figure would be 2.5000000000000000000000000002 and
-        // would not reconcile against anything. The base quantity is the whole
-        // seconds, and the amount is computed from it.
+        // Twenty-five minutes at 6.00 an hour are 2.50 exactly, computed from the seconds: 25/60
+        // has no exact decimal.
         let tariff = Tariff::simple(
             "t".parse().unwrap(),
             Currency::EUR,
@@ -5295,6 +4420,7 @@ mod tests {
             max_price: None,
             valid_from: None,
             valid_until: None,
+            feed_back: None,
         };
         let session = Chargeable::new(vec![
             Period::charging(at(0), at(22), kwh("15")),
@@ -5314,23 +4440,9 @@ mod tests {
 
     #[test]
     fn a_slice_with_no_duration_cannot_meet_a_power_restriction_and_says_which_energy_it_left() {
-        // The two features of this engine meet here and one of them wins.
-        //
-        // An energy threshold inside a period too short to hold it is cut on the
-        // register alone, and the slice that opens is degenerate in time (D221).
-        // A power restriction is `energy / duration`, which such a slice has no
-        // answer for — so an element carrying one cannot price it, whatever its
-        // other restrictions say.
-        //
-        // That is the right way round. The alternative is what this engine used
-        // to do: drop the cut for want of a second and price the *whole* period
-        // in the tier it began in, silently, at a total that depends on how
-        // finely the input was sliced. Here the kilowatt-hour is named — one
-        // `Unpriced` note with the quantity and the instant — beside the
-        // `PowerJudgedPerPeriod` note that already says a power restriction makes
-        // the total a function of the resolution. A quantity nobody priced is a
-        // line somebody has to answer for; a quantity priced in the wrong tier
-        // is not.
+        // A threshold inside a period too short to hold it opens a piece without a duration. It has
+        // no average power, so an element that restricts on power does not price it, and the
+        // kilowatt-hour is reported as `Unpriced`.
         let tariff = tiered(vec![
             TariffElement {
                 components: vec![PriceComponent::new(Dimension::Energy, dec("0.30"))],
@@ -5364,8 +4476,7 @@ mod tests {
         assert_eq!(rated.lines[0].base_quantity, dec("1"));
         assert_eq!(rated.total().to_string(), "0.50 EUR");
 
-        // …and the kilowatt-hour the first tier could not price is on the record
-        // rather than folded into the one that could.
+        // The kilowatt-hour the first tier could not price is reported.
         assert!(
             rated.notes.iter().any(|note| matches!(
                 note,
@@ -5390,12 +4501,8 @@ mod tests {
 
     #[test]
     fn a_power_restriction_makes_the_total_depend_on_the_slicing_and_says_so() {
-        // The one restriction a period carries no information to cut on.
-        // Average power is `energy / duration` over whichever window is asked
-        // about, so one physical hour measured two ways gives two readings —
-        // and the coarse one does not contain the fine one. Neither figure is
-        // an arithmetic error; the finer is the better measurement, and the
-        // note is what says the total is a function of the resolution.
+        // One physical hour measured in one period and in two averages differently, so the two
+        // totals differ and the note says why.
         let mut t = ad_hoc(vec![PriceComponent::new(Dimension::Energy, dec("0.60"))]);
         t.elements.insert(
             0,
@@ -5422,8 +4529,7 @@ mod tests {
         assert_eq!(coarse.total().to_string(), "36.00 EUR");
         assert_eq!(fine.total().to_string(), "34.50 EUR");
 
-        // Which is the point: both are priced, and both say the figure is not a
-        // function of the session alone.
+        // Both are priced, and both say that the figure depends on the slicing.
         for rated in [&coarse, &fine] {
             assert!(
                 rated.notes.iter().any(|n| matches!(

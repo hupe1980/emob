@@ -1,17 +1,12 @@
 #!/usr/bin/env bash
-# Mint the test PKI `emob-pnc`'s fixtures carry, with OpenSSL.
+# Mint the test PKI `emob-pnc`'s fixtures carry, with OpenSSL, so that path validation is
+# tested against DER another implementation encoded.
 #
-# Every certificate here is encoded by **OpenSSL** rather than by anything in
-# this workspace, for the same reason `emob-eichrecht` runs records from the
-# S.A.F.E. corpus: a path validation checked only against DER this repository
-# produced is checked against its own opinions.
+# Not a chain from a published V2G pool: Hubject's is in
+# `concepts/reference/roaming/openplugncharge-master.zip`, and a test runs it where the
+# archive is present.
 #
-# What it is *not* is a chain from a published V2G pool. Hubject's own is in
-# `concepts/reference/roaming/openplugncharge-master.zip` and the test that runs it says so;
-# what is minted here is what CI can carry, and the accurate claim for it is
-# "the Annex F profiles are enforced against DER a third implementation wrote".
-#
-# The validity windows are absolute dates, so nothing here rots.
+# The validity windows are absolute dates.
 #
 #   just pnc-fixtures          (both files)
 #   scripts/make-test-pki.sh iso20   (only src/fixtures/iso20.rs)
@@ -66,7 +61,7 @@ openssl req -new -x509 -key root.key -subj "/O=emob test/DC=V2G/CN=V2G Root CA" 
   -config <(printf '[req]\ndistinguished_name=dn\n[dn]\n[v3]\nbasicConstraints=critical,CA:TRUE,pathlen:2\nkeyUsage=critical,keyCertSign,cRLSign\n') \
   -out root.crt -sha256 2>/dev/null
 
-# ── …and a second ecosystem's, which is the whole of R10 ────────────────────
+# ── A second ecosystem's V2G root ───────────────────────────────────────────
 mk_key other-root
 openssl req -new -x509 -key other-root.key -subj "/O=another scheme/DC=V2G/CN=Other V2G Root CA" \
   -not_before "$FROM" -not_after "$TO_ROOT" -extensions v3 \
@@ -80,7 +75,7 @@ mk_key contract
 ext_leaf contract "digitalSignature,nonRepudiation,keyAgreement"
 sign contract "/O=emob test/CN=DE8AACA2B3C4D5L" mo2 contract "$TO"
 
-# A second contract, from the *other* ecosystem, whose chain is impeccable and
+# A second contract, from the *other* ecosystem, whose chain is sound and
 # whose root this platform's first pool does not publish.
 mk_key other-mo1; ext_ca other-mo1 1
 sign other-mo1 "/O=another scheme/CN=Other MO Sub CA 1" other-root other-mo1 "$TO"
@@ -106,28 +101,16 @@ emit() { # stem, constant name, what it is
   cat <<'HEADER'
 //! A V2G test PKI, minted by OpenSSL, embedded as the bytes it produced.
 //!
-//! # Why these and not a published pool's
+//! Another implementation encoded every certificate, with the Annex F fields, so
+//! path validation is not tested against this workspace's own output.
 //!
-//! `emob-pnc` validates certificate paths, and a path validation checked only
-//! against DER this repository produced is checked against its own opinions —
-//! the same argument `emob-eichrecht` makes about running S.A.F.E.'s records
-//! rather than its own. So every certificate here is encoded by **OpenSSL**,
-//! to the same ASN.1, with the Annex F fields where Annex F says they go.
+//! It does not show interoperability with a live ecosystem. For that,
+//! `tests/a_contract_is_installed.rs` validates Hubject's own test PKI where the
+//! working copy has `concepts/reference/roaming/openplugncharge-master.zip`, which is
+//! not licensed for redistribution.
 //!
-//! What that is *not* is interoperability with a live ecosystem. Hubject's own
-//! open test PKI is in `concepts/reference/roaming/openplugncharge-master.zip` — a real V2G
-//! Root, real OEM sub-CAs and real provisioning certificates — and
-//! `tests/a_contract_is_installed.rs` runs the provisioning chain against it
-//! where the working copy has that archive, saying by name when it does not.
-//! The archive is third-party and unlicensed for redistribution, which is why
-//! it is indexed rather than embedded.
-//!
-//! # Re-minting
-//!
-//! `just pnc-fixtures`, which runs `scripts/make-test-pki.sh` and prints this
-//! file. The validity windows are absolute — 2020 to 2050, and 2060 for the
-//! roots — so nothing here rots and every test names the instant it judges at,
-//! which is the property the whole workspace is built on.
+//! Re-mint with `just pnc-fixtures`, which runs `scripts/make-test-pki.sh` and prints
+//! this file. The certificates are valid from 2020 to 2050, the roots to 2060.
 
 /// Decode one of this module's certificates to DER.
 ///
@@ -149,9 +132,9 @@ HEADER
   emit oem1 OEM_SUB_CA_1 "The manufacturer's first sub-CA, under [\`ROOT\`]."
   emit oem2 OEM_SUB_CA_2 "Its second, which signs vehicles."
   emit vehicle PROVISIONING "An OEM provisioning certificate — \`CN=WVW00000000000001\`, which \`[V2G2-933]\` makes the \`CertID\`."
-  emit other-root OTHER_ROOT "**Another ecosystem's** V2G root. The whole of R10 is that this one is not [\`ROOT\`]."
+  emit other-root OTHER_ROOT "Another ecosystem's V2G root, not [\`ROOT\`]."
   emit other-mo1 OTHER_MO_SUB_CA_1 "That ecosystem's Mobility Operator sub-CA."
-  emit foreign FOREIGN_CONTRACT "A contract minted in the other ecosystem. Impeccable, and not this platform's."
+  emit foreign FOREIGN_CONTRACT "A contract minted in the other ecosystem. Sound, and not this platform's."
   printf '\n/// The ISO 15118-20 PKI: three ecosystems and an Ed448 one.\npub mod iso20;\n'
 } > "$OLDPWD/src/fixtures.rs"
 echo "🔑 crates/emob-pnc/src/fixtures.rs re-minted"
@@ -159,11 +142,10 @@ fi
 
 
 # ── ISO 15118-20 ─────────────────────────────────────────────────────────────
-# Annex B: secp521r1 signed with SHA-512 [V2G20-2322], or Ed448; Annex B's
-# extensions only [V2G20-2323]; every certificate inside its issuer's validity
-# [V2G20-3000]. One root per European ecosystem (research R3 names them; none
-# publishes a -20 root, so these are emob's), and one Ed448 ecosystem whose only
-# purpose is to be refused by name (D304).
+# Annex B: secp521r1 signed with SHA-512 [V2G20-2322], or Ed448; Annex B's extensions only
+# [V2G20-2323]; every certificate inside its issuer's validity [V2G20-3000]. One root per
+# European ecosystem (none publishes a -20 root, so these are emob's), and one Ed448
+# ecosystem that has to be refused by name.
 if [ "$SET" != iso2 ]; then
 mkdir -p "$OLDPWD/src/fixtures"
 p5() { openssl ecparam -name secp521r1 -genkey -noout -out "$1.key" 2>/dev/null; }
@@ -209,12 +191,11 @@ emit20() { # stem, constant name, what it is
 //! One root per European Plug & Charge ecosystem — Hubject, GIREVE with
 //! Thales, CharIN with Irdeto — on secp521r1 with `ecdsa-with-SHA512`, each
 //! with a Mobility Operator sub-CA and a contract (`CN=DE8AACA2B3C4D5L` in all
-//! three, so a test can show the **root**, not the identifier, deciding). None
-//! of the three publishes a -20 root (research R3), so these are this
-//! workspace's own and say so in their `O`.
+//! three, so only the root decides). None of the three publishes a -20 root, so
+//! these are this workspace's own and say so in their `O`.
 //!
-//! And one Ed448 ecosystem, whose only use is to be refused by name: this
-//! build has no Ed448 verifier on its `RustCrypto` generation (D304).
+//! And one Ed448 ecosystem, which has to be refused by name: this build has no
+//! verifier for Ed448.
 HEADER
   for eco in hubject gireve charin; do
     up=$(echo "$eco" | tr '[:lower:]' '[:upper:]')

@@ -31,15 +31,8 @@ fmt-check:
 lint:
     cargo clippy --workspace --all-targets --all-features -- -D warnings
 
-# A dispute about a session from two years ago is answered by replaying the
-# check exactly as it ran. That is only possible while the verification path
-# takes its time and its keys as arguments — the moment one of them reads a
-# clock or opens a socket, the replay stops being a replay.
-#
-# This greps *our* source. The other half — that no dependency drags a clock, a
-# socket or a database in behind it — is `cargo xtask check-graph`, under
-# `just guards`, because a dependency is not our source and `emob-billing` once
-# carried `uuid`/`v7` and therefore `SystemTime::now` (D181).
+# A dispute is answered by replaying the check, so nothing on that path may read a clock or open
+# a socket. This greps our source; `cargo xtask check-graph` does the same for dependencies.
 #
 # 🧊 Enforce the "no I/O, no clock" promise of the domain crates
 purity:
@@ -69,8 +62,8 @@ test:
 test-crate crate:
     cargo test -p {{ crate }} --all-features
 
-# The desk's sources are web/desk; deskd compiles in web/desk/dist, which is
-# committed, so a Rust build needs no Node. Rebuild it after every change there.
+# The sources are web/desk. deskd compiles in web/desk/dist, which is committed: rebuild it after
+# every change there.
 #
 # 🖥️  Build the operator desk
 desk-build:
@@ -105,10 +98,7 @@ fuzz seconds="60":
     EMOB_FUZZ_SECONDS={{ seconds }} cargo test -p csmsd --test hostile_stations -- --nocapture
     EMOB_FUZZ_SECONDS={{ seconds }} cargo test -p roamd --test hostile_partners -- --nocapture
 
-# 🛡️ Workspace guards: no floats, citations, publishable manifests, wire
-# spellings, unbroken sentences, self-consistent documents, public functions
-# something calls, documented APIs the code still has, constructors the wire
-# goes through, clean graphs
+# 🛡️ Workspace guards: the rules no compiler checks, on code and documents
 guards:
     cargo run -q -p xtask -- check-all
 
@@ -129,17 +119,13 @@ release-check:
     cargo publish --workspace --locked --dry-run --allow-dirty
     @echo "🚢 packaging dry run passed"
 
-# The receipt page's verifier: `emob-verify` for `wasm32-unknown-unknown`,
-# compiled into `csmsd` with `include_bytes!`. Paths are remapped so the module
-# is the same bytes on every machine, and CI rebuilds it and fails on a diff.
+# The receipt page's verifier, compiled into csmsd. CI rebuilds it and fails on a different byte.
 #
 # 🔏 Build the in-browser verifier and measure it
 wasm:
     #!/usr/bin/env bash
-    # Built in the Dockerfile's pinned Rust image, at /emob, as linux/amd64, so
-    # every machine produces the same bytes: cargo folds a path crate's absolute
-    # location into its symbol hashes, and a different checkout path reorders
-    # the code. CI rebuilds it the same way and fails on any difference.
+    # The Dockerfile's pinned Rust image, always at /emob and as linux/amd64: another path or
+    # architecture gives other bytes.
     set -euo pipefail
     image="$(sed -n 's/^FROM \(rust:[^ ]*\) AS build$/\1/p' deploy/Dockerfile)"
     docker run --rm --platform linux/amd64 -v "$PWD":/emob -w /emob \
@@ -156,55 +142,36 @@ wasm:
     echo "🔏 services/csmsd/assets/emob_verify.wasm: ${raw} bytes, ${gz} gzipped (budget 200000)"
     [ "$gz" -le 200000 ] || { echo "❌ over the 200 kB budget" >&2; exit 1; }
 
-# The social card every link to the site renders as. The SVG is the source —
-# a card is text and rules, and a binary is not reviewable — and Open Graph
-# consumers take no SVG, so the PNG beside it is the deliverable.
+# From the SVG beside it: Open Graph takes no SVG.
 #
 # 🖼️  Re-render the site's social preview image
 og:
     rsvg-convert -w 1200 -h 630 -f png -o site/static/og.png site/og.svg
     @echo "🖼️  site/static/og.png re-rendered from site/og.svg"
 
-# The certificates `emob-pnc`'s tests validate paths against. Minted by OpenSSL
-# rather than by anything here, because a path validation checked only against
-# DER this repository produced is checked against its own opinions — and with
-# absolute validity windows, so nothing rots.
+# OpenSSL mints them, so the path validation is tested against certificates emob did not make.
 #
 # 🔑 Re-mint the Plug & Charge test PKI
 pnc-fixtures:
     cd crates/emob-pnc && ./scripts/make-test-pki.sh
     cargo fmt -p emob-pnc
 
-# The ten daemons and the `emob` CLI, from one Dockerfile. `docker-bake.hcl`
-# carries the list, so `just images -- --print` is the answer to *what does
-# this workspace ship*.
-#
-# `-f` is not tidiness. `bake` reads `compose.yaml` as a bake definition when it
-# is not told otherwise, and that file requires the data keys — correctly, so
-# that a missing secret refuses the estate rather than crash-looping one
-# container. Building an **image** needs no secret, and a build that demanded
-# one would teach an operator to set a throwaway value for the run that matters.
+# docker-bake.hcl has the list: `just images --print` shows it. `-f` keeps bake from reading
+# compose.yaml, which requires the data keys.
 #
 # 📦 Build every daemon image
 images *ARGS:
     docker buildx bake -f deploy/docker-bake.hcl {{ ARGS }}
 
-# The estate on one machine, with a volume per journal. A daemon whose journal
-# is not on a volume is one whose ledger dies with the container, which is the
-# whole failure the journal exists to prevent.
-#
-# The data and signing keys have no default and compose refuses without them:
-# a key everybody has seals nothing and vouches for nothing. The listener's certificate is minted on the
-# spot when there is none, because csmsd refuses a public bind without TLS.
-#
-# The released images of this version by default; `just up --build` builds
-# them from this checkout instead.
+# One volume per journal. The keys have no default: `just dev-keys > .env` makes them. The listener's
+# certificate is minted when there is none. Runs the released images of this version;
+# `just up --build` builds this checkout.
 #
 # 🚀 Bring the estate up locally
 up *ARGS:
     #!/usr/bin/env bash
     set -euo pipefail
-    for key in CSMSD_DATA_KEY ROAMD_DATA_KEY EMPD_DATA_KEY BILLD_DATA_KEY CSMSD_SIGNING_KEY ROAMD_SIGNING_KEY EMPD_SIGNING_KEY BILLD_SIGNING_KEY POID_SIGNING_KEY POID_NAP_IDENTIFIER; do
+    for key in CSMSD_DATA_KEY ROAMD_DATA_KEY EMPD_DATA_KEY BILLD_DATA_KEY CSMSD_SIGNING_KEY ROAMD_SIGNING_KEY EMPD_SIGNING_KEY BILLD_SIGNING_KEY POID_SIGNING_KEY AGENTD_SIGNING_KEY POID_NAP_IDENTIFIER; do
         if [ -z "${!key:-}" ]; then
             echo "❌ $key is unset — for a fresh estate: just dev-keys > .env. For an existing journal restore its original key" >&2
             exit 1
@@ -216,46 +183,39 @@ up *ARGS:
     else
         VERSION="${VERSION:-{{ version }}}" docker compose -f deploy/compose.yaml up --pull missing -d
     fi
-    echo "🚀 up — shells on :8080…:8087, probes and metrics on :8180…:8187, Heute on :8088, customer portal on :8089, OCPP on wss://localhost:9000"
+    echo "🚀 up — shells on :8080…:8086, probes and metrics on :8180…:8186, Heute on :8088, customer portal on :8089, OCPP on wss://localhost:9000"
 
-# A throwaway CA, a loopback server certificate (127.0.0.1, ::1, localhost)
-# and profile-3 client certificates for CP-1 and CP-2, with openssl, into
-# target/dev-tls/ — what the demo estate's `[csms]` names. Never for a station
-# anybody else can reach.
+# A CA, a loopback server certificate and client certificates for CP-1 and CP-2, in
+# target/dev-tls/. Never for a station somebody else can reach.
 #
 # 🔐 Mint the demo's TLS certificates
 dev-ca:
     services/csmsd/tests/fixtures/tls/mint.sh target/dev-tls
 
-# Every secret the example estate names, for one development machine, as
-# `export` lines a `.env` holds (`just dev-keys > .env`; the justfile loads it):
-# one 32-byte data key per journalled daemon, one Ed25519 seed per signing
-# daemon, and a fresh value for every `*_env` the estate names — read from the
-# file, so a new one is never forgotten. Losing a data key loses what it sealed
-# (for empd that is crypto-erasure, on purpose). `.env` is gitignored.
+# For one development machine: `just dev-keys > .env`; the justfile loads it and git ignores it.
+# A lost data key loses what it sealed.
 #
 # 🔑 Print every secret the estate needs, fresh
 dev-keys estate="deploy/estate.example.toml":
     #!/usr/bin/env bash
     set -euo pipefail
     echo "# emob secrets for THIS machine only — never commit, never reuse in production."
-    for key in CSMSD_DATA_KEY ROAMD_DATA_KEY EMPD_DATA_KEY BILLD_DATA_KEY CSMSD_SIGNING_KEY ROAMD_SIGNING_KEY EMPD_SIGNING_KEY BILLD_SIGNING_KEY POID_SIGNING_KEY; do
+    for key in CSMSD_DATA_KEY ROAMD_DATA_KEY EMPD_DATA_KEY BILLD_DATA_KEY CSMSD_SIGNING_KEY ROAMD_SIGNING_KEY EMPD_SIGNING_KEY BILLD_SIGNING_KEY POID_SIGNING_KEY AGENTD_SIGNING_KEY SITED_SIGNING_KEY; do
         echo "export $key=$(openssl rand -base64 32)"
     done
     grep -E '^[a-z_]*_env *= *"[A-Z0-9_]+"' "{{ estate }}" | sed -E 's/.*"([A-Z0-9_]+)".*/\1/' | sort -u | while read -r var; do
         case "$var" in
             *WEBHOOK_SECRET|*DELIVERY_SECRET|*SIGNING_SECRET) echo "export $var=whsec_$(openssl rand -base64 32)" ;;
+            *_SIGNING_KEY) echo "export $var=$(openssl rand -base64 32)" ;;
             *) echo "export $var=$(openssl rand -hex 32)" ;;
         esac
     done
     echo "export POID_NAP_IDENTIFIER=DE-NAP-DEV"
     echo "export EMOB_ESTATE={{ estate }}"
 
-# The ten daemons from source on loopback, against the example estate (or
-# the one named: `just dev my.toml`), with the secrets in `.env` — written by
-# `just dev-keys` on the first run. Checks the estate first, waits until every
-# daemon is ready, prints where Heute is, and stops them all on Ctrl-C.
-# Journals go to `var/` (or EMOB_JOURNAL_DIR).
+# On loopback, against the example estate or `just dev my.toml`, with the secrets in .env, made on
+# the first run. An estate that names the example provider signs in at a local one. Journals go to
+# var/ or EMOB_JOURNAL_DIR.
 #
 # ▶️  Run the estate from source
 dev estate="":
@@ -267,38 +227,63 @@ dev estate="":
     [ -f target/dev-tls/server.pem ] || just dev-ca
     cargo build -q --bins
     cargo build -q -p xtask --features local-idp
-    target/debug/xtask check --secrets "$EMOB_ESTATE"
-    export EMOB_JOURNAL_DIR="${EMOB_JOURNAL_DIR:-var}" LOG_FORMAT="${LOG_FORMAT:-text}" SITED_FAILSAFE_KW="${SITED_FAILSAFE_KW:-11}"
-    mkdir -p "$EMOB_JOURNAL_DIR"
     pids=()
     trap 'kill "${pids[@]}" 2>/dev/null; wait 2>/dev/null' EXIT INT TERM
-    for daemon in empd csmsd billd roamd tariffd poid sited agentd deskd portald; do
+    if grep -q '"https://id.example/' "$EMOB_ESTATE"; then
+        # Beside target/dev-tls/, which the example names relative to itself.
+        sed -E 's#https://id\.example/realms/[a-z]+#http://127.0.0.1:9592#' "$EMOB_ESTATE" > target/dev-estate.toml
+        export EMOB_ESTATE=target/dev-estate.toml EMOB_DESK_CLIENT_SECRET=local-idp-secret EMOB_PORTAL_CLIENT_SECRET=local-idp-secret
+        agents=()
+        for agent in station_recovery evidence_triage tariff_review compliance_sweep invoice_correction; do
+            agents+=(--agent "$agent")
+            export "$(echo "$agent" | tr a-z A-Z)_CLIENT_SECRET=local-idp-secret"
+        done
+        # The public half of each agent's own key, in place of the example's.
+        target/debug/agentd keys | while read -r agent key; do
+            sed -i.bak -E "/^name = \"$agent\"/,/^public_key/s#^public_key = .*#public_key = \"$key\"#" "$EMOB_ESTATE" && rm "$EMOB_ESTATE.bak"
+        done
+        target/debug/xtask idp --listen 127.0.0.1:9592 --portal http://127.0.0.1:9589 --desk http://127.0.0.1:9587 "${agents[@]}" >/dev/null & pids+=($!)
+    fi
+    daemons=(empd csmsd billd roamd tariffd poid agentd deskd portald) ports=(9101 9680 9681 9682 9683 9684 9685 9687 9689)
+    if grep -q '^\[\[sites\]\]' "$EMOB_ESTATE"; then
+        daemons+=(sited) ports+=(9686)
+    fi
+    simulated=
+    if [ "$EMOB_ESTATE" = target/dev-estate.toml ] && grep -q 'control_box_ski = "0000 ' "$EMOB_ESTATE"; then
+        # The example names no control box: this one is simulated.
+        cargo build -q -p sited --example control_box
+        simulated="$(target/debug/examples/control_box identity target/dev-tls/control-box)"
+        sed -i.bak "s/control_box_ski = \"0000 .*\"/control_box_ski = \"$simulated\"/" "$EMOB_ESTATE" && rm "$EMOB_ESTATE.bak"
+    fi
+    target/debug/xtask check --secrets "$EMOB_ESTATE"
+    export EMOB_JOURNAL_DIR="${EMOB_JOURNAL_DIR:-var}" LOG_FORMAT="${LOG_FORMAT:-text}"
+    mkdir -p "$EMOB_JOURNAL_DIR"
+    ski=
+    [[ " ${daemons[*]} " != *" sited "* ]] || ski="$(target/debug/sited identity | sed -n 's/^SKI  *//p')"
+    for daemon in "${daemons[@]}"; do
         target/debug/$daemon > "$EMOB_JOURNAL_DIR/$daemon.log" 2>&1 & pids+=($!)
     done
     # Each daemon's probes are on its operations port: the public one plus 100.
-    for port in 9101 9680 9681 9682 9683 9684 9685 9686 9687 9689; do
+    for port in "${ports[@]}"; do
         for _ in $(seq 100); do
             curl -fsS "http://127.0.0.1:$port/readyz" >/dev/null 2>&1 && break
             sleep 0.1
         done
         curl -fsS "http://127.0.0.1:$port/readyz" >/dev/null 2>&1 || { echo "❌ :$port is not ready — see $EMOB_JOURNAL_DIR/*.log" >&2; exit 1; }
     done
-    echo "🚀 the estate runs — Portal: http://127.0.0.1:9589 · Heute: http://127.0.0.1:9587 (user: demo operator, password: \$EMOB_OPERATOR_TOKEN in .env) · OCPP: wss://127.0.0.1:9000 · logs: $EMOB_JOURNAL_DIR/*.log · Ctrl-C stops"
+    if [ -n "$simulated" ]; then
+        rm -f target/control-box && mkfifo target/control-box
+        target/debug/examples/control_box target/dev-tls/control-box "$ski" 127.0.0.1:4712 <>target/control-box > "$EMOB_JOURNAL_DIR/control-box.log" 2>&1 & pids+=($!)
+        echo "⚡ the grid operator is simulated — echo 4.2 > target/control-box limits the Betriebshof, free releases it, silent cuts the line"
+    fi
+    echo "🚀 the estate runs — Portal: http://127.0.0.1:9589 · Heute: http://127.0.0.1:9587 (sign in as Ada, or as Ben who only reads) · OCPP: wss://127.0.0.1:9000 · logs: $EMOB_JOURNAL_DIR/*.log · Ctrl-C stops"
     wait
 
-# The six demo services on loopback in one process: the daemons through their own
-# `daemon::run`, three simulated stations on OCPP 1.6 / 2.0.1 / 2.1 over wss://
-# (security profile 2), a roaming partner, a seeded morning at 60×. Prints
-# Heute (signed in), a receipt and the partner's inbox, and runs until Ctrl-C.
-# Every secret is minted for the run and gone with it. `just demo --check`
-# plays it at full speed and asserts what it printed — CI does, on every push.
+# One process on loopback, at 60×, until Ctrl-C; `just demo --check` plays it at full speed and
+# checks what it printed. Without a Rust toolchain it runs the released emob-tools image, on the
+# host's network because the demo binds loopback only.
 #
-# No Rust toolchain? Then it runs the released `ghcr.io/hupe1980/emob-tools` image
-# instead (spec 011): on the host's network, because the demo binds loopback
-# only and the links it prints are the host's; as you, so the TLS key `just
-# dev-ca` wrote stays yours and is mounted read-only.
-#
-# 🎬 Try it: the estate, three stations and a partner, in one command
+# 🎬 Try it: the estate, three stations and two partners, in one command
 demo *ARGS:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -314,9 +299,7 @@ demo *ARGS:
         -e TMPDIR="$PWD/target/demo-tmp" -v "$PWD/target/demo-tmp:$PWD/target/demo-tmp" \
         -v "$PWD/target/dev-tls:/tls:ro" ghcr.io/hupe1980/emob-tools demo --tls /tls {{ ARGS }}
 
-# What this workspace needs, checked before something fails halfway: each
-# missing tool on one line with the command that installs it. Exits non-zero
-# only for a required one; screenshots, containers and the site are optional.
+# Each missing tool with the command that installs it. Fails only for a required one.
 #
 # 🩺 Check the tools this workspace needs
 doctor:
@@ -348,14 +331,10 @@ doctor:
     if [ "$missing" -eq 0 ]; then echo "🩺 ready — next: just demo"; else echo "🩺 install the ✗ above, then: just demo" >&2; fi
     exit "$missing"
 
-# The README's and the site's screenshots, from the demo at a fixed clock and
-# seed: Heute light and dark at 1280 and 390 px, a billed receipt light and
-# dark, a refused one, and the receipt after "Selbst prüfen" — WebP from
-# Chrome's own encoder, each under 200 kB. Chrome is driven over DevTools by
-# `xtask/screenshots.mjs` (Node, no npm). Fails if any page scrolls sideways at
-# 320 or 390 px, or shows a token.
+# From the demo at a fixed clock and seed, light and dark, through Chrome (Node, no npm). Fails when
+# a page scrolls sideways or shows a token.
 #
-# 📸 Re-take the README's screenshots
+# 📸 Re-take the README's and the site's screenshots
 screenshots:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -373,14 +352,8 @@ screenshots:
     done
     node xtask/screenshots.mjs "$links" site/static/img
 
-# Every page a person reads — Heute, the receipt billed, refused and checked,
-# the invoice page when billd serves one — in light and dark at 320 and 1280
-# px, through Chrome's own accessibility tree and computed styles (no npm, so
-# no axe): one h1, ordered headings, every control named, alt text, landmarks,
-# a visible focus on every Tab stop, text contrast, 24×24 targets and no
-# sideways scroll. Without Node or Chrome it says so and skips — except in CI,
-# where a skipped gate would be a passed one (011-the-last-mile/SR-135).
-# `just ui-check` passes it axe and the screenshot directory.
+# Light and dark, 320 and 1280 px, through Chrome's own accessibility tree. Without Node or Chrome
+# it skips, except in CI, where that is a failure.
 #
 # ♿ Check the pages' accessibility
 a11y *flags:
@@ -414,11 +387,8 @@ a11y *flags:
     wait "$pages" || failed=1
     exit "$failed"
 
-# The stack design in a browser: everything `just a11y` checks, plus axe-core
-# (WCAG 2.2 A and AA, zero violations) on every page and on each daemon's
-# /ui/gallery in light, dark and more contrast, and Heute at 1440×900 in light
-# and dark in target/ui-screenshots/. axe-core is fetched from the npm registry
-# at a pinned version and checked against its digest; no npm is needed.
+# Everything `just a11y` checks, plus axe-core (WCAG 2.2 A and AA) on every page and each daemon's
+# /ui/gallery. axe-core is fetched at a pinned version and digest.
 #
 # 🎨 Check every page against the stack design, with axe
 ui-check:
@@ -435,20 +405,16 @@ ui-check:
     fi
     just a11y --axe="$axe" --ui-shots=target/ui-screenshots
 
-# deskd alone, against the example estate: it reads csmsd, billd and roamd at
-# the addresses `[desk]` and `[services]` name, so start those (or `just demo`,
-# which runs its own deskd) first. The example uses separate credentials for
-# signed-in writes and background reads. deskd names any missing variable.
+# deskd alone: start csmsd, billd and roamd first. Staff sign in at the provider `[staff]` names;
+# `just dev` brings a local one.
 #
-# 🖥️  Run the operator page (Heute) on http://127.0.0.1:9587/
+# 🖥️  Run the operator desk on http://127.0.0.1:9587/
 desk:
     #!/usr/bin/env bash
     set -uo pipefail
     EMOB_ESTATE=deploy/estate.example.toml cargo run -q -p deskd
 
-# The demo's closed months against konto itself: the released image from
-# `deploy/konto/` on an in-memory database, the demo with it as its account
-# system, a clerk's review and confirmation of each bill. Stops konto after.
+# The released konto from deploy/konto/ on an in-memory database, stopped afterwards.
 #
 # 🧾 Compare konto's bills with what emob closed, to the cent (needs Docker)
 accounts:
@@ -460,8 +426,7 @@ accounts:
     docker compose -f deploy/konto/compose.yaml up -d --wait --quiet-pull
     python3 -B xtask/accounts.py
 
-# Stops what `just up` started and forgets it: the containers, their journal
-# volumes, and the `just dev` journals in var/.
+# Deletes the containers, their journal volumes and the `just dev` journals in var/.
 #
 # 🛑 Stop the estate and forget its state
 demo-down:
@@ -481,12 +446,8 @@ site-build:
     mkdir -p site/static/verify && cp services/csmsd/assets/emob_verify.wasm site/static/verify/
     cd site && zola build
 
-# One CycloneDX bill of materials for the whole workspace — every crate and
-# daemon the release ships, and everything they pull in. `cargo cyclonedx`
-# writes one file per member beside its manifest, which is a directory listing,
-# not an answer to *which artefact contains this crate*; so the members are
-# merged into one document and the per-member files removed again. `xtask` is
-# left out: it is not shipped. The release attaches this file and attests it.
+# `cargo cyclonedx` writes one file per member; they are merged into one. xtask is left out: it is
+# not shipped.
 #
 # 🧾 Write target/sbom/emob-<version>.cdx.json
 sbom:
@@ -506,9 +467,7 @@ sbom:
       }' "${members[@]}" > "$out"
     echo "🧾 $out: ${#members[@]} workspace members, $(jq '.components | length' "$out") components"
 
-# There is no update bot: a pin moves by hand, in a reviewed diff, and
-# `cargo xtask check-actions` refuses one that names a tag. This is the list to
-# move — every Action and base image, with the release its comment names.
+# Pins move by hand; `cargo xtask check-actions` refuses one that names a tag.
 #
 # 📌 Every pinned Action and base image
 pins:
@@ -516,9 +475,10 @@ pins:
     @grep -E '^FROM .+@sha256:' deploy/Dockerfile | sed 's/^FROM //; s/ AS .*//'
     @sed -n 's/^ *image: \(.*@sha256:.*\)/\1/p' deploy/konto/compose.yaml
 
-# 🐍 emobtest, the Python toolkit: build the extension into tools/emobtest/.venv,
-# run its suite, lint it. Outside the Cargo workspace, so `just ci` needs no
-# Python.
+# Builds the extension into tools/emobtest/.venv. Outside the Cargo workspace, so `just ci` needs
+# no Python.
+#
+# 🐍 Build, test and lint emobtest, the Python toolkit
 emobtest:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -531,7 +491,7 @@ emobtest:
     ruff check . && ruff format --check .
 
 
-# Check published contracts, exercise reference implementations, and negotiate MCP.
+# 🔌 Check the published contracts against the reference implementations
 interfaces:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -556,12 +516,10 @@ interfaces:
     check_test -p csmsd --test the_estate_runs a_subscriber_outside_the_estate
     check_test -p billd --test a_month_is_closed_once a_subscriber_recovers
 
-# 🚗 emob driven from outside: the example estate on a scratch journal; a
-# 2.0.1 and a 2.1 station are onboarded through csmsd's registry, and
-# emobtest's stations charge cars on all three versions over wss:// — a good
-# session, a tampered and a dropped reading, a blocked card, the 2.x displays
-# — asserting what csmsd billed, refused and showed. Stops the estate after;
-# CI runs it on the wheel it built.
+# The example estate on a scratch journal, driven by emobtest over OCPP 1.6, 2.0.1 and 2.1, stopped
+# afterwards.
+#
+# 🚗 Test emob from outside, end to end
 e2e:
     #!/usr/bin/env bash
     set -euo pipefail

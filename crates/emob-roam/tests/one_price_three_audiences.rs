@@ -1,23 +1,13 @@
 //! One tariff, three audiences, one price.
 //!
-//! A CPO states its ad-hoc price to three parties, and each of the three is a
-//! duty with its own citation:
-//!
 //! | Audience | Wire | Duty |
 //! |---|---|---|
-//! | the driver at the point | OCPP 2.1 `SetDefaultTariff` | `[AFIR Art. 5(4)]` — "known to end users **before they initiate**" |
+//! | the driver at the point | OCPP 2.1 `SetDefaultTariff` | `[AFIR Art. 5(4)]`: "known to end users before they initiate" |
 //! | the roaming partner | OCPI 2.3.0 `Tariff` | the price a partner re-rates and settles against |
-//! | the national access point | DATEX II Recharging | `[AFIR Art. 20(2)(f)]` — published free of charge through the NAP |
+//! | the national access point | DATEX II Recharging | `[AFIR Art. 20(2)(f)]`: published free of charge |
 //!
-//! Almost every stack in this market computes that number three times, in
-//! three systems, and reconciles none of them against the invoice. The failure
-//! is asymmetric and it is the one `[PAngV]` and `[AFIR Art. 5(4)]` are about:
-//! the screen is read by the driver who pays, the feed by route planners, and
-//! the invoice by nobody until it is disputed.
-//!
-//! Here the three crossings read one [`emob_tariff::Tariff`] — the same value
-//! [`emob_tariff::rate`] charges with — so there is no second computation to
-//! drift from. This test is that claim, run.
+//! The three crossings read one [`emob_tariff::Tariff`], the same value [`emob_tariff::rate`]
+//! charges with.
 
 use emob_core::Currency;
 use emob_poi::rate;
@@ -35,9 +25,8 @@ fn at() -> time::OffsetDateTime {
     datetime!(2026-04-14 10:00 +2)
 }
 
-/// A lawful German fast-charger ad-hoc tariff: a price per kWh, and the one
-/// addition `[AFIR Art. 5(4)]` permits above 50 kW — an occupancy fee, quoted
-/// at an hourly rate that has an exact price per minute.
+/// A lawful German fast-charger ad-hoc tariff: a price per kWh and an occupancy fee, at an
+/// hourly rate with an exact price per minute `[AFIR Art. 5(4)]`.
 fn ad_hoc() -> Tariff {
     let mut tariff = Tariff::simple(
         "ad-hoc-dc".parse().unwrap(),
@@ -83,8 +72,7 @@ fn the_price_per_kwh_is_one_decimal_on_all_three_wires() {
         .expect("the profile has a price type for a price per kWh");
     assert_eq!(in_the_feed.value, expected);
 
-    // The profile has no occupancy price type at all, which is the one gap it
-    // reports rather than papers over — and it is reported, not silent.
+    // The profile has no occupancy price type, and the crossing notes it.
     assert!(
         notes
             .iter()
@@ -93,8 +81,7 @@ fn the_price_per_kwh_is_one_decimal_on_all_three_wires() {
         "{notes:?}"
     );
 
-    // …and the number the *driver* is shown is the same one again, in the unit
-    // the article states it in.
+    // The number the *driver* is shown is the same one, per minute.
     let shown = describe(&tariff, at());
     assert_eq!(shown.per_kwh(), Some(expected));
     assert_eq!(
@@ -106,11 +93,9 @@ fn the_price_per_kwh_is_one_decimal_on_all_three_wires() {
 
 #[test]
 fn the_occupancy_fee_is_the_same_minute_on_the_station_as_on_the_screen() {
-    // `[AFIR Art. 5(4)]` states the occupancy fee per **minute**. OCPI carries
-    // it per hour, the DATEX II profile has no type for it at all, and OCPP 2.1
-    // carries `priceMinute` — the only one of the three in the article's own
-    // unit. All three have to agree about the money, and the two that speak
-    // different units have to agree after the conversion rather than before.
+    // `[AFIR Art. 5(4)]` states the occupancy fee per minute. OCPI carries it per hour, OCPP 2.1
+    // as `priceMinute`, and the DATEX II profile has no type for it. The amounts have to agree
+    // after the conversion.
     let tariff = ad_hoc();
 
     let ocpp = emob_ocpp::to_ocpp(&tariff, at()).unwrap();
@@ -128,9 +113,7 @@ fn the_occupancy_fee_is_the_same_minute_on_the_station_as_on_the_screen() {
         .expect("the occupancy fee crosses onto OCPI");
     assert_eq!(per_hour.price.get(), dec("6.00"));
 
-    // Sixty times the per-minute figure is the per-hour one, exactly. That is
-    // the whole content of the AFIR shape check for a time price, met across
-    // two wires rather than inside one crate.
+    // Sixty times the per-minute figure is the per-hour one, exactly.
     assert_eq!(
         Decimal::from_str(&per_minute.to_string()).unwrap() * Decimal::from(60),
         per_hour.price.get()
@@ -139,14 +122,9 @@ fn the_occupancy_fee_is_the_same_minute_on_the_station_as_on_the_screen() {
 
 #[test]
 fn a_tariff_no_station_can_state_exactly_is_refused_before_it_reaches_one() {
-    // The same tariff with an ordinary €2.50-an-hour occupancy fee. It is
-    // lawful-looking, it crosses onto OCPI without complaint — OCPI's unit is
-    // the hour — and it cannot be stated on a charge point at all, because
-    // 2.50 / 60 does not terminate and OCPP 2.1's field is per minute.
-    //
-    // `emob-tariff` already calls that an `[AFIR Art. 5(4)]` breach: a price a
-    // driver cannot be shown exactly is not one "known to end users before they
-    // initiate". This is the same finding, arriving as a wire refusal.
+    // An occupancy fee of €2.50 an hour crosses onto OCPI, whose unit is the hour. It cannot be
+    // stated on a charge point: 2.50 / 60 has no exact decimal and OCPP 2.1's field is per minute.
+    // `emob-tariff` reports the same tariff as a breach of `[AFIR Art. 5(4)]`.
     let mut tariff = ad_hoc();
     tariff.elements[0].components[1].price = dec("2.50");
 
@@ -168,11 +146,9 @@ fn a_tariff_no_station_can_state_exactly_is_refused_before_it_reaches_one() {
 
 #[test]
 fn the_station_selects_the_tier_the_invoice_will_be_built_from() {
-    // OCPI picks the first *element* with a component for the dimension whose
-    // restrictions match; OCPP picks the first *price* in the dimension's own
-    // list whose conditions match. Projecting the element list per dimension in
-    // order makes those the same choice — so a tiered tariff installed on a
-    // station charges the tier the CDR is rated at, by construction.
+    // OCPI picks the first *element* that prices the dimension and matches; OCPP picks the first
+    // *price* in the dimension's own list that matches. Projected in order, both choose the same
+    // tier.
     let tariff = Tariff {
         elements: vec![
             emob_tariff::TariffElement {
@@ -227,8 +203,7 @@ fn the_station_selects_the_tier_the_invoice_will_be_built_from() {
     );
 }
 
-/// SplitMix64 — the workspace takes no `rand`, and a seeded sequence is what a
-/// replayable property test wants anyway.
+/// SplitMix64: a seeded sequence, so the test can be replayed without a `rand` dependency.
 struct Rng(u64);
 
 impl Rng {
@@ -310,19 +285,12 @@ fn energy_prices(tariff: &Tariff) -> Vec<Decimal> {
 
 #[test]
 fn every_lawful_ad_hoc_tariff_reads_one_price_on_all_three_wires() {
-    // The claim above, over five hundred generated tariffs rather than one. A
-    // crossing that rounds, reorders or drops a tier is a station quoting a
-    // price the invoice does not charge — `[PAngV]` and `[AFIR Art. 5(4)]` are
-    // about exactly that, and it is the failure no single example finds because
-    // every example is the shape somebody already thought of.
+    // Five hundred generated tariffs. A crossing that rounds, reorders or drops a tier would quote
+    // a price the invoice does not charge `[PAngV]` `[AFIR Art. 5(4)]`.
     //
-    // **One price, not one decimal**, and the difference is the tax basis. OCPI
-    // 2.3.0 carries the figure verbatim and states the basis on the Tariff
-    // object beside it; the DATEX II profile carries it with its own tax flag;
-    // OCPP 2.1 quotes **net** with a `taxRates` list. So the invariant is that
-    // each wire states the price in the basis it declares, and the station's net
-    // figure grosses back up to the number the other two publish — or the
-    // crossing says by how much it could not.
+    // The basis differs per wire: OCPI and DATEX II carry the figure with a tax flag, OCPP 2.1
+    // quotes net with `taxRates`. The station's net has to gross back up to the other two, or the
+    // crossing notes the difference.
     let mut rng = Rng(0x0FE_0000_0000_0001);
     let party = emob_core::PartyId::new("DE", "ABC").unwrap();
     let mut gross_tariffs = 0usize;
@@ -374,7 +342,7 @@ fn every_lawful_ad_hoc_tariff_reads_one_price_on_all_three_wires() {
             .collect();
         assert_eq!(in_the_feed, quoted, "case {case}: DATEX II");
 
-        // 3 — the driver at the point, over OCPP 2.1: **net**, and the gross it
+        // 3 — the driver at the point, over OCPP 2.1: net, and the gross it
         //     grosses back up to is the number the other two publish.
         let ocpp = emob_ocpp::to_ocpp(&tariff, at())
             .unwrap_or_else(|error| panic!("case {case}: a lawful tariff was refused: {error}"));
@@ -412,7 +380,7 @@ fn every_lawful_ad_hoc_tariff_reads_one_price_on_all_three_wires() {
             );
         }
 
-        // …and the driver's own screen reads the tariff's own figure.
+        // The driver's own screen reads the tariff's own figure.
         assert_eq!(
             describe(&tariff, at()).per_kwh(),
             Some(quoted[0]),
@@ -455,11 +423,7 @@ fn every_lawful_ad_hoc_tariff_reads_one_price_on_all_three_wires() {
         "only {gross_tariffs} of 500 tariffs were quoted gross, and that is the case the \
          station's net figure exists for"
     );
-    // Both halves of the invariant are exercised, and the second is not rare:
-    // an ordinary €0.57 at 19 % has **no** exact net, so a third of the prices
-    // here cannot be stated on the wire to the last digit. The residual is a
-    // tenth of an attoeuro per kilowatt-hour and it is reported by JSON Pointer
-    // rather than absorbed, which is the whole difference between this and a
-    // station quietly quoting a price the feed does not publish.
+    // Both cases have to occur. €0.57 at 19 % has no exact net, so about a third of these prices
+    // leave a residual, which is noted by JSON Pointer.
     assert!(exact > 0 && noted > 0, "exact {exact}, noted {noted}");
 }

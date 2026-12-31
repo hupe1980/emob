@@ -1,5 +1,5 @@
 // Who sees what in the customer portal: invite somebody, open what a person sees, take it away again.
-// A person's id travels in the body of a call and never in the address (SR-137).
+// A person's id travels in the body of a call and never in the address.
 import { useState } from "react";
 import { useAct } from "../api/client.ts";
 import type { Invitation, CustomerAccess as View } from "../api/schema.ts";
@@ -123,7 +123,10 @@ function Person({ view, again }: { view: View; again: () => void }) {
   const revoke = useAct<Revoke, View>("/customer-access/revoke", { confirms: true });
   const [held, setHeld] = useState(view);
   const [asked, setAsked] = useState<{ kind: Kind; reference: string }>();
-  const ask = (kind: Kind, reference: string) => setAsked({ kind, reference });
+  const ask = (kind: Kind, reference: string) => {
+    revoke.reset();
+    setAsked({ kind, reference });
+  };
   return (
     <Panel title={held.subject}>
       <Said>{revoke.data && !asked && t.access.revoked}</Said>
@@ -145,7 +148,9 @@ function Person({ view, again }: { view: View; again: () => void }) {
             >
               {t.access.confirm}
             </Submit>
-            <Button onClick={() => setAsked(undefined)}>{t.access.keep}</Button>
+            <Button disabled={revoke.busy} onClick={() => setAsked(undefined)}>
+              {t.access.keep}
+            </Button>
           </Row>
           <Refusal act={revoke} check={{ words: t.access.open, go: again }} />
         </>

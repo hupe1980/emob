@@ -1,11 +1,12 @@
 import type { ReactNode } from "react";
 import { useRead } from "../api/client.ts";
 import type { SessionView } from "../api/schema.ts";
-import { count, exact } from "../format.ts";
+import { count, exact, quantity } from "../format.ts";
 import { hand, Link } from "../navigation";
 import { Page } from "../Shell";
 import { Button, Facts, Notice, Outside, Panel, Shown, Status } from "../ui";
 import { say, t } from "../words.ts";
+import { Earned } from "./FeedBack";
 import { Findings } from "./Findings";
 import { stationUrl } from "./Today";
 
@@ -37,6 +38,14 @@ function Evidence({ view }: { view: SessionView }) {
           rows={[
             [t.stations.station, station],
             [t.session.position, count(view.position)],
+            view.drawn_kwh !== null && [t.session.drawn, quantity(view.drawn_kwh, "kWh")],
+            view.fed_back !== null && [
+              t.session.fedBack,
+              <>
+                {view.fed_back.kwh !== null && `${quantity(view.fed_back.kwh, "kWh")} · `}
+                <Earned of={view.fed_back} />
+              </>,
+            ],
           ]}
         />
         {view.why && (

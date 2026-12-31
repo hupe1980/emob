@@ -119,7 +119,7 @@ async fn resend<J: Journal>(
     if !shared.system.sendable(state, handover) {
         return StatusCode::UNPROCESSABLE_ENTITY;
     }
-    match books.retail(
+    match books.record(
         &actor,
         Event::HandoverResent {
             reference: reference.clone(),

@@ -1,16 +1,6 @@
-//! **M6b's exit criterion: a § 14a ceiling proven unoverridable.**
+//! A § 14a ceiling cannot be exceeded `[BK6-22-300 Ziff. 4.6]`.
 //!
-//! `[BK6-22-300 Ziff. 4.6]` makes the grid operator's reduction take precedence
-//! over *"anderweitige Steuerungsmaßnahmen, insbesondere marktlicher
-//! Laststeuerung"*. Every one of those — a dynamic tariff, a fleet's departure
-//! schedule, a driver in a hurry — is a reason somebody writes code that reaches
-//! past the limit, so the claim worth proving is not that the limit is checked
-//! but that there is **no way to be outside it**.
-//!
-//! That is a property over generated input rather than an example, because an
-//! example is a shape somebody already thought of: the sites, the demands and
-//! the setpoints below are drawn rather than written, and the assertion is asked
-//! of every one of them.
+//! A property over generated sites, demands and setpoints.
 
 use emob_core::EvseId;
 use emob_core::station::{Accessibility, ChargePointProfile};
@@ -70,10 +60,8 @@ fn no_demand_and_no_market_plan_can_put_a_site_above_its_ceiling() {
     let at = datetime!(2026-06-01 18:00 +2);
 
     for case in 0..4000_u64 {
-        // A yard of one to nine boxes, each connected somewhere over the
-        // threshold, some on the energy-management system and some addressed
-        // directly — which is the ordinary shape and the one `Ziff. 4.4` makes a
-        // per-device decision.
+        // A yard of one to nine boxes, each connected over the threshold, some on the
+        // energy-management system and some addressed directly (`Ziff. 4.4`).
         let count = usize::try_from(rng.between(1, 9)).unwrap_or(1);
         let devices: Vec<SteuVe> = (0..count)
             .map(|n| {
@@ -138,9 +126,7 @@ fn no_demand_and_no_market_plan_can_put_a_site_above_its_ceiling() {
 
         // ── 3. A seated point is at or above its own floor ─────────────────
         //
-        // `DIN EN 61851-1` has no duty cycle below 6 A, so a number between
-        // zero and the floor is not an instruction — it is a session that
-        // stops while the allocation reports it running.
+        // `DIN EN 61851-1` has no duty cycle below 6 A.
         for (id, allocated) in allocation.seats() {
             let device = devices
                 .iter()
@@ -167,13 +153,10 @@ fn no_demand_and_no_market_plan_can_put_a_site_above_its_ceiling() {
             );
         }
 
-        // ── 4. The Anspruch is never given up in silence ───────────────────
+        // ── 4. The minimum is never given up in silence ────────────────────
         //
-        // A ceiling below the Mindestleistung is one the grid operator may not
-        // impose, and the site holds at the minimum. Where it does, it says so
-        // — and this holds for *any* stated ceiling, so a failsafe cannot take
-        // away under a communications fault what a setpoint may not take away
-        // in the open.
+        // A ceiling below the Mindestleistung is raised to it, with a note, for a
+        // setpoint and for a failsafe.
         if let Some(stated_kw) = limit.stated_kw()
             && stated_kw < site.minimum().kw
         {
@@ -190,8 +173,7 @@ fn no_demand_and_no_market_plan_can_put_a_site_above_its_ceiling() {
 
         // ── 5. Silence is never permission, and never invisible ────────────
         //
-        // The two states that come out of a grid operator not speaking always
-        // put their note on the allocation, whatever else the case generated.
+        // Both states of a silent grid operator put their note on the allocation.
         match limit {
             GridLimit::UnderFailsafe(_) => assert!(
                 allocation
@@ -217,11 +199,7 @@ fn no_demand_and_no_market_plan_can_put_a_site_above_its_ceiling() {
 
 #[test]
 fn a_publicly_accessible_point_is_not_a_steuve_at_all() {
-    // The condition every summary of the Festlegung drops, and it is the first
-    // one: `[BK6-22-300 Ziff. 2.4.1]` excludes an öffentlich zugänglicher
-    // Ladepunkt by name. Reading it the other way round — "a charge park is a
-    // SteuVE at its grid connection" — puts a public site under a regime it is
-    // not in.
+    // `[BK6-22-300 Ziff. 2.4.1]` excludes an öffentlich zugänglicher Ladepunkt by name.
     let forecourt = point("DE*ABC*E00001", Accessibility::Public, Decimal::from(150));
     let refused =
         SteuVe::of(&forecourt, Control::Ems).expect_err("a public fast charger is outside § 14a");
@@ -253,14 +231,9 @@ fn a_publicly_accessible_point_is_not_a_steuve_at_all() {
 #[test]
 fn the_minimum_counts_only_the_devices_on_the_energy_management_system() {
     // `[BK6-22-300 Ziff. 4.5.2]`: *"nsteuVE = Anzahl aller steuerbarer
-    // Verbrauchseinrichtungen, die nach Ziffer 4.4.b angesteuert werden"* — the
-    // ones on the EMS, and not every device at the site.
-    //
-    // The direction the mistake falls in is the one that hurts. A directly
-    // controlled device is owed its 4.2 kW **whole**, with no simultaneity
-    // factor applied to it, so folding it into the EMS group **under**-claims —
-    // and an operator that under-claims accepts a curtailment deeper than the
-    // Festlegung permits, with nothing anywhere reporting that it did.
+    // Verbrauchseinrichtungen, die nach Ziffer 4.4.b angesteuert werden"*. A directly
+    // controlled device is owed its 4.2 kW whole, so counting it in the group claims too
+    // little.
     let eleven = Decimal::from(11);
     let mixed = vec![
         depot(1, eleven, Control::Direct),
@@ -302,10 +275,8 @@ fn the_minimum_counts_only_the_devices_on_the_energy_management_system() {
 
 #[test]
 fn a_directly_controlled_charge_point_over_eleven_kilowatts_is_still_owed_four_point_two() {
-    // `[BK6-22-300 Ziff. 4.5.1]`'s second sentence scales a device over 11 kW by
-    // 0.4 — and it names `2.4.1.b` and `2.4.1.c`, heat pumps and space cooling.
-    // A charge point is `2.4.1.a`. Reading the sentence as though it applied to
-    // everything would have a 22 kW box claim 8.8 kW it is not owed.
+    // `[BK6-22-300 Ziff. 4.5.1]`'s factor 0.4 for a device over 11 kW is for heat pumps
+    // and space cooling, not for a charge point.
     let site = Site {
         connection_kw: Decimal::from(22),
         devices: vec![depot(1, Decimal::from(22), Control::Direct)],
@@ -316,10 +287,8 @@ fn a_directly_controlled_charge_point_over_eleven_kilowatts_is_still_owed_four_p
 
 #[test]
 fn a_point_is_at_its_floor_or_at_zero_and_never_between() {
-    // The arithmetic a proportional share gets wrong. Three three-phase boxes
-    // under an 8 kW ceiling: a proportional split gives each 2.67 kW, which no
-    // pilot can signal, and the site draws nothing while reporting that it
-    // allocated everything.
+    // Three three-phase boxes under an 8 kW ceiling: a proportional split gives each 2.67
+    // kW, which no pilot can signal.
     let devices: Vec<SteuVe> = (1..=3)
         .map(|n| depot(n, Decimal::from(11), Control::Ems))
         .collect();
@@ -362,12 +331,8 @@ fn a_point_is_at_its_floor_or_at_zero_and_never_between() {
 
 #[test]
 fn a_point_that_can_drop_to_one_phase_reaches_the_lower_floor() {
-    // The option the revision of `DIN EN 61851-1` adds, and it is a fact about
-    // the hardware rather than about the regulation: a box that can switch to a
-    // single phase mid-session signals down to about 1.38 kW, and one that
-    // cannot stops at 4.14. `[BK6-22-300 Ziff. 4.6]`'s *"nächstgeringerer Wert,
-    // der technisch möglich ist"* is two different numbers for two boxes on one
-    // site.
+    // A box that can switch to a single phase signals down to about 1.38 kW, one that
+    // cannot stops at 4.14 kW `[BK6-22-300 Ziff. 4.6]`.
     let three_phase = depot(1, Decimal::from(11), Control::Ems);
     let switching = depot(2, Decimal::from(11), Control::Ems).switching_to_single_phase();
     assert_eq!(three_phase.technical_floor_kw(), dec(414, 2));
@@ -377,11 +342,7 @@ fn a_point_that_can_drop_to_one_phase_reaches_the_lower_floor() {
 #[cfg(feature = "serde")]
 #[test]
 fn a_device_the_festlegung_does_not_reach_cannot_arrive_over_the_wire_either() {
-    // Rule 13: a value arrives through a door, and the door is not the
-    // constructor you wrote. `SteuVe::of` refuses a point at or below the
-    // threshold; a derived `Deserialize` would restore one out of a site
-    // controller's own state and then answer a Mindestleistung question about a
-    // device § 14a does not bind.
+    // `Deserialize` refuses a point at or below the threshold, as `SteuVe::of` does.
     let stored = serde_json::json!({
         "evse_id": "DE*ABC*E00001",
         "connection_kw": "4.2",
@@ -413,12 +374,8 @@ fn a_device_the_festlegung_does_not_reach_cannot_arrive_over_the_wire_either() {
 
 #[test]
 fn a_single_phase_box_over_the_threshold_has_the_lower_floor_for_a_different_reason() {
-    // Two ways to reach 1.38 kW, and they are different facts. A 32 A box wired
-    // on **one** phase draws 7.36 kW flat out and can be signalled down to
-    // 6 A × 230 V; a three-phase box that can *switch* to one mid-session gets
-    // there too. Both are over the 4.2 kW threshold and both are steuerbare
-    // Verbrauchseinrichtungen, and a site holding one of each can be curtailed
-    // further than a site of plain three-phase boxes.
+    // Two ways to 1.38 kW: a 32 A box wired on one phase, and a three-phase box that can
+    // switch to one. Both are over the 4.2 kW threshold.
     let wired = depot(1, dec(736, 2), Control::Ems).on_phases(1);
     let switching = depot(2, Decimal::from(11), Control::Ems).switching_to_single_phase();
     let plain = depot(3, Decimal::from(11), Control::Ems);
@@ -427,9 +384,8 @@ fn a_single_phase_box_over_the_threshold_has_the_lower_floor_for_a_different_rea
     assert_eq!(switching.technical_floor_kw(), dec(138, 2));
     assert_eq!(plain.technical_floor_kw(), dec(414, 2));
 
-    // …and a site of the two low-floor boxes fits under a setpoint that a site
-    // of two plain ones does not, which is the whole point of `Ziff. 4.6`'s
-    // "next lower technically possible value".
+    // A site of the two low-floor boxes fits under a setpoint that a site of two
+    // three-phase ones does not.
     let low = Site {
         connection_kw: Decimal::from(22),
         devices: vec![wired.clone(), switching.clone()],
@@ -476,10 +432,7 @@ fn a_single_phase_box_over_the_threshold_has_the_lower_floor_for_a_different_rea
 
 #[test]
 fn the_headroom_is_what_a_site_controller_reads_before_it_admits_another_car() {
-    // The figure a site answers *"can one more plug in"* with, and the one that
-    // tells a grid operator "we are not being held down by you". A ceiling of
-    // 22 kW with one 11 kW box on it has eleven kilowatts of it unused, and
-    // that is a Tuesday rather than a network problem.
+    // A ceiling of 22 kW with one 11 kW box leaves eleven kilowatts unused.
     let device = depot(1, Decimal::from(11), Control::Ems);
     let site = Site {
         connection_kw: Decimal::from(22),
@@ -511,11 +464,8 @@ fn the_headroom_is_what_a_site_controller_reads_before_it_admits_another_car() {
     );
 }
 
-/// `[LPC §2.3.2]` gives a site five states and three of them allow full power.
-/// They are not one fact: a site drawing everything because its grid operator
-/// says it may, and one drawing everything because its control box died four
-/// hours ago, are the same number and different problems, and a single "no
-/// limit" for all three cannot write the difference down, let alone report it.
+/// `[LPC §2.3.2]` gives a site five states and three of them allow full power; the
+/// allocation says which one it was.
 #[test]
 fn silence_from_the_grid_operator_is_not_permission() {
     let device = depot(1, Decimal::from(22), Control::Direct);
@@ -543,10 +493,8 @@ fn silence_from_the_grid_operator_is_not_permission() {
     assert!(reason.contains(&silent_since.to_string()), "{reason}");
     assert!(reason.contains("failsafe limit of 4.2 kW"), "{reason}");
 
-    // …and after the Failsafe Duration Minimum it is released `[LPC-922]`, back
-    // on its own connection — which is correct, and is the state a grid
-    // operator most needs told about, because it believes it can still curtail
-    // this site and it cannot.
+    // After the Failsafe Duration Minimum the site is released `[LPC-922]`, and the grid
+    // operator can no longer curtail it, so it is noted.
     let autonomous = allocate(&site, &plan, &GridLimit::Autonomous { silent_since });
     assert_eq!(autonomous.ceiling_kw(), Decimal::from(22));
     assert!(
@@ -589,11 +537,8 @@ fn silence_from_the_grid_operator_is_not_permission() {
     );
 }
 
-/// The Mindestleistung is a claim against *the Festlegung's mechanism*, not
-/// against a grid operator's good mood. `[BK6-22-300 Ziff. 4.5]` guarantees the
-/// figure is a draw the grid can always carry, so a failsafe below it is not
-/// the cautious reading — it gives the claim up for a reason the Festlegung
-/// does not recognise, at the one moment nobody is watching.
+/// `[BK6-22-300 Ziff. 4.5]` guarantees the minimum against any mechanism, so a failsafe
+/// below it is raised too.
 #[test]
 fn the_anspruch_holds_against_a_failsafe_as_it_holds_against_a_setpoint() {
     let devices: Vec<SteuVe> = (1..=2)
@@ -636,17 +581,8 @@ fn the_anspruch_holds_against_a_failsafe_as_it_holds_against_a_setpoint() {
 /// behind the connection, and only one of them can say when they do not.
 #[test]
 fn a_demand_for_a_point_this_site_does_not_control_is_named_rather_than_dropped() {
-    // A demand for an EVSE that is not one of this site's steuerbare
-    // Verbrauchseinrichtungen falls out of the seating loop with nothing to
-    // seat it against — correctly, because this crate has no floor, no
-    // connection rating and no `Control` for it, and seating it on a guess
-    // would put a number under the ceiling that no rule produced.
-    //
-    // What it must not do is fall out *silently*. The point draws whatever it
-    // draws, `within_ceiling` cannot see it, and `[BK6-22-300 Ziff. 4.6]`'s
-    // ceiling is then being judged against a smaller site than the one that
-    // exists. That is a fact about the **site** rather than about a box, which
-    // is why it is a third note beside `HeldAtZero` and `Curtailed`.
+    // A demand for an EVSE this site does not control is not seated, and it is noted: the
+    // point may draw power `within_ceiling` cannot see.
     let device = depot(1, Decimal::from(11), Control::Ems);
     let site = Site {
         connection_kw: Decimal::from(22),
@@ -686,4 +622,39 @@ fn a_demand_for_a_point_this_site_does_not_control_is_named_rather_than_dropped(
         "{:?}",
         allocation.reasons().collect::<Vec<_>>()
     );
+}
+
+#[test]
+fn power_a_point_out_of_reach_may_draw_is_taken_from_the_others() {
+    let site = Site {
+        connection_kw: Decimal::from(33),
+        devices: (1..=3)
+            .map(|n| depot(n, Decimal::from(11), Control::Ems))
+            .collect(),
+    };
+    let demand: Vec<Demand> = (1..=3)
+        .map(|n| Demand {
+            evse_id: evse(n),
+            wanted_kw: Decimal::from(11),
+        })
+        .collect();
+    let limit = GridLimit::curtailed(Decimal::from(20), datetime!(2026-06-01 18:00 +2));
+
+    let around = |kw: i64| {
+        emob_smart::allocate_around(&site, &demand, &limit, &[(evse(2), Decimal::from(kw))])
+    };
+    let some_left = around(11);
+    assert_eq!(some_left.for_point(&evse(2)), Decimal::ZERO, "not seated");
+    assert_eq!(some_left.reserved_kw(), Decimal::from(11));
+    assert_eq!(some_left.total_kw(), Decimal::from(9));
+    assert!(some_left.within_ceiling());
+    assert!(some_left.notes().contains(&SmartNote::OutOfReach {
+        evse_id: evse(2).to_string(),
+        reserved_kw: Decimal::from(11),
+    }));
+
+    let nothing_left = around(22);
+    assert_eq!(nothing_left.total_kw(), Decimal::ZERO);
+    assert!(!nothing_left.within_ceiling(), "and it says so");
+    assert_eq!(nothing_left.headroom_kw(), Decimal::ZERO);
 }

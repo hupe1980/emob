@@ -34,6 +34,8 @@ pub(super) struct Shared<J: Journal> {
     pub(super) receipt_prefix: Option<String>,
     pub(super) provider: PartyId,
     seller: Option<Billing>,
+    /// How energy drivers feed back is taxed; not stated without such a price.
+    feed_back_vat: Option<emob_service::estate::FeedBackVat>,
     /// Composes holders; absent without `[account_system]`.
     holders: Option<crate::handover::holder::Holders>,
 }
@@ -125,7 +127,7 @@ fn due(
     input: &Request,
     new: &[super::SectionKey],
     revision: u32,
-    at: time::OffsetDateTime,
+    (at, today): (time::OffsetDateTime, time::Date),
 ) -> Vec<crate::handover::Due> {
     let contracts: Vec<String> = ledger
         .sections(&input.account)
@@ -133,7 +135,6 @@ fn due(
         .map(|(agreement, _)| agreement.clone())
         .chain(new.iter().map(|section| section.agreement.clone()))
         .collect();
-    let today = at.to_offset(time::UtcOffset::UTC).date();
     let mut due: Vec<_> = holders
         .due(&ledger.handovers, &input.account, &contracts, today, at)
         .into_iter()
@@ -146,6 +147,7 @@ fn due(
         revision: Some(revision),
         valid_from: None,
         holder_digest: None,
+        receivable: None,
         at,
     });
     due
@@ -165,7 +167,8 @@ async fn evaluate<J: Journal>(
     if close && let Some(closed) = confirmed_close(owner, actor, input)? {
         return Ok(Json(closed));
     }
-    if period.next.midnight().assume_utc() > (owner.clock)() {
+    let ends = period.bounds(owner.books().state().zone()).1;
+    if ends > (owner.clock)() {
         return Err(StatusCode::CONFLICT);
     }
     // A month is closed for the account system to bill: without one, nothing closes.
@@ -189,6 +192,7 @@ async fn evaluate<J: Journal>(
         input,
         period,
         &profile,
+        owner.feed_back_vat,
     );
     // Two confirmations of one close: the second is answered with the first.
     if let Some(prior) = previous
@@ -209,6 +213,9 @@ async fn evaluate<J: Journal>(
     }
     let revision = ledger.revision(&input.account, &input.period) + 1;
     candidate.stamp(revision);
+    if let Some(prior) = previous {
+        ledger.carry(prior, &mut candidate.summary);
+    }
     let ready = candidate.summary.state == "ready";
     let confirmation = candidate.confirmation(actor, revision);
     if !close {
@@ -221,7 +228,15 @@ async fn evaluate<J: Journal>(
         return Err(StatusCode::CONFLICT);
     }
     let at = (owner.clock)();
-    let due = due(holders, ledger, input, &candidate.sections, revision, at);
+    let today = books.state().zone().local(at).date;
+    let due = due(
+        holders,
+        ledger,
+        input,
+        &candidate.sections,
+        revision,
+        (at, today),
+    );
     "closed".clone_into(&mut candidate.summary.state);
     let summary = candidate.summary.clone();
     let month = Closed {
@@ -347,6 +362,7 @@ pub(crate) fn router<J: Journal>(
         receipt_prefix,
         provider: estate.parties.provider.clone(),
         seller: estate.billing.retail_seller.clone(),
+        feed_back_vat: estate.billing.feed_back_vat,
         holders: estate.account_system.as_ref().map(|_| {
             crate::handover::holder::Holders::new(estate.retail_accounts.clone(), Arc::clone(&key))
         }),

@@ -1,22 +1,11 @@
 //! A virtual charging station that signs for real.
 //!
-//! # What is virtual and what is not
+//! It has no socket and no cabinet, but its records carry genuine ECDSA
+//! signatures over the payload bytes and are verified like a real meter's.
 //!
-//! The station is imaginary: it has no socket, no cabinet and no WebSocket. Its
-//! **signatures are genuine** — a real ECDSA key, over the real payload bytes,
-//! verified through the same code path a record off a real meter goes through.
-//! A simulator whose fixtures are hand-written strings proves that the parser
-//! accepts what the test author typed; one that signs proves that the chain
-//! accepts what a station produces.
-//!
-//! # The register is the station's, not the session's
-//!
-//! A real meter counts up over its whole life, and a session is a *difference*
-//! between two of its readings `[OCMF Tab. 7]`. So the station carries the
-//! register across sessions, and the second session on a post starts where the
-//! first left it. That is what makes the fleet's arithmetic worth checking:
-//! every kilowatt-hour billed anywhere has to be a difference somebody can
-//! point at.
+//! The register belongs to the station and not to the session: it counts up
+//! over the station's life, and a session is a difference between two of its
+//! readings `[OCMF Tab. 7]`.
 
 use emob_core::{Direction, Energy, EvseId};
 use emob_eichrecht::registry::{ComponentRef, RegisteredKey};
@@ -33,7 +22,7 @@ use crate::rng::Rng;
 /// The OBIS register a well-behaved station signs its transaction energy
 /// against `[OCMF Tab. 25]`: transaction import, measured at the mains.
 const IMPORT_REGISTER: &str = "01-00:B2.08.00*FF";
-/// …and the one a miswired cabinet signs instead: transaction **export**.
+/// The register a miswired cabinet signs instead: transaction export.
 const EXPORT_REGISTER: &str = "01-00:C2.08.00*FF";
 
 /// One charging post in a simulated fleet.
@@ -43,46 +32,31 @@ pub struct VirtualStation {
     pub evse_id: EvseId,
     /// The meter serial the key registry binds a key to.
     pub meter_serial: String,
-    /// What the post can deliver, in kW.
-    ///
-    /// Not decoration, and not cosmetic either: fifty kilowatts is the threshold
-    /// `[AFIR Art. 5(4)]` turns on, so a fleet of one power exercises one side
-    /// of every rule that mentions it — the tariff shape gate above all. Half
-    /// the fleet is a 22 kW AC post and half a 150 kW DC charger.
+    /// What the post can deliver, in kW: 22 for one half of the fleet and 150
+    /// for the other, because `[AFIR Art. 5(4)]` turns on 50 kW.
     pub rated_power_kw: Decimal,
-    /// How the driver was identified, as the **signed record** will state it.
-    ///
-    /// Not decoration either. `[OCMF Tab. 11]` grades an assignment, and that
-    /// grade is inside the bytes a private key covers — so it is the half of a
-    /// session that cannot be typed in afterwards, and the half a CDR is
-    /// cross-checked against. A fleet that only ever signs `TRUSTED` never
-    /// exercises the one path whose ceiling is `SECURE`.
+    /// How the driver was identified, as the signed record states it
+    /// `[OCMF Tab. 11]`. The CDR is checked against it.
     pub identification: Identification,
     signing_key: SigningKey,
     register_kwh: Decimal,
 }
 
 /// How a virtual station identifies the driver, in the record it signs.
-///
-/// The two shapes this workspace actually has a rule about, and they are told
-/// apart in the signature rather than beside it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Identification {
-    /// A backend `Authorize` over TLS — `IF: OCPP_AUTH_TLS`, `IT: CENTRAL`,
-    /// `IL: TRUSTED` `[OCMF Tab. 14]`. The ordinary card-and-backend session,
-    /// and the fleet's default.
+    /// A backend `Authorize` over TLS: `IF: OCPP_AUTH_TLS`, `IT: CENTRAL`,
+    /// `IL: TRUSTED` `[OCMF Tab. 14]`. The fleet's default.
     Central,
-    /// ISO 15118 Plug & Charge — `IF: ISO15118_PNC`, `IT: EMAID`,
-    /// `IL: SECURE` `[OCMF Tab. 15]`, with the contract identifier in `ID`.
+    /// ISO 15118 Plug & Charge: `IF: ISO15118_PNC`, `IT: EMAID`, `IL: SECURE`
+    /// `[OCMF Tab. 15]`, with the contract identifier in `ID`.
     ///
-    /// `SECURE` is `[OCMF Tab. 11]`'s own example for a contract certificate
-    /// the signature component verified, and it is the ceiling
-    /// `emob_session::AuthPath::PlugAndCharge` allows — so a station signing it
-    /// is the only thing that lets a Plug & Charge session prove what its
-    /// authorisation claims.
+    /// `SECURE` is the level `[OCMF Tab. 11]` gives a contract certificate the
+    /// signature component verified, and the most
+    /// `emob_session::AuthPath::PlugAndCharge` allows.
     PlugAndCharge {
-        /// The contract identifier, as `[OCMF Tab. 16]` carries it: 14 or 15
-        /// characters, which is the eMAID with or without its check digit.
+        /// The contract identifier `[OCMF Tab. 16]`: 14 or 15 characters, an
+        /// eMAID without or with its check digit.
         emaid: String,
     },
 }
@@ -106,13 +80,12 @@ impl VirtualStation {
     ///
     /// # Panics
     ///
-    /// Never. The identifier is assembled from the index and the key is drawn
-    /// until the scalar is valid, which happens on the first draw for every
-    /// value a 256-bit generator can produce short of zero.
+    /// Never: the identifier is assembled from the index, and the key is drawn
+    /// until the scalar is valid.
     #[must_use]
     pub fn new(index: u32, rng: &mut Rng) -> Self {
-        // A real EVSE id: two-letter country, three-character operator, `E`,
-        // then the outlet. Padded so a fleet of a hundred sorts readably.
+        // Country, operator, `E`, outlet; padded so that a fleet sorts by
+        // number.
         let evse_id: EvseId = format!("DE*SIM*E{index:05}")
             .parse()
             .expect("the generated EVSE id follows the grammar");
@@ -129,17 +102,13 @@ impl VirtualStation {
             rated_power_kw: Decimal::from(if index % 2 == 1 { 150 } else { 22 }),
             identification: Identification::Central,
             signing_key,
-            // Posts do not start life at zero, and a chain whose opening
-            // reading is `0.000` hides an off-by-one nobody would notice.
+            // A meter in use does not start at zero.
             register_kwh: Decimal::from(rng.between(1_000, 900_000)) / Decimal::from(1000),
         }
     }
 
-    /// The same station, signing records that state a Plug & Charge assignment.
-    ///
-    /// The eMAID goes **into the signed bytes**, which is the whole point: a
-    /// contract identifier a backend typed beside a session is a claim, and one
-    /// inside the payload a private key covered is evidence.
+    /// The same station, signing records that state a Plug & Charge assignment,
+    /// with the eMAID inside the signed bytes.
     #[must_use]
     pub fn identifying(mut self, identification: Identification) -> Self {
         self.identification = identification;
@@ -151,10 +120,7 @@ impl VirtualStation {
     ///
     /// # Panics
     ///
-    /// Never. A verifying key encodes to a well-formed uncompressed SEC1 point
-    /// by construction, so the conversion cannot fail — it is `expect` rather
-    /// than a `Result` because a simulator that could hand back a station with
-    /// no key would push the impossibility into every caller.
+    /// Never: a verifying key always encodes to a well-formed SEC1 point.
     #[must_use]
     pub fn public_key(&self) -> PublicKey {
         PublicKey::from_sec1(
@@ -187,24 +153,16 @@ impl VirtualStation {
         self.register_kwh
     }
 
-    /// Whether this post is one `[AFIR Art. 5(4)]` calls fast — 50 kW or more.
-    ///
-    /// The threshold decides two things at once: whether the ad-hoc price must
-    /// be based on a price per kWh, and whether an occupancy fee per minute may
-    /// be added to it. So it also decides which tariff shape this post offers.
+    /// Whether this post delivers 50 kW or more `[AFIR Art. 5(4)]`. Its ad-hoc
+    /// price must then be based on a price per kWh, and an occupancy fee per
+    /// minute may be added.
     #[must_use]
     pub fn is_fast(&self) -> bool {
         self.rated_power_kw >= Decimal::from(50)
     }
 
-    /// Whether this post's operator prices occupancy as well as energy.
-    ///
-    /// Only a fast charger may: the occupancy fee is the one addition the
-    /// article grants, and it grants it "to discourage long occupancy of the
-    /// recharging point" at 50 kW and above. An occupancy fee is a price for a
-    /// **duration**, so this post's sessions run into the clock rules and the
-    /// energy-only post's do not — a fleet in which every tariff is the same
-    /// shape exercises one gate out of two.
+    /// Whether this post's operator prices occupancy as well as energy: only
+    /// from 50 kW, where `[AFIR Art. 5(4)]` grants the fee.
     #[must_use]
     pub fn prices_occupancy(&self) -> bool {
         self.is_fast()
@@ -213,15 +171,13 @@ impl VirtualStation {
     /// Charge a vehicle, and produce what the station would have emitted.
     ///
     /// Advances the register by the plan's energy, emits one signed OCMF record
-    /// per reading, and returns the meter series the CSMS would have assembled
-    /// from the same readings. The two are two views of one event, which is
-    /// exactly the thing the chain cross-checks.
+    /// per reading, and returns the meter series a CSMS would have assembled
+    /// from the same readings.
     ///
     /// # Panics
     ///
     /// Never, for a plan this crate can produce: the taper is monotonic, so the
-    /// series never runs backwards. A panic here is a bug in the generator
-    /// rather than a fact about the fleet.
+    /// series never runs backwards.
     pub fn charge(&mut self, plan: &SessionPlan, faults: &[Fault]) -> ChargedSession {
         let readings = plan.readings(self.register_kwh);
         self.register_kwh = readings
@@ -241,8 +197,8 @@ impl VirtualStation {
 
         let last = readings.len().saturating_sub(1);
         let mut records = Vec::with_capacity(readings.len());
-        // What the station actually put on the wire, beside the reason it took
-        // each reading and the instant it stamped on the event.
+        // What the station put on the wire, with the reason and the instant of
+        // each reading.
         let mut sent: Vec<(String, ReadingContext, time::OffsetDateTime)> =
             Vec::with_capacity(readings.len());
         for (index, reading) in readings.iter().enumerate() {
@@ -251,9 +207,8 @@ impl VirtualStation {
                 i if i == last => "E",
                 _ => "C",
             };
-            // One fault lands on a middle reading so that the chain has to
-            // notice something between two perfectly good endpoints — which is
-            // the case a "check the first and last value" verifier misses.
+            // On a middle reading, which a verifier of only the first and last
+            // value misses.
             let middle = index > 0 && index < last;
             let state = if middle && faults.contains(&Fault::SubstituteReading) {
                 "S"
@@ -282,16 +237,15 @@ impl VirtualStation {
         if faults.contains(&Fault::TamperedValue)
             && let Some(record) = records.last_mut()
         {
-            // A digit changes after signing. Every remaining byte is genuine,
-            // which is what makes this the failure a signature exists to catch.
+            // One digit changes after signing.
             *record = record.replacen("\"RV\":", "\"RV\":9", 1);
             if let Some(entry) = sent.last_mut() {
                 entry.0.clone_from(record);
             }
         }
         if faults.contains(&Fault::DroppedRecord) && records.len() > 2 {
-            // The middle of the session never arrives. Pagination is the only
-            // thing that can see it: every remaining signature still verifies.
+            // The middle record never arrives. Only the pagination shows it:
+            // every remaining signature still verifies.
             let at = records.len() / 2;
             records.remove(at);
             sent.remove(at);
@@ -315,14 +269,13 @@ impl VirtualStation {
         }
     }
 
-    /// One register reading signed as this meter's OCMF record — what a
-    /// station attaches to a register value it reports, outside a planned
-    /// session.
+    /// One register reading signed as this meter's OCMF record, outside a
+    /// planned session, for a station simulator that takes its physics from
+    /// elsewhere.
     ///
     /// `pagination` counts this meter's records from one, `marker` is the
     /// transaction marker (`B` begin, `C` charging, `E` end) and `register_kwh`
-    /// the import register. A station simulator that takes its physics from
-    /// elsewhere signs with this, so its records are this crate's bytes.
+    /// the import register.
     #[must_use]
     pub fn sign_reading(
         &self,
@@ -343,24 +296,65 @@ impl VirtualStation {
         })
     }
 
+    /// One moment of a bidirectional meter: the import and the export register
+    /// (`drawn`, `fed back`, in kWh) under one signature.
+    #[must_use]
+    pub fn sign_both(
+        &self,
+        pagination: u64,
+        marker: char,
+        at: time::OffsetDateTime,
+        (drawn, fed_back): (Decimal, Decimal),
+    ) -> String {
+        let marker = marker.to_string();
+        let reading = |register, value| SignedReading {
+            pagination,
+            marker: &marker,
+            state: "G",
+            register,
+            clock: 'S',
+            at,
+            value,
+        };
+        self.sign_record(&[
+            reading(IMPORT_REGISTER, drawn),
+            reading(EXPORT_REGISTER, fed_back),
+        ])
+    }
+
     fn sign(&self, reading: &SignedReading<'_>) -> String {
+        self.sign_record(std::slice::from_ref(reading))
+    }
+
+    fn sign_record(&self, readings: &[SignedReading<'_>]) -> String {
+        let listed: Vec<String> = readings
+            .iter()
+            .map(|reading| {
+                format!(
+                    concat!(
+                        r#"{{"TM":"{time} {clock}","TX":"{marker}","RV":{value},"#,
+                        r#""RI":"{register}","RU":"kWh","RT":"AC","EF":"","ST":"{state}"}}"#,
+                    ),
+                    time = ocmf_time(reading.at),
+                    clock = reading.clock,
+                    marker = reading.marker,
+                    value = reading.value,
+                    register = reading.register,
+                    state = reading.state,
+                )
+            })
+            .collect();
         let payload = format!(
             concat!(
                 r#"{{"FV":"1.4","GI":"emob-sim","GV":"1","PG":"T{pagination}","#,
                 r#""MV":"emob","MM":"virtual","MS":"{serial}","#,
                 r#"{identification}"#,
-                r#""RD":[{{"TM":"{time} {clock}","TX":"{marker}","RV":{value},"#,
-                r#""RI":"{register}","RU":"kWh","RT":"AC","EF":"","ST":"{state}"}}]}}"#,
+                r#""RD":[{listed}]}}"#,
             ),
             identification = self.identification.fields(),
-            pagination = reading.pagination,
+            pagination = readings.first().map_or(0, |reading| reading.pagination),
             serial = self.meter_serial,
-            time = ocmf_time(reading.at),
-            clock = reading.clock,
-            marker = reading.marker,
-            value = reading.value,
-            register = reading.register,
-            state = reading.state,
+            listed = listed.join(","),
         );
 
         let signature: DerSignature = self
@@ -384,7 +378,7 @@ struct SignedReading<'a> {
     value: Decimal,
 }
 
-/// `2026-01-02T10:00:00,000+0100` — ISO 8601 with the comma OCMF writes.
+/// `2026-01-02T10:00:00,000+0100`: ISO 8601 with the comma OCMF writes.
 fn ocmf_time(at: time::OffsetDateTime) -> String {
     let offset = at.offset();
     let sign = if offset.whole_seconds() < 0 { '-' } else { '+' };
@@ -417,13 +411,8 @@ impl PlannedReading {
 
 /// What a vehicle is about to do at a post.
 ///
-/// # The charge curve is not a straight line, and that is the point
-///
-/// A session that delivers the same energy every quarter hour makes every
-/// interpolation exact and every ratio terminate, which is precisely the case
-/// the split's conservation proof does not need. A real curve tapers — a
-/// battery at 80 % takes far less than one at 20 % — so the plan front-loads
-/// the energy and leaves the arithmetic awkward on purpose.
+/// The charge tapers, as a battery's does. Constant power would make every
+/// interpolation exact and hide an error in the split.
 #[derive(Debug, Clone)]
 pub struct SessionPlan {
     /// When the vehicle plugged in.
@@ -433,19 +422,17 @@ pub struct SessionPlan {
     /// How much energy it took.
     pub energy: Energy,
     /// Whether the station reports a clock-aligned reading on every interior
-    /// quarter-hour boundary — OCPP's `AlignedDataInterval = 900`.
-    ///
-    /// A post that does not is a post whose settlement slots are interpolated,
-    /// and the split says so.
+    /// quarter-hour boundary (`AlignedDataInterval = 900`). Without it the
+    /// settlement slots are interpolated.
     pub clock_aligned: bool,
-    /// How long the vehicle sat connected before the charge began.
+    /// How long the vehicle sat connected before the charge began, from five
+    /// seconds to three minutes.
     ///
-    /// The ordinary OCPP 2.0.1 shape: `TransactionEvent(Started)` with
-    /// `chargingState = EVConnected` carrying the `Transaction.Begin` reading,
-    /// then `Charging` some seconds later with no reading at all. Drawn from
-    /// five seconds to three minutes so the fleet exercises both halves of
-    /// `[REA 6-A §3.1]`: a wait the clock cannot resolve, which is dropped from
-    /// the occupancy fee with a note, and one it can, which is billed.
+    /// The usual OCPP 2.0.1 shape: `TransactionEvent(Started)` with
+    /// `chargingState = EVConnected` and the `Transaction.Begin` reading, then
+    /// `Charging` without one. The range covers both cases of `[REA 6-A §3.1]`:
+    /// a wait too short for the clock, which is dropped from the occupancy fee
+    /// with a note, and one that is billed.
     pub connected_before_charging: time::Duration,
 }
 
@@ -454,11 +441,10 @@ impl SessionPlan {
     ///
     /// # Panics
     ///
-    /// Never: the drawn duration and energy are both bounded positive, so the
-    /// quantities they build cannot be rejected.
+    /// Never: the drawn duration and energy are positive.
     #[must_use]
     pub fn draw(day_start: time::OffsetDateTime, rng: &mut Rng) -> Self {
-        // Somewhere in the day, on an awkward minute and an awkward second.
+        // On an awkward minute and second of the day.
         let offset_minutes = rng.below(20 * 60);
         let duration_minutes = rng.between(17, 190);
         let started_at = day_start
@@ -467,7 +453,7 @@ impl SessionPlan {
         let ended_at =
             started_at + time::Duration::minutes(i64::try_from(duration_minutes).unwrap_or(0));
 
-        // Between 3 and 90 kWh, in watt-hours, so the totals do not divide.
+        // Between 3 and 90 kWh, in whole watt-hours.
         let wh = rng.between(3_000, 90_000);
         Self {
             started_at,
@@ -488,9 +474,8 @@ impl SessionPlan {
 
     /// The readings the station takes, starting from a register value.
     ///
-    /// The register does not move before [`Self::charging_from`]: the opening
-    /// reading and any clock-aligned sample inside the wait repeat the opening
-    /// value, which is what a real meter reports while the vehicle negotiates.
+    /// Before [`Self::charging_from`] they repeat the opening value, as a real
+    /// meter does while the vehicle negotiates.
     fn readings(&self, opening: Decimal) -> Vec<PlannedReading> {
         let mut instants = vec![(self.started_at, ReadingContext::TransactionBegin)];
         if self.clock_aligned {
@@ -502,10 +487,9 @@ impl SessionPlan {
         }
         instants.push((self.ended_at, ReadingContext::TransactionEnd));
 
-        // A tapering curve, allocated by *cumulative* weight so the pieces
-        // telescope back to the plan's energy exactly — the same construction
-        // the settlement split uses, for the same reason. It runs from the
-        // instant the charge began, not from the plug-in.
+        // Allocated by cumulative weight, so that the pieces add up to the
+        // plan's energy exactly. The curve starts when the charge begins, not
+        // at the plug-in.
         let charging_from = self.charging_from();
         let total_seconds = (self.ended_at - charging_from).whole_seconds().max(1);
         let energy = self.energy.kwh();
@@ -523,37 +507,27 @@ impl SessionPlan {
     }
 }
 
-/// What a register displays and signs: whole watt-hours — `"RU":"kWh"` with
-/// three decimals. A meter counts completed units, so the curve is
-/// cut toward zero rather than rounded — a register never reads ahead of the
-/// energy delivered, and it never runs backwards. The plan's energy is whole
-/// watt-hours already, so the closing reading is unchanged.
+/// What a register displays and signs: `"RU":"kWh"` with three decimals. Cut
+/// toward zero, because a meter counts completed units.
 fn meter_resolution(delivered: Decimal) -> Decimal {
     delivered.round_dp_with_strategy(3, rust_decimal::RoundingStrategy::ToZero)
 }
 
-/// The cumulative share of `energy` delivered after `elapsed` of `total`.
-///
-/// A quadratic that starts steep and flattens: `2t − t²` over the unit
-/// interval, which is `1` at the end, so the last reading is the whole energy
-/// and nothing is lost to the shape. Computed as one fraction with the division
-/// **last**, because that is the rule everywhere else here.
+/// The cumulative share of `energy` delivered after `elapsed` of `total`:
+/// `2t − t²`, which starts steep and ends at `1`. The division comes last, so
+/// that nothing is lost to rounding before it.
 fn taper(energy: Decimal, elapsed: i64, total: i64) -> Decimal {
     let (t, n) = (Decimal::from(elapsed), Decimal::from(total));
     // energy × (2·t·n − t²) / n²
     energy * (Decimal::from(2) * t * n - t * t) / (n * n)
 }
 
-/// The OCPP a station would have sent for these records.
+/// The OCPP a station would have sent for these records: one event per record,
+/// the first opening the transaction and the last closing it.
 ///
-/// One event per record, in the order the station emitted them: the first
-/// opens the transaction, the last closes it, and the rest are updates. The
-/// `ReadingContext` travels with each signed value because the protocol is the
-/// only thing that knows *why* a reading was taken — and that is what decides
-/// whether a settlement slot is measured or interpolated.
-///
-/// A dropped record is genuinely absent from this stream, which is what makes
-/// the fault realistic: a CSMS only ever knows what it was sent.
+/// The `ReadingContext` travels with each signed value, because the signed
+/// record does not say why a reading was taken. A dropped record is absent from
+/// the stream.
 fn ocpp_events(
     sent: &[(String, ReadingContext, time::OffsetDateTime)],
     plan: &SessionPlan,
@@ -564,15 +538,14 @@ fn ocpp_events(
         .iter()
         .enumerate()
         .map(|(index, (record, context, at))| {
-            // A station timestamps its event when it takes the reading, so the
-            // instant comes from the reading rather than from a division.
+            // A station stamps its event when it takes the reading.
             let signed = vec![OcppReading::new(
                 SignedMeterValue::new(record),
                 Some(context.as_str().to_owned()),
             )];
             if index == 0 {
-                // `chargingState = EVConnected`: the transaction opens with the
-                // vehicle plugged in and nothing flowing yet.
+                // `chargingState = EVConnected`: plugged in, nothing flowing
+                // yet.
                 TransactionEvent::started(*at, signed).suspended()
             } else {
                 TransactionEvent::updated(*at, signed)
@@ -580,9 +553,8 @@ fn ocpp_events(
         })
         .collect();
 
-    // The transaction has to close, and the closing event is the one that
-    // carries the last signed value. A station that never sends it leaves a
-    // session `Transaction::assemble` refuses as still running.
+    // `Transaction::assemble` refuses a transaction without its closing event
+    // as still running.
     if let Some(closing) = events.pop() {
         events.push(emob_ocpp::TransactionEvent::ended(
             plan.ended_at,
@@ -591,23 +563,19 @@ fn ocpp_events(
         ));
     }
 
-    // …and `Charging`, some seconds after the opening, with no reading — the
-    // event a real station sends when the vehicle starts drawing, and the one a
-    // straight-line interpolation would invent energy in front of. Appended
-    // rather than inserted: `Transaction::assemble` orders events by instant.
-    events.push(TransactionEvent::updated(plan.charging_from(), vec![]));
+    // `Charging`, some seconds after the opening and without a reading.
+    // Appended out of order, because `Transaction::assemble` orders events by
+    // instant.
+    events.push(TransactionEvent::updated(plan.charging_from(), vec![]).charging());
     events
 }
 
 /// What a station produced for one session.
 #[derive(Debug, Clone)]
 pub struct ChargedSession {
-    /// The OCPP transaction events a CSMS would have received.
-    ///
-    /// The fleet's sessions are assembled from **these** rather than from
-    /// [`Self::series`], so the reference day exercises the seam every real
-    /// deployment runs through — including the faults, which land on the events
-    /// exactly as they would land on a wire.
+    /// The OCPP transaction events a CSMS would have received, faults included.
+    /// The fleet's sessions are assembled from these and not from
+    /// [`Self::series`].
     pub events: Vec<emob_ocpp::TransactionEvent>,
     /// The signed OCMF records, in the order the station emitted them.
     pub records: Vec<String>,
@@ -639,8 +607,6 @@ mod tests {
 
     #[test]
     fn a_virtual_station_signs_records_that_actually_verify() {
-        // The claim the crate rests on: these are not fixtures somebody typed,
-        // they are signatures the same verifier checks a real meter's with.
         let mut rng = Rng::new(1);
         let mut station = VirtualStation::new(0, &mut rng);
         let plan = SessionPlan::draw(day(), &mut rng);
@@ -667,9 +633,8 @@ mod tests {
 
     #[test]
     fn the_register_carries_across_sessions() {
-        // A session is a *difference* between two readings, so the second
-        // session on a post starts where the first left it. A station that
-        // resets to zero hides an off-by-one nobody would notice.
+        // The second session on a post starts where the first left the
+        // register.
         let mut rng = Rng::new(2);
         let mut station = VirtualStation::new(0, &mut rng);
         let opening = station.register_kwh();
@@ -690,8 +655,6 @@ mod tests {
 
     #[test]
     fn the_taper_delivers_exactly_the_planned_energy() {
-        // The curve may be any shape it likes; what it may not do is lose or
-        // invent a kilowatt-hour on the way.
         let mut rng = Rng::new(3);
         for _ in 0..200 {
             let mut station = VirtualStation::new(0, &mut rng);
@@ -707,9 +670,8 @@ mod tests {
 
     #[test]
     fn every_register_is_signed_in_whole_watt_hours_and_never_runs_backwards() {
-        // A taper computed in `Decimal` carries ~25 significant digits between
-        // the ends, which no meter signs and a receipt clips. Every reading —
-        // interior ones included — is at the meter's resolution.
+        // Unrounded, the taper carries about 25 significant digits, which no
+        // meter signs.
         let mut rng = Rng::new(6);
         for _ in 0..100 {
             let mut station = VirtualStation::new(0, &mut rng);
@@ -725,7 +687,7 @@ mod tests {
                 let kwh = reading.register.kwh();
                 assert_eq!(kwh, kwh.round_dp(3), "{kwh} is finer than a watt-hour");
             }
-            // …and so is what the signature covers.
+            // The signed value has the same resolution.
             for record in &charged.records {
                 for value in record.split(r#""RV":"#).skip(1) {
                     let text = value.split([',', '}']).next().unwrap_or_default();
@@ -738,8 +700,7 @@ mod tests {
 
     #[test]
     fn the_curve_actually_tapers() {
-        // A straight line makes every interpolation exact, which is the case
-        // the split's proof does not need.
+        // Constant power would make every interpolation exact.
         let mut rng = Rng::new(4);
         let mut station = VirtualStation::new(0, &mut rng);
         let plan = SessionPlan {

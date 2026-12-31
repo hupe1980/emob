@@ -1,25 +1,53 @@
 // How the desk reads and writes: `/api` of its own origin, JSON both ways. A refusal is a typed
 // `Problem`; a call without an answer is one too.
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { Problem as Refused } from "./schema";
 
 export type Problem = Pick<Refused, "code" | "owner" | "field" | "reason">;
 
 const refusal = (code: Problem["code"]): Problem => ({ code, owner: null, field: null, reason: null });
 
+let ended = false;
+const watching = new Set<() => void>();
+function end() {
+  ended = true;
+  for (const notify of watching) notify();
+}
+/** Whether the session is over. Only a new page load, after signing in, starts another. */
+export const useEnded = () =>
+  useSyncExternalStore(
+    (notify) => {
+      watching.add(notify);
+      return () => watching.delete(notify);
+    },
+    () => ended,
+  );
+
 async function call<T>(path: string, init: RequestInit, lost: Problem["code"]): Promise<T> {
   let response: Response;
   try {
-    response = await fetch(`/api${path}`, { credentials: "same-origin", cache: "no-store", ...init });
+    response = await fetch(path, { credentials: "same-origin", cache: "no-store", ...init });
   } catch (error) {
     if (init.signal?.aborted) throw error;
     throw refusal(lost);
+  }
+  if (response.status === 401) {
+    end();
+    throw refusal("signed_out");
   }
   if (response.status === 204) return undefined as T;
   const body: unknown = await response.json().catch(() => undefined);
   if (response.ok && body !== undefined) return body as T;
   if (body && typeof body === "object" && "code" in body) throw body as Problem;
-  throw refusal(response.status === 401 || response.status === 403 ? "denied" : lost);
+  throw refusal(response.status === 403 ? "denied" : lost);
+}
+
+/** Ends the session here and leaves for the page the provider ends it on. */
+export async function signOut() {
+  const { to } = await call<{ to: string }>("/signout", { method: "POST" }, "unavailable");
+  // The browser may keep this page for Back; it keeps it without a person's data.
+  end();
+  window.location.assign(to);
 }
 
 export type Read<T> = {
@@ -42,7 +70,7 @@ export function useRead<T>(path: string | null, every?: number): Read<T> {
   useEffect(() => {
     if (!path) return;
     const controller = new AbortController();
-    call<T>(path, { signal: controller.signal }, "unavailable").then(
+    call<T>(`/api${path}`, { signal: controller.signal }, "unavailable").then(
       (data) => !controller.signal.aborted && setHeld({ path, data }),
       (problem: Problem) =>
         !controller.signal.aborted &&
@@ -65,12 +93,17 @@ export function useRead<T>(path: string | null, every?: number): Read<T> {
 }
 
 export type Act<I, O> = {
-  /** Sends `input` and says whether it went through; `then` gets the answer. */
-  run: (input: I, then?: (answer: O) => void) => Promise<boolean>;
+  /**
+   * Sends `input`; `then` gets the answer. A new run takes the place of the one before it, but a
+   * confirmation under way is not sent a second time.
+   */
+  run: (input: I, then?: (answer: O) => void) => Promise<void>;
+  /** Sends exactly the same again, for the same `then`. */
+  repeat: () => void;
   busy: boolean;
   data?: O;
   problem?: Problem;
-  /** What was sent last, to send the same again. */
+  /** What was sent last. */
   sent?: I;
   reset: () => void;
 };
@@ -86,35 +119,43 @@ export function useAct<I, O = void>(
   const [state, setState] = useState<{ busy: boolean; data?: O; problem?: Problem; sent?: I }>({
     busy: false,
   });
-  const running = useRef(false);
-  const alive = useRef(true);
-  useEffect(() => {
-    alive.current = true;
-    return () => {
-      alive.current = false;
-    };
-  }, []);
+  // The number of the last run: the answer to an older one is nobody's any more.
+  const last = useRef(0);
+  const confirming = useRef(false);
+  const again = useRef<() => void>(undefined);
+  useEffect(
+    () => () => {
+      last.current += 1;
+    },
+    [],
+  );
   async function run(input: I, then?: (answer: O) => void) {
-    if (running.current) return false;
-    running.current = true;
+    if (confirming.current) return;
+    confirming.current = confirms;
+    last.current += 1;
+    const own = last.current;
+    again.current = () => void run(input, then);
     setState({ busy: true, sent: input });
     try {
       const data = await call<O>(
-        typeof path === "function" ? path(input) : path,
+        `/api${typeof path === "function" ? path(input) : path}`,
         { method, headers: { "content-type": "application/json" }, body: JSON.stringify(input) },
         confirms ? "unconfirmed" : "unavailable",
       );
-      if (alive.current) {
-        setState({ busy: false, data, sent: input });
-        then?.(data);
-      }
-      return true;
+      if (own !== last.current) return;
+      confirming.current = false;
+      setState({ busy: false, data, sent: input });
+      then?.(data);
     } catch (problem) {
-      if (alive.current) setState({ busy: false, problem: problem as Problem, sent: input });
-      return false;
-    } finally {
-      running.current = false;
+      if (own !== last.current) return;
+      confirming.current = false;
+      setState({ busy: false, problem: problem as Problem, sent: input });
     }
   }
-  return { ...state, run, reset: () => setState({ busy: false }) };
+  function reset() {
+    last.current += 1;
+    confirming.current = false;
+    setState({ busy: false });
+  }
+  return { ...state, run, repeat: () => again.current?.(), reset };
 }

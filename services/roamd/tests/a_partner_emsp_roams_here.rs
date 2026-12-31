@@ -1,9 +1,9 @@
-//! Spec 051: a partner eMSP's driver at an emob station — its cards held,
-//! the tap answered, the session sent to it alone, and its commands gated.
+//! A partner eMSP's driver at an emob station: its cards held, the tap answered, the
+//! session sent to it alone, and its commands gated.
 //!
-//! The partner is a small HTTP server that records what it is sent and
-//! answers real-time authorisation after a delay a test chooses; `csmsd` is
-//! another, answering its public points and a remote start.
+//! The partner is a small HTTP server that records what it is sent and answers real-time
+//! authorisation after a delay a test chooses; `csmsd` is another, answering its public
+//! points and a remote start.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -11,7 +11,6 @@ use std::time::{Duration, Instant};
 use emob_core::{PartyId, Role};
 use emob_service::Actor;
 use emob_service::journal::Store;
-use ocpi_kit::client::ClientConfig;
 use ocpi_kit::server::{
     AuthenticatedPeer, CommandsReceiver, LocationsSender, RequestContext, SessionsSender,
     TokensReceiver,
@@ -21,7 +20,7 @@ use ocpi_kit::types::PartyRef;
 use ocpi_kit::v2_3_0::commands::{Command, CommandResponseType};
 use ocpi_kit::v2_3_0::tokens::Token;
 use roamd::Roamd;
-use roamd::cpo::{Ask, Cpo, authorize};
+use roamd::cpo::{Ask, Cpo, SessionError, authorize};
 use roamd::node::{Event, Node};
 use roamd::peering::{Endpoint, Registration};
 use roamd::reach::ReachBack;
@@ -209,6 +208,59 @@ struct World {
     dir: std::path::PathBuf,
 }
 
+/// Who emob is, and its one tariff.
+fn estate() -> (
+    emob_service::estate::Parties,
+    std::collections::BTreeMap<String, emob_tariff::TariffHistory>,
+) {
+    let parties = emob_service::estate::Parties {
+        operator: "DE*EMB".parse().unwrap(),
+        provider: "DE*EMP".parse().unwrap(),
+    };
+    let spec: emob_service::estate::TariffSpec = serde_json::from_value(json!({
+        "id": "ad-hoc", "currency": "EUR", "time_zone": "Europe/Berlin",
+        "energy": "0.49", "vat": "19",
+    }))
+    .unwrap();
+    (parties, emob_service::estate::histories(&[spec]).unwrap())
+}
+
+/// `world` after its process ended and another opened the same journal.
+fn restarted(world: World) -> World {
+    let World {
+        node,
+        cpo,
+        partner,
+        csmsd,
+        dir,
+    } = world;
+    drop(cpo);
+    drop(node);
+    let key = Arc::new(data_key());
+    let journal = Store::options()
+        .signed(emob_service::head::SigningKey::from_seed(&[3; 32], "roamd"))
+        .sealed(Arc::clone(&key), "roamd/journal")
+        .file(&dir)
+        .unwrap();
+    let node = Node::open(Roamd::new(registry()), journal, key).unwrap();
+    let node = Arc::new(Mutex::new(node));
+    let cpo = Cpo::reaching(
+        Arc::clone(&node),
+        "DE*EMB".parse().unwrap(),
+        "http://127.0.0.1:9",
+        "service".into(),
+        ReachBack::allowing(["127.0.0.1"]).unwrap(),
+    )
+    .unwrap();
+    World {
+        node,
+        cpo,
+        partner,
+        csmsd,
+        dir,
+    }
+}
+
 /// emob as CPO `DE*EMB`, with an eMSP partner `DE*EMT` at `partner_base`, an
 /// eMSP `NL*XYZ` and a CPO-only `BE*CPO` registered.
 async fn world(name: &str, delay: Duration, allowed: &'static str, reach: ReachBack) -> World {
@@ -254,20 +306,10 @@ async fn world_where_the_station_says(
         "DE*EMB".parse().unwrap(),
         &csmsd_base,
         "service".into(),
-        ClientConfig::for_testing(),
         reach,
     )
     .unwrap();
-    let parties = emob_service::estate::Parties {
-        operator: "DE*EMB".parse().unwrap(),
-        provider: "DE*EMP".parse().unwrap(),
-    };
-    let spec: emob_service::estate::TariffSpec = serde_json::from_value(json!({
-        "id": "ad-hoc", "currency": "EUR", "time_zone": "Europe/Berlin",
-        "energy": "0.49", "vat": "19",
-    }))
-    .unwrap();
-    let tariffs = emob_service::estate::histories(&[spec]).unwrap();
+    let (parties, tariffs) = estate();
     cpo.refresh(&parties, &tariffs).await.unwrap();
     World {
         node,
@@ -318,7 +360,7 @@ async fn sr_390_a_partner_holds_only_cards_it_issues() {
         "w0",
         Duration::ZERO,
         "ALLOWED",
-        ReachBack::allowing(["127.0.0.1"]),
+        ReachBack::allowing(["127.0.0.1"]).unwrap(),
     )
     .await;
     let own = PartyRef::new("DE", "EMT").unwrap();
@@ -418,7 +460,7 @@ async fn sr_391_sr_392_the_whitelist_decides_who_is_asked_and_a_slow_issuer_does
         "w1",
         Duration::from_secs(5),
         "ALLOWED",
-        ReachBack::allowing(["127.0.0.1"]),
+        ReachBack::allowing(["127.0.0.1"]).unwrap(),
     )
     .await;
     hold(
@@ -521,7 +563,7 @@ async fn sr_391_sr_392_the_whitelist_decides_who_is_asked_and_a_slow_issuer_does
         "w2",
         Duration::ZERO,
         "BLOCKED",
-        ReachBack::allowing(["127.0.0.1"]),
+        ReachBack::allowing(["127.0.0.1"]).unwrap(),
     )
     .await;
     hold(
@@ -567,7 +609,7 @@ async fn sr_395_sr_396_a_session_goes_to_its_cards_issuer_alone_and_its_card_sta
         "w3",
         Duration::ZERO,
         "ALLOWED",
-        ReachBack::allowing(["127.0.0.1"]),
+        ReachBack::allowing(["127.0.0.1"]).unwrap(),
     )
     .await;
     hold(
@@ -604,7 +646,7 @@ async fn sr_395_sr_396_a_session_goes_to_its_cards_issuer_alone_and_its_card_sta
         "another eMSP reads none of DE*EMT's sessions"
     );
 
-    world.cpo.drain().await;
+    world.cpo.drain_to("DE*EMT").await;
     let pushed: Vec<_> = world
         .partner
         .lock()
@@ -646,7 +688,7 @@ async fn a_2_1_1_partner_reads_where_the_session_takes_place() {
         "w3-legacy",
         Duration::ZERO,
         "ALLOWED",
-        ReachBack::allowing(["127.0.0.1"]),
+        ReachBack::allowing(["127.0.0.1"]).unwrap(),
     )
     .await;
     hold(
@@ -670,7 +712,7 @@ async fn a_2_1_1_partner_reads_where_the_session_takes_place() {
         .cpo
         .session_changed(&changed("04C0FFEE000001", "DE*EMT", "active"))
         .unwrap();
-    world.cpo.drain().await;
+    world.cpo.drain_to("DE*EMT").await;
 
     let published = world.cpo.place("site-1").expect("published");
     let pushed = world.partner.lock().unwrap();
@@ -712,7 +754,13 @@ fn start(
 #[tokio::test]
 async fn sr_393_sr_394_sr_399_commands_are_gated_counted_journalled_and_answered_only_where_reachable()
  {
-    let strict = world("w4", Duration::ZERO, "ALLOWED", ReachBack::strict()).await;
+    let strict = world(
+        "w4",
+        Duration::ZERO,
+        "ALLOWED",
+        ReachBack::strict().unwrap(),
+    )
+    .await;
     let results = format!("{}/commands/START_SESSION/1", "http://127.0.0.1:9");
     let by_a_cpo = strict
         .cpo
@@ -886,7 +934,7 @@ async fn sr_393_sr_394_sr_399_commands_are_gated_counted_journalled_and_answered
         "w5",
         Duration::ZERO,
         "ALLOWED",
-        ReachBack::allowing(["127.0.0.1"]),
+        ReachBack::allowing(["127.0.0.1"]).unwrap(),
     )
     .await;
     let base = open
@@ -932,7 +980,7 @@ async fn a_partner_reads_one_location_per_site_with_the_live_status_and_the_tari
         "w6",
         Duration::ZERO,
         "ALLOWED",
-        ReachBack::allowing(["127.0.0.1"]),
+        ReachBack::allowing(["127.0.0.1"]).unwrap(),
     )
     .await;
     let page = LocationsSender::list(&world.cpo, PageQuery::default(), context("DE*EMT"))
@@ -964,7 +1012,7 @@ async fn a_partner_reads_one_location_per_site_with_the_live_status_and_the_tari
         }))
         .unwrap(),
     );
-    world.cpo.drain().await;
+    world.cpo.drain_to("DE*EMT").await;
     let seen = world.partner.lock().unwrap().clone();
     assert!(
         seen.iter()
@@ -990,7 +1038,7 @@ async fn sr_394_sr_395_only_the_cards_issuer_stops_its_session_and_the_station_i
         "stop",
         Duration::ZERO,
         "ALLOWED",
-        ReachBack::allowing(["127.0.0.1"]),
+        ReachBack::allowing(["127.0.0.1"]).unwrap(),
     )
     .await;
     world
@@ -1034,10 +1082,9 @@ async fn sr_394_sr_395_only_the_cards_issuer_stops_its_session_and_the_station_i
     assert_eq!(asked[0].2["transaction"], "77");
 }
 
-/// Spec 060: only the station's own `Accepted` is an accepted start. A profile the
-/// station cannot accept is `Rejected` `[OCPP 2.0.1 F01.FR.26]`, and that, an answer
-/// without the station's word, or a start the CSMS could not make pre-authorises
-/// nothing: the card that was to start is not admitted at the EVSE on its strength.
+/// Only the station's own `Accepted` is an accepted start. A profile the station cannot
+/// accept is `Rejected` `[OCPP 2.0.1 F01.FR.26]`, and that, an answer without the
+/// station's word, or a start the CSMS could not make pre-authorises nothing.
 #[tokio::test]
 async fn a_start_the_station_did_not_accept_is_never_accepted_and_pre_authorises_nothing() {
     for (name, answer, outcome, said) in [
@@ -1064,7 +1111,7 @@ async fn a_start_the_station_did_not_accept_is_never_accepted_and_pre_authorises
             name,
             Duration::ZERO,
             "ALLOWED",
-            ReachBack::strict(),
+            ReachBack::strict().unwrap(),
             answer,
         )
         .await;
@@ -1121,4 +1168,170 @@ async fn a_start_the_station_did_not_accept_is_never_accepted_and_pre_authorises
             "{name}: {tap}"
         );
     }
+}
+
+/// Every PUT of a session the partner was given: its status.
+fn sessions_put(world: &World) -> Vec<String> {
+    let seen = world.partner.lock().unwrap();
+    seen.iter()
+        .filter(|(method, path, _)| method == "PUT" && path.contains("/sessions/"))
+        .map(|(_, _, body)| body["status"].as_str().unwrap_or_default().to_owned())
+        .collect()
+}
+
+/// Deliveries arrive in any order: `csmsd` retries one while the next goes
+/// through.
+// 068-audit-fixes/FR-023
+#[tokio::test]
+async fn a_session_never_moves_backwards() {
+    let world = world(
+        "backwards",
+        Duration::ZERO,
+        "ALLOWED",
+        ReachBack::allowing(["127.0.0.1"]).unwrap(),
+    )
+    .await;
+    let say = |state: &str, at: &str, kwh: &str| {
+        let mut event = serde_json::to_value(changed("04C0FFEE000001", "DE*EMT", state)).unwrap();
+        event["at"] = at.into();
+        event["kwh"] = kwh.into();
+        if state != "active" {
+            event["ended_at"] = at.into();
+        }
+        world
+            .cpo
+            .session_changed(&serde_json::from_value(event).unwrap())
+    };
+    let older = |said| assert!(matches!(said, Err(SessionError::Older)), "{said:?}");
+    let held = async || {
+        let page = SessionsSender::list(&world.cpo, PageQuery::default(), context("DE*EMT"))
+            .await
+            .unwrap();
+        let session = &page.items[0];
+        (session.status.as_str().to_owned(), session.kwh.to_string())
+    };
+    say("active", "2026-12-04T10:05:00.500Z", "2").unwrap();
+    older(say("active", "2026-12-04T10:05:00.200Z", "1"));
+    assert_eq!(held().await, ("ACTIVE".to_owned(), "2".to_owned()));
+    say("completed", "2026-12-04T10:30:00Z", "20").unwrap();
+    older(say("active", "2026-12-04T10:20:00Z", "12"));
+    older(say("active", "2026-12-04T10:30:00Z", "19"));
+    assert_eq!(held().await, ("COMPLETED".to_owned(), "20".to_owned()));
+    world.cpo.drain_to("DE*EMT").await;
+    assert_eq!(sessions_put(&world), ["COMPLETED"]);
+}
+
+// 068-audit-fixes/FR-023
+#[tokio::test]
+async fn a_points_older_status_does_not_replace_a_newer_one() {
+    let world = world(
+        "older-status",
+        Duration::ZERO,
+        "ALLOWED",
+        ReachBack::allowing(["127.0.0.1"]).unwrap(),
+    )
+    .await;
+    let soon = time::OffsetDateTime::now_utc() + time::Duration::minutes(1);
+    let say = |status: &str, seconds: i64| {
+        let at = (soon + time::Duration::seconds(seconds))
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap();
+        world.cpo.point_changed(
+            &serde_json::from_value(
+                json!({ "station": "CP-1", "evse": EVSE, "status": status, "at": at }),
+            )
+            .unwrap(),
+        );
+    };
+    // Older than the list this node starts from.
+    let listed = world.cpo.published().locations["site-1"].evses[0].clone();
+    say("charging", -30 * 86_400 * 12);
+    assert_eq!(world.cpo.published().locations["site-1"].evses[0], listed);
+    let status = || {
+        world.cpo.published().locations["site-1"].evses[0]
+            .status
+            .clone()
+    };
+    use ocpi_kit::v2_3_0::locations::Status;
+    say("charging", 0);
+    say("available", -60);
+    assert_eq!(status(), Status::Charging);
+    // `csmsd`'s points as they stood before the change was announced.
+    let (parties, tariffs) = estate();
+    world.cpo.refresh(&parties, &tariffs).await.unwrap();
+    assert_eq!(status(), Status::Charging, "a list read before the change");
+    say("available", 60);
+    assert_eq!(status(), Status::Available);
+}
+
+/// `csmsd` got its 200 and will not send the session again.
+// 068-audit-fixes/FR-024
+#[tokio::test]
+async fn a_session_owed_to_a_partner_survives_a_restart_and_one_it_took_is_not_sent_again() {
+    let mut world = world(
+        "restart",
+        Duration::ZERO,
+        "ALLOWED",
+        ReachBack::allowing(["127.0.0.1"]).unwrap(),
+    )
+    .await;
+    world
+        .cpo
+        .session_changed(&changed("04C0FFEE000001", "DE*EMT", "active"))
+        .unwrap();
+    assert_eq!(sessions_put(&world), Vec::<String>::new());
+
+    world = restarted(world);
+    assert_eq!(world.cpo.pushes()["DE*EMT"].waiting, 1);
+    world.cpo.drain_to("DE*EMT").await;
+    assert_eq!(sessions_put(&world), ["ACTIVE"]);
+
+    world = restarted(world);
+    world.cpo.drain_to("DE*EMT").await;
+    assert_eq!(sessions_put(&world), ["ACTIVE"], "it was taken");
+}
+
+/// The estate's allowlist opens the hosts it names, for the partner's next
+/// page as for its first.
+// 068-audit-fixes/FR-022
+#[tokio::test]
+async fn a_next_page_on_a_host_the_estate_does_not_list_is_not_fetched() {
+    let world = world(
+        "next-page",
+        Duration::ZERO,
+        "ALLOWED",
+        ReachBack::allowing(["127.0.0.1"]).unwrap(),
+    )
+    .await;
+    let inside = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let next = format!(
+        "<http://localhost:{}/tokens>; rel=\"next\"",
+        inside.local_addr().unwrap().port()
+    );
+    let app = axum::Router::new().fallback(move || {
+        let next = next.clone();
+        async move {
+            (
+                [("link", next)],
+                axum::Json(json!({ "data": [], "status_code": 1000,
+                                   "timestamp": "2026-12-04T10:00:00Z" })),
+            )
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    world
+        .node
+        .lock()
+        .unwrap()
+        .register(&Actor::Estate, registration("DE*EMT", Role::Emsp, &base))
+        .unwrap();
+
+    tokio::select! {
+        _ = inside.accept() => panic!("the next page was fetched"),
+        () = world.cpo.pull_cards_of("DE*EMT") => {}
+    }
+    let failed = world.cpo.pushes()["DE*EMT"].failed.clone();
+    assert!(failed.is_some_and(|why| why.starts_with("card list:")));
 }

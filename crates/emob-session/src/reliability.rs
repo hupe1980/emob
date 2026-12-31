@@ -1,33 +1,19 @@
 //! The month report: the charging success rate of one local calendar month,
-//! with everything a second reader needs to recompute it (spec 018).
+//! with what a second reader needs to compute it again.
 //!
-//! # What it counts, and what it cannot
+//! The measure is the observed settlement share: settled records divided by all
+//! outcomes the estate recorded, including every refusal tied to a station and
+//! a transaction. A driver who never reached the backend leaves no record, so
+//! [`Coverage::physical`] is always `unknown`. External methods that need
+//! stages the estate does not observe (`ChargeX`, VDA QMC) are named as
+//! unavailable.
 //!
-//! The measure is the **observed settlement share**: of the charging outcomes
-//! the estate recorded in the month, how many settled. The numerator is the
-//! settled records; the denominator adds every terminal refusal tied to a
-//! station and a transaction. It is not a driver success rate. A driver who
-//! plugged in and never reached the backend left no record, so physical
-//! coverage is always [`Coverage::physical`] `unknown`.
-//!
-//! External methods are named and marked unavailable with the stages the
-//! estate does not observe: the interim session success of `ChargeX` needs plug-in
-//! and charging-start events; VDA QMC's yellow volume needs the initialisation
-//! stage. Nothing is mixed into the one figure that is published.
-//!
-//! # Reproducible
-//!
-//! The month's bounds are resolved once in the estate's zone and stated in UTC,
-//! so a clock change is visible (October 2026 in `Europe/Berlin` has 745
-//! hours). The counts are integers and are added before dividing, so a point
-//! with one attempt does not weigh like one with ninety-nine. The figure is
-//! rounded half-even to one decimal and written as a string beside its
-//! fraction. The cut names the journal position the counts were folded to.
-//!
-//! # Safe to publish
+//! The month's bounds are resolved in the estate's zone and stated in UTC.
+//! Counts are added before dividing; the percent is rounded half-even to one
+//! decimal. The cut names the journal position the counts were folded to.
 //!
 //! [`Report::public`] withholds every cell from one to [`MIN_CELL`]` - 1`, and
-//! with it every value that would give that cell away by subtraction.
+//! every value that would reveal such a cell by subtraction.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -193,8 +179,8 @@ pub struct Coverage {
     pub days: u32,
     /// Whether the month had ended at the cut.
     pub closed: bool,
-    /// Whether every attempt reached the backend: never known from the
-    /// journal alone.
+    /// Whether every attempt reached the backend: always `unknown`, because the
+    /// journal alone cannot tell.
     pub physical: &'static str,
 }
 
@@ -486,7 +472,7 @@ mod tests {
         assert_eq!((to - from).whole_hours(), 745);
     }
 
-    /// The quickstart fixture: point A 1 of 1, point B 89 of 99.
+    /// Point A 1 of 1, point B 89 of 99.
     fn october() -> Daily {
         let mut daily = Daily::default();
         daily.record(date!(2026 - 10 - 01), "A", Ending::Billed);

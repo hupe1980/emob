@@ -7,8 +7,8 @@ use serde::{Deserialize, de::DeserializeOwned};
 
 use emob_service::Clock;
 use emob_service::estate::Env;
+use emob_service::session::{Sessions, Site};
 
-use crate::session::SignIn;
 use crate::{Estate, origin};
 
 pub(crate) struct Owners {
@@ -17,10 +17,9 @@ pub(crate) struct Owners {
     billd: String,
     /// The account system's portal: where the customer reads bills and balance.
     pub(crate) bills: Option<String>,
-    pub(crate) origin: String,
     receipt_origin: Option<String>,
     /// The provider's client, and everyone signed in.
-    pub(crate) sign_in: SignIn,
+    pub(crate) sign_in: std::sync::Arc<Sessions>,
     /// The operator's imprint and privacy notice, linked from every page.
     pub(crate) imprint: Option<String>,
     pub(crate) privacy: Option<String>,
@@ -69,10 +68,13 @@ pub(crate) struct Receipt {
     pub point: String,
     pub agreement: String,
     pub source: String,
+    /// The car fed this energy back, and it earned this much, in EUR.
+    #[serde(default)]
+    pub earned: Option<String>,
     /// A session at emob's own point has a receipt link.
     #[serde(rename = "receipt", default)]
     pub link: Option<String>,
-    /// A session at a partner's point names the partner (spec 043).
+    /// A session at a partner's point names the partner.
     #[serde(default)]
     pub cpo: Option<String>,
     /// And carries the partner's signed values that verified.
@@ -86,7 +88,7 @@ pub(crate) struct SignedValue {
     pub signed_data: String,
 }
 
-/// 32 bytes in lower-case hex: an offer reference, a session id.
+/// 32 bytes in lower-case hex: an offer reference.
 pub(crate) fn valid_reference(token: &str) -> bool {
     token.len() == 64
         && token
@@ -132,11 +134,16 @@ impl Owners {
             .origin()
             .ascii_serialization();
         let section = &estate.portal.sign_in;
-        let sign_in = SignIn::new(
+        let sign_in = Sessions::new(
             section,
-            section.client_secret(env)?,
-            &origin,
-            &estate.portal.public_url,
+            section.client_secret("portal.sign_in", env)?,
+            Site {
+                cookie: "__Host-emob_customer",
+                origin,
+                callback: "/customer/callback",
+                home: "/customer/",
+                signed_out: "/customer/",
+            },
             clock,
         );
         Ok(Self {
@@ -152,7 +159,6 @@ impl Owners {
                 .as_ref()
                 .map(|system| system.portal_url.clone()),
             billd: estate.services.billd.trim_end_matches('/').to_owned(),
-            origin,
             receipt_origin: estate
                 .receipts
                 .as_ref()

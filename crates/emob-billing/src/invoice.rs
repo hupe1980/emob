@@ -1,91 +1,39 @@
 //! The invoice: a month of rated records, as one document that adds up.
 //!
-//! # The one decision this module exists to make
+//! One rated line of one record is one invoice line, naming the session, the point and
+//! the window it came from. A tiered session has one energy line per price.
 //!
-//! A rated CDR carries **exact, unrounded** amounts. `29.500 kWh × 0.49` is
-//! `14.45500`, and `emob-tariff` keeps every digit of it on purpose: rounding
-//! per line and then summing gives a different total from summing and then
-//! rounding, and which of the two is correct is a tax question rather than an
-//! arithmetic one, so the exact figures survive and the layer that has to answer
-//! the tax question does the rounding.
+//! # Rounding
 //!
-//! **This is that layer.** An invoice amount is a number in a currency's minor
-//! unit — EN 16931 refuses a third decimal outright rather than rounding it away
-//! — so somewhere between the meter and the document a number gets rounded, and
-//! the choice decides three things a recipient will check.
+//! A rated CDR carries exact, unrounded amounts. An invoice amount is a number in the
+//! currency's minor unit, so this module rounds, **once, at the line**: the standard's
+//! totals are sums of the rounded lines, `BT-106 = Σ BT-131` (`BR-CO-10`) and
+//! `BT-116 = Σ BT-131` per category (`BR-S-08`).
 //!
-//! ## Which basis
+//! - **Basis.** The line amount (BT-131) and the item price (BT-146) are net. A tariff
+//!   quoted gross has both converted at the same rate before rounding, so the price
+//!   reproduces the amount (`PEPPOL-EN16931-R120`).
+//! - **Unit.** Twenty-five minutes is `0.41666…` h, so a time line counts seconds:
+//!   `1500 SEC` at `6.00 EUR per 3600 SEC` (BT-149), and
+//!   `BT-131 = BT-129 × BT-146 ÷ BT-149` is exact.
+//! - **Difference.** The taxable amount can differ from what the records came to by at
+//!   most a minor unit per line. [`Invoice::rounding_residual`] is the difference,
+//!   [`Invoice::exact_taxable_total`] what the records came to, and the [`Crossing`] the
+//!   builder returns names each record the document does not reproduce. The invoice is
+//!   the authoritative figure.
 //!
-//! EN 16931's line amount (BT-131) is a **net** figure, always — and so is its
-//! item price, BT-146, which is defined *exclusive of VAT*. A tariff quoted
-//! gross therefore has both converted, at the same rate, before anything is
-//! rounded: a document whose price does not reproduce its own line amount is one
-//! a Peppol access point returns (`PEPPOL-EN16931-R120`), and a partner
-//! multiplying the two columns simply reads it as wrong.
+//! # Minimum and maximum
 //!
-//! ## In which unit
-//!
-//! OCPI quotes time per **hour** and 3600 has two factors of three, so
-//! twenty-five minutes is `0.41666…` h and a line whose quantity is rounded no
-//! longer reproduces its own amount. The standard has the field for it — BT-149,
-//! the item price base quantity — so a time line is `1500 SEC` at
-//! `6.00 EUR per 3600 SEC` and `BT-131 = BT-129 × BT-146 ÷ BT-149` holds to the
-//! last digit.
-//!
-//! ## Where
-//!
-//! **Per line, and nowhere else.** The standard's own totals are sums of the
-//! line amounts: `BT-106 = Σ BT-131` (`BR-CO-10`), and per category
-//! `BT-116 = Σ BT-131` (`BR-S-08` and its eight siblings). Both are sums of
-//! *rounded* figures, so the rounding has to happen at the line or the document
-//! cannot satisfy both at once. Rounding per category and apportioning back to
-//! lines produces an invoice whose own lines do not add up to its own subtotals,
-//! which is the one thing every validator in this space checks first.
-//!
-//! ## And what the difference is
-//!
-//! Rounding at the line means the invoice's taxable amount need not equal what
-//! the records came to exactly. It is at most a minor unit per line and it is
-//! real money, so it is neither hidden nor silently absorbed:
-//! [`Invoice::rounding_residual`] is the difference,
-//! [`Invoice::exact_taxable_total`] is what the records came to, and the
-//! [`Crossing`] the builder returns names each record the document does not
-//! reproduce, by JSON Pointer into the invoice.
-//!
-//! The tax follows from the *rounded* taxable amount, by the standard's own
-//! rule, so that residual is the whole of what this document approximates.
-//!
-//! The invoice is the authoritative figure — it is the document the tax office
-//! and the partner both read — and the record is the claim it was built from.
-//! Saying which is which, in the document, is the whole of it.
-//!
-//! ## …and a bound is not a line at all
-//!
-//! `[OCPI 2.3.0 §Tariff]`'s `min_price` and `max_price` move a session's total
-//! without changing what was delivered, and a maximum moves it **down**. Put on
-//! the document as a line, a cap is a line with a negative amount and a negative
-//! BT-146 — which `BR-27` refuses outright, so the whole invoice is invalid.
-//! EN 16931 models exactly this as a document level allowance or charge
-//! (BG-20/BG-21), whose amount is a positive magnitude and which the totals
-//! chain subtracts or adds: `BT-109 = BT-106 − BT-107 + BT-108` (`BR-CO-13`).
-//! See [`DocumentAdjustment`] — including why the amount is derived from what
-//! the document states rather than from the exact difference, and why a bound
-//! with no lines to adjust is the line.
-//!
-//! # One line per price, not one per session
-//!
-//! `emob-tariff` yields one [`emob_tariff::Line`] per *distinct price* that
-//! applied, so a
-//! tiered session comes out as two energy lines at two prices — "which is what a
-//! tiered invoice has to show". This module keeps that shape rather than summing
-//! it away: an invoice line here is one rated line of one record, and it names
-//! the session, the point and the window it came from. A driver looking for the
-//! charge they remember finds it; a partner disputing one finds the same row.
+//! `[OCPI 2.3.0 §Tariff]`'s `min_price` and `max_price` move a session's total without
+//! changing what was delivered. As a line, a cap would be a negative BT-146, which
+//! `BR-27` refuses. They are document level allowances or charges (BG-20, BG-21),
+//! positive amounts the totals chain subtracts or adds:
+//! `BT-109 = BT-106 − BT-107 + BT-108` (`BR-CO-13`). See [`DocumentAdjustment`].
 
 mod line_credit;
 
 use emob_cdr::{Cdr, CdrKey, CdrLedger, Cost};
-use emob_core::{Crossing, Currency, Energy, Money};
+use emob_core::{Crossing, Currency, Energy, Money, TimeZone};
 use emob_tariff::{Dimension, Rated};
 use rust_decimal::Decimal;
 
@@ -95,11 +43,8 @@ use crate::tax::{TaxStatus, TaxTreatment, VatCategory, VatRates};
 /// Percent, as a decimal.
 const HUNDRED: Decimal = Decimal::from_parts(100, 0, 0, false, 0);
 
-/// A party on an invoice.
-///
-/// The postal fields EN 16931 makes mandatory (`BR-08`…`BR-11`: a city, a post
-/// code and a country on both sides) plus the tax facts. Everything optional in
-/// the standard stays optional here.
+/// A party on an invoice: the postal fields EN 16931 makes mandatory (`BR-08`…`BR-11`: a
+/// city, a post code and a country on both sides) plus the tax facts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Counterparty {
@@ -116,23 +61,18 @@ pub struct Counterparty {
     /// The electronic address and its EAS scheme — BT-34/BT-49, which
     /// `XRechnung`'s `BR-DE-*` make mandatory and the CEN core does not.
     pub electronic_address: Option<(String, String)>,
-    /// The legal registration identifier and its scheme — BT-30 for the seller,
-    /// BT-47 for the buyer. A German operator's `HRB` entry.
+    /// The legal registration identifier and its scheme: BT-30 for the seller, BT-47 for
+    /// the buyer. A German operator's `HRB` entry.
     ///
-    /// Optional in general and **the only way to identify a seller** on the one
-    /// document that may not carry a VAT identifier. `BR-CO-26` requires a
-    /// buyer to be able to identify its supplier from BT-29, BT-30 **or**
-    /// BT-31, and `BR-O-02` forbids BT-31 outright on an outside-scope invoice
-    /// — so a settlement with a reseller established outside the Union is
-    /// exactly the case where this field is not optional at all. See
-    /// [`Counterparty::registered_as`].
+    /// Optional in general and required of the seller on an outside-scope invoice:
+    /// `BR-CO-26` wants BT-29, BT-30 or BT-31 to identify the supplier, and `BR-O-02`
+    /// forbids BT-31 there. See [`Counterparty::registered_as`].
     pub legal_registration: Option<(String, Option<String>)>,
-    /// A person to ask — BG-6 / BG-9, and its three terms.
+    /// A person to ask: BG-6 / BG-9, and its three terms.
     ///
-    /// Optional in the CEN core and **mandatory on the seller** in `XRechnung`:
-    /// `BR-DE-2` requires the group and `BR-DE-5`…`-7` require all three of a
-    /// name, a telephone number and an email address. A German public buyer
-    /// rejects the document without them.
+    /// Optional in the CEN core and **mandatory on the seller** in `XRechnung`: `BR-DE-2`
+    /// requires the group and `BR-DE-5`…`-7` a name, a telephone number and an email
+    /// address.
     pub contact: Option<Contact>,
     /// What this party is, for tax.
     pub tax: TaxStatus,
@@ -182,22 +122,18 @@ impl Counterparty {
         self
     }
 
-    /// The same party, with the legal registration identifier BT-30 / BT-47
-    /// carries — a German operator's `HRB` entry, optionally under a scheme.
+    /// The same party, with the legal registration identifier BT-30 / BT-47 carries: a
+    /// German operator's `HRB` entry, optionally under a scheme.
     ///
-    /// Worth setting on every invoice and **required** on one: an outside-scope
-    /// settlement may state no VAT identifier (`BR-O-02`), and `BR-CO-26` still
-    /// wants the buyer to be able to identify its supplier.
+    /// Required of the seller on an outside-scope invoice (`BR-O-02`, `BR-CO-26`).
     #[must_use]
     pub fn registered_as(mut self, identifier: impl Into<String>, scheme: Option<String>) -> Self {
         self.legal_registration = Some((identifier.into(), scheme));
         self
     }
 
-    /// The same party, with the contact `BR-DE-2` requires of a seller.
-    ///
-    /// All three terms together, because `BR-DE-5`, `-6` and `-7` require all
-    /// three and a group with two of them is a document that comes back.
+    /// The same party, with the contact `BR-DE-2` requires of a seller, all three terms
+    /// together (`BR-DE-5`, `-6` and `-7`).
     #[must_use]
     pub fn contactable(
         mut self,
@@ -214,13 +150,10 @@ impl Counterparty {
     }
 }
 
-/// How an invoice will be paid — BG-16, and the one sub-group it carries.
+/// How an invoice will be paid: BG-16, and the one sub-group it carries.
 ///
-/// Mandatory in `XRechnung` (`BR-DE-1`) and optional in the CEN core, which is the
-/// ordinary shape of the German profile: the standard allows an invoice that
-/// does not say how to pay it and a German buyer does not.
-///
-/// `Debug` masks the IBAN and the account holder (SR-049).
+/// Mandatory in `XRechnung` (`BR-DE-1`) and optional in the CEN core. `Debug` masks the
+/// IBAN and the account holder.
 #[derive(Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum PaymentDetails {
@@ -232,12 +165,9 @@ pub enum PaymentDetails {
         /// BT-85 — the account name.
         holder: Option<String>,
     },
-    /// BG-19 — the seller collects. UNCL 4461 code 59, SEPA direct debit.
+    /// BG-19: the seller collects. UNCL 4461 code 59, SEPA direct debit.
     ///
-    /// The three terms `BR-DE-30`, `BR-DE-31` and `PEPPOL-EN16931-R061` require,
-    /// and the same three a pain.008 carries — so an invoice that states a
-    /// collection and a collection that draws it cannot disagree about the
-    /// mandate.
+    /// The three terms `BR-DE-30`, `BR-DE-31` and `PEPPOL-EN16931-R061` require.
     DirectDebit {
         /// BT-89 — the mandate the debtor signed.
         mandate_reference: String,
@@ -310,101 +240,59 @@ pub struct InvoiceLine {
     /// …and where it ends.
     #[cfg_attr(feature = "serde", serde(with = "time::serde::rfc3339"))]
     pub ended_at: time::OffsetDateTime,
-    /// How much, in the line's own unit — BT-129: kilowatt-hours, **whole
-    /// seconds** for the two time dimensions, one for a session fee.
+    /// How much, in the line's own unit (BT-129): kilowatt-hours, **whole seconds** for
+    /// the two time dimensions, one for a session fee.
     ///
-    /// Seconds rather than hours, because a duration in hours is usually not a
-    /// decimal — 3600 has two factors of three — and a line whose quantity is
-    /// rounded no longer reproduces its own amount. The price stays per hour,
-    /// and the standard has the field that reconciles the two: [`Self::base_quantity`].
+    /// Seconds, because a duration in hours is usually not a decimal. The price stays per
+    /// hour; [`Self::base_quantity`] reconciles the two.
     pub quantity: Decimal,
-    /// The item **net** price — BT-146: the price of one unit *excluding VAT*,
-    /// in the unit the tariff quotes (per kWh, per **hour**, per session).
+    /// The item **net** price (BT-146): the price of one unit excluding VAT, in the unit
+    /// the tariff quotes (per kWh, per **hour**, per session).
     ///
-    /// Not the tariff's own figure where that is gross. BT-146 is defined
-    /// exclusive of VAT, so a tariff quoting `0.49` gross at 19 % states
-    /// `0.411764…` here — stripped at the same rate the line's amount is, so
-    /// the two cannot disagree, and carried at full precision because the
-    /// standard caps the field at no scale and rounding it is what breaks
+    /// A tariff quoting `0.49` gross at 19 % states `0.411764…` here, stripped at the
+    /// same rate as the line's amount and at full precision: rounding it would break
     /// `BT-131 = BT-129 × BT-146 ÷ BT-149`.
     pub unit_price: Decimal,
-    /// How many of [`Self::quantity`]'s units one [`Self::unit_price`] buys —
-    /// BT-149, the item price base quantity, in the same unit code (BT-150).
+    /// How many of [`Self::quantity`]'s units one [`Self::unit_price`] buys: BT-149, the
+    /// item price base quantity, in the same unit code (BT-150).
     ///
-    /// `3600` for a time line — "6.00 EUR per 3600 SEC" — and `1` otherwise.
-    /// This is what lets `BT-131 = BT-129 × BT-146 ÷ BT-149` hold exactly for
-    /// twenty-five minutes at six euros an hour, which no quantity in hours can
-    /// do: `1500 × 6.00 ÷ 3600` is `2.50`, and `0.41666… × 6.00` is not.
+    /// `3600` for a time line ("6.00 EUR per 3600 SEC") and `1` otherwise.
     pub base_quantity: Decimal,
-    /// The rate this line is taxed at — BT-152, and `None` where the category
-    /// states none.
+    /// The rate this line is taxed at (BT-152), and `None` where the category states
+    /// none.
     ///
-    /// The **component's** own rate where the tariff states one, because
-    /// electricity and a service fee can sit in different categories and
-    /// EN 16931 wants the taxable amount per rate. Where the component states
-    /// none, the supply's rate: a gross price with no VAT on the component is
-    /// the commonest tariff shape, and reading it as zero would grow the gross
-    /// the driver was quoted the moment the invoice added the supply's tax.
+    /// The component's own rate where the tariff states one, because EN 16931 wants the
+    /// taxable amount per rate; else the supply's rate.
     ///
-    /// Zero under a category that does not levy tax but does state a rate —
-    /// `BR-AE-5` and its siblings require exactly that, because under a reverse
-    /// charge the tax is the recipient's rather than absent.
-    ///
-    /// **`None` under `O`**, which is the only category in UNCL 5305 that states
-    /// no rate at all. `BR-O-05` refuses a line carrying BT-152, and a rate of
-    /// zero is carrying it — so the two absences are two values here rather than
-    /// one, because they are two different statements and an invoice that makes
-    /// the wrong one comes back (D183).
+    /// Zero under a category that levies no tax and still states a rate (`BR-AE-5` and
+    /// its siblings). `None` under `O`, where `BR-O-05` refuses BT-152 even at zero.
     pub vat_rate: Option<Decimal>,
-    /// The VAT category this line's supply falls in — BT-151.
+    /// The VAT category this line's supply falls in (BT-151).
     ///
-    /// # Why this is on the line and not on the document
-    ///
-    /// It was on the document, and that was right for every invoice this crate
-    /// could build: an invoice is assembled from rated CDRs and every one of
-    /// them is electricity, so one supply meant one treatment. C-60/23 is where
-    /// that stops — a periodic subscription is a **separate and independent**
-    /// supply of services beside the electricity, and a service follows a
-    /// different place-of-supply rule, so one document carries two categories at
-    /// two rates in two countries (D269).
-    ///
-    /// EN 16931 has always modelled it this way: BT-151 is a *line* field and
-    /// BG-23 repeats. What changed is that this crate can now build the document
-    /// the standard was already shaped for.
+    /// On the line, because one document can carry two: electricity beside a
+    /// subscription, which is a separate supply of services (C-60/23).
     pub vat_category: VatCategory,
-    /// The line's **net** amount, rounded to the currency's minor unit —
-    /// BT-131.
+    /// The line's net amount, rounded to the currency's minor unit (BT-131).
     pub net: Decimal,
-    /// What the rated line came to, exactly, in the invoice's basis, before
-    /// this line rounded it.
-    ///
-    /// Kept because the difference between the two is the residual, and a
-    /// residual whose two terms are not both on the document is a number nobody
-    /// can check.
+    /// What the rated line came to exactly, in the invoice's basis, before rounding. The
+    /// difference to [`Self::net`] is the line's residual.
     pub exact_net: Decimal,
-    /// Energy inside this line's measured value that the meter **compensated** —
-    /// cable resistance, or the rectification a DC station metered on the AC
-    /// side of `[OCMF Tab. 7, CL]`.
+    /// Energy inside this line's measured value that the meter **compensated**: cable
+    /// resistance, or the rectification a DC station metered on the AC side of
+    /// `[OCMF Tab. 7, CL]`.
     ///
-    /// **Nothing is subtracted.** The compensation is already inside the
-    /// register the session billed; what this carries is the duty to say so.
-    /// `[REA 6-A §3.2]`:
+    /// Nothing is subtracted: the compensation is already inside the register the session
+    /// billed. The document has to say so `[REA 6-A §3.2]`:
     ///
     /// > Die von einem Messwert **oder einer Rechnung** Betroffenen sind in
     /// > geeigneter Weise darauf hinzuweisen, dass die … Energie für die
     /// > Gleichrichtung … Bestandteil des angegebenen Messwerts ist.
     ///
-    /// The paragraph names the invoice in as many words, so the figure goes on
-    /// the document rather than only to a roaming partner — and it comes from
-    /// the signed record rather than from a flag somebody sets, which would be
-    /// a check fed by a caller (D253). It becomes part of BT-127, this line's
-    /// own free-text note.
-    ///
-    /// Only ever set on an energy line: the compensation is inside a register in
-    /// kilowatt-hours, and a duration does not contain it.
+    /// It comes from the signed record and becomes part of BT-127. Set on energy lines
+    /// only.
     pub compensated_loss: Option<Energy>,
-    /// Where the driver checks the session this line bills — the receipt
-    /// `csmsd` serves, when the record arrived with one (spec 003).
+    /// Where the driver checks the session this line bills: the receipt `csmsd` serves,
+    /// when the record arrived with one.
     #[cfg_attr(
         feature = "serde",
         serde(default, skip_serializing_if = "Option::is_none")
@@ -424,17 +312,12 @@ impl InvoiceLine {
         }
     }
 
-    /// Whether the line's own numbers reproduce its exact net —
-    /// `BT-129 × BT-146 ÷ BT-149`, the identity `BT-131` is derived from
-    /// (`PEPPOL-EN16931-R120`), before the document rounds it to the minor
-    /// unit.
+    /// Whether the line's own numbers reproduce its exact net:
+    /// `BT-129 × BT-146 ÷ BT-149`, the identity BT-131 is derived from
+    /// (`PEPPOL-EN16931-R120`).
     ///
-    /// True by construction, and re-checkable because an [`Invoice`] can be
-    /// deserialised from somewhere this crate did not build it —
-    /// [`Invoice::reconciles`] asks it of every line. EN 16931 itself has **no**
-    /// rule tying BT-131 to quantity × price; Peppol and `XRechnung` do, at a
-    /// tolerance of two minor units, and a document that fails it is one an
-    /// access point returns.
+    /// True by construction; [`Invoice::reconciles`] asks it again because an [`Invoice`]
+    /// can be deserialised from elsewhere.
     #[must_use]
     pub fn reconciles(&self) -> bool {
         self.quantity * self.unit_price / self.base_quantity == self.exact_net
@@ -443,18 +326,11 @@ impl InvoiceLine {
 
 /// A periodic fee an e-mobility provider charges its own driver.
 ///
-/// # Not a session, and deliberately not derived from one
+/// A service of its own, charged *"regardless of whether the user actually purchased
+/// electricity during the relevant period"* (C-60/23). It has no record behind it and
+/// rests on no measured value, so `[MessEG §33]` asks nothing of it.
 ///
-/// C-60/23 turns on the fact that this is charged *"regardless of whether the
-/// user actually purchased electricity during the relevant period"*. It has no
-/// record behind it, no meter, no evidence and no `[MessEG §33]` question,
-/// because it rests on no measured value — which is the same reasoning that
-/// already lets a session fee onto a document without one (D232), applied to a
-/// supply that is not electricity at all.
-///
-/// The amount is **net**, because BT-131 is and because a subscription is quoted
-/// as a price rather than derived from a tariff: there is no `Rated` to strip a
-/// gross figure out of and no basis to read one from.
+/// The amount is **net**, as BT-131 is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Subscription {
@@ -494,9 +370,9 @@ impl Subscription {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
 pub enum DocumentAdjustmentKind {
-    /// BG-20 — a document level **allowance**, which reduces BT-109.
+    /// BG-20: a document level **allowance**, which reduces BT-109.
     Allowance,
-    /// BG-21 — a document level **charge**, which increases it.
+    /// BG-21: a document level **charge**, which increases it.
     Charge,
 }
 
@@ -512,27 +388,14 @@ impl DocumentAdjustmentKind {
     }
 }
 
-/// A tariff's minimum or maximum, as the document states it — BG-20 / BG-21.
+/// A tariff's minimum or maximum, as the document states it: BG-20 / BG-21.
 ///
-/// # Why a bound is not a line
+/// A bound is a positive magnitude the totals chain subtracts or adds (`BR-CO-11`,
+/// `BR-CO-13`); as a line, a cap would be a negative BT-146, which `BR-27` refuses.
 ///
-/// `[OCPI 2.3.0 §Tariff]`'s `min_price` and `max_price` move the session's
-/// total without changing what was delivered, and a cap moves it **down**. Put
-/// on the document as an invoice line, a cap is a line with a negative amount
-/// and a negative BT-146 — which `BR-27` refuses outright, so the whole invoice
-/// is invalid. EN 16931 models exactly this as a document level allowance, whose
-/// amount is stated as a **positive magnitude** and subtracted by the totals
-/// chain (`BR-CO-11`, `BR-CO-13`).
-///
-/// # And the amount is derived from what the document states
-///
-/// A cap says the session costs at most €10.00. Rounding the lines and the
-/// exact cap difference independently and subtracting one from the other misses
-/// that by a cent — the invoice then demands €10.01 for a session the tariff
-/// capped at ten euros, which is the one number the driver was promised. So the
-/// amount is the difference between what this record's lines state on the
-/// document and what the bound says the record comes to, both rounded to the
-/// minor unit: the document reaches the tariff's own figure exactly.
+/// The amount is the difference between what the record's lines state on the document and
+/// what the bound says the record comes to, both rounded to the minor unit. Rounding the
+/// exact difference instead can miss a cap by a cent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct DocumentAdjustment {
@@ -540,15 +403,14 @@ pub struct DocumentAdjustment {
     pub kind: DocumentAdjustmentKind,
     /// Which record's bound this is.
     pub cdr: CdrKey,
-    /// BT-92 / BT-99 — the amount, always a **positive** magnitude.
+    /// BT-92 / BT-99: the amount, always a **positive** magnitude.
     pub amount: Decimal,
     /// What it came to exactly, before the document rounded it.
     pub exact_amount: Decimal,
-    /// BT-95 / BT-102 — the category it falls in.
+    /// BT-95 / BT-102: the category it falls in.
     ///
-    /// One allowance sits in one category `[BR-S-08]`, and which one is
-    /// `emob_tariff::Adjustment::vat`'s answer carried through: a bound is
-    /// economically more of whatever that session mostly was.
+    /// One allowance sits in one category `[BR-S-08]`, chosen by
+    /// `emob_tariff::Adjustment::vat`.
     pub vat_category: VatCategory,
     /// BT-96 / BT-103 — the rate it is taxed at, absent under the one category
     /// that states none. See [`InvoiceLine::vat_rate`].
@@ -559,12 +421,8 @@ pub struct DocumentAdjustment {
 
 /// The UN/ECE Recommendation 20 unit code a dimension is measured in.
 ///
-/// `KWH` for energy and `C62` — "one", a dimensionless count — for a session
-/// fee, which is the code the standard's own examples use for anything billed
-/// per occurrence. The two time dimensions are `SEC`, not `HUR`: a duration in
-/// hours is usually not a decimal, and a quantity in whole seconds against a
-/// price per 3600 of them ([`InvoiceLine::base_quantity`]) reproduces its line
-/// exactly.
+/// `KWH` for energy, `C62` (one, a dimensionless count) for a session fee, and `SEC` for
+/// the two time dimensions ([`InvoiceLine::base_quantity`]).
 #[must_use]
 pub const fn unit_code(dimension: Dimension) -> &'static str {
     match dimension {
@@ -580,44 +438,27 @@ pub const fn unit_code(dimension: Dimension) -> &'static str {
 pub struct TaxSubtotal {
     /// The category — BT-118.
     pub category: VatCategory,
-    /// The rate — BT-119, and `None` under the one category that states none.
-    ///
-    /// See [`InvoiceLine::vat_rate`]: `BR-O-05` and its breakdown sibling refuse
-    /// a rate under `O`, and zero is a rate.
+    /// The rate (BT-119), and `None` under `O`, which states none
+    /// ([`InvoiceLine::vat_rate`]).
     pub rate: Option<Decimal>,
     /// The taxable amount: the sum of the lines in this category — BT-116.
     pub taxable: Decimal,
     /// The tax on it — BT-117.
     pub tax: Decimal,
-    /// Why this category levies no tax — BT-120.
-    ///
-    /// On the subtotal because that is where the standard puts it: BT-120 is a
-    /// field of BG-23, and BG-23 repeats. It was on the document, which worked
-    /// while a document had one treatment and states the wrong thing the moment
-    /// it has two — a reverse-charged subscription beside standard-rated
-    /// electricity needs the sentence on the group it explains and nowhere else
-    /// (D269).
+    /// Why this category levies no tax (BT-120, a field of BG-23).
     pub exemption_reason: Option<String>,
     /// Where this category's supply is taxed.
     ///
-    /// Not an EN 16931 field. Carried because it is the *conclusion*
-    /// [`TaxTreatment::decide`] and [`TaxTreatment::decide_service`] reached, and
-    /// a document whose stated rate and stated place of supply belong to two
-    /// different countries is one that reconciles against nothing — which is a
-    /// thing an auditor asks and the standard has no room for.
+    /// Not an EN 16931 field: the conclusion [`TaxTreatment::decide`] and
+    /// [`TaxTreatment::decide_service`] reached, kept so that a reader can check the rate
+    /// against its country.
     pub place_of_supply: String,
 }
 
-/// What a billing document is — BT-3, and the UBL root element.
+/// What a billing document is: BT-3, and the UBL root element.
 ///
-/// # Why this is a kind rather than a sign
-///
-/// EN 16931 states a credit note's amounts as **positive** figures and carries
-/// the direction in the document type. Negating them instead produces a document
-/// that fails `BR-S-08` against its own lines and says the wrong thing twice —
-/// and, one layer on, a `BR-27` violation for the negative BT-146 a reversed
-/// line would carry. The same argument that makes a tariff's cap a document
-/// level allowance rather than a negative line ([`DocumentAdjustment`]).
+/// EN 16931 states a credit note's amounts as **positive** figures and carries the
+/// direction in the document type. Negated amounts would fail `BR-S-08` and `BR-27`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
@@ -647,12 +488,8 @@ impl core::fmt::Display for DocumentKind {
     }
 }
 
-/// The preceding invoice named on a credit note — BG-3.
-///
-/// Its number is BT-25 and its issue date BT-26. `BR-55` requires BT-25 to have
-/// content, which is why this is a struct rather than two optional fields: a
-/// reference with no number is a reference nobody can follow, and inventing a
-/// blank one turns a missing number into a second, more confusing finding.
+/// The preceding invoice a document refers to (BG-3): its number, BT-25, and its issue
+/// date, BT-26. `BR-55` requires BT-25 to have content, so the two come together.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Cancelled {
@@ -662,32 +499,19 @@ pub struct Cancelled {
     #[cfg_attr(feature = "serde", serde(with = "emob_core::wire::date"))]
     pub issued_on: time::Date,
 }
-/// Something the rating had to report that **the payer is entitled to read**.
+/// Something the rating had to report that **the payer is entitled to read**: a quantity
+/// billed differently from how it was measured `[AFIR Art. 5(4)]`, `[PAngV]`.
 ///
-/// `emob-tariff` produces a note for everything it had to assume or refuse, and
-/// [`emob_tariff::RatingNote::concerns_the_payer`] is the half of them that say a
-/// quantity was billed differently from how it was measured — which is what
-/// `[AFIR Art. 5(4)]` and `[PAngV]` entitle a driver to reconcile, and what a
-/// roaming partner disputes.
+/// It names its record, because a month's invoice carries many. It becomes a BG-1 invoice
+/// note (BT-22) under the UNCL 4451 subject code for general information.
 ///
-/// It names its record, because a month's invoice carries many and a note that
-/// does not say which session it is about is one nobody can act on. It becomes a
-/// BG-1 invoice note (BT-22) under the UNCL 4451 subject code for general
-/// information, so a receiving system routes it rather than reading it.
-///
-/// The other half stay on the [`Crossing`] the build returns: a rate no split
-/// can be computed from, two bounds that contradict, a restriction this build
-/// cannot evaluate. Those are faults in a document the payer did not write, and
-/// an operator queue is where they are answerable.
+/// A note only the operator can act on stays on the [`Crossing`] the build returns
+/// ([`emob_tariff::RatingNote::concerns_the_payer`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct DocumentNote {
-    /// Which record it is about, where it is about one.
-    ///
-    /// `None` for a note about the **document** rather than a session — the
-    /// reason a `Stornorechnung` was issued is the case this crate makes, and a
-    /// reason tagged with a record would tell the reader the cancellation was
-    /// about that one session when it reverses the whole month.
+    /// Which record it is about; `None` for a note about the document, such as why a
+    /// `Stornorechnung` was issued.
     pub cdr: Option<CdrKey>,
     /// What the rating, or the issuer, said.
     pub text: String,
@@ -719,17 +543,19 @@ impl DocumentNote {
 pub struct Invoice {
     /// Whether the document issues a charge or credits an earlier invoice.
     ///
-    /// EN 16931 carries the direction in the **document type** rather than in
-    /// the sign of its amounts, so a credit note states positive figures like
-    /// any other document and BT-3 says what they mean. See
+    /// The amounts are positive either way; BT-3 says what they mean. See
     /// [`Invoice::cancellation`].
     pub kind: DocumentKind,
-    /// BG-3 — the preceding invoice on a full or partial credit.
+    /// BG-3: the preceding invoice on a full or partial credit.
     ///
-    /// `None` on an invoice. Always `Some` on a credit note this crate built,
-    /// because a `Stornorechnung` that does not name what it reverses is one an
-    /// auditor cannot pair.
+    /// `None` on an invoice, always `Some` on a credit note this crate built.
     pub cancels: Option<Cancelled>,
+    /// BG-3: the cancelled invoice this one replaces.
+    ///
+    /// A document that corrects an invoice has to refer to it specifically and
+    /// unambiguously `[UStDV §31(5)]`. The replacement is a complete invoice of its own,
+    /// so BT-3 stays `380`.
+    pub replaces: Option<Cancelled>,
     /// The invoice number — BT-1.
     pub number: String,
     /// The day it is issued — BT-2.
@@ -742,21 +568,12 @@ pub struct Invoice {
     ///
     /// A German public buyer's Leitweg-ID, which `BR-DE-15` makes mandatory.
     pub buyer_reference: Option<String>,
-    /// What the ratings behind this document had to report to **the payer** —
-    /// BG-1, one note apiece.
-    ///
-    /// See [`DocumentNote`]. Empty on the ordinary invoice, because the ordinary
-    /// rating has nothing to assume: a note here means a quantity was billed
-    /// differently from how it was measured, and that is a sentence the person
-    /// paying is entitled to find on the document rather than to discover.
+    /// What the ratings behind this document had to report to **the payer**: BG-1, one
+    /// note apiece. Empty on the ordinary invoice. See [`DocumentNote`].
     pub notes: Vec<DocumentNote>,
     /// How the invoice will be paid — BG-16.
     pub payment: Option<PaymentDetails>,
-    /// The payment terms in words — BT-20.
-    ///
-    /// The other half of `BR-CO-25`: an invoice with something owing has to say
-    /// when, and the standard accepts either a date or a sentence. A caller
-    /// whose terms are "30 days net from receipt" has no date to give.
+    /// The payment terms in words (BT-20), for a caller without a due date (`BR-CO-25`).
     pub payment_terms: Option<String>,
     /// The period it covers — BG-14.
     #[cfg_attr(feature = "serde", serde(with = "emob_core::wire::date"))]
@@ -770,29 +587,20 @@ pub struct Invoice {
     pub buyer: Counterparty,
     /// The one currency every amount is in — BT-5.
     pub currency: Currency,
-    /// Whether this document's tax statement admits anything beside itself.
+    /// Whether this document's tax statement admits no other category beside it.
     ///
-    /// `O` — outside the scope of VAT — is the one category `BR-O-11` … `BR-O-14`
-    /// forbid to share a document, and [`VatCategory::is_exclusive`] is the
-    /// standard's own predicate for it rather than this crate's reading. Kept as
-    /// a derived flag so a reader of an [`Invoice`] can see the constraint the
-    /// builder enforced without re-deriving it from the breakdown.
+    /// True for `O`, which `BR-O-11` … `BR-O-14` forbid to share a document
+    /// ([`VatCategory::is_exclusive`]).
     pub exclusive_category: bool,
     /// The lines — BG-25.
     pub lines: Vec<InvoiceLine>,
-    /// The document level allowances and charges — BG-20 and BG-21.
-    ///
-    /// One per record whose tariff bound moved its total. See
-    /// [`DocumentAdjustment`] for why a cap cannot be a line.
+    /// The document level allowances and charges (BG-20 and BG-21), for every record
+    /// whose tariff bound moved its total. See [`DocumentAdjustment`].
     pub adjustments: Vec<DocumentAdjustment>,
     /// The VAT breakdown — BG-23. Derived from the lines.
     pub tax: Vec<TaxSubtotal>,
-    /// What the lines came to **exactly**, before each was rounded to the
-    /// currency's minor unit.
-    ///
-    /// The other end of the one approximation this document makes. Kept on the
-    /// invoice rather than recomputed, because a residual whose two terms are
-    /// not both on the document is a number nobody can check.
+    /// What the lines came to exactly, before each was rounded to the currency's minor
+    /// unit: the other term of [`Self::rounding_residual`].
     pub exact_taxable: Decimal,
     /// BT-114 — the rounding amount: what the drivers were shown, less what
     /// this document's own totals chain comes to. See
@@ -871,35 +679,25 @@ impl Invoice {
         Money::new(self.payable_rounding, self.currency)
     }
 
-    /// The amount due for payment — BT-115: `BT-112 − BT-113 + BT-114`
-    /// (`BR-CO-16`), with nothing prepaid.
+    /// The amount due for payment (BT-115): `BT-112 − BT-113 + BT-114` (`BR-CO-16`), with
+    /// nothing prepaid.
     ///
-    /// # Why a gross-priced document is anchored on the receipts
+    /// # A gross-priced document pays what its receipts said
     ///
-    /// A tariff quoted gross is the price the driver was shown and agreed to
-    /// (`[PAngV §3(1)]` makes the gross figure, the *Gesamtpreis*, the one a
-    /// consumer is quoted), and every session's receipt states that record's
-    /// gross, rounded once. The document cannot simply restate the sum of those figures: EN 16931 makes
-    /// BT-109 the sum of rounded **net** line amounts (`BR-CO-10`, `BR-S-08`)
-    /// and computes the tax from it per category (`BR-CO-17`, `BR-S-09`), so
-    /// `BT-109 + BT-110` lands a few cents away from the receipts on any month
-    /// of more than a handful of sessions — 85.75 against receipts of 85.78
-    /// before 0.2 fixed this.
+    /// A tariff quoted gross is the price the driver was shown `[PAngV §3(1)]`, and every
+    /// receipt states its record's gross, rounded once. EN 16931 sums rounded net lines
+    /// and computes the tax per category (`BR-CO-10`, `BR-S-08`, `BR-CO-17`, `BR-S-09`),
+    /// which can land a few cents beside the sum of the receipts. So:
     ///
-    /// So two things, in this order. The taxable amount is anchored on the
-    /// **gross the drivers were charged**: on a document of one rate and no
-    /// bound, line amounts move a minor unit each, where they were rounded
-    /// furthest, until BT-109 is `Σ receipts ÷ (1 + rate)` rounded once
-    /// (`[UStG §10(1)]`: the taxable amount is what the recipient pays, less
-    /// the tax in it). Whatever the per-category tax rounding still leaves —
-    /// a cent at most on such a document — is stated, not absorbed, as BT-114,
-    /// the standard's own field for the amount that brings the payable to the
-    /// figure agreed, and is reported on the [`Crossing`]. A driver who adds
-    /// up their receipts gets BT-115.
+    /// 1. on a document of one rate and no bound, line amounts move by a minor unit each,
+    ///    where they were rounded furthest, until BT-109 is `Σ receipts ÷ (1 + rate)`
+    ///    rounded once (`[UStG §10(1)]`: the taxable amount is what the recipient pays,
+    ///    less the tax in it);
+    /// 2. what the tax rounding still leaves is stated as BT-114 and reported on the
+    ///    [`Crossing`].
     ///
-    /// A document of net-priced records, one under a category that levies no
-    /// tax (a reverse charge), or one with a line that is no record's (a
-    /// subscription) has no receipts to reproduce, and BT-114 is zero.
+    /// BT-114 is zero on a document of net-priced records, under a category that levies
+    /// no tax, or with a line that is no record's (a subscription).
     #[must_use]
     pub fn payable_total(&self) -> Money {
         Money::new(
@@ -917,15 +715,9 @@ impl Invoice {
 
     /// The difference the line-level rounding made to the taxable amount.
     ///
-    /// The **whole** of what this document approximates: the tax is computed
-    /// from the rounded taxable amount by the standard's own rule, so it adds
-    /// nothing further. Zero on almost every invoice, and never more than a
-    /// minor unit per line.
-    ///
-    /// It is not an error and it is not hidden. The document is authoritative —
-    /// it is what the tax office and the partner both read — and the records are
-    /// what it was built from, so the gap between them is a figure a
-    /// reconciliation needs rather than one it has to discover.
+    /// The whole of what this document approximates, because the tax is computed from the
+    /// rounded taxable amount. At most a minor unit per line, and zero on almost every
+    /// invoice.
     #[must_use]
     pub fn rounding_residual(&self) -> Money {
         Money::new(
@@ -934,18 +726,15 @@ impl Invoice {
         )
     }
 
-    /// Whether the invoice's own numbers add up, at every level the standard
-    /// states one:
+    /// Whether the invoice's own numbers add up:
     ///
     /// - every line reproduces its own amount from its own quantity and price
     ///   ([`InvoiceLine::reconciles`], `PEPPOL-EN16931-R120`);
-    /// - the VAT breakdown's taxable amounts sum to BT-109 (`BR-CO-13` with
-    ///   `BR-S-08` and its siblings);
-    /// - and the payable total is the taxable amount plus the tax
-    ///   (`BR-CO-15`).
+    /// - the VAT breakdown's taxable amounts sum to BT-109 (`BR-CO-13` with `BR-S-08` and
+    ///   its siblings);
+    /// - the payable total is the taxable amount plus the tax (`BR-CO-15`).
     ///
-    /// True by construction, and re-checkable, because an [`Invoice`] can be
-    /// deserialised from somewhere this crate did not build it.
+    /// True by construction; ask it of an [`Invoice`] deserialised from elsewhere.
     #[must_use]
     pub fn reconciles(&self) -> bool {
         let by_category: Decimal = self.tax.iter().map(|t| t.taxable).sum();
@@ -956,41 +745,21 @@ impl Invoice {
             && self.payable_total().amount() == self.gross_total().amount() + self.payable_rounding
     }
 
-    /// The credit note that cancels this document — a German
-    /// *Stornorechnung*.
+    /// The credit note that cancels this document in full: a German *Stornorechnung*
+    /// `[UStDV §31(5)]`.
     ///
-    /// # What it changes, and what it deliberately does not
+    /// Everything is copied but the [`kind`](Self::kind) (BT-3 `381`), the number and the
+    /// issue date, [`cancels`](Self::cancels), which becomes BG-3, and the terms: nothing
+    /// falls due on it, and BT-20 says that the amount is set off or refunded.
     ///
-    /// Everything is copied. Four things change: the [`kind`](Self::kind), which
-    /// is BT-3 and the UBL root element; the number and the issue date, because
-    /// a credit note is its own document with its own identity; and
-    /// [`cancels`](Self::cancels), which becomes BG-3 naming what is being
-    /// reversed.
-    ///
-    /// **The amounts are not negated.** EN 16931 carries the direction in the
-    /// document type and states what is being credited as a positive figure. A
-    /// reversed line would be a negative BT-146, which `BR-27` refuses outright,
-    /// so a "negated" credit note is not a document at all — the same argument
-    /// that makes a tariff's cap a document level allowance rather than a line
-    /// (D201).
-    ///
-    /// **The records travel with it.** [`Self::records`] answers the same on the
-    /// credit note as on the invoice, which is what lets a ledger pair the two
-    /// and see that the sessions have been reversed rather than re-billed.
-    ///
-    /// # What the rest of this crate then does differently
-    ///
-    /// [`crate::postings::postings_for`] reverses every side, because a
-    /// cancellation reverses the entry — and [`crate::payment::instruct`]
-    /// **refuses** it, because a `Stornorechnung` is not collected by direct
-    /// debit. A platform that let one through would draw the money a second
-    /// time from the driver it was owed back to.
+    /// The amounts are **not** negated: a negative BT-146 is refused by `BR-27`. The
+    /// records travel with it, so a ledger can pair the two documents, and
+    /// [`crate::postings::postings_for`] reverses every side.
     ///
     /// # Errors
     ///
-    /// [`BillingError::NotCancellable`] when this document is already a credit
-    /// note. Cancelling a cancellation is a re-issued invoice rather than a
-    /// second reversal, and this crate has no way to tell which was meant.
+    /// [`BillingError::NotCancellable`] when this document is already a credit note: the
+    /// answer to a wrong cancellation is a new invoice.
     pub fn cancellation(
         &self,
         number: impl Into<String>,
@@ -1010,8 +779,14 @@ impl Invoice {
                 number: self.number.clone(),
                 issued_on: self.issued_on,
             }),
+            replaces: None,
             number: number.into(),
             issued_on,
+            due_on: None,
+            payment_terms: Some(format!(
+                "Der Betrag wird mit Rechnung {} verrechnet; bereits Gezahltes wird erstattet.",
+                self.number
+            )),
             notes,
             ..self.clone()
         })
@@ -1053,6 +828,8 @@ pub struct InvoiceBuilder<'a> {
     rates: VatRates,
     records: Vec<&'a Cdr>,
     receipts: std::collections::BTreeMap<CdrKey, String>,
+    zone: TimeZone,
+    replaces: Option<Cancelled>,
 }
 
 impl<'a> InvoiceBuilder<'a> {
@@ -1061,11 +838,17 @@ impl<'a> InvoiceBuilder<'a> {
     /// Supply the full billing interval, including days without sessions.
     /// The document's service period (BG-14) expands to include the dates of
     /// any selected line crossing its boundaries.
+    ///
+    /// `zone` is the operator's billing time zone: every date the document
+    /// states about a session is that zone's calendar date, so a charge at
+    /// 23:30 UTC on the last day of a month is on the bill where the driver's
+    /// clock put it.
     #[must_use]
     pub fn new(
         number: impl Into<String>,
         issued_on: time::Date,
         period: (time::Date, time::Date),
+        zone: TimeZone,
         seller: Counterparty,
         buyer: Counterparty,
     ) -> Self {
@@ -1087,6 +870,8 @@ impl<'a> InvoiceBuilder<'a> {
             point_country,
             rates: VatRates::new(),
             records: Vec::new(),
+            zone,
+            replaces: None,
         }
     }
 
@@ -1097,10 +882,14 @@ impl<'a> InvoiceBuilder<'a> {
         self
     }
 
-    /// The payment terms in words — BT-20.
-    ///
-    /// The alternative `BR-CO-25` accepts, for a caller whose terms are a
-    /// sentence rather than a date.
+    /// The cancelled invoice this one replaces — BG-3 `[UStDV §31(5)]`.
+    #[must_use]
+    pub fn replacing(mut self, original: Cancelled) -> Self {
+        self.replaces = Some(original);
+        self
+    }
+
+    /// The payment terms in words (BT-20), where there is no due date.
     #[must_use]
     pub fn payment_terms(mut self, terms: impl Into<String>) -> Self {
         self.payment_terms = Some(terms.into());
@@ -1122,26 +911,14 @@ impl<'a> InvoiceBuilder<'a> {
         self
     }
 
-    /// The country the charge points stand in, and the standard VAT rate in
-    /// force there.
+    /// The country the charge points stand in, and the standard VAT rate in force there.
     ///
-    /// Defaults to the seller's own country with **no** rate stated, which
-    /// builds a reverse-charge or outside-scope invoice and refuses a
-    /// standard-rated one — because a rate nobody supplied is not zero, and an
-    /// invoice that silently under-declares its VAT is worse than one that will
-    /// not build.
+    /// Defaults to the seller's own country with **no** rate stated, which builds a
+    /// reverse-charge or outside-scope invoice and refuses a standard-rated one.
     ///
-    /// The rate is an argument for the reason every instant in this workspace
-    /// is: rates move, and an invoice replayed two years later has to reproduce
-    /// the rate that was in force rather than today's.
-    ///
-    /// # …and this is not always the rate the invoice carries
-    ///
-    /// `[UStG §3g]` taxes a supply to a reseller where the **reseller** is
-    /// established, so an operator whose points stand in one country and whose
-    /// roaming partner is established in another needs the second country's
-    /// rate. State it with [`Self::vat_rate_in`]; the builder picks whichever
-    /// belongs to the place of supply it derives.
+    /// `[UStG §3g]` taxes a supply to a reseller where the **reseller** is established.
+    /// State that country's rate with [`Self::vat_rate_in`]; the builder picks the one of
+    /// the place of supply it derives.
     #[must_use]
     pub fn supplied_from(mut self, country: impl Into<String>, standard_rate: Decimal) -> Self {
         let country = country.into();
@@ -1160,31 +937,14 @@ impl<'a> InvoiceBuilder<'a> {
 
     /// Bill a periodic fee that is **not electricity**.
     ///
-    /// # The line C-60/23 keeps apart
+    /// The Court of Justice holds access to the network, billed as a fixed fee, to be a
+    /// **separate and independent** supply of services (*Digital Charging Solutions*,
+    /// C-60/23). It is taxed under `[UStG §3a]`: for a private driver where the
+    /// **supplier** is established, for a business customer where the **customer** is.
+    /// One document can therefore carry two places of supply and two rates. The treatment
+    /// is decided from the parties.
     ///
-    /// *Digital Charging Solutions* (C-60/23, 17 October 2024) describes exactly
-    /// this document: a provider that bills its users *"first for the quantity
-    /// of electricity supplied on a monthly basis, and second for access to the
-    /// network and adjacent services"*, where the fixed fee is charged
-    /// *"regardless of whether the user actually purchased electricity during
-    /// the relevant period"*. The Court held the access to be a **separate and
-    /// independent** supply of services.
-    ///
-    /// Separate means it does not follow the electricity anywhere. Electricity
-    /// is a good and lands where Article 38 or 39 puts it; the fee is a service
-    /// and lands where `[UStG §3a]` puts it — for a private driver where the
-    /// **supplier** is established, for a business customer where the
-    /// **customer** is. One document, two places of supply, and in general two
-    /// categories at two rates.
-    ///
-    /// Its treatment is decided here from the parties rather than taken as an
-    /// argument, for the same reason the electricity's is: it is a conclusion
-    /// drawn from facts about the two companies, and a field somebody fills in
-    /// is a field somebody fills in wrongly.
-    ///
-    /// A subscription needs **no** records. It is charged whether or not the
-    /// driver ever plugged in — the fact the Court turned on — so an invoice
-    /// that is nothing but subscriptions is a lawful invoice.
+    /// A subscription needs no records: an invoice of nothing else is lawful.
     #[must_use]
     pub fn subscription(mut self, subscription: Subscription) -> Self {
         self.subscriptions.push(subscription);
@@ -1216,10 +976,8 @@ impl<'a> InvoiceBuilder<'a> {
 
     /// Add every record a ledger holds that nothing supersedes.
     ///
-    /// [`CdrLedger::live`] rather than `iter`, and that is the whole reason this
-    /// method exists: a correction is a *new* record, so a ledger holding a
-    /// session and its correction holds both, and an invoice run that sums
-    /// everything bills that session twice.
+    /// [`CdrLedger::live`] rather than `iter`: a correction is a new record, so `iter`
+    /// would bill a corrected session twice.
     #[must_use]
     pub fn ledger(mut self, ledger: &'a CdrLedger) -> Self {
         self.records.extend(ledger.live());
@@ -1227,23 +985,18 @@ impl<'a> InvoiceBuilder<'a> {
     }
 
     /// The driver's receipt link for each record, carried on its lines
-    /// ([`InvoiceLine::receipt`], BT-127).
-    ///
-    /// The evidence `[MessEG §33]` asks for travels with the bill: a partner
-    /// holding the invoice can hand each driver the page their session's
-    /// signed values verify on.
+    /// ([`InvoiceLine::receipt`], BT-127): where the signed values can be checked
+    /// `[MessEG §33]`.
     #[must_use]
     pub fn receipts(mut self, links: std::collections::BTreeMap<CdrKey, String>) -> Self {
         self.receipts = links;
         self
     }
 
-    /// Append the subscription lines, and the treatment that governs them.
+    /// Append the subscription lines, and the services treatment that governs them.
     ///
-    /// The **services** treatment beside the goods one, which C-60/23 keeps
-    /// apart and which lands somewhere else entirely. Decided once for the whole
-    /// set: a provider's subscriptions to one customer are one supply
-    /// relationship, however many periods are billed at a time.
+    /// Decided once: a provider's subscriptions to one customer are one supply
+    /// relationship, however many periods are billed.
     fn append_subscriptions(
         &self,
         lines: &mut Vec<InvoiceLine>,
@@ -1270,7 +1023,7 @@ impl<'a> InvoiceBuilder<'a> {
     ///
     /// # Errors
     ///
-    /// [`BillingError`] — see the type.
+    /// See the type.
     pub fn build(self) -> Result<Crossing<Invoice>, BillingError> {
         if self.records.is_empty() && self.subscriptions.is_empty() {
             return Err(BillingError::NoLines);
@@ -1283,8 +1036,8 @@ impl<'a> InvoiceBuilder<'a> {
         refuse_unverifiable(&self.records, &self.point_country)?;
 
         let currency = document_currency(&self.records, self.subscription_currency)?;
-        // The **goods** treatment, which governs every line that came out of a
-        // rated record. A caller whose own tax engine decided states it.
+        // The **goods** treatment, which governs every line that came out of a rated
+        // record. A caller whose own tax engine decided states it.
         let treatment = match self.treatment.clone() {
             Some(treatment) => treatment,
             None => TaxTreatment::decide(
@@ -1305,6 +1058,7 @@ impl<'a> InvoiceBuilder<'a> {
             &Basis {
                 treatment: &treatment,
                 currency,
+                zone: &self.zone,
             },
             &mut crossing,
         )?;
@@ -1323,13 +1077,8 @@ impl<'a> InvoiceBuilder<'a> {
             return Err(BillingError::NoLines);
         }
 
-        // `BR-O-11` … `BR-O-14`: `O` is the one category that may not share a
-        // document, and `VatCategory::is_exclusive` is the standard's own
-        // predicate for it rather than this crate's reading of the rules. A
-        // subscription outside the scope of EU VAT beside standard-rated
-        // electricity is a document no validator accepts, and refusing it here
-        // names the two supplies rather than leaving `to_en16931` to report a
-        // rule id (D269).
+        // `O` may not share a document (`BR-O-11` … `BR-O-14`). Refused here, where the
+        // two supplies can be named.
         let exclusive_category = refuse_mixed_exclusive(&treatments)?;
 
         // A gross-priced month is taxed on what the receipts charged. See
@@ -1351,11 +1100,10 @@ impl<'a> InvoiceBuilder<'a> {
                 .sum::<Decimal>();
         let (period_from, period_to) = supply_period(self.period, &lines);
         let invoice = Invoice {
-            // Everything this builder assembles is a demand. A credit note is
-            // made from one, by `Invoice::cancellation`, so that its lines are
-            // the lines that were billed rather than lines somebody re-derived.
+            // A credit note is made from an invoice, by `Invoice::cancellation`.
             kind: DocumentKind::Invoice,
             cancels: None,
+            replaces: self.replaces,
             number: self.number,
             issued_on: self.issued_on,
             due_on: self.due_on,
@@ -1442,17 +1190,13 @@ fn note_totals(invoice: &Invoice, crossing: &mut Crossing<()>) {
     }
 }
 
-/// Move line amounts by a minor unit each, where they were rounded furthest,
-/// until BT-109 is the net inside the receipts: `receipts ÷ (1 + rate)`,
-/// rounded once (`[UStG §10(1)]`).
+/// Move line amounts by a minor unit each, where they were rounded furthest, until BT-109
+/// is the net inside the receipts: `receipts ÷ (1 + rate)`, rounded once `[UStG §10(1)]`.
 ///
-/// Only on a document whose lines share one rate — a receipt states one gross
-/// per session, not one per category, so a split across rates has no single
-/// figure to strip. Each line moves at most one minor unit off its own
-/// `BT-129 × BT-146 ÷ BT-149`, inside the two `PEPPOL-EN16931-R120` tolerates,
-/// and `exact_net` keeps the unrounded figure so the residual still says what
-/// moved. A gap wider than one unit per line is not rounding, and is left for
-/// BT-114 to state rather than spread.
+/// Only on a document whose lines share one rate, because a receipt states one gross per
+/// session. Each line stays inside the two minor units `PEPPOL-EN16931-R120` tolerates,
+/// and `exact_net` keeps the unrounded figure. A gap wider than one unit per line is not
+/// rounding and is left for BT-114.
 fn anchor_on_receipts(lines: &mut [InvoiceLine], receipts: Decimal, currency: Currency) {
     let Some(rate) = lines.first().and_then(|line| line.vat_rate) else {
         return;
@@ -1483,11 +1227,11 @@ fn anchor_on_receipts(lines: &mut [InvoiceLine], receipts: Decimal, currency: Cu
     }
 }
 
-/// What the drivers' receipts for these records came to — each record's gross
-/// rounded once, as `Cost::gross` states it — where the document is one those
-/// receipts describe: every priced part quoted gross, a category that levies
-/// tax, and no line on the document that is not a record's. `None` otherwise,
-/// and BT-114 stays zero. See [`Invoice::payable_total`].
+/// What the drivers' receipts for these records came to: each record's gross rounded
+/// once, as `Cost::gross` states it.
+///
+/// `None`, and BT-114 zero, unless every priced part is quoted gross, the category levies
+/// tax and every line is a record's. See [`Invoice::payable_total`].
 fn receipts_total(records: &[&Cdr], taxed: bool, lines: &[InvoiceLine]) -> Option<Decimal> {
     if !taxed || lines.iter().any(|line| line.cdr.is_none()) {
         return None;
@@ -1508,18 +1252,12 @@ fn receipts_total(records: &[&Cdr], taxed: bool, lines: &[InvoiceLine]) -> Optio
 
 /// The market whose metrology law this crate carries.
 ///
-/// `[MessEG §33]` binds the use of measured values in **German** commercial
-/// dealings. Other member states have their own transposition of the Measuring
-/// Instruments Directive, and asserting this rule over all of them would refuse
-/// lawful invoices elsewhere — the same reason the obligation calendar dates
-/// NIS2 from the German transposition rather than from the Directive.
+/// `[MessEG §33]` binds measured values in **German** commercial dealings; other member
+/// states have their own transposition of the Measuring Instruments Directive.
 const METROLOGY_REGIME: &str = "DE";
 
-/// Whether a dimension is a measured quantity — a *Messgröße*.
-///
-/// Energy and the two time dimensions are measured; a per-session fee is a
-/// price for an occurrence and rests on no measurement at all, which is why an
-/// invoice carrying only one needs nothing behind it.
+/// Whether a dimension is a measured quantity (*Messgröße*): energy and the two time
+/// dimensions, not a per-session fee.
 const fn is_measured(dimension: Dimension) -> bool {
     match dimension {
         Dimension::Energy | Dimension::Time | Dimension::ParkingTime => true,
@@ -1528,36 +1266,19 @@ const fn is_measured(dimension: Dimension) -> bool {
 }
 
 /// Refuse an invoice based on measured values that the recipient cannot check
-/// — `[MessEG §33]`.
-///
-/// # The paragraph names invoices, in as many words
-///
-/// §33(1) permits values for measured quantities to be *stated or used* in
-/// commercial dealings only where a measuring instrument was used as intended
-/// and the values are traceable to the measurement result. §33(3) Nr. 1 then
-/// puts the duty on the document:
+/// `[MessEG §33]`. §33(3) Nr. 1 puts the duty on the document:
 ///
 /// > Wer Messwerte verwendet, hat dafür zu sorgen, dass **Rechnungen, soweit sie
 /// > auf Messwerten beruhen**, von demjenigen, für den die Rechnungen bestimmt
 /// > sind, in einfacher Weise zur Überprüfung angegebener Messwerte nachvollzogen
 /// > werden können.
 ///
-/// A line priced per kilowatt-hour or per minute rests on a measured value. With
-/// no signed record behind it there is nothing for the recipient to check it
-/// *against* — `emob-eichrecht` produces the transparency file from exactly that
-/// evidence — so the invoice cannot be made verifiable at all.
+/// A line per kilowatt-hour or per minute rests on a measured value, and without a signed
+/// record there is nothing to check it against. `emob_cdr::validate` grades a missing
+/// signature as a warning, because only this layer knows the regime.
 ///
-/// # Why the decision is here rather than in the validator
-///
-/// `emob_cdr::validate` grades a missing signature as a **warning** on purpose,
-/// and says why in its own source: it is blocking for a German energy invoice
-/// and merely notable elsewhere, so the decision belongs to the layer that knows
-/// which regime applies. This is that layer: it holds the place the electricity
-/// was drawn (D232).
-///
-/// Judged on `point_country`, which is where the *measurement* happened, and not
-/// on the place of supply. A German operator settling with a French reseller has
-/// moved the place of supply `[UStG §3g]` and has not moved its meters.
+/// Judged on `point_country`, where the **measurement** happened: `[UStG §3g]` moves the
+/// place of supply, not the meters.
 fn refuse_unverifiable(records: &[&Cdr], point_country: &str) -> Result<(), BillingError> {
     if !point_country.eq_ignore_ascii_case(METROLOGY_REGIME) {
         return Ok(());
@@ -1586,29 +1307,14 @@ fn refuse_unverifiable(records: &[&Cdr], point_country: &str) -> Result<(), Bill
     Ok(())
 }
 
-/// Refuse a record its own validator blocks.
+/// Refuse a record its own validator blocks (`emob_cdr::validate`).
 ///
-/// # The composition, rather than fifteen conditions
+/// A record this workspace built passes by construction. One assembled from a partner's
+/// document (`emob_roam::ocpi::from_ocpi`) or deserialised never went through
+/// `CdrBuilder`.
 ///
-/// `emob_cdr::validate` already asks everything that makes a record unsettleable
-/// — periods that overlap and bill a minute twice, a line whose own numbers do
-/// not produce its own amount, a price computed for a different quantity than
-/// the record states, an authorisation stronger than the signed record supports,
-/// a direction the evidence contradicts. `CdrBuilder` refuses to *issue* such a
-/// record, and this is the layer that *sends the demand* — and it was accepting
-/// any `Cdr` that happened to carry a `Cost`.
-///
-/// A record built by this workspace passes its own validator by construction, so
-/// this changes nothing about the ordinary path. It is about the other two: a
-/// record assembled from a partner's document (`emob_roam::ocpi::from_ocpi`
-/// never goes through the builder) and one deserialised from wherever a service
-/// kept it. Rule 5 in one line rather than in fifteen (D232).
-///
-/// Warnings pass. `Severity::Warning` is deliberately where `validate` puts the
-/// findings whose consequence is a **regime** question rather than an arithmetic
-/// one — missing evidence above all, which is blocking for a German energy
-/// invoice `[MessEG §33]` and merely notable elsewhere. That decision is made
-/// below, where the place of supply is known.
+/// Warnings pass: their consequence depends on the regime, which [`refuse_unverifiable`]
+/// decides.
 fn refuse_unsettleable(records: &[&Cdr]) -> Result<(), BillingError> {
     for cdr in records {
         let report = emob_cdr::validate(cdr);
@@ -1622,33 +1328,15 @@ fn refuse_unsettleable(records: &[&Cdr]) -> Result<(), BillingError> {
     Ok(())
 }
 
-/// Refuse a record whose bound no set of allowances can carry.
+/// Refuse a record with a bound deeper than its category's own lines.
 ///
-/// # The document that passes every rule and is still unacceptable
+/// `BR-S-08` makes a category's taxable amount its lines minus its allowances, so such a
+/// bound states a negative BT-116. No rule of EN 16931 forbids that, and no tax office
+/// accepts it.
 ///
-/// `BR-S-08` makes a VAT category's taxable amount its lines minus its
-/// allowances, and a cut deeper than a category's own lines drives BT-116
-/// negative. Nothing in the standard forbids it: the invoice reconciles, the
-/// totals chain holds, `to_en16931` produces the document and **all 317 rules
-/// pass** — and no tax office accepts a negative taxable amount under a positive
-/// invoice (D283).
-///
-/// For a record this workspace rated that case no longer arises.
-/// `emob_tariff::Rated::adjustment_parts` draws the bound from as many
-/// categories as it needs (BG-20 is repeatable) and `bound` solves the price
-/// against the same walk, so the parts sum to the bound and no part is deeper
-/// than its own category (D284).
-///
-/// What remains is the door those values arrive by. A `Rated` **deserialised**
-/// from a partner's document went through no rating and no clamp, so its
-/// adjustment can exceed everything the record charges — and then the split has
-/// a remainder it leaves on the first part rather than losing. That is the
-/// record this refuses, by the same rule the document is built with: **no part
-/// deeper than its own category.**
-///
-/// Both parts of a record are checked. A reservation is priced against its own
-/// window by its own elements and `rate_reservation` sets no bound today — but
-/// "today" is the shape of a bug that comes back, and the loop costs nothing.
+/// `emob_tariff::Rated::adjustment_parts` draws a bound from as many categories as it
+/// needs, so a rating of this workspace never gets here. A `Rated` deserialised from
+/// elsewhere can. Both parts of a record are checked, the reservation too.
 fn refuse_uncarryable_bound(records: &[&Cdr]) -> Result<(), BillingError> {
     for cdr in records {
         let Some(cost) = &cdr.cost else { continue };
@@ -1682,22 +1370,10 @@ fn refuse_uncarryable_bound(records: &[&Cdr]) -> Result<(), BillingError> {
 
 /// Refuse a record of energy that flowed **out** of the vehicle.
 ///
-/// # Why this is a refusal rather than a sign
-///
-/// A V2G discharge is not a smaller sale or a negative one. It is a supply in the
-/// **other direction**: the driver is the supplier and the operator the customer,
-/// which moves the party, the place of supply and the VAT liability all at once,
-/// and in Germany it is ordinarily settled as a self-billed *Gutschrift*
-/// `[UStG §14]` — a document with the parties the other way round. Every one of
-/// those is a fact about an arrangement this crate cannot read off a CDR.
-///
-/// Priced through the same tariff and put on an invoice unchanged, it becomes a
-/// **demand** addressed to the person who supplied the energy, and nothing
-/// downstream objects: the document is valid EN 16931, the postings balance, and
-/// the direct debit collects. `emob_roam::ocpi::to_ocpi` already refuses the same
-/// record by name — OCPI cannot express it either — so the exception was carried
-/// by one layer of the chain and dropped by the one that sends the document
-/// (D230).
+/// It is a supply in the other direction: the driver supplies and the operator buys,
+/// which moves the party, the place of supply and the VAT liability, and is ordinarily
+/// settled as a self-billed *Gutschrift* `[UStG §14]`. On an ordinary invoice it would be
+/// a valid document demanding payment from the person who supplied the energy.
 fn refuse_export(records: &[&Cdr]) -> Result<(), BillingError> {
     for cdr in records {
         if cdr.direction == emob_core::Direction::Export {
@@ -1710,25 +1386,12 @@ fn refuse_export(records: &[&Cdr]) -> Result<(), BillingError> {
     Ok(())
 }
 
-/// Refuse a set of records that holds both a session and its correction.
+/// Refuse a list that holds both a session and its correction.
 ///
-/// Billing both is the double billing [`CdrLedger::live`] exists to prevent, and
-/// a caller that assembled the list by hand is checked too, because the fault is
-/// in the list rather than in where it came from.
-///
-/// # It is not the same check, and it cannot be
-///
-/// [`CdrLedger::live`] sees the whole ledger, so it drops everything any held
-/// record supersedes — a chain `A ← B ← C` leaves only `C`, however long it
-/// runs. This sees a *list*, and a list of `[A, C]` states nothing about `A`
-/// being stale: `C` names `B`, and `B` is not here.
-///
-/// Refusing a record whose `supersedes` names a key the list does not hold
-/// would close that, and would refuse the ordinary case with it — an original
-/// billed in June and its correction issued in July, where the July invoice
-/// legitimately carries only the correction. So the check is as strong as the
-/// input allows, and the way to have the ledger's answer is to hand it the
-/// ledger ([`InvoiceBuilder::ledger`]).
+/// It sees only the list: in a chain `A ← B ← C`, `[A, C]` does not show that `A` is
+/// stale. A missing predecessor is not refused, because a July invoice legitimately
+/// carries only the correction of a June record. [`InvoiceBuilder::ledger`] asks the
+/// whole ledger.
 fn refuse_superseded(records: &[&Cdr]) -> Result<(), BillingError> {
     for cdr in records {
         if let Some(previous) = &cdr.supersedes
@@ -1743,12 +1406,8 @@ fn refuse_superseded(records: &[&Cdr]) -> Result<(), BillingError> {
     Ok(())
 }
 
-/// Say what one record's rounding cost, when it cost anything.
-///
-/// Per record rather than per invoice, so the note names the session a
-/// reconciliation will be looking for. Compared in the document's own basis: the
-/// lines are net and the category's tax is computed from them, which is the
-/// arithmetic the document itself performs.
+/// Say what one record's rounding cost, when it cost anything, in the document's own
+/// (net) basis.
 fn note_rounding(cdr: &Cdr, lines: &[InvoiceLine], first: usize, crossing: &mut Crossing<()>) {
     let exact: Decimal = lines.iter().map(|line| line.exact_net).sum();
     let rounded: Decimal = lines.iter().map(|line| line.net).sum();
@@ -1784,21 +1443,11 @@ fn document_currency(
         })
 }
 
-/// Every record's lines and document-level adjustments, in the order the records
-/// were added.
+/// Every record's lines and document-level adjustments, in the order the records were
+/// added.
 ///
-/// Split out of [`InvoiceBuilder::build`] because it is the one loop in that
-/// function: `build` decides *what document this is* — the parties, the tax
-/// treatment, the currency, the terms — and this turns the records into the
-/// lines it states.
-///
-/// # One currency, asked of both of a record's ratings
-///
-/// A document states one currency, and a record carries **two** ratings. Asking
-/// it only of the session let a reservation priced in another currency reach a
-/// document that cannot express it; `emob_cdr::validate()` blocks the record
-/// before this layer sees it, and this is the same question asked where the
-/// document's own currency is known (D250).
+/// The document has one currency, asked of both ratings of a record: the session's and
+/// the reservation's.
 fn assemble(
     records: &[&Cdr],
     basis: &Basis<'_>,
@@ -1822,12 +1471,9 @@ fn assemble(
             }
         }
 
-        // A reservation is priced against its own window by its own elements,
-        // and `[OCPI 2.3.0]` gives it its own `total_reservation_cost` — but it
-        // is money the same driver owes on the same record, and an invoice that
-        // omits it bills less than the record says (D250). Both parts are
-        // stripped, numbered and taxed by one function, because two spellings of
-        // "turn a rating into lines" is the drift this crate exists to prevent.
+        // A reservation has its own `total_reservation_cost` `[OCPI 2.3.0]` and is owed
+        // by the same driver on the same record, so both parts are billed, by one
+        // function.
         let before = lines.len();
         let mut position = 0usize;
         for supply in Supply::of(cdr, cost) {
@@ -1843,11 +1489,8 @@ fn assemble(
         }
         note_rounding(cdr, &lines[before..], before, crossing);
 
-        // What the rating had to report, split by who can act on it. A quantity
-        // billed differently from how it was measured is a sentence the payer
-        // is entitled to find on the document; a fault in the tariff or the
-        // record is one only the operator can answer, and it goes to the queue
-        // that reads the crossing (D253).
+        // What the rating had to report, split by who can act on it: the payer reads it
+        // on the document, the operator on the crossing.
         for rated in core::iter::once(&cost.rated).chain(cost.reservation.as_ref()) {
             for note in &rated.notes {
                 if note.concerns_the_payer() {
@@ -1877,25 +1520,18 @@ struct Assembled {
     notes: Vec<DocumentNote>,
 }
 
-/// What every line of one document shares: the tax treatment the parties settled
-/// on, and the currency its amounts are stated in.
-///
-/// Together rather than apart because they are decided together — the treatment
-/// names a place of supply and the currency is that document's, and a function
-/// that took one without the other could be handed a mismatched pair.
+/// What every line of one document shares: the tax treatment the parties settled on, and
+/// the currency its amounts are stated in.
 struct Basis<'a> {
     treatment: &'a TaxTreatment,
     currency: Currency,
+    zone: &'a TimeZone,
 }
 
 /// One priced part of a record: the session, or the reservation that preceded it.
 ///
-/// `[OCPI 2.3.0 §mod_cdrs_cdr_object]` prices the two separately and states them
-/// in two fields, because the reservation's clock ran **before** the cable went
-/// in — so the two parts do not share a window, and the same `TIME` dimension
-/// means "minutes charging" in one and "minutes held" in the other. What they do
-/// share is the driver, the record and the document, which is why both reach the
-/// invoice through one function rather than two (D250).
+/// `[OCPI 2.3.0 §mod_cdrs_cdr_object]` prices the two separately. They do not share a
+/// window, and `TIME` means minutes charging in one and minutes held in the other.
 struct Supply<'a> {
     /// The record both parts belong to.
     cdr: &'a Cdr,
@@ -1915,18 +1551,12 @@ enum Part {
 }
 
 impl<'a> Supply<'a> {
-    /// A record's parts, in the order they are billed: the reservation ran
-    /// first, and it is stated first.
+    /// A record's parts, in the order they are billed: the reservation ran first, and it
+    /// is stated first.
     ///
-    /// A reservation that came to **nothing** is left out rather than adding an
-    /// empty group — `BR-16` counts lines, not intentions. "Nothing" is asked of
-    /// the lines *and* the adjustment, because those are the two terms of a
-    /// total `emob-tariff` produces and skipping on the lines alone would be a
-    /// second place assuming that `rate_reservation` never sets a bound.
-    ///
-    /// A priced reservation the record does not place in time never reaches
-    /// here: it is a blocking finding, and `refuse_unsettleable` has already
-    /// turned every one of those away.
+    /// A reservation with neither lines nor an adjustment is left out. A priced one the
+    /// record does not place in time is a blocking finding, which `refuse_unsettleable`
+    /// has already turned away.
     fn of(cdr: &'a Cdr, cost: &'a Cost) -> Vec<Self> {
         let mut out = Vec::with_capacity(2);
         if let Some(rated) = &cost.reservation
@@ -1955,14 +1585,10 @@ impl<'a> Supply<'a> {
 /// One priced part's lines, and what it said it came to in the invoice's basis.
 ///
 /// The basis is **net**, because BT-131 is. A gross tariff's net comes from
-/// [`Rated::tax_summary`], which `emob-tariff` computed once per VAT category —
-/// so the split is not performed a second time here, only apportioned to the
-/// lines it was computed from.
+/// [`Rated::tax_summary`] and is only apportioned here.
 ///
-/// `position` is carried across a record's parts rather than restarting, so a
-/// record's line identifiers are `1.1`, `1.2`, `1.3` in one sequence whether or
-/// not a reservation preceded it. Two lines numbered `1.1` on one document is a
-/// document `BR-21` refuses.
+/// `position` runs across a record's parts, so its line identifiers are `1.1`, `1.2`,
+/// `1.3`: `BR-21` refuses two lines with the same number.
 fn record_lines(
     supply: &Supply<'_>,
     ordinal: usize,
@@ -1975,25 +1601,18 @@ fn record_lines(
     let (cdr, rated) = (supply.cdr, supply.rated);
     let (treatment, currency) = (basis.treatment, basis.currency);
     let round = |amount: Decimal| Money::new(amount, currency).round_to_minor_unit().amount();
-    let description = describe(cdr);
+    let description = describe(cdr, basis.zone);
     let first = into.len();
 
     for line in &rated.lines {
         *position += 1;
-        // The rate the gross is *stripped at* and the rate the line is *taxed
-        // at* are the same number, which is what keeps the gross the driver was
-        // quoted intact through the document — and it strips the **unit price**
-        // as well as the amount, because BT-146 is defined exclusive of VAT and
-        // a document whose price does not reproduce its own line is one a
-        // Peppol access point returns (`R120`).
+        // The gross is stripped at the rate the line is taxed at, which keeps the gross
+        // the driver was quoted. The unit price is stripped too, because BT-146 excludes
+        // VAT (`PEPPOL-EN16931-R120`).
         let rate = effective_rate(line.vat, treatment);
-        // A tariff written for a German estate and priced at a French point
-        // states 19 % inside a supply France taxes at 20 % — the case
-        // `[UStG §3g]` creates. The tariff's rate governs, because this crate
-        // never moves a gross price and overriding would change what the driver
-        // pays; the disagreement is reported rather than settled in silence,
-        // because ignoring it leaves a document whose place of supply and rate
-        // belong to two different countries (D271).
+        // A tariff written for Germany and priced at a French point states 19 % in a
+        // supply France taxes at 20 %. The tariff's rate governs, because overriding it
+        // would change what the driver pays; the disagreement is reported.
         if let Some(stated) = line.vat
             && treatment.category.carries_tax()
             && stated != treatment.rate
@@ -2010,17 +1629,9 @@ fn record_lines(
         }
         let unit_price = net_of(line.unit_price, rate, rated.tax_included);
         let base_quantity = emob_tariff::Line::base_units_per_unit(line.dimension);
-        // Derived from the two figures the document states, so
-        // `BT-129 × BT-146 ÷ BT-149` is this line's own arithmetic rather than a
-        // second computation of it — `InvoiceLine::reconciles` is that identity,
-        // and BT-131 is this figure rounded to the minor unit once, below.
-        //
-        // BT-146 is the one amount on the document EN 16931 puts **no** decimal
-        // cap on (Table 26), which is what lets a gross tariff's net price stay
-        // as exact as `Decimal` can state it: `0.49 / 1.19` does not terminate,
-        // and every place kept here is a place the residual does not have to
-        // carry. The two amounts beside it are capped at two, and both are
-        // rounded.
+        // Derived from the two figures the document states, so `BT-129 × BT-146 ÷ BT-149`
+        // holds. BT-146 has no decimal cap in EN 16931 (Table 26), so the net price keeps
+        // every place `Decimal` has.
         let exact_net = line.base_quantity * unit_price / base_quantity;
 
         into.push(InvoiceLine {
@@ -2034,12 +1645,10 @@ fn record_lines(
                 "{description} — {}",
                 dimension_name(supply.part, line.dimension)
             ),
-            // The window this part was priced over. A reservation ran before
-            // the session started, so BT-134/BT-135 on its line state the
-            // reservation's own dates — not the session's, which would put a
-            // supply on a document outside the period it happened in.
-            started_at: supply.from,
-            ended_at: supply.to,
+            // A reservation ran before the session started, so BT-134/BT-135 on its line
+            // state the reservation's own dates.
+            started_at: on_the_clock(basis.zone, supply.from),
+            ended_at: on_the_clock(basis.zone, supply.to),
             // The base quantity — whole seconds for time — rather than the
             // hours a driver reads, because it is the figure the amount was
             // computed from and the only one that reproduces it.
@@ -2048,10 +1657,8 @@ fn record_lines(
             base_quantity,
             net: round(exact_net),
             exact_net,
-            // The compensation is inside a register in kilowatt-hours, so it is
-            // a statement about the energy line and about no other. A duration
-            // does not contain it, and a session fee rests on no measurement at
-            // all.
+            // The compensation is inside a register in kilowatt-hours, so only the energy
+            // line states it.
             compensated_loss: (line.dimension == Dimension::Energy)
                 .then(|| cdr.evidence.as_ref().and_then(|e| e.compensated_loss))
                 .flatten(),
@@ -2063,18 +1670,8 @@ fn record_lines(
     record_adjustments(supply, ordinal, position, basis, first, into, adjustments);
 }
 
-/// The bound's document-level allowances — one per VAT category it is drawn
-/// from.
-///
-/// A minimum or maximum is a term of the **total** rather than of any one line,
-/// and a maximum moves it down — which as a line would be a negative BT-146 and
-/// an invoice `BR-27` refuses outright. EN 16931 models it as a document level
-/// allowance or charge; see [`DocumentAdjustment`].
-///
-/// Split out of [`record_lines`] when the bound stopped being one allowance
-/// (D284): the lines answer *what was supplied*, and this answers *what the
-/// tariff's own limits did to the total*, which is a different question with a
-/// different failure mode.
+/// The bound's document-level allowances, one per VAT category it is drawn from. See
+/// [`DocumentAdjustment`].
 fn record_adjustments(
     supply: &Supply<'_>,
     ordinal: usize,
@@ -2086,38 +1683,18 @@ fn record_adjustments(
 ) {
     let (cdr, rated) = (supply.cdr, supply.rated);
     let (treatment, currency) = (basis.treatment, basis.currency);
-    let description = describe(cdr);
+    let description = describe(cdr, basis.zone);
     let round = |amount: Decimal| Money::new(amount, currency).round_to_minor_unit().amount();
 
-    // A minimum or maximum is a term of the **total** rather than of any one
-    // line, and a maximum moves it down — which as a line would be a negative
-    // BT-146 and an invoice `BR-27` refuses outright. EN 16931 models it as a
-    // document level allowance or charge; see `DocumentAdjustment`.
     if let Some(adjustment) = rated.adjustment {
         let rate = effective_rate(adjustment.vat, treatment);
-        // **Where the bound lands, category by category.** One part in the
-        // ordinary case; several where a cut is deeper than the category
-        // `Adjustment::vat` names, because BG-20 is repeatable and BR-S-08
-        // would otherwise state a negative taxable amount (D283, D284). The
-        // split is `emob-tariff`'s, computed against the same walk the price
-        // was solved along, so the document and the total agree by
-        // construction rather than by a second reading here.
+        // Usually one part; several where a cut is deeper than the category
+        // `Adjustment::vat` names, because `BR-S-08` would otherwise state a negative
+        // taxable amount. The split is `emob-tariff`'s.
         let parts = rated.adjustment_parts();
-        // What this record's lines state on the document, and what the bound
-        // says the record comes to. Both rounded, so the document reaches the
-        // tariff's own figure exactly rather than a cent past it.
-        //
-        // # Every term is stripped at its own rate, including this one
-        //
-        // The target used to be the record's whole total put through `net_of`
-        // once, at the **adjustment's** rate. That is right on the one shape
-        // every fixture had — a tariff whose components sit in one VAT
-        // category — and wrong on any other: a session priced at 19 % beside a
-        // fee at 7 % had its 7 % half divided by 1.19 as well, and the document
-        // came out €1.20 under a €100.00 session (D248). The lines a few lines
-        // above already strip **per line**; each part of the bound is one
-        // further amount in one further category, so each is stripped on its
-        // own and added, and the two halves of this function read one rule.
+        // What this record's lines state on the document, and what the bound says the
+        // record comes to, both rounded, so the document reaches the tariff's own figure
+        // exactly. Every line and every part of the bound is stripped at its own rate.
         let stated: Decimal = into[first..].iter().map(|line| line.net).sum();
         let exact_lines: Decimal = into[first..].iter().map(|line| line.exact_net).sum();
         let part_nets: Vec<Decimal> = parts
@@ -2137,12 +1714,9 @@ fn record_adjustments(
         // rounded and the exact figure are visibly the same subtraction.
         let exact_signed: Decimal = exact_lines - exact_target;
 
-        // A bound with nothing to adjust **is** the line. A driver who plugged
-        // in, drew nothing and owes the minimum has no priced dimension, and
-        // `BR-16` requires an invoice to have at least one line — so a charge
-        // cannot stand alone here, and there is no document for it to be a
-        // charge *on*. The mirror case cannot arise: a maximum only moves a
-        // total the lines already exceeded, so lines exist by construction.
+        // A bound with nothing to adjust **is** the line: a driver who plugged in and
+        // drew nothing owes the minimum, and `BR-16` requires at least one line. A
+        // maximum only moves a total that lines exceeded.
         if into.len() == first {
             *position += 1;
             into.push(InvoiceLine {
@@ -2153,8 +1727,8 @@ fn record_adjustments(
                 cdr: Some(cdr.key.clone()),
                 dimension: Dimension::Flat,
                 description: format!("{description} — {}", adjustment_name(adjustment.kind)),
-                started_at: supply.from,
-                ended_at: supply.to,
+                started_at: on_the_clock(basis.zone, supply.from),
+                ended_at: on_the_clock(basis.zone, supply.to),
                 quantity: Decimal::ONE,
                 unit_price: exact_target,
                 base_quantity: Decimal::ONE,
@@ -2170,13 +1744,9 @@ fn record_adjustments(
         }
 
         if !signed.is_zero() || !exact_signed.is_zero() {
-            // **The rounded total is the document's, and it is shared out.**
-            // `signed` is a difference of two figures the document already
-            // prints, which is what makes the invoice reach the tariff's own
-            // total exactly rather than a cent past it — so it cannot be
-            // re-derived per part. Each part takes its own rounded share and
-            // the largest one carries whatever the rounding left over, because
-            // it is by construction the part with the most room under it.
+            // `signed` is a difference of two figures the document prints, so it is
+            // shared out rather than computed again per part. Each part takes its rounded
+            // share and the largest one carries what is left over.
             let mut shares: Vec<Decimal> = part_nets.iter().map(|net| round(-net)).collect();
             if let Some(index) = largest_share(&shares) {
                 let allocated: Decimal = shares.iter().sum();
@@ -2188,20 +1758,9 @@ fn record_adjustments(
                 if share.is_zero() && exact_share.is_zero() {
                     continue;
                 }
-                // Which side of the totals chain this sits on, from the figure
-                // that has a side. The rounded difference is the document's, so
-                // it decides — but it can be zero while the exact one is not,
-                // because both ends round to the same minor unit, and then
-                // `is_sign_negative` on a zero says "Allowance" about a bound
-                // that moved the total *up*.
-                //
-                // The document is unharmed either way — the amount is 0.00 —
-                // but `exact_amount` is signed by `kind`, so the wrong side
-                // subtracts a residual it should add and `rounding_residual`
-                // reports twice the difference against a document that is
-                // exactly right. Rounding is monotonic, so the two figures can
-                // only disagree through zero: where the rounded one has no
-                // side, the exact one is the only one left to ask.
+                // Which side of the totals chain this sits on. The rounded share decides
+                // unless it is zero, where only the exact one has a sign: `exact_amount`
+                // is signed by `kind`, so the wrong side would double the residual.
                 let direction = if share.is_zero() { exact_share } else { *share };
                 let kind = if direction.is_sign_negative() {
                     DocumentAdjustmentKind::Charge
@@ -2222,11 +1781,8 @@ fn record_adjustments(
     }
 }
 
-/// The part that carries the rounding residual: the largest share by magnitude.
-///
-/// It has the most room under it, so a cent moved onto it cannot take a
-/// category below what its lines hold — which is the whole reason the bound was
-/// split in the first place.
+/// The part that carries the rounding residual: the largest share by magnitude, because a
+/// cent moved onto it cannot take its category below what its lines hold.
 fn largest_share(shares: &[Decimal]) -> Option<usize> {
     shares
         .iter()
@@ -2237,13 +1793,9 @@ fn largest_share(shares: &[Decimal]) -> Option<usize> {
 
 /// Refuse a document whose categories cannot share one, and say which two.
 ///
-/// `BR-O-11` … `BR-O-14` make `O` — outside the scope of VAT — exclusive: no
-/// second breakdown group, no line, allowance or charge in another category.
-/// [`VatCategory::is_exclusive`] is `en16931`'s own predicate, generated from the
-/// CEN artefacts, so this crate states the *consequence* and not the rule.
-///
-/// Returns whether the document's statement is an exclusive one, which is what a
-/// reader needs to know before asking whether it may carry a VAT identifier.
+/// `BR-O-11` … `BR-O-14` make `O`, outside the scope of VAT, exclusive
+/// ([`VatCategory::is_exclusive`]). Returns whether the document's statement is an
+/// exclusive one.
 fn refuse_mixed_exclusive(treatments: &[TaxTreatment]) -> Result<bool, BillingError> {
     let mut categories: Vec<VatCategory> = treatments.iter().map(|t| t.category).collect();
     categories.sort_unstable_by_key(|category| category.code());
@@ -2272,11 +1824,8 @@ fn refuse_mixed_exclusive(treatments: &[TaxTreatment]) -> Result<bool, BillingEr
     }
 }
 
-/// One subscription, as the line C-60/23 keeps apart from the electricity.
-///
-/// A quantity of **one** at the fee's own price, in the unit a session fee
-/// already uses — `C62`, a dimensionless count — because a month of access is
-/// one thing supplied once and not a measured quantity of anything.
+/// One subscription as a line: a quantity of **one** at the fee's own price, in `C62`, a
+/// dimensionless count.
 fn subscription_line(
     subscription: &Subscription,
     position: usize,
@@ -2312,10 +1861,8 @@ fn net_of(amount: Decimal, rate: Decimal, basis: emob_tariff::TaxIncluded) -> De
         emob_tariff::TaxIncluded::No | emob_tariff::TaxIncluded::NotApplicable => amount,
         emob_tariff::TaxIncluded::Yes => {
             let factor = Decimal::ONE + rate / HUNDRED;
-            // A rate of exactly −100 % makes the factor zero, and `emob-tariff`
-            // has already reported it as `RatingNote::VatRateNotUsable` and
-            // charged the amount whole. Reporting it a second time here would
-            // duplicate a note; dividing into it would panic.
+            // A rate of exactly −100 % makes the factor zero. `emob-tariff` has reported
+            // it as `RatingNote::VatRateNotUsable` and charged the amount whole.
             if factor.is_zero() {
                 amount
             } else {
@@ -2325,21 +1872,11 @@ fn net_of(amount: Decimal, rate: Decimal, basis: emob_tariff::TaxIncluded) -> De
     }
 }
 
-/// The rate a line's gross is stripped at and its tax computed from.
+/// The rate a line's gross is stripped at and its tax computed from: the component's own
+/// where the tariff states one, else the supply's.
 ///
-/// The component's own where the tariff states one; the supply's where it does
-/// not. Those are two different facts and both are real: a tariff that says
-/// `7 %` on a service fee is stating something about *that component*, and a
-/// tariff that says nothing has deferred to the supply.
-///
-/// # Why this is not `emob-tariff`'s reading
-///
-/// `emob_tariff::Rated::tax_summary` treats an unstated rate as zero, and it is
-/// right to: a price list has no idea who the buyer is or where the supply
-/// happens, so the only split it can perform is the one its own numbers support.
-/// This crate **does** know — [`TaxTreatment`] is the whole point — so it is the
-/// layer entitled to say what a gross price contains, and the difference is
-/// reported rather than absorbed.
+/// `emob_tariff::Rated::tax_summary` reads an unstated rate as zero, because a price list
+/// does not know the buyer. Here [`TaxTreatment`] is known.
 fn effective_rate(component: Option<Decimal>, treatment: &TaxTreatment) -> Decimal {
     // A category that does not levy tax strips at whatever the tariff quoted —
     // a gross price quoted with 19 % in it is not a price the recipient of a
@@ -2350,22 +1887,9 @@ fn effective_rate(component: Option<Decimal>, treatment: &TaxTreatment) -> Decim
     component.unwrap_or(treatment.rate)
 }
 
-/// The rate the **document** states for a line — BT-152.
-///
-/// Zero under every category that does not levy tax. `BR-AE-5`, `BR-E-5`,
-/// `BR-G-5`, `BR-IC-5` and `BR-O-5` each require it, and they are right: under a
-/// reverse charge the tax exists and is somebody else's, so this document's rate
-/// for it is nothing.
-/// The rate a line states, which is three answers rather than two.
-///
-/// The effective rate where the category levies tax; **zero** where it does not
-/// but still states one — `BR-AE-5` and its siblings require the figure to be
-/// there and to be zero, because under a reverse charge the tax exists and is
-/// the recipient's; and **absent** under `O`, the only category in UNCL 5305
-/// that states no rate at all, where `BR-O-05` refuses the field outright.
-///
-/// Count the answers before choosing the type, and where there are three, say
-/// three.
+/// The rate the **document** states for a line (BT-152): the effective rate where the
+/// category levies tax; zero where it does not but still states one (`BR-AE-5`, `BR-E-5`,
+/// `BR-G-5`, `BR-IC-5`); `None` under `O`, where `BR-O-05` refuses the field.
 const fn stated_rate(effective: Decimal, treatment: &TaxTreatment) -> Option<Decimal> {
     if !treatment.category.states_rate() {
         None
@@ -2390,24 +1914,13 @@ fn supply_period(
     })
 }
 
-/// The VAT breakdown, from the lines.
-///
-/// One entry, because a [`TaxTreatment`] is a property of the invoice: a
-/// document cannot be a reverse charge for one of its lines. A tariff whose
-/// dimensions sit in different VAT categories is a tariff `emob-tariff` already
-/// reports and the crossings already refuse; here it would be an invoice with
-/// two categories and one treatment, which is a document nobody can sign.
+/// The VAT breakdown, from the lines: one entry per category and rate (BG-23).
 fn breakdown(
     lines: &[InvoiceLine],
     adjustments: &[DocumentAdjustment],
     treatments: &[TaxTreatment],
     currency: Currency,
 ) -> Vec<TaxSubtotal> {
-    // One entry per **(category, rate)**, which is what BG-23 groups on. It was
-    // per rate, with the category taken from the document — right while a
-    // document had one supply, and wrong the moment it has two: a
-    // reverse-charged subscription and standard-rated electricity can both state
-    // a rate of nothing and are not one group (D269).
     let mut groups: Vec<((VatCategory, Option<Decimal>), Decimal)> = Vec::new();
     let mut add = |key: (VatCategory, Option<Decimal>), amount: Decimal| match groups
         .iter_mut()
@@ -2419,8 +1932,8 @@ fn breakdown(
     for line in lines {
         add((line.vat_category, line.vat_rate), line.net);
     }
-    // `BR-S-08` and its nine siblings: a category's taxable amount is the sum
-    // of its lines **minus** the allowances and **plus** the charges in it.
+    // `BR-S-08` and its siblings: a category's taxable amount is the sum of its lines
+    // **minus** the allowances and **plus** the charges in it.
     for adjustment in adjustments {
         add(
             (adjustment.vat_category, adjustment.vat_rate),
@@ -2436,20 +1949,10 @@ fn breakdown(
     groups
         .into_iter()
         .map(|((category, rate), taxable)| {
-            // BT-120 and the place of supply belong to the *supply*, so they
-            // come from the treatment that produced this group rather than from
-            // the document — which no longer has one to give.
-            //
-            // Matched on the **rate** as well as the category, because two
-            // supplies can share a category and not a country: electricity taxed
-            // in France at 20 % beside a subscription taxed in Germany at 19 %
-            // is two `S` groups, and taking the first would put the French
-            // rate under a German place of supply.
-            //
-            // Falling back to the category alone where no rate matches, which is
-            // the case a tariff's own stated rate creates — the document then
-            // states a rate the place of supply does not levy, and there is a
-            // note beside it saying so (D271).
+            // BT-120 and the place of supply come from the treatment that produced this
+            // group. Matched on the rate as well as the category, because two supplies
+            // can share a category and not a country. Where no rate matches, because the
+            // tariff states its own, the category decides and a note says so.
             let stated = treatments
                 .iter()
                 .find(|t| {
@@ -2459,11 +1962,9 @@ fn breakdown(
             TaxSubtotal {
                 category,
                 rate,
-                // From the category's own taxable amount, which is what
-                // `BR-CO-17` checks and `BR-S-09` computes — not the sum of
-                // per-line taxes: two lines of 0.005 each round to zero apiece
-                // and to one cent together, and the standard states the rule on
-                // the subtotal.
+                // From the category's own taxable amount (`BR-CO-17`, `BR-S-09`), not the
+                // sum of per-line taxes: two lines of 0.005 each round to zero apiece and
+                // to one cent together.
                 tax: match rate {
                     Some(rate) if category.carries_tax() => {
                         Money::new(taxable * rate / HUNDRED, currency)
@@ -2482,22 +1983,28 @@ fn breakdown(
         .collect()
 }
 
+/// The same instant, written as `zone`'s clocks read it: the calendar date a
+/// line states (BT-134, BT-135) is that zone's.
+fn on_the_clock(zone: &TimeZone, at: time::OffsetDateTime) -> time::OffsetDateTime {
+    time::UtcOffset::from_whole_seconds(zone.local(at).offset_seconds)
+        .map_or(at, |offset| at.to_offset(offset))
+}
+
 /// A one-line description of a session, for a human reading the invoice.
-fn describe(cdr: &Cdr) -> String {
+fn describe(cdr: &Cdr, zone: &TimeZone) -> String {
     format!(
         "{} {} ({})",
         cdr.evse_id,
-        cdr.started_at.date(),
+        zone.local(cdr.started_at).date,
         cdr.session_id
     )
 }
 
 /// What a dimension is called on a line, in the part that priced it.
 ///
-/// The same `TIME` dimension is two supplies: minutes the vehicle was charging,
-/// and minutes a point was held for a driver who had not arrived. A document
-/// that calls both "charging time" is one the driver cannot check against what
-/// they were quoted, which is the whole of `[AFIR Art. 5(4)]`'s point.
+/// `TIME` is two supplies: minutes the vehicle was charging, and minutes a point was
+/// held. The driver has to be able to check the document against the price shown
+/// `[AFIR Art. 5(4)]`.
 const fn dimension_name(part: Part, dimension: Dimension) -> &'static str {
     match (part, dimension) {
         (Part::Session, Dimension::Energy) => "energy",
@@ -2506,12 +2013,8 @@ const fn dimension_name(part: Part, dimension: Dimension) -> &'static str {
         (Part::Session, Dimension::Flat) => "session fee",
         (Part::Reservation, Dimension::Time) => "reservation",
         (Part::Reservation, Dimension::Flat) => "reservation fee",
-        // `[OCPI 2.3.0 §mod_tariffs_tariffdimensiontype_enum]` lets only `FLAT`
-        // and `TIME` price a reservation, and `rate_reservation` hands over a
-        // window with no energy in it — so neither of these can be reached from
-        // a rating this workspace produced. Named rather than folded into the
-        // session's spelling, because a line that arrived here anyway is one a
-        // reader has to be able to tell apart.
+        // `[OCPI 2.3.0 §mod_tariffs_tariffdimensiontype_enum]` lets only `FLAT` and
+        // `TIME` price a reservation, so only a foreign rating reaches these.
         (Part::Reservation, Dimension::Energy) => "reservation energy",
         (Part::Reservation, Dimension::ParkingTime) => "reservation occupancy",
     }
@@ -2573,12 +2076,8 @@ mod tests {
             }],
             total_energy: kwh,
             direction: Direction::Import,
-            // Signed, because `[MessEG §33]` lets a measured value be used in
-            // German commercial dealings only where it is traceable to the
-            // measurement, and requires an invoice resting on one to be
-            // checkable by the person it is addressed to. Every fixture here
-            // bills German kilowatt-hours, so every one of them needs a record
-            // behind it (D232).
+            // Signed, because a German invoice resting on measured values has to be
+            // checkable `[MessEG §33]`.
             evidence: Some(emob_cdr::EvidenceRef {
                 encoding_method: "OCMF".into(),
                 payload_digests: vec![[1u8; 32]],
@@ -2626,6 +2125,7 @@ mod tests {
             "R-1",
             date!(2026 - 07 - 01),
             (date!(2026 - 06 - 01), date!(2026 - 06 - 30)),
+            emob_core::TimeZone::new("Europe/Berlin").unwrap(),
             Counterparty::new(
                 "CPO",
                 "Musterstadt",
@@ -2791,19 +2291,15 @@ mod tests {
             max_price: None,
             valid_from: None,
             valid_until: None,
+            feed_back: None,
         }
     }
 
     #[test]
     fn the_rectification_loss_inside_a_measured_value_reaches_the_document() {
-        // `[REA 6-A §3.2]` lets a DC station meter on the AC side, before the
-        // rectifier, and then obliges the operator to tell "die von einem
-        // Messwert **oder einer Rechnung** Betroffenen" that the losses are
-        // inside the number they are billed for. The chain computes it, the CDR
-        // carries it, the OCPI crossing tells the roaming partner — and the
-        // document addressed to the person the sentence names said nothing,
-        // while a boolean on the charge point's profile asserted the disclosure
-        // had been made (D253).
+        // `[REA 6-A §3.2]` obliges the operator to tell "die von einem Messwert **oder
+        // einer Rechnung** Betroffenen" that compensated losses are inside the number
+        // they are billed for.
         let tariff = gross_tariff();
         let mut cdr = record("c-1", "10.000", &tariff);
         cdr.evidence.as_mut().unwrap().compensated_loss =
@@ -2861,11 +2357,9 @@ mod tests {
 
     #[test]
     fn a_note_the_payer_is_owed_is_on_the_document_and_the_rest_is_not() {
-        // A block size bills up to one block more than was delivered. That is
-        // lawful and it is also the payer's business — they are being charged
-        // for kilowatt-hours nobody delivered — so it belongs on the document.
-        // A power restriction the tariff carries is a fact about the operator's
-        // own document and belongs in their queue.
+        // A block size bills up to one block more than was delivered, which is the
+        // payer's business. A power restriction the tariff carries is a fact about the
+        // operator's own document and belongs in their queue.
         let mut tariff = gross_tariff();
         tariff.elements[0].components[0].step_size = 3_000; // whole 3 kWh blocks
         tariff.elements.push(emob_tariff::TariffElement {
@@ -2980,15 +2474,12 @@ mod tests {
 
     #[test]
     fn a_cap_over_two_vat_rates_bills_what_the_tariff_priced() {
-        // Energy at 19 %, a session fee at 7 %, gross prices, and a maximum
-        // that takes € 10.70 off a € 110.70 session. Two rates is what makes
-        // this a different question from the fixture below: a document-level
-        // allowance carries **one** VAT rate — BT-95 and BT-96 — so the amount
-        // it states has to be that category's own net, and the record's total
-        // put through one factor is not it (D248).
+        // Energy at 19 %, a session fee at 7 %, gross prices, and a maximum that takes €
+        // 10.70 off a € 110.70 session. An allowance carries one VAT rate (BT-95, BT-96),
+        // so its amount is that category's own net.
         //
-        // 100.00 gross = 84.03 (19 %) + 10.00 (7 %) − 8.99 allowance, taxed at
-        // 14.26 + 0.70. Any other split bills a sum the driver was not quoted.
+        // 100.00 gross = 84.03 (19 %) + 10.00 (7 %) − 8.99 allowance, taxed at 14.26 +
+        // 0.70.
         let tariff = Tariff {
             id: "t".parse().unwrap(),
             currency: Currency::EUR,
@@ -3003,6 +2494,7 @@ mod tests {
             max_price: Some(emob_tariff::PriceLimit::gross(dec("100.00"))),
             valid_from: None,
             valid_until: None,
+            feed_back: None,
         };
         let cdr = record("c-1", "10.000", &tariff);
         let rated = &cdr.cost.as_ref().unwrap().rated;
@@ -3051,10 +2543,9 @@ mod tests {
 
     #[test]
     fn a_gross_priced_month_asks_for_what_its_receipts_said() {
-        // Seven sessions at 0.49 gross. Their receipts state 2.45 + 3.48 +
-        // 4.07 + 5.93 + 6.71 + 3.09 + 5.05 = 30.78; rounding each line's net
-        // and taxing the sum once (BR-CO-17) used to come to 30.76, two cents
-        // under what the driver had been shown.
+        // Seven sessions at 0.49 gross. Their receipts state 2.45 + 3.48 + 4.07 + 5.93 +
+        // 6.71 + 3.09 + 5.05 = 30.78; rounding each line's net and taxing the sum once
+        // (BR-CO-17) comes to 30.76.
         let tariff = gross_tariff();
         let records: Vec<Cdr> = [
             "5.000", "7.100", "8.300", "12.100", "13.700", "6.300", "10.300",
@@ -3119,6 +2610,7 @@ mod tests {
             max_price: None,
             valid_from: None,
             valid_until: None,
+            feed_back: None,
         };
         let cdr = record("c-1", "30", &tariff);
         let invoice = builder(&[&cdr]).build().unwrap().value;
@@ -3134,10 +2626,8 @@ mod tests {
 
     #[test]
     fn a_minimum_charge_is_a_document_level_charge_and_not_a_line() {
-        // It is a term of the **total** and not of any dimension — the rating
-        // engine says so — so an invoice that hid it inside the energy line
-        // would state a price per kWh nobody charged. EN 16931 has the group
-        // for it: BG-21, added to the taxable amount by `BR-CO-13`.
+        // A minimum is a term of the **total** and not of any dimension: BG-21, added to
+        // the taxable amount by `BR-CO-13`.
         let mut tariff = gross_tariff();
         tariff.tax_included = TaxIncluded::No;
         tariff.min_price = Some(PriceLimit::net(dec("20.00")));
@@ -3166,12 +2656,8 @@ mod tests {
 
     #[test]
     fn a_record_its_own_validator_blocks_is_not_a_record_this_layer_sends() {
-        // Rule 5, at the seam where the money leaves. A record built by this
-        // workspace passes its own validator by construction — a property test
-        // asserts it over a thousand generated sessions — so this is about the
-        // other two doors: a record assembled from a partner's document, which
-        // never goes through `CdrBuilder`, and one deserialised from wherever a
-        // service kept it (D232).
+        // A record assembled from a partner's document, or deserialised, never went
+        // through `CdrBuilder`.
         let tariff = gross_tariff();
         let good = record("c-1", "29.500", &tariff);
         assert!(builder(&[&good]).build().is_ok());
@@ -3195,10 +2681,8 @@ mod tests {
             "{reasons:?}"
         );
 
-        // …and a warning is not a block. Missing evidence is where `validate`
-        // deliberately stops and hands the decision on, because it is a regime
-        // question rather than an arithmetic one — see the test below, which is
-        // where that decision is made.
+        // A warning is not a block: missing evidence is a question of the regime, which
+        // the next test asks.
         let mut unsigned = good;
         unsigned.evidence = None;
         let report = emob_cdr::validate(&unsigned);
@@ -3214,15 +2698,8 @@ mod tests {
 
     #[test]
     fn a_german_kilowatt_hour_with_nothing_behind_it_is_not_an_invoice_line() {
-        // The decision `emob_cdr::validate` grades as a warning **on purpose**,
-        // and says in its own source belongs "to the billing layer that knows
-        // which regime applies". This is that layer, and until now the sentence
-        // described a decision nothing made (D232).
-        //
-        // `[MessEG §33(3) Nr. 1]` names invoices in as many words: those resting
-        // on measured values have to be ones the recipient can follow in order
-        // to check the values stated. A line per kilowatt-hour rests on one, and
-        // with no signed record behind it there is nothing to check it against.
+        // `[MessEG §33(3) Nr. 1]`: invoices resting on measured values have to be ones
+        // the recipient can check.
         let tariff = gross_tariff();
         let mut unsigned = record("c-1", "29.500", &tariff);
         unsigned.evidence = None;
@@ -3231,14 +2708,13 @@ mod tests {
         assert!(matches!(err, BillingError::NotVerifiable { .. }), "{err}");
         assert!(err.to_string().contains("MessEG"), "{err}");
 
-        // The regime is where the **measurement** happened, not where the supply
-        // is taxed. The same record drawn at a Dutch point is an ordinary Dutch
-        // invoice, because §33 binds German commercial dealings and asserting it
-        // over every member state would refuse lawful documents elsewhere.
+        // The regime is where the **measurement** happened, not where the supply is
+        // taxed: §33 binds German commercial dealings only.
         let dutch = InvoiceBuilder::new(
             "R-1",
             date!(2026 - 07 - 01),
             (date!(2026 - 06 - 01), date!(2026 - 06 - 30)),
+            emob_core::TimeZone::new("Europe/Berlin").unwrap(),
             Counterparty::new(
                 "CPO",
                 "Amsterdam",
@@ -3268,18 +2744,9 @@ mod tests {
 
     #[test]
     fn energy_that_flowed_out_of_the_vehicle_is_not_a_line_on_the_drivers_invoice() {
-        // The one exception the chain carried everywhere except at the end. A
-        // V2G discharge is a supply in the **other** direction: the driver
-        // supplies and the operator buys, which moves the party, the place of
-        // supply and the VAT liability, and in Germany is ordinarily a
-        // self-billed Gutschrift with the parties reversed `[UStG §14]`.
-        //
-        // Priced through the same tariff and put on an invoice unchanged it
-        // demands €14.46 from the person who *supplied* the energy — and
-        // nothing downstream objects, because the document is valid EN 16931,
-        // the postings balance and the direct debit collects. `to_ocpi` already
-        // refuses the same record by name; this is the layer that sends the
-        // document (D230).
+        // A V2G discharge is a supply in the **other** direction, ordinarily a
+        // self-billed Gutschrift with the parties reversed `[UStG §14]`. As an invoice it
+        // would demand €14.46 from the person who supplied the energy.
         let tariff = gross_tariff();
         let mut discharge = record("c-1", "29.500", &tariff);
         discharge.direction = Direction::Export;
@@ -3291,8 +2758,7 @@ mod tests {
         );
         assert!(err.to_string().contains("Gutschrift"), "{err}");
 
-        // …and one export among many imports takes the whole document with it,
-        // rather than being the line nobody reads.
+        // One export among many imports refuses the whole document.
         let import = record("c-2", "10.000", &tariff);
         assert!(matches!(
             builder(&[&import, &discharge]).build(),
@@ -3304,11 +2770,9 @@ mod tests {
 
     #[test]
     fn a_cancellation_is_the_same_document_with_a_direction_and_a_reference_back() {
-        // A Stornorechnung reverses an invoice without re-billing it, and every
-        // figure on it stays **positive**: EN 16931 carries the direction in
-        // BT-3 and the UBL root element. Negating the lines would produce a
-        // negative BT-146, which `BR-27` refuses outright — the same argument
-        // that makes a tariff's cap a document level allowance (D201).
+        // Every figure on a Stornorechnung stays **positive**: EN 16931 carries the
+        // direction in BT-3 and the UBL root element, and `BR-27` refuses a negative
+        // BT-146.
         let tariff = gross_tariff();
         let cdr = record("c-1", "29.500", &tariff);
         let invoice = builder(&[&cdr]).build().unwrap().value;
@@ -3344,7 +2808,7 @@ mod tests {
     }
 
     #[test]
-    fn a_cancellation_is_a_credit_note_the_standard_accepts_and_a_direct_debit_refuses() {
+    fn a_cancellation_is_a_credit_note_the_standard_accepts() {
         let tariff = gross_tariff();
         let cdr = record("c-1", "29.500", &tariff);
         let invoice = builder(&[&cdr]).build().unwrap().value;
@@ -3352,9 +2816,7 @@ mod tests {
             .cancellation("R-1-STORNO", date!(2026 - 08 - 15), "re-rated")
             .unwrap();
 
-        // BT-3 is 381 and BG-3 names the document being reversed — `BR-55`
-        // wants BT-25 to have content, and the reference is the whole point of
-        // a Stornorechnung.
+        // BT-3 is 381 and BG-3 names the document being reversed (`BR-55`).
         let crossed =
             crate::en16931::to_en16931(&storno, crate::en16931::Specification::Core).unwrap();
         assert_eq!(
@@ -3380,12 +2842,8 @@ mod tests {
             crossed.value.reasons().collect::<Vec<_>>()
         );
 
-        // …and it serialises as a credit note in both mandatory syntaxes. UBL
-        // spells the two documents with different root elements, in different
-        // namespaces, with different names for the type code and the line — so
-        // a `kind` that did not reach the writer would produce an `<Invoice>`
-        // claiming BT-3 = 381, which is a document `BR-CL-01` refuses on the
-        // way in and no schema catches on the way out.
+        // UBL spells an invoice and a credit note with different root elements and
+        // namespaces, so the kind has to reach the writer (`BR-CL-01`).
         for syntax in [crate::en16931::Syntax::Ubl, crate::en16931::Syntax::Cii] {
             let xml = crate::en16931::write(&storno, crate::en16931::Specification::Core, syntax)
                 .unwrap()
@@ -3402,39 +2860,72 @@ mod tests {
         .value;
         assert!(ubl.contains("<CreditNote "), "{ubl}");
 
-        // …and the one thing a platform must never do with it. Every figure on
-        // a credit note is positive, so nothing else in `instruct` would have
-        // objected and the driver would have been debited twice.
-        let err = crate::payment::instruct(
-            &storno,
-            &crate::payment::Creditor {
-                name: "CPO".to_owned(),
-                iban: sepa::validate_iban("DE89370400440532013000").unwrap(),
-                bic: None,
-                creditor_id: sepa::validate_creditor_id("DE98ZZZ09999999999").unwrap(),
-            },
-            &crate::payment::Mandate {
-                reference: "M-1".to_owned(),
-                signed_on: sepa::IsoDate::new(2026, 1, 1).unwrap(),
-                debtor_name: "Driver".to_owned(),
-                debtor_iban: sepa::validate_iban("DE89370400440532013000").unwrap(),
-            },
-            sepa::IsoDate::new(2026, 8, 25).unwrap(),
-            sepa::IsoDateTime::new(sepa::IsoDate::new(2026, 8, 15).unwrap(), 0, 0, 0).unwrap(),
-        )
-        .unwrap_err();
+        // Nothing falls due on it: BT-20 says what becomes of the amount.
         assert!(
-            matches!(err, crate::payment::PaymentError::NotAnInvoice { .. }),
-            "{err}"
+            storno.due_on.is_none() && !ubl.contains("<cbc:DueDate>"),
+            "{ubl}"
         );
+        assert!(ubl.contains("wird mit Rechnung R-1 verrechnet"), "{ubl}");
+    }
+
+    // 070-invoice-cancel-and-zone/SR-486
+    #[test]
+    fn sr_486_the_replacement_is_an_invoice_of_its_own_that_names_the_original() {
+        let tariff = gross_tariff();
+        let cdr = record("c-1", "29.500", &tariff);
+        let original = Cancelled {
+            number: "R-1".to_owned(),
+            issued_on: date!(2026 - 07 - 01),
+        };
+        let invoice = builder(&[&cdr]).replacing(original).build().unwrap().value;
+        for specification in [
+            crate::en16931::Specification::Core,
+            crate::en16931::Specification::PeppolBis3,
+        ] {
+            let crossed = crate::en16931::to_en16931(&invoice, specification).unwrap();
+            let document = &crossed.value.invoice;
+            assert_eq!(document.type_code.as_ref().unwrap().as_str(), "380");
+            assert_eq!(document.preceding_invoices.len(), 1);
+            let preceding = &document.preceding_invoices[0];
+            assert_eq!(preceding.reference.as_str(), "R-1");
+            assert_eq!(preceding.issue_date.unwrap().to_string(), "2026-07-01");
+        }
+        // Cancelled in its turn, the credit note names the replacement alone.
+        let storno = invoice
+            .cancellation("R-3", date!(2026 - 08 - 15), "wrong again")
+            .unwrap();
+        assert_eq!(storno.replaces, None);
+        let crossed =
+            crate::en16931::to_en16931(&storno, crate::en16931::Specification::Core).unwrap();
+        let preceding = &crossed.value.invoice.preceding_invoices;
+        assert_eq!(preceding.len(), 1);
+        assert_eq!(preceding[0].reference.as_str(), invoice.number);
+    }
+
+    // 070-invoice-cancel-and-zone/SR-483
+    #[test]
+    fn sr_483_a_line_states_the_day_the_billing_zone_had() {
+        use time::macros::datetime;
+        let berlin = TimeZone::new("Europe/Berlin").unwrap();
+        let day = |at| on_the_clock(&berlin, at).date();
+        // 23:30 UTC on the last day of June is July in Berlin, and in winter too.
+        assert_eq!(day(datetime!(2026-06-30 23:30 UTC)), date!(2026 - 07 - 01));
+        assert_eq!(day(datetime!(2026-12-31 23:30 UTC)), date!(2027 - 01 - 01));
+        // Summer time began on 2026-03-29 and ended on 2026-10-25: the cut at
+        // the end of March is 22:00 UTC, the one at the end of October 23:00.
+        assert_eq!(day(datetime!(2026-03-31 21:59 UTC)), date!(2026 - 03 - 31));
+        assert_eq!(day(datetime!(2026-03-31 22:00 UTC)), date!(2026 - 04 - 01));
+        assert_eq!(day(datetime!(2026-10-31 22:59 UTC)), date!(2026 - 10 - 31));
+        assert_eq!(day(datetime!(2026-10-31 23:00 UTC)), date!(2026 - 11 - 01));
+        // The instant itself does not move.
+        let at = datetime!(2026-06-30 23:30 UTC);
+        assert_eq!(on_the_clock(&berlin, at), at);
     }
 
     #[test]
     fn a_cancellation_reverses_the_books_rather_than_repeating_them() {
-        // The half a platform gets wrong silently. A credit note booked like the
-        // invoice it cancels doubles the revenue and the VAT liability, and the
-        // books then disagree with the two documents that were sent — at year
-        // end, in a reconciliation nobody runs until then.
+        // A credit note booked like the invoice it cancels would double the revenue and
+        // the VAT liability.
         let tariff = gross_tariff();
         let cdr = record("c-1", "29.500", &tariff);
         let invoice = builder(&[&cdr]).build().unwrap().value;
@@ -3464,17 +2955,9 @@ mod tests {
 
     #[test]
     fn a_bound_the_document_already_reaches_is_still_on_the_side_it_moved_the_total() {
-        // 24.99 kWh at 0.40 net is 9.996 exactly, and the tariff's minimum is
-        // 10.00 — so the line *rounds to* the minimum and the charge carrying
-        // the difference is 0.00. It still has a side. `exact_amount` is signed
-        // by `kind`, and reading the side off a rounded difference of zero made
-        // this an allowance: the 0.004 the minimum **added** was subtracted
-        // instead, `exact_taxable` came out at 9.992, and the document reported
-        // 0.008 of approximation against a figure it reaches exactly.
-        //
-        // Rounding is monotonic, so the rounded difference and the exact one can
-        // only disagree through zero — which is precisely where the rounded one
-        // has no side to read.
+        // 24.99 kWh at 0.40 net is 9.996 exactly, and the tariff's minimum is 10.00. The
+        // line rounds to the minimum, so the charge carrying the difference is 0.00, and
+        // only the exact difference says which side it is on.
         let mut tariff = Tariff::simple(
             "t".parse().unwrap(),
             Currency::EUR,
@@ -3521,12 +3004,9 @@ mod tests {
 
     #[test]
     fn a_capped_session_is_an_allowance_and_the_document_reaches_the_cap_exactly() {
-        // A maximum moves the total **down**, and as a line that is a negative
-        // BT-146 — which `BR-27` refuses outright, so the whole invoice is
-        // invalid. It is a document level allowance, and the amount is derived
-        // from what the document states rather than from the exact difference:
-        // rounding the line and the difference independently lands a cent past
-        // the cap, and the cap is the one number the driver was promised.
+        // A cap is a document level allowance, and its amount is derived from what the
+        // document states: rounding the line and the difference independently would land
+        // a cent past the cap.
         let mut tariff = gross_tariff(); // 0.49 per kWh, gross, 19 %
         // The bound is stated in the basis the prices are quoted in: this
         // tariff's are gross, so this is a gross ceiling.
@@ -3586,11 +3066,9 @@ mod tests {
 
     #[test]
     fn a_gross_tariffs_unit_price_is_stated_net_so_the_line_reproduces_itself() {
-        // BT-146 is defined **exclusive of VAT**. A gross tariff's own figure
-        // put there states a price that does not produce the line amount:
-        // 29.500 × 0.49 is 14.455 and the line is 12.15, which
-        // `PEPPOL-EN16931-R120` refuses at a hundred times its tolerance — and
-        // which a partner multiplying the two columns simply reads as wrong.
+        // BT-146 is defined **exclusive of VAT**. A gross tariff's own figure there would
+        // not produce the line amount: 29.500 × 0.49 is 14.455 and the line is 12.15
+        // (`PEPPOL-EN16931-R120`).
         let cdr = record("c-1", "29.500", &gross_tariff());
         let invoice = builder(&[&cdr]).build().unwrap().value;
         let line = &invoice.lines[0];
@@ -3613,11 +3091,8 @@ mod tests {
 
     #[test]
     fn a_tariff_with_two_vat_rates_produces_two_taxable_amounts() {
-        // `emob-tariff` states the rate per component, because electricity and
-        // a service fee can sit in different categories — and EN 16931 wants the
-        // taxable amount **per rate**. An invoice that taxed both at one rate
-        // would over-declare on one of them and state a figure no accountant
-        // can reproduce.
+        // `emob-tariff` states the rate per component, and EN 16931 wants the taxable
+        // amount **per rate**.
         let tariff = Tariff::simple(
             "mixed".parse().unwrap(),
             Currency::EUR,

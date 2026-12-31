@@ -7,7 +7,6 @@ pub(crate) mod withdrawal;
 
 use std::sync::Arc;
 
-use axum::extract::State;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use emob_core::{Emaid, EvseId, PartyId};
@@ -23,6 +22,7 @@ use crate::Page;
 use crate::api::{Answer, Body, Problem, Writer, at, valid_reference};
 use crate::fetch::Why;
 use crate::retail::{AccountChoice, valid_account};
+use crate::signin::Desk;
 
 pub(crate) fn routes() -> Router<Arc<Page>> {
     Router::new()
@@ -35,7 +35,7 @@ pub(crate) fn routes() -> Router<Arc<Page>> {
         .merge(withdrawal::routes())
 }
 
-fn endpoint(desk: &Page, action: &str) -> String {
+fn endpoint(desk: &Desk, action: &str) -> String {
     at(&desk.empd, &format!("/v1/empd/contracts/{action}"))
 }
 
@@ -111,7 +111,7 @@ pub struct Enrolment {
     pub orders: Option<Vec<WaitingOrder>>,
 }
 
-async fn options(State(desk): State<Arc<Page>>, _: Writer) -> Answer<Enrolment> {
+async fn options(desk: Desk, _: Writer) -> Answer<Enrolment> {
     let (offered, listed) = (
         endpoint(&desk, "options"),
         at(&desk.empd, "/v1/empd/orders"),
@@ -120,7 +120,7 @@ async fn options(State(desk): State<Arc<Page>>, _: Writer) -> Answer<Enrolment> 
         desk.reader.fetch::<Options>(&offered),
         desk.reader.fetch::<Waiting>(&listed),
     );
-    let options = options.map_err(|why| Problem::read("empd", why))?;
+    let options = options.map_err(|why| Problem::asked("empd", why))?;
     Ok(Json(Enrolment {
         accounts: options.accounts,
         offers: options.offers,
@@ -283,11 +283,7 @@ pub struct EnrolmentReview {
     pub expires_at: OffsetDateTime,
 }
 
-async fn preview(
-    State(desk): State<Arc<Page>>,
-    Writer(operator): Writer,
-    Body(input): Body<Intake>,
-) -> Answer<EnrolmentReview> {
+async fn preview(desk: Desk, _: Writer, Body(input): Body<Intake>) -> Answer<EnrolmentReview> {
     if !valid_account(&input.account)
         || !valid_stock(&input.stock)
         || input.plan.is_empty()
@@ -299,7 +295,7 @@ async fn preview(
         "account": input.account});
     let answer = desk
         .reader
-        .operator_action::<Previewed>(&endpoint(&desk, "preview"), &operator.token, &asked)
+        .act::<Previewed>(&endpoint(&desk, "preview"), &asked)
         .await
         .map_err(|why| Problem::asked("empd", why))?;
     terms(&answer.offer)
@@ -396,7 +392,7 @@ struct Lookup {
     agreement: String,
 }
 
-async fn lookup(State(desk): State<Arc<Page>>, Body(asked): Body<Lookup>) -> Answer<Agreement> {
+async fn lookup(desk: Desk, Body(asked): Body<Lookup>) -> Answer<Agreement> {
     if !valid_reference(&asked.agreement) {
         return Err(Problem::invalid());
     }
@@ -404,7 +400,7 @@ async fn lookup(State(desk): State<Arc<Page>>, Body(asked): Body<Lookup>) -> Ans
         .reader
         .lookup::<Receipt>(&endpoint(&desk, "lookup"), &json!(asked))
         .await
-        .map_err(|why| Problem::read("empd", why))?;
+        .map_err(|why| Problem::asked("empd", why))?;
     agreement(receipt, &asked.agreement)
         .map(Json)
         .ok_or(Problem::unavailable("empd"))
@@ -419,18 +415,14 @@ struct Confirm {
     order: Option<OrderLink>,
 }
 
-async fn confirm(
-    State(desk): State<Arc<Page>>,
-    Writer(operator): Writer,
-    Body(asked): Body<Confirm>,
-) -> Answer<Agreement> {
+async fn confirm(desk: Desk, _: Writer, Body(asked): Body<Confirm>) -> Answer<Agreement> {
     if !valid_reference(&asked.operation)
         || asked.order.as_ref().is_some_and(|order| !order.valid())
     {
         return Err(Problem::invalid());
     }
     desk.reader
-        .operator_action::<Receipt>(&endpoint(&desk, "confirm"), &operator.token, &json!(asked))
+        .act::<Receipt>(&endpoint(&desk, "confirm"), &json!(asked))
         .await
         .and_then(|receipt| agreement(receipt, &asked.operation).ok_or(Why::Unreadable))
         .map(Json)

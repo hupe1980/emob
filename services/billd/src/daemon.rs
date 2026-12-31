@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context as _, Result};
 use emob_billing::{Counterparty, PaymentDetails, Specification, TaxStatus};
 use emob_service::estate::{
-    Billing, BillingSection, Env, InvoiceSpecification, Operator, Parties, Partner, Services,
+    Billing, BillingSection, Env, InvoiceSpecification, Parties, Partner, Services, Staff,
 };
 use emob_service::head::SigningKey;
 use emob_service::journal::{Journal as _, Store};
@@ -22,18 +22,17 @@ use crate::{Books, ChartOfAccounts, Closing, Numbering};
 /// The probe `/readyz` names while it waits.
 pub const NUMBERING: &str = "numbering";
 
-/// The variable holding the data key billd's journal is sealed under
-/// (SR-087): 32 random bytes, base64.
+/// The variable holding the data key billd's journal is sealed under: 32 random
+/// bytes, base64.
 pub const DATA_KEY: &str = "BILLD_DATA_KEY";
 
-/// billd's journal: every record body sealed under [`DATA_KEY`], because the
-/// CDRs it receives carry the card's UID and the invoices it issues the
-/// debtor's name and IBAN (SR-087). A journal written under another key does
-/// not fold, so billd refuses to start rather than open books it cannot read.
+/// billd's journal, sealed under [`DATA_KEY`], because its CDRs carry the
+/// card's UID and its invoices the debtor's name and IBAN. billd refuses to
+/// start on a journal written under another key.
 ///
-/// Signed over that: after every append the head is signed under
-/// `BILLD_SIGNING_KEY` into `<journal>.head`, so a journal cut at its end —
-/// the one edit the chain cannot see — is refused at start (SR-096).
+/// After every append the head is signed under `BILLD_SIGNING_KEY` into
+/// `<journal>.head`, so a journal cut at its end, which the chain alone cannot
+/// show, is refused at start.
 pub type Journal = Store;
 
 /// How often the calendar looks for a month that has ended.
@@ -57,15 +56,21 @@ pub struct Estate {
     /// Public receipt origin from the station owner.
     #[serde(default)]
     pub receipts: Option<emob_service::estate::ReceiptSection>,
-    /// Who may read the read model.
+    /// Where the staff sign in, and what each role lets them do.
     #[serde(default)]
-    pub operators: Vec<Operator>,
+    pub staff: Option<Staff>,
     /// The webhook secret.
     pub services: Services,
     /// Systems outside the estate that receive events.
     #[serde(default)]
     pub subscribers: Vec<emob_service::estate::Subscriber>,
-    /// The account system closed retail months are handed to.
+    /// The agents that may prepare a cancellation.
+    #[serde(default)]
+    pub agents: Vec<emob_service::estate::Agent>,
+    /// Where the estate file is: the manifests are named beside it.
+    #[serde(skip)]
+    pub dir: PathBuf,
+    /// The account system closed retail months and partner invoices are handed to.
     #[serde(default)]
     pub account_system: Option<emob_service::estate::AccountSystem>,
     /// The payers whose bills it issues.
@@ -112,8 +117,8 @@ pub fn counterparty(billing: &Billing) -> Counterparty {
 /// creditor identifier (SEPA direct debit, BG-19), else a transfer to the
 /// operator's account (BG-17), else nothing stated.
 ///
-/// A mandate without a creditor identifier states no collection rather than
-/// half of one: `BR-DE-30` and `BR-DE-31` need both.
+/// A mandate without a creditor identifier states no collection: `BR-DE-30` and
+/// `BR-DE-31` need both.
 #[must_use]
 pub fn payment(estate: &Estate, partner: &Partner) -> Option<PaymentDetails> {
     let billing = &estate.billing;
@@ -198,7 +203,7 @@ pub struct Running {
     pub ops: SocketAddr,
     /// The books.
     pub books: Arc<Mutex<Books<Journal>>>,
-    /// The key the invoice pages are linked under (spec 010).
+    /// The key the invoice pages are linked under.
     pub invoices: Arc<crate::invoice_page::Invoices>,
     /// The estate it runs on.
     pub estate: Estate,
@@ -231,35 +236,75 @@ fn lock<T>(held: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Close every partner's previous month that is not closed yet.
+/// The agents that may prepare a cancellation, by the client they sign in as.
+fn preparers(estate: &Estate) -> Result<emob_service::Agents> {
+    let listed = estate
+        .agents
+        .iter()
+        .map(|agent| Ok((agent.client_id.clone(), Actor::agent(&agent.name)?)))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(emob_service::Agents::of(
+        estate.staff.as_ref(),
+        listed,
+        emob_service::system_clock(),
+    )?)
+}
+
+/// The partners whose invoices the account system collects, where one is
+/// configured: at issue, or after the operator system took them where
+/// `[billing.delivery]` names one.
 ///
-/// The closings are the calendar's: nobody asked for them, so the record
-/// names [`Actor::Timer`].
+/// # Errors
+///
+/// An account or contract reference the account system would refuse.
+pub fn collecting(
+    estate: &Estate,
+    clock: &emob_service::Clock,
+) -> Result<Option<crate::books::Collecting>> {
+    let mut accounts = std::collections::BTreeMap::new();
+    for partner in &estate.partners {
+        if let Some(account) = &partner.account_system {
+            account.validate()?;
+            accounts.insert(partner.party.clone(), account.clone());
+        }
+    }
+    Ok(estate
+        .account_system
+        .as_ref()
+        .map(|_| crate::books::Collecting {
+            accounts,
+            at_issue: estate.billing.delivery.is_none(),
+            clock: Arc::clone(clock),
+        }))
+}
+
+/// Close every ended month of every partner that has records on no document,
+/// oldest first, missed months and late records included. The facts name
+/// [`Actor::Timer`].
 pub fn close_what_is_due<J: emob_service::journal::Journal>(
     books: &Mutex<Books<J>>,
     estate: &Estate,
     today: time::Date,
 ) {
-    let previous = today
-        .replace_day(1)
-        .map_or(today, |first| first - time::Duration::days(1));
     for partner in &estate.partners {
-        let period = crate::period_key(&partner.party, previous.year(), previous.month());
-        if lock(books).state().closes(&period).is_some() {
-            continue;
-        }
-        let closing = closing(estate, partner, previous.year(), previous.month(), today);
-        match lock(books).close(&Actor::Timer, &closing) {
-            Ok(Some(number)) => tracing::info!(%number, %period, "a month closed"),
-            Ok(None) => {}
-            Err(error) => tracing::error!(%error, %period, "a month could not be closed"),
+        let open = lock(books).state().open_months(&partner.party);
+        for (year, month) in open {
+            if (year, u8::from(month)) >= (today.year(), u8::from(today.month())) {
+                continue;
+            }
+            let period = crate::period_key(&partner.party, year, month);
+            let closing = closing(estate, partner, year, month, today);
+            match lock(books).close(&Actor::Timer, &closing) {
+                Ok(Some(number)) => tracing::info!(%number, %period, "a month closed"),
+                Ok(None) => {}
+                Err(error) => tracing::error!(%error, %period, "a month could not be closed"),
+            }
         }
     }
 }
 
-/// The operator system's dispatcher, where the estate configures one
-/// (spec 010): the secret resolved, the target refused unless https or
-/// loopback (SR-121).
+/// The operator system's dispatcher, where the estate configures one: the
+/// secret resolved, the target refused unless https or loopback.
 fn dispatcher(
     estate: &Estate,
     env: &Env,
@@ -398,17 +443,27 @@ fn invoice_pages(
     ))
 }
 
-/// Close what is due every [`TICK`] until shutdown.
+/// Close what is due, and erase what passed its retention, every [`TICK`]
+/// until shutdown.
 fn calendar(
     books: Arc<Mutex<Books<Journal>>>,
     estate: Estate,
+    clock: emob_service::Clock,
     stopping: Shutdown,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(TICK);
         loop {
             tokio::select! {
-                _ = ticker.tick() => close_what_is_due(&books, &estate, time::OffsetDateTime::now_utc().date()),
+                _ = ticker.tick() => {
+                    let zone = &estate.billing.time_zone;
+                    close_what_is_due(&books, &estate, zone.local(clock()).date);
+                    // Retention runs by the journal's own clock.
+                    let today = zone.local(time::OffsetDateTime::now_utc()).date;
+                    if let Err(error) = lock(&books).sweep(today) {
+                        tracing::error!(%error, "personal data past its retention was not erased");
+                    }
+                }
                 () = stopping.wait() => return,
             }
         }
@@ -418,9 +473,9 @@ fn calendar(
 /// The longest wait between two passes while the account system does not answer.
 const BACKOFF: std::time::Duration = std::time::Duration::from_mins(5);
 
-/// Hand over what is due and read the feed, every `every`; while the account
-/// system does not answer, or something waits to be tried again, twice as
-/// long each time, up to [`BACKOFF`].
+/// Hand over what is due and read the feed, every `every`. While the account
+/// system does not answer, or something waits to be tried again, each wait is
+/// twice as long, up to [`BACKOFF`].
 fn handing_over(
     system: Arc<crate::handover::System>,
     books: Arc<Mutex<Books<Journal>>>,
@@ -456,23 +511,25 @@ async fn open_books(
     env: &Env,
     key: Arc<DataKey>,
 ) -> Result<Books<Journal>> {
-    let year = time::OffsetDateTime::now_utc().year();
     let signing = SigningKey::for_daemon("billd", env)?;
     let file = Store::options()
         .named("billd")
         .signed(signing)
         .sealed(key, "billd/journal")
+        // Accounting vouchers: eight years `[AO §147(3)]` `[UStG §14b(1)]`.
         .retained(8)
         .file_waiting(journal)
         .await
         .context("opening billd's journal against its signed head")?;
-    let books = Books::open(
+    let mut books = Books::open(
         "emob",
-        Numbering::series(estate.billing.series.clone(), year),
+        estate.billing.time_zone.clone(),
+        Numbering::series(estate.billing.series.clone()),
         ChartOfAccounts::new(),
         file,
     )
     .context("folding billd's journal")?;
+    crate::deliver::book_accepted(&mut books);
     tracing::info!(
         documents = books.state().documents().count(),
         received = books.state().received().count(),
@@ -497,6 +554,63 @@ pub async fn run(options: Options) -> Result<Running> {
     run_with_clock(options, emob_service::system_clock()).await
 }
 
+/// The estate's own webhook secret and its subscribers, each with a key of its own.
+fn delivery_keys(
+    estate: &Estate,
+    env: &emob_service::estate::Env,
+) -> Result<(
+    emob_service::webhook::Secret,
+    Vec<emob_service::estate::Subscription>,
+)> {
+    let secret = emob_service::estate::webhook_secret(&estate.services, env)?;
+    let list = emob_service::estate::subscriptions(&estate.subscribers, env)?;
+    emob_service::estate::separate_subscriber_keys(&list, &secret)?;
+    Ok((secret, list))
+}
+
+/// The receiver of signed records, the view and the signed journal head.
+fn received(
+    estate: &Estate,
+    books: &Arc<Mutex<Books<Journal>>>,
+    secret: emob_service::webhook::Secret,
+    service: &emob_service::config::Secret,
+    operators: emob_service::Operators,
+) -> axum::Router {
+    let latest = lock(books).journal().latest();
+    crate::receive::router(
+        crate::receive::Shared {
+            books: Arc::clone(books),
+            secret,
+            partners: estate.billing_issuers(),
+            provider: estate
+                .billing
+                .retail_seller
+                .as_ref()
+                .map(|_| estate.parties.provider.clone()),
+            csmsd: estate.deployment.source("csmsd"),
+            roamd: estate.deployment.source("roamd"),
+            refused: Arc::new(AtomicU64::new(0)),
+        },
+        latest,
+        emob_service::Token::new(service.expose()),
+        operators,
+    )
+}
+
+/// What holds an agent to its key, its manifest and a pause.
+fn agents_gate(
+    estate: &Estate,
+    service: &emob_service::Secret,
+) -> Result<crate::cancel::agent::Gate> {
+    Ok(crate::cancel::agent::Gate::new(
+        emob_service::estate::agents(&estate.agents, &estate.dir)?,
+        emob_service::agent::Pauses::new(
+            &estate.services.csmsd,
+            emob_service::Secret::new(service.expose()),
+        )?,
+    )?)
+}
+
 /// Start billing with a supplied business clock used to determine closed retail periods.
 ///
 /// # Errors
@@ -511,10 +625,11 @@ pub async fn run_with_clock(options: Options, clock: emob_service::Clock) -> Res
         shutdown,
         identity,
     } = options;
-    let secret = emob_service::estate::webhook_secret(&estate.services, &env)?;
-    let operators = emob_service::estate::operator_tokens(&estate.operators, &env)?;
-    let list = emob_service::estate::subscriptions(&estate.subscribers, &env)?;
-    emob_service::estate::separate_subscriber_keys(&list, &secret)?;
+    let (secret, list) = delivery_keys(&estate, &env)?;
+    let operators =
+        emob_service::Operators::of(estate.staff.as_ref(), emob_service::system_clock())?;
+    let collecting = collecting(&estate, &clock)?;
+    let service = emob_service::estate::service_credential(&estate.services, &env)?;
     let dispatcher = dispatcher(&estate, &env, &list, &secret)?;
 
     let key = Arc::new(DataKey::from_env(DATA_KEY, &env)?);
@@ -527,48 +642,48 @@ pub async fn run_with_clock(options: Options, clock: emob_service::Clock) -> Res
     let readiness = Readiness::new().expecting(NUMBERING);
     let books = open_books(&journal, &estate, &env, Arc::clone(&key))
         .await?
-        .delivering_to(subscribers.names(), delivery_syntax(&estate));
+        .delivering_to(subscribers.names(), delivery_syntax(&estate))
+        .collected_by(collecting);
     let invoices = invoice_pages(&journal, &estate)?;
 
     readiness.up(NUMBERING);
-    let latest = books.journal().latest();
     let books = Arc::new(Mutex::new(books));
 
-    let routes = crate::receive::router(
-        crate::receive::Shared {
+    let partner_invoices = crate::cancel::http::router(
+        crate::cancel::http::Shared {
             books: Arc::clone(&books),
-            secret,
-            partners: estate.billing_issuers(),
-            csmsd: estate.deployment.source("csmsd"),
-            roamd: estate.deployment.source("roamd"),
-            refused: Arc::new(AtomicU64::new(0)),
+            invoices: Arc::clone(&invoices),
+            estate: estate.clone(),
+            clock: Arc::clone(&clock),
+            gate: agents_gate(&estate, &service)?,
         },
-        latest,
         operators.clone(),
-    )
-    .merge(subscribers.recovery(Arc::clone(&books), Arc::clone(&invoices)))
-    .merge(crate::retail::router(
+        preparers(&estate)?,
+    );
+    let retail = crate::retail::router(
         Arc::clone(&books),
         &estate,
         Arc::clone(&clock),
         operators.clone(),
         key,
-    )?)
-    .merge(crate::invoice_page::router(
-        Arc::clone(&books),
-        Arc::clone(&invoices),
-    ))
-    .merge(crate::handover::http::router(
-        &books,
-        account_system.as_ref(),
-        operators,
-    ));
+    )?;
+    let handovers =
+        crate::handover::http::router(&books, account_system.as_ref(), operators.clone());
+    let routes = received(&estate, &books, secret, &service, operators)
+        .merge(subscribers.recovery(Arc::clone(&books), Arc::clone(&invoices)))
+        .merge(retail)
+        .merge(crate::invoice_page::router(
+            Arc::clone(&books),
+            Arc::clone(&invoices),
+        ))
+        .merge(partner_invoices)
+        .merge(handovers);
     let bound = emob_service::serve::Listeners::bind(http, ops).await?;
-    let (addr, ops) = (bound.public_addr, bound.ops_addr);
 
     let mut tasks = vec![calendar(
         Arc::clone(&books),
         estate.clone(),
+        Arc::clone(&clock),
         shutdown.clone(),
     )];
     let every = std::time::Duration::from_secs(estate.services.retry_secs.max(1));
@@ -595,8 +710,8 @@ pub async fn run_with_clock(options: Options, clock: emob_service::Clock) -> Res
         }
     }));
     Ok(Running {
-        http: addr,
-        ops,
+        http: bound.public_addr,
+        ops: bound.ops_addr,
         books,
         invoices,
         estate,

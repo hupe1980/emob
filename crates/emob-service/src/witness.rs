@@ -1,37 +1,27 @@
-//! The witness: somebody else's memory of where each journal ended.
+//! The witness: a second memory of where each journal ended.
 //!
-//! # Why a daemon's own signed head is not enough
+//! Whoever can cut a journal can delete its signed head too, and a restored backup brings
+//! its old head with it. A witness reads `GET /v1/<name>/head` from time to time and
+//! remembers the highest position it saw and the hash there. Three things raise an alarm:
 //!
-//! A [`crate::journal::Store`] refuses a journal shorter than the head beside it —
-//! but whoever can cut the journal can delete that file too, and a restore
-//! from last week's backup brings last week's head with it. The answer is a
-//! copy the daemon's volume does not hold: a witness that reads
-//! `GET /v1/<name>/head` from time to time and remembers the highest position
-//! it saw and the hash there. A head that comes back **lower** is a lost tail;
-//! one at the same position with another hash is a **fork**; one signed by
-//! another key is a **rekey** — and each is an alarm.
+//! - a head that is **lower**: a lost tail;
+//! - the same position with another hash: a **fork**;
+//! - a head signed by another key: a **rekey**.
 //!
-//! # An alarm stays
-//!
-//! Every observation is a record in the witness's own chained journal, so an
-//! alarm is history rather than a flag the next good head clears: Heute shows
-//! it until somebody moves the witness file aside, and an edited witness file
-//! does not open. A witness that kept only the latest head would forget the
-//! one thing it exists to remember.
+//! An alarm stays: every observation is a record in the witness's own chained journal,
+//! and Heute shows an alarm until somebody moves the witness file aside. An edited
+//! witness file does not open.
 //!
 //! # What it does not check
 //!
-//! A head that moved **forward** is accepted as it is. The journal is a chain,
-//! not a Merkle tree, so there is no proof that the new head extends the old
-//! one; a history rewritten *and* extended past the witnessed position is out
-//! of reach — the daemon's own start check ([`crate::head`]) is what refuses a
-//! rewrite under a head it signed.
+//! A head that moved forward is accepted as it is. The journal is a chain and not a
+//! Merkle tree, so nothing proves that the new head extends the old one; the daemon's own
+//! start check ([`crate::head`]) refuses a rewrite under a head it signed.
 //!
 //! # Whose key
 //!
-//! The estate's `[witness] keys` names a daemon's verifier key when the
-//! operator wrote it down; otherwise the first key seen is pinned (trust on
-//! first use, and Heute says which).
+//! The estate's `[witness] keys` names a daemon's verifier key; otherwise the first key
+//! seen is pinned (trust on first use, and Heute says which).
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -177,6 +167,8 @@ pub enum WitnessError {
 /// A witness over its own chained file.
 pub struct Witness {
     folded: Mutex<Folded<State, Observed, Store>>,
+    /// The last round per daemon: what it said, and when.
+    rounds: Mutex<BTreeMap<String, Observed>>,
     estate: BTreeMap<String, VerifierKey>,
 }
 
@@ -219,12 +211,14 @@ impl Witness {
         }
         Ok(Self {
             folded: Mutex::new(Folded::open(State::default(), Store::open(path)?, apply)?),
+            rounds: Mutex::default(),
             estate,
         })
     }
 
-    /// Record the head `note` that `daemon` served with `offered` as its key,
-    /// `by` whoever asked, at `at`.
+    /// Judge the head `note` that `daemon` served with `offered` as its key,
+    /// `by` whoever asked, at `at`. What is new is recorded; a round that finds
+    /// what the last one found only moves [`Seen::at`].
     ///
     /// # Errors
     ///
@@ -289,18 +283,29 @@ impl Witness {
                 from: seen.position,
             },
         };
-        folded.record(
-            by,
-            Observed {
-                daemon: daemon.to_owned(),
-                at,
-                key: key.to_string(),
-                position: head.position,
-                hash: head.hash,
-                verdict: verdict.clone(),
-            },
-        )?;
-        drop(folded);
+        let found = Observed {
+            daemon: daemon.to_owned(),
+            at,
+            key: key.to_string(),
+            position: head.position,
+            hash: head.hash,
+            verdict: verdict.clone(),
+        };
+        let mut rounds = self
+            .rounds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let known = match (&verdict, &current) {
+            (Verdict::Unchanged, Some(seen)) => seen.last == found.position,
+            _ => rounds.get(daemon).is_some_and(|last| {
+                last.verdict == verdict && last.hash == found.hash && last.key == found.key
+            }),
+        };
+        if !known {
+            folded.record(by, found.clone())?;
+        }
+        rounds.insert(daemon.to_owned(), found);
+        drop((rounds, folded));
         Ok(verdict)
     }
 
@@ -311,12 +316,19 @@ impl Witness {
             .folded
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let rounds = self
+            .rounds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         folded
             .state()
             .0
             .values()
             .map(|seen| {
                 let mut seen = seen.clone();
+                if let Some(round) = rounds.get(&seen.daemon) {
+                    seen.at = round.at;
+                }
                 if let Some(key) = self.estate.get(&seen.daemon) {
                     seen.key = key.to_string();
                     seen.key_from_estate = true;
@@ -382,6 +394,34 @@ mod tests {
     }
 
     #[test]
+    fn a_round_that_finds_nothing_new_writes_nothing() {
+        let path = scratch("quiet");
+        let key = SigningKey::from_seed(&[1; 32], "csmsd");
+        let vkey = key.verifier().to_string();
+        let witness = Witness::open(&path, &BTreeMap::new()).unwrap();
+        let round = |h: Head, minute: i64| {
+            let at = AT + time::Duration::minutes(minute);
+            witness
+                .observe("csmsd", &key.sign(&h), Some(&vkey), at, &Actor::Timer)
+                .unwrap()
+        };
+        let written = || std::fs::read(path.join("journal.jsonl")).unwrap().len();
+        round(head(5, 1), 0);
+        let first = written();
+        round(head(5, 1), 1);
+        assert_eq!(written(), first, "unchanged");
+        assert_eq!(witness.view()[0].at, AT + time::Duration::minutes(1));
+        round(head(4, 9), 2);
+        let alarmed = written();
+        assert!(alarmed > first);
+        round(head(4, 9), 3);
+        assert_eq!(written(), alarmed, "the same alarm once");
+        round(head(5, 1), 4);
+        assert!(written() > alarmed, "back again is news");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
     fn sr_099_only_the_pinned_or_estate_key_is_accepted() {
         let path = scratch("keys");
         let key = SigningKey::from_seed(&[1; 32], "billd");
@@ -422,9 +462,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
-    /// SC-001's other half: a journal restored **with** its signed head from
-    /// an older backup is self-consistent, so the daemon opens it — and the
-    /// witness is what says a record is gone.
+    /// A journal restored with its signed head from an older backup is self-consistent,
+    /// so the daemon opens it; the witness reports the loss.
     #[test]
     fn sr_098_a_journal_restored_from_an_older_backup_is_caught_by_the_witness() {
         use crate::journal::Journal as _;

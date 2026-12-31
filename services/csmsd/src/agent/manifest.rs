@@ -1,33 +1,46 @@
 //! An agent's manifest: read, held to the gate's rules, and digested.
 //!
-//! The manifest is agentplane's `kind: Agent`. `csmsd` accepts one shape of
-//! it: the agent's own name and capability, grants out of the three tools,
-//! each mutating and with exactly the protected fields below, and neither a
-//! model nor an execution, since no model runs here. `csmsd` and
+//! The manifest is agentplane's `kind: Agent`. The gate accepts one shape of what
+//! concerns it: the agent's own name and capability, commands out of the three
+//! tools, each mutating and with exactly the protected fields below, and reads
+//! out of [`READS`]. How the agent runs is its runtime's to judge, and a tool of
+//! another daemon is that daemon's. `csmsd` and
 //! `cargo xtask check` both call [`load_all`], so an estate the check passes
 //! starts.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use agentplane::core::{ProtectedField, SourceId};
-use agentplane::manifest::Manifest;
 use emob_ocpp::command::Trigger;
+pub use emob_service::agent::manifest::Loaded;
 use sha2::{Digest as _, Sha256};
 
-use super::{SERVER, TOOLS, capability, source};
+use super::{READS, SERVER, TOOLS, source};
 
-/// A manifest that passed, with what a call is checked against.
-#[derive(Debug, Clone)]
-pub struct Loaded {
-    /// The agent it belongs to.
-    pub agent: String,
-    /// Where it was read from.
-    pub path: PathBuf,
-    /// The declaration.
-    pub manifest: Manifest,
-    /// SHA-256 of the file as read: a call compares the file against it.
-    pub file: [u8; 32],
-}
+/// The agents emob brings and the manifest each ships with: `agentd` runs them,
+/// and the gate holds them to it unless the estate names a file of its own.
+pub const SHIPPED: [(&str, &str); 5] = [
+    (
+        "station_recovery",
+        include_str!("../../../agentd/agents/station_recovery.yaml"),
+    ),
+    (
+        "evidence_triage",
+        include_str!("../../../agentd/agents/evidence_triage.yaml"),
+    ),
+    (
+        "tariff_review",
+        include_str!("../../../agentd/agents/tariff_review.yaml"),
+    ),
+    (
+        "compliance_sweep",
+        include_str!("../../../agentd/agents/compliance_sweep.yaml"),
+    ),
+    (
+        "invoice_correction",
+        include_str!("../../../agentd/agents/invoice_correction.yaml"),
+    ),
+];
 
 /// The protected fields a grant of `tool` must carry, for `agent`.
 ///
@@ -48,49 +61,42 @@ pub fn protected_fields(agent: &str, tool: &str) -> Vec<ProtectedField> {
     }
 }
 
-/// SHA-256 of the file at `path`.
+/// Read `agent`'s manifest, at `path` or the shipped one, and hold it to the
+/// gate's rules.
 ///
 /// # Errors
 ///
-/// The file cannot be read; the reason names it.
-pub fn file_digest(path: &Path) -> Result<[u8; 32], String> {
-    std::fs::read(path)
-        .map(|bytes| Sha256::digest(&bytes).into())
-        .map_err(|error| format!("{} cannot be read: {error}", path.display()))
-}
-
-/// Read `agent`'s manifest at `path` and hold it to the gate's rules.
-///
-/// # Errors
-///
-/// A reason that names the file and what is wrong: unreadable, not a manifest,
-/// another agent's name or capability, a model or an execution, a tool outside
-/// the three, a read-only grant, or a grant without its protected fields.
-pub fn load(agent: &str, path: &Path) -> Result<Loaded, String> {
-    let file = file_digest(path)?;
-    let refuse = |reason: String| format!("{}: {reason}", path.display());
-    let text = std::fs::read_to_string(path).map_err(|error| refuse(error.to_string()))?;
-    let manifest = Manifest::parse(&text).map_err(|error| refuse(error.to_string()))?;
-    if manifest.metadata.name != agent {
-        return Err(refuse(format!(
-            "metadata.name is {}, the agent is {agent}",
-            manifest.metadata.name
-        )));
-    }
-    let spec = &manifest.spec;
-    if spec.capabilities.provides != [capability(agent)] {
-        return Err(refuse(format!(
-            "capabilities.provides must be exactly [{}]",
-            capability(agent)
-        )));
-    }
-    if spec.execution.is_some() {
-        return Err(refuse("spec.execution: no model runs here".to_owned()));
-    }
-    if spec.models.is_some() || spec.model.is_some() {
-        return Err(refuse("spec.models: no model runs here".to_owned()));
-    }
+/// A reason that names the file and what is wrong: no file for an agent emob does
+/// not bring, unreadable, not a manifest,
+/// another agent's name or capability, a tool this
+/// gate does not have, a command granted as a read or a read as a command, or a
+/// command without its protected fields.
+pub fn load(agent: &str, path: Option<&Path>) -> Result<Loaded, String> {
+    let shipped = SHIPPED.iter().find(|(name, _)| *name == agent);
+    let loaded = Loaded::read(agent, path, shipped.map(|(_, text)| *text))?;
+    let refuse = |reason: String| match path {
+        Some(path) => format!("{}: {reason}", path.display()),
+        None => format!("the manifest {agent} ships with: {reason}"),
+    };
+    let spec = &loaded.manifest.spec;
     for grant in &spec.tools {
+        let elsewhere = grant
+            .reference
+            .strip_prefix("tool://")
+            .and_then(|rest| rest.split_once('/'))
+            .is_some_and(|(server, _)| server != SERVER);
+        if elsewhere {
+            continue;
+        }
+        if let Some(read) = READS
+            .into_iter()
+            .find(|read| grant.reference == format!("tool://{SERVER}/{read}"))
+        {
+            if grant.mutates {
+                return Err(refuse(format!("{read} is a read: `mutates: false`")));
+            }
+            continue;
+        }
         let Some(tool) = TOOLS
             .into_iter()
             .find(|tool| grant.reference == format!("tool://{SERVER}/{tool}"))
@@ -99,7 +105,10 @@ pub fn load(agent: &str, path: &Path) -> Result<Loaded, String> {
                 "{} is not a tool a manifest may grant: only {}",
                 grant.reference,
                 TOOLS
+                    .into_iter()
+                    .chain(READS)
                     .map(|tool| format!("tool://{SERVER}/{tool}"))
+                    .collect::<Vec<_>>()
                     .join(", ")
             )));
         };
@@ -115,12 +124,7 @@ pub fn load(agent: &str, path: &Path) -> Result<Loaded, String> {
             )));
         }
     }
-    Ok(Loaded {
-        agent: agent.to_owned(),
-        path: path.to_owned(),
-        manifest,
-        file,
-    })
+    Ok(loaded)
 }
 
 /// Read every agent's manifest, each as [`load`] does.
@@ -130,19 +134,23 @@ pub fn load(agent: &str, path: &Path) -> Result<Loaded, String> {
 /// The first manifest [`load`] refuses, or two agents that name one manifest,
 /// naming both.
 pub fn load_all<'a>(
-    agents: impl IntoIterator<Item = (&'a str, &'a Path)>,
+    agents: impl IntoIterator<Item = (&'a str, Option<&'a Path>)>,
 ) -> Result<Vec<Loaded>, String> {
     let mut loaded: Vec<Loaded> = Vec::new();
     for (agent, path) in agents {
         // Before the rules: one file for two agents fails the name rule for
         // one of them, and that reason would hide this one.
-        let file = file_digest(path)?;
-        if let Some(other) = loaded.iter().find(|other| other.file == file) {
-            return Err(format!(
-                "{} and {agent} share one manifest ({})",
-                other.agent,
-                path.display()
-            ));
+        if let Some(path) = path {
+            let digest = std::fs::read(path)
+                .map(Sha256::digest)
+                .map_err(|error| format!("{} cannot be read: {error}", path.display()))?;
+            if let Some(other) = loaded.iter().find(|other| other.digest == digest[..]) {
+                return Err(format!(
+                    "{} and {agent} share one manifest ({})",
+                    other.agent,
+                    path.display()
+                ));
+            }
         }
         loaded.push(load(agent, path)?);
     }

@@ -1,15 +1,15 @@
-//! Stations: find one among ten thousand, and onboard a new one (spec 021).
+//! Stations: find one among ten thousand, and onboard a new one.
 //!
 //! The search is `csmsd`'s registry — identity, EVSE, vendor, model, serial,
 //! firmware — in pages, with the map of the same search. A new station is
-//! answered with an **installer sheet**: where it connects, as whom, and its
+//! answered with an installer sheet: where it connects, as whom, and its
 //! password, shown this once. Every write is forwarded with the operator's own
-//! token, so `csmsd` journals the operator (SR-147).
+//! token, so `csmsd` journals the operator.
 
 use std::sync::Arc;
 
-use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::extract::Path;
+use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use reqwest::Method;
@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 
 use crate::Page;
 use crate::api::{Answer, Body, Params, Problem, Text, Writer};
+use crate::signin::Desk;
 use crate::station::{self, segment};
 
 /// One row of `csmsd`'s search.
@@ -49,7 +50,7 @@ pub struct Row {
     pub reserved_until: Option<String>,
 }
 
-/// `csmsd`'s map of a search (spec 022): dots, or a grid.
+/// `csmsd`'s map of a search: dots, or a grid.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Drawn {
     /// The stations, when few enough to draw one by one.
@@ -189,6 +190,15 @@ pub struct Form {
     /// In service since.
     #[serde(default)]
     pub commissioned: String,
+    /// The Bundesnetzagentur's id for the point.
+    #[serde(default)]
+    pub register_id: String,
+    /// When its commissioning was notified there.
+    #[serde(default)]
+    pub register_notified: String,
+    /// Published there, or consented to.
+    #[serde(default)]
+    pub register_published: bool,
     /// How long the display shows a receipt's code, in minutes.
     #[serde(default)]
     pub receipt_display_minutes: String,
@@ -228,6 +238,12 @@ impl Form {
         if !self.commissioned.trim().is_empty() {
             station["commissioned"] = self.commissioned.trim().into();
         }
+        let (id, notified) = (self.register_id.trim(), self.register_notified.trim());
+        if !id.is_empty() || !notified.is_empty() {
+            station["register"] = json!({
+                "id": id, "notified": notified, "published": self.register_published,
+            });
+        }
         let minutes = self.receipt_display_minutes.trim();
         if !minutes.is_empty() {
             // What is no number goes as it is, for `csmsd` to refuse.
@@ -238,10 +254,31 @@ impl Form {
         station
     }
 
+    /// A register entry is its id and its date, or neither.
+    fn check(&self) -> Result<(), Problem> {
+        let empty = |text: &str| text.trim().is_empty();
+        let missing = match (empty(&self.register_id), empty(&self.register_notified)) {
+            (true, false) => "register_id",
+            (false, true) => "register_notified",
+            _ => return Ok(()),
+        };
+        Err(Problem::refused(
+            "deskd",
+            Some(missing),
+            Text::of(|lang| {
+                lang.pick(
+                    "Zum Registereintrag gehören ID und Datum der Anzeige.",
+                    "A register entry has an id and the date of the notice.",
+                )
+            }),
+        ))
+    }
+
     /// The form for changing a station, filled with what it is now.
     #[must_use]
     pub fn of(page: &crate::station::StationPage) -> Self {
         let place = page.location.clone().unwrap_or_default();
+        let register = page.register.clone().unwrap_or_default();
         Self {
             version: page.version.clone(),
             identity: page.identity.clone(),
@@ -265,6 +302,9 @@ impl Form {
             longitude: place.longitude,
             time_zone: place.time_zone,
             commissioned: page.commissioned.clone().unwrap_or_default(),
+            register_published: register.published,
+            register_id: register.id,
+            register_notified: register.notified,
             receipt_display_minutes: page
                 .receipt_display_minutes
                 .map(|m| m.to_string())
@@ -274,59 +314,6 @@ impl Form {
     }
 }
 
-/// The operator's own token: the password of the Basic credentials the
-/// browser sent, which `ui::operator_page` has already admitted.
-#[must_use]
-pub fn operator_token(headers: &HeaderMap) -> Option<String> {
-    use base64::Engine as _;
-    let value = headers
-        .get(axum::http::header::AUTHORIZATION)?
-        .to_str()
-        .ok()?;
-    let encoded = value.strip_prefix("Basic ")?;
-    let decoded = base64::engine::general_purpose::STANDARD
-        .decode(encoded)
-        .ok()?;
-    let text = String::from_utf8(decoded).ok()?;
-    text.split_once(':')
-        .map(|(_, password)| password.to_owned())
-}
-
-/// A call that changes something must originate on this desk. Fetch Metadata binds
-/// the public scheme, host and port even behind TLS termination. A proxy must
-/// preserve Host, Origin and Sec-Fetch-Site as sent by the browser.
-#[must_use]
-pub fn same_origin(headers: &HeaderMap) -> bool {
-    let mut sites = headers.get_all("sec-fetch-site").iter();
-    if sites.next().is_none_or(|site| site != "same-origin") || sites.next().is_some() {
-        return false;
-    }
-    let mut origins = headers.get_all("origin").iter();
-    let Some(origin) = origins.next() else {
-        return true;
-    };
-    let Ok(origin) = origin.to_str() else {
-        return false;
-    };
-    if origins.next().is_some() {
-        return false;
-    }
-    // The desk sends Referrer-Policy: no-referrer. A browser can therefore
-    // serialize the Origin of a genuine local call as "null". Fetch Metadata
-    // still identifies the initiating origin.
-    if origin == "null" {
-        return true;
-    }
-    let authority = origin
-        .strip_prefix("https://")
-        .or_else(|| origin.strip_prefix("http://"));
-    let mut hosts = headers.get_all("host").iter();
-    authority
-        .zip(hosts.next().and_then(|h| h.to_str().ok()))
-        .is_some_and(|(origin, host)| !host.is_empty() && origin.eq_ignore_ascii_case(host))
-        && hosts.next().is_none()
-}
-
 /// The inputs a refusal can be shown at, by the name `csmsd` refuses under.
 const INPUTS: &[&str] = &[
     "identity",
@@ -334,6 +321,8 @@ const INPUTS: &[&str] = &[
     "rated_power_kw",
     "tariff",
     "commissioned",
+    "register_id",
+    "register_notified",
     "receipt_display_minutes",
     "location_id",
     "location_name",
@@ -356,6 +345,8 @@ fn input_of(field: &str) -> Option<&'static str> {
         Some("id") => "location_id",
         Some("name") => "location_name",
         Some(rest) => rest,
+        None if field == "register.id" => "register_id",
+        None if field == "register.notified" => "register_notified",
         None if field == "location" => "latitude",
         None => field,
     };
@@ -399,9 +390,10 @@ pub(crate) fn routes() -> Router<Arc<Page>> {
             "/stations/{identity}/agent-holds/{tool}/settle",
             post(settle),
         )
+        .route("/stations/{identity}/certificate", post(renew_certificate))
 }
 
-async fn list(State(desk): State<Arc<Page>>, Params(at): Params<Search>) -> Answer<StationList> {
+async fn list(desk: Desk, Params(at): Params<Search>) -> Answer<StationList> {
     if at.area.as_deref().is_some_and(|area| {
         area.split(',').count() != 4
             || area
@@ -417,7 +409,7 @@ async fn list(State(desk): State<Arc<Page>>, Params(at): Params<Search>) -> Answ
             .stations::<Found>(&desk.csmsd, &at.q, area, at.offset, limit),
         desk.reader.map::<Drawn>(&desk.csmsd, &at.q, area),
     );
-    let found = found.map_err(|why| Problem::read("csmsd", why))?;
+    let found = found.map_err(|why| Problem::asked("csmsd", why))?;
     Ok(Json(StationList {
         total: found.total,
         items: found.items,
@@ -429,8 +421,7 @@ async fn list(State(desk): State<Arc<Page>>, Params(at): Params<Search>) -> Answ
 /// Forward a write to `csmsd` under `/v1/csmsd/stations` and return its answer,
 /// or its refusal at the input it is about.
 async fn forward(
-    desk: &Page,
-    Writer(operator): &Writer,
+    desk: &Desk,
     method: Method,
     path: &str,
     body: &Value,
@@ -442,7 +433,7 @@ async fn forward(
     );
     let (status, answer) = desk
         .reader
-        .write_if(method, &url, &operator.token, body, version)
+        .write_if(method, &url, body, version)
         .await
         .map_err(|why| Problem::asked("csmsd", why))?;
     match status {
@@ -469,12 +460,9 @@ fn gone(answer: Result<Value, Problem>) -> Result<StatusCode, Problem> {
     }
 }
 
-async fn create(
-    State(desk): State<Arc<Page>>,
-    writer: Writer,
-    Body(form): Body<Form>,
-) -> Answer<Sheet> {
-    let answer = forward(&desk, &writer, Method::POST, "", &form.to_json(), None).await?;
+async fn create(desk: Desk, _: Writer, Body(form): Body<Form>) -> Answer<Sheet> {
+    form.check()?;
+    let answer = forward(&desk, Method::POST, "", &form.to_json(), None).await?;
     Ok(Json(Sheet {
         identity: form.identity.trim().to_owned(),
         url: desk.ocpp_url.clone(),
@@ -484,38 +472,35 @@ async fn create(
     }))
 }
 
-async fn read(desk: &Page, identity: &str) -> Result<station::StationPage, Problem> {
+async fn read(desk: &Desk, identity: &str) -> Result<station::StationPage, Problem> {
     desk.reader
         .station(&desk.csmsd, identity)
         .await
-        .map_err(|why| Problem::read("csmsd", why))?
+        .map_err(|why| Problem::asked("csmsd", why))?
         .ok_or(Problem::not_found())
 }
 
-async fn form(
-    State(desk): State<Arc<Page>>,
-    _: Writer,
-    Path(identity): Path<String>,
-) -> Answer<Form> {
+async fn form(desk: Desk, _: Writer, Path(identity): Path<String>) -> Answer<Form> {
     read(&desk, &identity)
         .await
         .map(|page| Json(Form::of(&page)))
 }
 
-/// Forwarded as `PUT` with the operator's token and reason (spec 021, US3).
-/// Somebody else's save in between is refused, not overwritten.
+/// Forwarded as `PUT` with the operator's token and reason. Somebody else's save in between is
+/// refused, not overwritten.
 async fn change(
-    State(desk): State<Arc<Page>>,
-    writer: Writer,
+    desk: Desk,
+    _: Writer,
     Path(identity): Path<String>,
     Body(mut form): Body<Form>,
 ) -> Result<StatusCode, Problem> {
     // The path names the station; a form cannot rename it.
     form.identity.clone_from(&identity);
+    form.check()?;
     let body = json!({ "station": form.to_json(), "reason": form.reason.trim() });
     let version = Some(form.version.as_str()).filter(|version| !version.is_empty());
     let path = format!("/{}", segment(&identity));
-    forward(&desk, &writer, Method::PUT, &path, &body, version).await?;
+    forward(&desk, Method::PUT, &path, &body, version).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -527,27 +512,27 @@ struct Reason {
 }
 
 async fn retire(
-    State(desk): State<Arc<Page>>,
-    writer: Writer,
+    desk: Desk,
+    _: Writer,
     Path(identity): Path<String>,
     Body(why): Body<Reason>,
 ) -> Result<StatusCode, Problem> {
     let path = format!("/{}/retire", segment(&identity));
     let body = json!({ "reason": why.reason });
-    forward(&desk, &writer, Method::POST, &path, &body, None).await?;
+    forward(&desk, Method::POST, &path, &body, None).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn password(
-    State(desk): State<Arc<Page>>,
-    writer: Writer,
+    desk: Desk,
+    _: Writer,
     Path(identity): Path<String>,
     Body(why): Body<Reason>,
 ) -> Answer<Sheet> {
     let page = read(&desk, &identity).await?;
     let path = format!("/{}/password", segment(&identity));
     let body = json!({ "reason": why.reason });
-    let answer = forward(&desk, &writer, Method::POST, &path, &body, None).await?;
+    let answer = forward(&desk, Method::POST, &path, &body, None).await?;
     Ok(Json(Sheet {
         identity,
         url: desk.ocpp_url.clone(),
@@ -557,7 +542,7 @@ async fn password(
     }))
 }
 
-/// Hold a point for a card (spec 025).
+/// Hold a point for a card.
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Reserve {
@@ -567,26 +552,26 @@ struct Reserve {
 }
 
 async fn reserve(
-    State(desk): State<Arc<Page>>,
-    writer: Writer,
+    desk: Desk,
+    _: Writer,
     Path(identity): Path<String>,
     Body(hold): Body<Reserve>,
 ) -> Result<StatusCode, Problem> {
     let path = format!("/{}/reservations", segment(&identity));
-    forward(&desk, &writer, Method::POST, &path, &json!(hold), None).await?;
+    forward(&desk, Method::POST, &path, &json!(hold), None).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn cancel(
-    State(desk): State<Arc<Page>>,
-    writer: Writer,
+    desk: Desk,
+    _: Writer,
     Path((identity, number)): Path<(String, u64)>,
 ) -> Result<StatusCode, Problem> {
     let path = format!("/{}/reservations/{number}/cancel", segment(&identity));
-    gone(forward(&desk, &writer, Method::POST, &path, &Value::Null, None).await)
+    gone(forward(&desk, Method::POST, &path, &Value::Null, None).await)
 }
 
-/// A station note (spec 023).
+/// A station note.
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct NewNote {
@@ -594,75 +579,52 @@ struct NewNote {
 }
 
 async fn write_note(
-    State(desk): State<Arc<Page>>,
-    writer: Writer,
+    desk: Desk,
+    _: Writer,
     Path(identity): Path<String>,
     Body(note): Body<NewNote>,
 ) -> Result<StatusCode, Problem> {
     let path = format!("/{}/notes", segment(&identity));
-    forward(&desk, &writer, Method::POST, &path, &json!(note), None).await?;
+    forward(&desk, Method::POST, &path, &json!(note), None).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn remove_note(
-    State(desk): State<Arc<Page>>,
-    writer: Writer,
+    desk: Desk,
+    _: Writer,
     Path((identity, number)): Path<(String, u64)>,
 ) -> Result<StatusCode, Problem> {
     let path = format!("/{}/notes/{number}/remove", segment(&identity));
-    gone(forward(&desk, &writer, Method::POST, &path, &Value::Null, None).await)
+    gone(forward(&desk, Method::POST, &path, &Value::Null, None).await)
 }
 
-/// The desk's decision on an agent's unanswered command (spec 064).
+/// Ask the station for a new certificate request.
+async fn renew_certificate(
+    desk: Desk,
+    _: Writer,
+    Path(identity): Path<String>,
+) -> Result<StatusCode, Problem> {
+    let path = format!("/{}/certificate", segment(&identity));
+    forward(&desk, Method::POST, &path, &Value::Null, None).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// The desk's decision on an agent's unanswered command.
 async fn settle(
-    State(desk): State<Arc<Page>>,
-    writer: Writer,
+    desk: Desk,
+    _: Writer,
     Path((identity, tool)): Path<(String, String)>,
 ) -> Result<StatusCode, Problem> {
     if !station::TOOLS.contains(&tool.as_str()) {
         return Err(Problem::not_found());
     }
     let path = format!("/{}/agent-holds/{tool}/settle", segment(&identity));
-    gone(forward(&desk, &writer, Method::POST, &path, &Value::Null, None).await)
+    gone(forward(&desk, Method::POST, &path, &Value::Null, None).await)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn sr_148_a_write_from_another_origin_is_not_same_origin() {
-        let mut headers = HeaderMap::new();
-        headers.insert("sec-fetch-site", "cross-site".parse().unwrap());
-        assert!(!same_origin(&headers));
-        headers.insert("sec-fetch-site", "same-origin".parse().unwrap());
-        assert!(same_origin(&headers));
-        let mut old = HeaderMap::new();
-        old.insert("host", "desk.example".parse().unwrap());
-        old.insert("origin", "https://evil.example".parse().unwrap());
-        assert!(!same_origin(&old));
-        old.insert("origin", "https://desk.example".parse().unwrap());
-        assert!(
-            !same_origin(&old),
-            "Host alone cannot verify the public scheme"
-        );
-        old.insert("origin", "http://desk.example".parse().unwrap());
-        assert!(!same_origin(&old));
-        old.insert("sec-fetch-site", "same-origin".parse().unwrap());
-        assert!(same_origin(&old));
-        old.insert("origin", "https://other.example".parse().unwrap());
-        assert!(!same_origin(&old), "both pieces of evidence must agree");
-        old.insert("origin", "https://desk.example:444".parse().unwrap());
-        assert!(!same_origin(&old));
-        old.insert("origin", "null".parse().unwrap());
-        assert!(
-            same_origin(&old),
-            "a private same-origin form can send an opaque Origin"
-        );
-        old.remove("sec-fetch-site");
-        assert!(!same_origin(&old));
-        assert!(!same_origin(&HeaderMap::new()), "no evidence is no write");
-    }
 
     #[test]
     fn a_refused_location_field_is_marked_at_its_own_input() {

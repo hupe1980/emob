@@ -1,60 +1,48 @@
-//! The **§ 14a wire**: a grid operator's setpoint, lifted off a SPINE datagram
-//! as an exact decimal, and the five states LPC gives a controllable site.
+//! The § 14a wire: a grid operator's setpoint read off a SPINE datagram as an exact
+//! decimal, and the LPC state of a site as the ceiling an allocation is held to.
 //!
-//! # Which half of the use case is here
+//! `eebus` implements *Limitation of Power Consumption*. Its
+//! [`ControllableSystem`](eebus::usecases::limitation::ControllableSystem) is the state
+//! machine: heartbeat, failsafe, opening sequence and refusals. This crate connects it to
+//! `emob-smart`:
 //!
-//! `eebus` implements *Limitation of Power Consumption* on both sides, against
-//! all 203 of its published abstract test cases, and nothing here re-implements
-//! any of it: the datagrams, the bindings, the acknowledgement a write is owed
-//! and the `msgCounter` it references are the kit's, and this crate drives its
-//! [`Engine`](eebus::spine::Engine).
-//!
-//! What is here is the seam — the two things the kit leaves to a caller:
-//!
-//! 1. **The value, exactly.** SPINE carries power as a `ScaledNumber` — an
-//!    integer mantissa and a power of ten, which *is* a decimal — and
-//!    [`watts_of`] reads that pair. `[BK6-22-300 Ziff. 4.5]`'s Mindestleistung
-//!    is 4.2 kW against a three-phase 6 A of 4.14: sixty watts, which is the
-//!    distance a rounding eats and a compliance question turns on.
-//! 2. **Which state the site is in.** `[LPC §2.3.2]` gives a controllable system
-//!    five states. Each control decision uses the last heartbeat, the current
-//!    limit's validity and the configured minimum residence in failsafe.
-//!
-//! A newly started controller holds the configured initialization power until
-//! the guard sends a heartbeat and a following limit. A site without a
-//! commissioned guard can use `emob_smart::GridLimit::Uncontrolled` directly.
+//! 1. [`watts_of`] and [`kilowatts_of`] read a `ScaledNumber`, a mantissa and a power of
+//!    ten, without rounding.
+//! 2. [`limit_of`] turns the machine's state into the [`emob_smart::GridLimit`] that
+//!    `emob_smart::allocate` takes.
 //!
 //! # No I/O, no clock
 //!
-//! A datagram is a value and every instant is an argument; the sockets, the TLS
-//! and the mDNS live in `sited`. `eebus` is taken **without `runtime`**, so
-//! there is no tokio in this tree and `cargo xtask check-graph` says so.
+//! Every instant is an argument; the sockets, the TLS and the mDNS are in `sited`.
+//! `eebus` is used without its `runtime` feature, so there is no tokio here.
 //!
 //! ```
-//! use emob_eebus::{Watchdog, watts_of};
+//! use core::time::Duration;
 //! use eebus::model::ScaledNumber;
+//! use eebus::usecases::limitation::{ControllableSystem, CsConfig, LimitWrite, LocalDecision};
+//! use emob_eebus::{limit_of, watts_of};
 //! use rust_decimal::Decimal;
 //! use time::macros::datetime;
 //!
 //! // 42 × 10² watts, off the wire, exactly.
 //! assert_eq!(watts_of(&ScaledNumber::new(42, 2)), Some(Decimal::from(4200)));
 //!
-//! let mut watchdog = Watchdog::new(Decimal::from_str_exact("4.2")?, time::Duration::hours(2));
-//! watchdog.heard_from(datetime!(2026-06-01 18:00 +2));
-//! // Initialization holds the site at failsafe power until the first paired write.
-//! assert_eq!(watchdog.limit_at(datetime!(2026-06-01 18:00 +2)).lpc_state(), Some("init"));
-//! assert_eq!(watchdog.limit_at(datetime!(2026-06-01 18:00 +2)).stated_kw(), Some(Decimal::from_str_exact("4.2")?));
+//! // The kit's machine decides; a heartbeat, then a limit.
+//! let config = CsConfig::new(7_560, Duration::from_secs(7_200)).on_cem();
+//! let mut system = ControllableSystem::new(config, Duration::ZERO)?;
+//! system.on_heartbeat(Duration::from_secs(1));
+//! let write = LimitWrite::active(4_200);
+//! system.on_limit_write(&write, LocalDecision::Apply, Duration::from_secs(2));
 //!
+//! let limit = limit_of(&system, datetime!(2026-06-01 18:00 +2)).expect("4200 W is a decimal");
+//! assert_eq!(limit.lpc_state(), Some("limited"));
+//! assert_eq!(limit.stated_kw(), Some(Decimal::from_str_exact("4.2")?));
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
 #![forbid(unsafe_code)]
-#![warn(missing_docs, clippy::pedantic)]
+#![warn(missing_docs, clippy::pedantic, clippy::nursery)]
 
-pub mod error;
-pub mod limit;
-pub mod watchdog;
+mod limit;
 
-pub use error::EebusError;
-pub use limit::{LimitWrite, read_limit_write, watts_of};
-pub use watchdog::{MIN_FAILSAFE_RESIDENCE, Watchdog};
+pub use limit::{kilowatts_of, limit_of, watts_of};

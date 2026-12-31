@@ -1,19 +1,16 @@
-//! The receipt on the station's display (spec 011).
+//! The receipt on the station's display.
 //!
-//! When a session's receipt is filed, a station the estate opted in with
-//! `receipt_display_minutes` is sent one `SetDisplayMessage`
-//! `[OCPP 2.0.1 Part 2 §O]` reading `Beleg: <link>` until now plus those
-//! minutes. A screen is public: whoever stands there next can read the link,
-//! which is why the option is off by default, bounded to 1–15 minutes and the
-//! receipt it opens shows no name, card or contract (SR-126..SR-128).
+//! When a session's receipt is filed, a station with `receipt_display_minutes` in the estate is
+//! sent one `SetDisplayMessage` `[OCPP 2.0.1 Part 2 §O]` reading `Beleg: <link>` for that many
+//! minutes. A screen is public, and whoever stands there next can read the link. The option is
+//! therefore off by default and bounded to 1–15 minutes, and the receipt shows no name, card or
+//! contract.
 //!
-//! The message is a courtesy, not a fact: one attempt on its own task, bounded
-//! by a timeout, after the receipt and the verdict are journalled — never
-//! retried, never journalled, and logged with the station and the outcome only,
-//! never the link (SR-129..SR-131). OCPP 1.6 has no display message; a 1.6
-//! station with the option is named once at start-up and skipped (SR-132).
+//! It is one attempt on its own task, bounded by a timeout, after the receipt and the verdict
+//! are journalled. It is not retried and not journalled, and the log names the station and the
+//! outcome, never the link. OCPP 1.6 has no display message; a 1.6 station with the option is
+//! named once at start-up and skipped.
 
-use std::collections::BTreeMap;
 use std::time::Duration;
 
 use emob_service::estate::{EstateError, Ocpp, Station};
@@ -28,130 +25,77 @@ pub const MAX_MINUTES: u8 = 15;
 /// How long one `SetDisplayMessage` may take before it is given up.
 pub const TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The 2.0.1 and 2.1 stations that show their receipt link, and for how long.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Display {
-    stations: BTreeMap<String, (Ocpp, u8)>,
+/// Check every station's `receipt_display_minutes`, and name each 1.6 station
+/// that has one: it shows nothing.
+///
+/// # Errors
+///
+/// [`EstateError::Invalid`] naming `stations[i].receipt_display_minutes` for a
+/// value outside 1–15.
+pub fn check(stations: &[Station]) -> Result<(), EstateError> {
+    for (index, station) in stations.iter().enumerate() {
+        let Some(minutes) = station.receipt_display_minutes else {
+            continue;
+        };
+        if !(1..=MAX_MINUTES).contains(&minutes) {
+            return Err(EstateError::Invalid {
+                key: format!("stations[{index}].receipt_display_minutes"),
+                reason: format!(
+                    "{minutes} is not 1–{MAX_MINUTES}: the link stays on a public screen that long"
+                ),
+            });
+        }
+        if station.ocpp == Ocpp::V1_6 {
+            tracing::warn!(
+                station = %station.identity,
+                "OCPP 1.6 has no display message: receipt_display_minutes is skipped"
+            );
+        }
+    }
+    Ok(())
 }
 
-impl Display {
-    /// The opted-in stations of the estate. A 1.6 station with the option is
-    /// named in a log line and left out.
-    ///
-    /// # Errors
-    ///
-    /// [`EstateError::Invalid`] naming `stations[i].receipt_display_minutes`
-    /// for a value outside 1–15.
-    pub fn from_estate(stations: &[Station]) -> Result<Self, EstateError> {
-        let mut display = Self::default();
-        for (index, station) in stations.iter().enumerate() {
-            let Some(minutes) = station.receipt_display_minutes else {
-                continue;
-            };
-            if !(1..=MAX_MINUTES).contains(&minutes) {
-                return Err(EstateError::Invalid {
-                    key: format!("stations[{index}].receipt_display_minutes"),
-                    reason: format!(
-                        "{minutes} is not 1–{MAX_MINUTES}: the link stays on a public screen \
-                         that long"
-                    ),
-                });
+/// How long `station` shows its receipt link: `None` for one that did not opt in
+/// and for OCPP 1.6.
+fn shows(station: &Station) -> Option<u8> {
+    station
+        .receipt_display_minutes
+        .filter(|minutes| station.ocpp != Ocpp::V1_6 && (1..=MAX_MINUTES).contains(minutes))
+}
+
+/// Send `link` to `station`, the one the receipt is for and no other,
+/// on its own task.
+pub fn send(handle: &CsmsHandle, station: &Station, transaction: &str, link: String) {
+    let (Some(minutes), Ok(target)) = (shows(station), Identity::new(&station.identity)) else {
+        return;
+    };
+    let handle = handle.clone();
+    let ocpp = station.ocpp;
+    let id = message_id(&station.identity, transaction);
+    let ends = time::OffsetDateTime::now_utc() + time::Duration::minutes(i64::from(minutes));
+    tokio::spawn(async move {
+        let outcome = match ocpp {
+            Ocpp::V2_0_1 => {
+                let request = message_v201(id, &link, ends);
+                tokio::time::timeout(TIMEOUT, handle.call(&target, request))
+                    .await
+                    .map(|answer| answer.map(|answer| wire(&answer.status)))
             }
-            if station.ocpp == Ocpp::V1_6 {
-                tracing::warn!(
-                    station = %station.identity,
-                    "{} speaks OCPP 1.6, which has no display message — \
-                     receipt_display_minutes is skipped",
-                    station.identity
-                );
-                continue;
+            _ => {
+                let request = message_v21(id, &link, ends);
+                tokio::time::timeout(TIMEOUT, handle.call(&target, request))
+                    .await
+                    .map(|answer| answer.map(|answer| wire(&answer.status)))
             }
-            display
-                .stations
-                .insert(station.identity.clone(), (station.ocpp, minutes));
-        }
-        Ok(display)
-    }
-
-    /// Whether `identity` shows its receipt link.
-    #[must_use]
-    pub fn shows(&self, identity: &str) -> bool {
-        self.stations.contains_key(identity)
-    }
-
-    /// Send `link` to `identity` — the station the receipt is for, and no
-    /// other (SR-129) — on its own task (SR-131). Nothing for a station that
-    /// did not opt in (SR-128).
-    pub fn send(&self, handle: &CsmsHandle, identity: &str, transaction: &str, link: String) {
-        let Some(&(ocpp, minutes)) = self.stations.get(identity) else {
-            return;
         };
-        Self::send_as(handle, identity, ocpp, minutes, transaction, link);
-    }
-
-    /// The same, for a station as the registry holds it (spec 021): nothing
-    /// for 1.6 or a station that did not opt in.
-    pub fn send_registered(
-        handle: &CsmsHandle,
-        station: &emob_service::estate::Station,
-        transaction: &str,
-        link: String,
-    ) {
-        let Some(minutes) = station.receipt_display_minutes else {
-            return;
+        // The station and the outcome — never the link.
+        let status = match outcome {
+            Ok(Ok(status)) => status,
+            Ok(Err(failure)) => failure_name(&failure).to_owned(),
+            Err(_) => "no answer".to_owned(),
         };
-        if station.ocpp == Ocpp::V1_6 || !(1..=MAX_MINUTES).contains(&minutes) {
-            return;
-        }
-        Self::send_as(
-            handle,
-            &station.identity,
-            station.ocpp,
-            minutes,
-            transaction,
-            link,
-        );
-    }
-
-    fn send_as(
-        handle: &CsmsHandle,
-        identity: &str,
-        ocpp: Ocpp,
-        minutes: u8,
-        transaction: &str,
-        link: String,
-    ) {
-        let Ok(target) = Identity::new(identity) else {
-            return;
-        };
-        let handle = handle.clone();
-        let station = identity.to_owned();
-        let id = message_id(identity, transaction);
-        let ends = time::OffsetDateTime::now_utc() + time::Duration::minutes(i64::from(minutes));
-        tokio::spawn(async move {
-            let outcome = match ocpp {
-                Ocpp::V2_0_1 => {
-                    let request = message_v201(id, &link, ends);
-                    tokio::time::timeout(TIMEOUT, handle.call(&target, request))
-                        .await
-                        .map(|answer| answer.map(|answer| wire(&answer.status)))
-                }
-                _ => {
-                    let request = message_v21(id, &link, ends);
-                    tokio::time::timeout(TIMEOUT, handle.call(&target, request))
-                        .await
-                        .map(|answer| answer.map(|answer| wire(&answer.status)))
-                }
-            };
-            // The station and the outcome — never the link (SR-130).
-            let status = match outcome {
-                Ok(Ok(status)) => status,
-                Ok(Err(failure)) => failure_name(&failure).to_owned(),
-                Err(_) => "no answer".to_owned(),
-            };
-            tracing::info!(%station, %status, "display message");
-        });
-    }
+        tracing::info!(station = %target, %status, "display message");
+    });
 }
 
 /// `Beleg: <link>` — what the screen reads.
@@ -177,7 +121,7 @@ pub(crate) fn until(ends: time::OffsetDateTime) -> Option<DateTime> {
         .and_then(|text| DateTime::parse(&text).ok())
 }
 
-/// The 2.0.1 request: `InFront`, `UTF8`, German, ending at `ends` (SR-127).
+/// The 2.0.1 request: `InFront`, `UTF8`, German, ending at `ends`.
 #[must_use]
 pub fn message_v201(
     id: i32,
@@ -258,12 +202,12 @@ pub(crate) async fn install_tariff<J: emob_service::journal::Journal>(
     let Some((tariff_id, facility_version, boot_generation, boot, previous)) = selected else {
         return;
     };
-    let Some(session) = handle.session(identity).await else {
+    let Some(session) = handle.session(identity) else {
         return;
     };
     if session
-        .session::<crate::ChargePoint>()
-        .is_none_or(|p| p.ocpp != ocpp_kit::Version::V2_1)
+        .session::<crate::registry::Admitted>()
+        .is_none_or(|admitted| admitted.point.ocpp != ocpp_kit::Version::V2_1)
     {
         return;
     }
@@ -448,8 +392,7 @@ mod tests {
 
     #[test]
     fn sr_128_a_station_without_the_option_shows_nothing() {
-        let display = Display::from_estate(&stations()).unwrap();
-        assert_eq!(display, Display::default());
+        assert!(stations().iter().all(|station| shows(station).is_none()));
     }
 
     #[test]
@@ -458,7 +401,7 @@ mod tests {
             let mut stations = stations();
             stations[0].ocpp = Ocpp::V2_1;
             stations[0].receipt_display_minutes = Some(minutes);
-            let error = Display::from_estate(&stations).expect_err("out of range");
+            let error = check(&stations).expect_err("out of range");
             assert!(
                 error
                     .to_string()
@@ -473,9 +416,10 @@ mod tests {
         let mut stations = stations();
         stations[0].ocpp = Ocpp::V1_6;
         stations[0].receipt_display_minutes = Some(5);
-        assert!(!Display::from_estate(&stations).unwrap().shows("CP-1"));
+        check(&stations).unwrap();
+        assert_eq!(shows(&stations[0]), None);
         stations[0].ocpp = Ocpp::V2_0_1;
-        assert!(Display::from_estate(&stations).unwrap().shows("CP-1"));
+        assert_eq!(shows(&stations[0]), Some(5));
     }
 
     #[test]
@@ -521,11 +465,13 @@ mod tests {
         stations[0].identity = "CP-3".to_owned();
         stations[0].ocpp = Ocpp::V2_1;
         stations[0].receipt_display_minutes = Some(5);
-        let display = Display::from_estate(&stations).unwrap();
+        let mut silent = stations[0].clone();
+        silent.identity = "CP-2".to_owned();
+        silent.receipt_display_minutes = None;
         let link = "http://127.0.0.1/r/BBBBBBBBBBBBBBBBBBBBBB";
-        // SR-131: `send` hands the call to its own task and returns.
-        display.send(csms.handle(), "CP-3", "tx-9", link.to_owned());
-        display.send(csms.handle(), "CP-2", "tx-9", link.to_owned());
+        // `send` hands the call to its own task and returns.
+        send(csms.handle(), &stations[0], "tx-9", link.to_owned());
+        send(csms.handle(), &silent, "tx-9", link.to_owned());
         for _ in 0..200 {
             if shows.saw("SetDisplayMessage") {
                 break;
@@ -591,12 +537,11 @@ mod tests {
         stations[0].identity = "CP-3".to_owned();
         stations[0].ocpp = Ocpp::V2_1;
         stations[0].receipt_display_minutes = Some(1);
-        let display = Display::from_estate(&stations).unwrap();
         let began = std::time::Instant::now();
         for transaction in ["tx-1", "tx-2", "tx-3"] {
-            display.send(
+            send(
                 csms.handle(),
-                "CP-3",
+                &stations[0],
                 transaction,
                 "http://x/r/y".to_owned(),
             );

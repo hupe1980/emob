@@ -1,10 +1,5 @@
-//! A roaming partner: `ocpi-kit`'s `MockPeer` standing in for an eMSP's
-//! platform, and a page showing what it received.
-//!
-//! The peer is the kit's; the page is the demo's own window onto the kit's
-//! store — what a partner's back office would list as its inbox. It renders
-//! the CDRs exactly as they arrived over OCPI, on the workspace's shared shell
-//! (`emob_service::ui`), and decides nothing.
+//! A roaming partner: `ocpi-kit`'s `MockPeer` standing in for an eMSP's platform, and a
+//! page showing the CDRs it received, exactly as they arrived over OCPI.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -123,9 +118,9 @@ pub fn start(listener: tokio::net::TcpListener, who: Who, token_b: &str) -> Resu
     Ok(Partner { peer, addr })
 }
 
-/// `who` registers with roamd with the `Token A` the estate handed it out of
-/// band — the OCPI credentials handshake, as a real eMSP runs it. The answer
-/// is roamd as that partner reaches it from then on.
+/// `who` registers with roamd with the `Token A` the estate handed it out of band,
+/// through the OCPI credentials handshake. The answer is roamd as that partner reaches it
+/// from then on.
 ///
 /// # Errors
 ///

@@ -6,8 +6,7 @@ on:
   pull_request:
     branches: [main]
 
-# Nothing here writes: every job reads the tree and fails or passes. A step that
-# is compromised gets a token that can read a public repository, and no more.
+# Every job only reads, so its token can do no more than read.
 permissions:
   contents: read
 
@@ -46,10 +45,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4
-      # A dispute about a two-year-old session is answered by replaying the
-      # verification exactly as it ran. That stops being possible the moment a
-      # domain crate reads a clock — so this is a build failure, not a review
-      # comment.
+      # A dispute is answered by replaying the check, so a domain crate may read no clock.
       - run: just purity
 
   test:
@@ -62,13 +58,8 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo test --workspace --all-features
-      # The end-to-end story, on every push: the real daemons, three stations
-      # over wss:// with profile 2, a roaming partner, a seeded morning played
-      # at full speed. `--check` asserts what the demo prints — seven sessions
-      # billed and at the partner, the tampered one refused naming the
-      # signature, the blocked card, one invoice holding exactly the billed
-      # records — and fails naming the first that differs (SR-078). The TLS
-      # material is `just dev-ca`'s throwaway CA, minted here by openssl.
+      # The real daemons, three stations and two partners at full speed; it fails naming the first outcome
+      # that differs. openssl mints the throwaway CA.
       - run: services/csmsd/tests/fixtures/tls/mint.sh target/dev-tls
       - run: cargo run -q -p xtask --features local-idp -- demo --check
 
@@ -82,11 +73,8 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4
-      # Every page a person reads, and each daemon's /ui/gallery, in light and
-      # dark at 320 and 1280 px, through the accessibility tree of the Chrome
-      # the runner already has and through axe-core (fetched at a pinned
-      # digest) — Node ≥ 22 for its built-in WebSocket, and no npm (spec 011).
-      # `CI` makes a missing browser a failure rather than a skip (SR-135).
+      # Every page and each daemon's /ui/gallery, through Chrome's accessibility tree and axe-core at a
+      # pinned digest. `CI` makes a missing browser a failure. Node ≥ 22 for its WebSocket.
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22
@@ -101,17 +89,12 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
-      # deskd compiles in web/desk/dist, so a build that differs from the
-      # committed one is a desk nobody reviewed.
+      # deskd compiles in web/desk/dist, so the committed build must be this source's.
       - run: just desk-check
 
-  # Hostile stations and partners: emob-sim's mutated OCPP 1.6, 2.0.1 and
-  # 2.1 sequences against the running csmsd, mutated OCPI pushes against the
-  # running roamd, one minute each. Once from the fixed seed, so a change
-  # that breaks a known path fails every time; once from a fresh one, printed
-  # in the log, so the search goes on. A failure leaves its sequence in
-  # target/hostile/; commit it to services/<daemon>/tests/hostile/ with the
-  # fix, and `cargo test` replays it from then on.
+  # Mutated OCPP and OCPI against the running csmsd and roamd, a minute each: from a fixed seed, then
+  # a fresh one printed in the log. A failure leaves its sequence in target/hostile/; commit it to
+  # services/<daemon>/tests/hostile/ with the fix, and `cargo test` replays it.
   fuzz:
     name: Hostile stations and partners
     runs-on: ubuntu-latest
@@ -135,10 +118,8 @@ jobs:
           path: target/hostile/
           if-no-files-found: ignore
 
-  # emobtest, the Python toolkit (spec 024): outside the Cargo workspace, so
-  # the jobs above need no Python. The wheel is built at the abi3 floor, its
-  # suite runs against the wheel, and the Python layer is linted — a consumer
-  # reads it.
+  # emobtest is outside the Cargo workspace, so the jobs above need no Python. Its suite runs against
+  # the built wheel.
   emobtest:
     name: emobtest (toolkit, and emob driven by it)
     runs-on: ubuntu-latest
@@ -162,8 +143,7 @@ jobs:
           pip install pytest ruff openapi-spec-validator==0.7.2
           pip install --no-deps dist/*.whl
           cd tools/emobtest && pytest -q && ruff check . && ruff format --check .
-      # emob driven from outside: the estate's daemons, and emobtest's
-      # stations charging on OCPP 1.6, 2.0.1 and 2.1 against them.
+      # The estate's daemons, driven by emobtest over OCPP 1.6, 2.0.1 and 2.1.
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: stable
@@ -202,16 +182,8 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      # Every guard `check-all` runs, `check-actions` among them — the one that
-      # refuses a movable `uses:` in this very file. Two of them have a half
-      # that cannot run on a clone and a half that must: concepts/ (with the
-      # corpus under concepts/reference/) is gitignored, so
-      # `check-citations` cannot ask whether a document is *indexed* and
-      # `check-concepts` cannot read the decision log — while the citation
-      # *forms*, the test counts stated in the README and on the site, and the
-      # shape of every table in the repository are all checked here. Each says
-      # in its own output which half it skipped, because a guard that skips in
-      # silence reads exactly like one that passed (D228).
+      # concepts/ is gitignored, so check-citations and check-concepts run only their other half here, and
+      # say so in their output.
       - run: cargo run -q -p xtask -- check-all
 
   features:
@@ -227,8 +199,7 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      # `serde` is optional and gates real code in both crates; a build without
-      # it is the one downstream users on constrained targets will attempt.
+      # `serde` is optional and gates real code in both crates.
       - run: cargo check -p ${{ matrix.crate }} --no-default-features
       - run: cargo check -p ${{ matrix.crate }} --all-features
 
@@ -250,10 +221,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4
-      # `csmsd` compiles the module in with `include_bytes!`, so the committed
-      # asset is what every receipt serves. Rebuilt here from source in the same
-      # pinned container `just wasm` uses locally, and a module that differs
-      # from the committed one is a verifier nobody reviewed.
+      # csmsd serves the committed module. This rebuilds it in the same pinned container and compares.
       - run: cp services/csmsd/assets/emob_verify.wasm "$RUNNER_TEMP/committed.wasm"
       - run: just wasm
       - run: git diff --exit-code services/csmsd/assets/emob_verify.wasm

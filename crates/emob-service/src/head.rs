@@ -1,20 +1,15 @@
 //! The signed journal head: what closes the end of the chain.
 //!
-//! # Why a journal signs where it ends
+//! [`crate::journal`]'s chain cannot show that its last records were cut off. So after
+//! every append the [`crate::journal::Store`] signs its head (position and digest) with
+//! the daemon's Ed25519 key, keeps it beside the journal as `head.note`, and serves it at
+//! `GET /v1/<name>/head` for a [`crate::witness`]. At start it refuses a journal shorter
+//! than the head it signed, and one whose record at that position is another.
 //!
-//! [`crate::journal`] proves nothing was rewritten and nothing removed from
-//! the middle, and cannot prove nothing was removed from the end: a journal
-//! with its last record cut off is the file a process killed mid-append
-//! leaves. So after **every** append the [`crate::journal::Store`] signs its
-//! head — position and digest — with the daemon's Ed25519 key, keeps it beside
-//! the journal as `head.note`, and serves it at `GET /v1/<name>/head` for a
-//! [`crate::witness`]. At start it refuses a journal shorter than the head it
-//! signed, and one whose record at that position is not the one it signed.
+//! # Format
 //!
-//! # The format is a C2SP signed note
-//!
-//! A [checkpoint]-shaped note — origin, size, base64 hash — with one signature
-//! line, readable with `curl` and checkable by any signed-note verifier:
+//! A C2SP signed note in the [checkpoint] shape: origin, size, base64 hash and one
+//! signature line, checkable by any signed-note verifier:
 //!
 //! ```text
 //! emob/csmsd
@@ -24,9 +19,8 @@
 //! — emob/csmsd GrH0…==
 //! ```
 //!
-//! The verifier key is the note format's own: `<name>+<key hash>+<base64(0x01
-//! ‖ public key)>`. Ed25519 is `aws-lc-rs`'s, which rustls already links — not
-//! a second `RustCrypto` generation (D304).
+//! The verifier key is the note format's own:
+//! `<name>+<key hash>+<base64(0x01 ‖ public key)>`.
 //!
 //! [checkpoint]: https://c2sp.org/tlog-checkpoint
 
@@ -360,9 +354,9 @@ impl Latest {
 /// The response header carrying the verifier key.
 pub const VERIFIER_HEADER: &str = "emob-verifier-key";
 
-/// `GET /v1/<daemon>/head`: the last signed note, `text/plain`, with its
-/// verifier key in [`VERIFIER_HEADER`]. Mount it inside
-/// [`crate::serve::operator_only`] like every read model (SR-103).
+/// `GET /v1/<daemon>/head`: the last signed note, `text/plain`, with its verifier key in
+/// [`VERIFIER_HEADER`]. Mount it inside [`crate::serve::operator_only`] like every read
+/// model.
 pub fn router(daemon: &str, latest: Latest) -> axum::Router {
     axum::Router::new().route(
         &format!("/v1/{daemon}/head"),
@@ -403,9 +397,8 @@ mod tests {
         dir.join("testd")
     }
 
-    /// The signed-note example `golang.org/x/mod/sumdb/note` documents: a
-    /// note and keys somebody else wrote, so the format is measured against
-    /// its own reference rather than against this module's signer.
+    /// The signed-note example `golang.org/x/mod/sumdb/note` documents: a note and keys
+    /// somebody else wrote.
     #[test]
     fn sr_097_the_note_format_is_the_reference_ones() {
         let seed = B64

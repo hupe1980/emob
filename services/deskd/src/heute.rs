@@ -1,17 +1,13 @@
 //! Heute: what needs a person today, from what the daemons said.
 //!
-//! A queue, not a dashboard. The one figure the estate is judged by is the
-//! charging success rate; everything below it is something a person can act on
-//! today: a session the chain refused, a station gone quiet, a record a partner
-//! has not taken, an invoice its recipient has not accepted, a duty that starts
-//! within ninety days. A daemon that did not answer is named, with since when
-//! and by class only, rather than looking calm (SR-053, SR-054).
+//! It shows the charging success rate and below it what a person can act on: a session the
+//! chain refused, a silent station, a record a partner has not taken, an invoice its recipient
+//! has not accepted, a duty that starts within ninety days. A daemon that did not answer is
+//! named, with since when.
 //!
-//! Nothing here decides. The rate is `emob-session`'s tally, folded by `csmsd`;
-//! the findings and their paragraphs are `emob-eichrecht`'s; the duties are the
-//! calendar's. The daemons serve the newest [`ROWS`] of each list with its total
-//! and a cursor (SR-055), and a cursor is a number or the request is refused
-//! (SR-095).
+//! Nothing here decides. The rate is `emob-session`'s tally, folded by `csmsd`; the findings
+//! are `emob-eichrecht`'s; the duties are the calendar's. The daemons serve the newest [`ROWS`]
+//! of each list with its total and a cursor, and a cursor that is not a number is refused.
 
 use emob_core::TimeZone;
 use emob_core::obligation::{self, Scope};
@@ -23,7 +19,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::api::Text;
 use crate::fetch::{Source, Why};
-use crate::model::{self, AgentHold, Billd, NetworkShare, Page, Publication, Roamd, Station};
+use crate::model::{
+    self, AgentHold, Billd, ExpiringCertificate, NetworkShare, Page, Publication, Roamd, Station,
+};
 use crate::why::{self, Explanation};
 
 /// The most rows one list shows; the rest is a count and a cursor.
@@ -45,11 +43,15 @@ pub struct Snapshot {
     pub roamd: Source<Roamd>,
     /// A configured dynamic publisher and its direct receipt evidence.
     pub publication: Option<Source<Publication>>,
+    /// The agents, when the estate has any.
+    pub agents: Option<Reading<crate::agents::Agents>>,
+    /// The sites a grid operator may limit.
+    pub sites: Vec<crate::sites::ControlledSite>,
     /// Now.
     pub now: time::OffsetDateTime,
     /// The zone the desk tells the time in.
     pub zone: TimeZone,
-    /// What the witness holds about each daemon's journal (spec 008).
+    /// What the witness holds about each daemon's journal.
     pub journals: Vec<Seen>,
 }
 
@@ -66,6 +68,8 @@ pub struct Cursors {
     pub consignments: Option<u64>,
     /// Handovers older than this position.
     pub handovers: Option<u64>,
+    /// Proposed cancellations from this offset on.
+    pub cancellations: Option<u64>,
     /// Shared cards older than this position.
     pub collisions: Option<u64>,
     /// Stations an agent's call holds, older than this position.
@@ -94,7 +98,7 @@ pub enum Reading<T> {
 }
 
 impl<T> Reading<T> {
-    fn of<S>(source: Source<S>, view: impl FnOnce(S) -> T) -> Self {
+    pub(crate) fn of<S>(source: Source<S>, view: impl FnOnce(S) -> T) -> Self {
         match source {
             Source::Up(value) => Self::Up { view: view(value) },
             Source::Down { since, why } => Self::Down {
@@ -113,7 +117,7 @@ impl<T> Reading<T> {
     }
 }
 
-/// The class of a failure, never the request or the body (SR-053).
+/// The class of a failure, never the request or the body.
 fn class(why: Why) -> Text {
     Text::of(|lang| match why {
         Why::NoAnswer => lang.pick("keine Antwort", "no answer").to_owned(),
@@ -145,6 +149,10 @@ pub struct Today {
     pub roamd: Reading<Roamd>,
     /// The delivery to Mobilithek, when a publisher is configured.
     pub publication: Option<Reading<Publication>>,
+    /// What the agents did and leave to a person, when the estate has any.
+    pub agents: Option<Reading<crate::agents::Agents>>,
+    /// The sites under a grid operator's limit, and those that need somebody.
+    pub sites: Vec<crate::sites::SiteToday>,
     /// The duties that start soon.
     pub duties: Vec<Duty>,
     /// The journals, as the witness holds them.
@@ -170,6 +178,14 @@ pub struct Fleet {
     pub networks: Vec<NetworkShare>,
     /// Agents' commands no station has answered.
     pub agent_holds: Page<AgentHold>,
+    /// Stations whose certificate is on P-256 still.
+    pub p256: u64,
+    /// Station certificates that expire within 30 days.
+    pub certificates: Page<ExpiringCertificate>,
+    /// What the THG-Quote needs before its next deadline.
+    pub quota: Option<crate::quota::QuotaReminder>,
+    /// The closed feed-back months that wait for somebody, one per site.
+    pub feed_back: Vec<crate::feed_back::FeedBackReminder>,
 }
 
 /// The rate over a span of days.
@@ -301,7 +317,7 @@ pub struct Journal {
     pub alarm: Option<Alarm>,
 }
 
-/// A head that went wrong (SR-098).
+/// A head that went wrong.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct Alarm {
     /// The word.
@@ -360,6 +376,10 @@ fn fleet(csmsd: model::Csmsd) -> Fleet {
         silent: page(csmsd.silent, |station| station),
         networks: csmsd.networks,
         agent_holds: page(csmsd.agent_holds, |hold| hold),
+        p256: csmsd.certificates.p256,
+        certificates: page(csmsd.certificates.expiring, |row| row),
+        quota: csmsd.quota,
+        feed_back: csmsd.feed_back,
     }
 }
 
@@ -384,9 +404,12 @@ fn billing(mut billd: Billd, access: OperatorAccess) -> Billd {
         .sort_by_key(|document| !matches!(document.submission, model::Submission::Rejected { .. }));
     if access.can_finance() {
         billd.handovers.items.truncate(ROWS);
+        billd.cancellations.items.truncate(ROWS);
     } else {
         billd.handovers.items.clear();
         billd.handovers.older = None;
+        billd.cancellations.items.clear();
+        billd.cancellations.older = None;
     }
     billd
 }
@@ -473,6 +496,10 @@ pub fn today(snapshot: Snapshot) -> Today {
         publication: snapshot
             .publication
             .map(|source| Reading::of(source, |state| state)),
+        agents: snapshot.agents,
+        sites: (snapshot.sites.into_iter())
+            .filter_map(crate::sites::today)
+            .collect(),
         duties: duties(date),
         journals: snapshot.journals.into_iter().map(journal).collect(),
     }

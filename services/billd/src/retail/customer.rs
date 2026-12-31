@@ -48,10 +48,14 @@ struct ChargingSession {
     ended_at: time::OffsetDateTime,
     agreement: String,
     source: String,
+    /// For energy the car fed back: what it earned, in EUR. `kwh` is what was
+    /// fed back then.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    earned: Option<String>,
     /// The receipt link of a session at emob's own point.
     #[serde(skip_serializing_if = "Option::is_none")]
     receipt: Option<String>,
-    /// The partner CPO whose point it was (spec 043).
+    /// The partner CPO whose point it was.
     #[serde(skip_serializing_if = "Option::is_none")]
     cpo: Option<String>,
     /// The partner's signed values that verified, for transparency software.
@@ -118,7 +122,16 @@ impl Access {
                     {
                         return None;
                     }
-                    Some(trusted_receipt(received.receipt.as_deref()?, prefix)?)
+                    let receipt = received
+                        .receipt
+                        .as_deref()
+                        .and_then(|url| trusted_receipt(url, prefix));
+                    // A discharge may be delivered before its session's receipt
+                    // is filed; the row of the draw links it.
+                    if receipt.is_none() && received.feed_back.is_none() {
+                        return None;
+                    }
+                    receipt
                 };
                 Some((grant, key, receipt, received))
             })
@@ -129,9 +142,13 @@ impl Access {
             .map(|(grant, key, receipt, received)| ChargingSession {
                 point: received.cdr.evse_id.clone(),
                 kwh: received.cdr.total_energy.kwh().normalize().to_string(),
-                ended_at: received.cdr.ended_at.to_offset(time::UtcOffset::UTC),
+                ended_at: on_the_clock(state.zone(), received.cdr.ended_at),
                 agreement: grant.agreement.clone(),
                 source: key.clone(),
+                earned: received
+                    .feed_back
+                    .as_ref()
+                    .map(|credit| super::money(credit.amount.amount())),
                 receipt: receipt.map(str::to_owned),
                 cpo: received.roamed.as_ref().map(|r| r.cpo.to_string()),
                 signed_values: received.signed_values.clone(),
@@ -142,6 +159,12 @@ impl Access {
             next_page: more_receipts.then(|| index.saturating_add(1)),
         }
     }
+}
+
+/// The instant with the offset the billing time zone had.
+fn on_the_clock(zone: &emob_core::TimeZone, at: time::OffsetDateTime) -> time::OffsetDateTime {
+    time::UtcOffset::from_whole_seconds(zone.local(at).offset_seconds)
+        .map_or(at, |offset| at.to_offset(offset))
 }
 
 async fn authorize<J: Journal>(

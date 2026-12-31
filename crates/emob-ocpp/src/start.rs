@@ -1,22 +1,21 @@
 //! The charging profile a remote start on a feeder carries.
 //!
-//! `emob_smart::Feeder::admit` decides what a start may draw and how long it waits. This is
-//! the crossing onto OCPP, in each version a station speaks:
+//! `emob_smart::Feeder::admit` decides what a start may draw and how long it waits. This is the
+//! crossing onto OCPP, in each version a station speaks:
 //!
-//! - **Purpose `TxProfile`, no transaction id.** The CSMS may put a profile in the start
-//!   request; its purpose is `TxProfile` and its `transactionId` is not set
-//!   `[OCPP 2.0.1 F01.FR.08]` `[OCPP 2.0.1 F01.FR.09]` `[OCPP 2.0.1 F01.FR.11]`. 1.6's
-//!   `RemoteStartTransaction` carries the same `TxProfile`.
-//! - **`Relative`**: the schedule runs from the start of the transaction, whenever the
-//!   driver plugs in.
-//! - **The delay.** OCPP 2.1 has `randomizedDelay`, which delays every period but the first
-//!   by a random time up to it; a delayed *start* is therefore a first period at zero
-//!   `[OCPP 2.1 K01.FR.96]`, and the station draws. 1.6 and 2.0.1 have no such field, so the
-//!   delay emob drew is the length of the first period at zero.
+//! - Purpose `TxProfile` without a `transactionId` `[OCPP 2.0.1 F01.FR.08]`
+//!   `[OCPP 2.0.1 F01.FR.09]` `[OCPP 2.0.1 F01.FR.11]`. 1.6's `RemoteStartTransaction` carries
+//!   the same `TxProfile`.
+//! - `Relative`: the schedule runs from the start of the transaction, whenever the driver plugs
+//!   in.
+//! - The delay. OCPP 2.1 has `randomizedDelay`, which delays every period but the first by a
+//!   random time up to it. A delayed *start* is therefore a first period at zero
+//!   `[OCPP 2.1 K01.FR.96]`, and the station draws the time. 1.6 and 2.0.1 have no such field,
+//!   so emob draws it as the length of the first period.
 //!
 //! A station that cannot accept the profile answers `Rejected` `[OCPP 2.0.1 F01.FR.26]`, and
-//! the start is refused; a station without smart charging ignores it and answers `Accepted`
-//! `[OCPP 2.0.1 F01.FR.12]`, which is why a feeder lists only stations declared smart.
+//! the start is refused. A station without smart charging ignores it and answers `Accepted`
+//! `[OCPP 2.0.1 F01.FR.12]`, so a feeder lists only stations declared smart.
 
 use emob_smart::Admission;
 use ocpp_kit::{v1_6, v2_0_1, v2_1};
@@ -39,9 +38,8 @@ pub struct StartProfile {
 }
 
 impl StartProfile {
-    /// The profile for an admission, under the station's profile id `id`, with the feeder's
-    /// delay window. `None` for a full feeder, and for a limit OCPP's decimal cannot carry
-    /// exactly: a limit rounded on the way out is one nobody set.
+    /// The profile for an admission, under the station's profile id `id`, with the feeder's delay
+    /// window. `None` for a full feeder, and for a limit OCPP's decimal cannot carry exactly.
     #[must_use]
     pub fn of(admission: &Admission, id: i32, window_seconds: u32) -> Option<Self> {
         let Admission::Start {

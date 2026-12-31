@@ -1,14 +1,15 @@
 //! What `/api` answers: a typed view, or a typed refusal.
 //!
-//! The desk in the browser decides nothing. A handler reads the daemon that
-//! owns the fact, checks that the answer is the one asked for, and returns it as
-//! a view; an answer that fails a check is a [`Problem`], never half a view. A
-//! refusal carries a code the desk has words for and, where the owner gave one,
-//! its reason. It never carries a request, a header or a body (SR-053, SR-468).
+//! A handler reads the daemon that owns the fact, checks that the answer is the one asked for,
+//! and returns it as a view. An answer that fails a check is a [`Problem`], never half a view.
+//! A refusal carries a code the desk has words for and, where the owner gave one, its reason;
+//! never a request, a header or a body.
+
+use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{FromRequest, FromRequestParts, Query, Request};
+use axum::extract::{FromRequest, FromRequestParts, Query, Request, State};
 use axum::http::request::Parts;
 use axum::http::{Method, StatusCode, header};
 use axum::middleware::Next;
@@ -19,6 +20,7 @@ use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use crate::Page;
 use crate::fetch::Why;
 
 /// A view or a refusal.
@@ -47,16 +49,20 @@ impl Text {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Code {
+    /// Nobody is signed in: the session here is over.
+    SignedOut,
+    /// The provider gives this person no role at this desk.
+    NoRole,
+    /// The identity provider does not answer.
+    SignInUnavailable,
     /// This account may not do that.
     ReadOnly,
     /// The request did not start on this desk.
     OtherOrigin,
     /// The input is not one the desk sends.
     Invalid,
-    /// The owner refused the operator's own credential.
+    /// The owner does not let this person do that.
     Denied,
-    /// The owner refused the desk's read credential.
-    DeskDenied,
     /// Nothing under that reference.
     NotFound,
     /// The state changed since the review.
@@ -145,16 +151,7 @@ impl Problem {
         Self::new(StatusCode::BAD_GATEWAY, Code::Unavailable).from(owner)
     }
 
-    /// A read with the desk's own credential failed.
-    #[must_use]
-    pub const fn read(owner: &'static str, why: Why) -> Self {
-        match why {
-            Why::Refused => Self::new(StatusCode::BAD_GATEWAY, Code::DeskDenied).from(owner),
-            other => Self::asked(owner, other),
-        }
-    }
-
-    /// A call with the operator's own credential failed.
+    /// A call failed.
     #[must_use]
     pub const fn asked(owner: &'static str, why: Why) -> Self {
         match why {
@@ -207,7 +204,7 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for Body<T> {
 }
 
 /// The query, typed: a cursor is a number or the request is refused, and
-/// nothing else of the address goes anywhere (SR-095).
+/// nothing else of the address goes anywhere.
 pub struct Params<T>(pub T);
 
 impl<S: Send + Sync, T: DeserializeOwned> FromRequestParts<S> for Params<T> {
@@ -221,50 +218,30 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequestParts<S> for Params<T> {
     }
 }
 
-/// The signed-in operator, whose own credential a call is forwarded with
-/// (SR-147): never the desk's read token.
-pub struct Operator {
-    /// What this credential may do.
-    pub access: OperatorAccess,
-    /// The credential.
-    pub token: String,
-}
-
-fn operator(parts: &Parts, may: impl Fn(OperatorAccess) -> bool) -> Result<Operator, Problem> {
-    let denied = Problem::new(StatusCode::FORBIDDEN, Code::ReadOnly);
-    let access = parts
+fn granted(parts: &Parts, may: impl Fn(OperatorAccess) -> bool) -> Result<OperatorAccess, Problem> {
+    parts
         .extensions
         .get::<OperatorAccess>()
         .copied()
-        .unwrap_or_default();
-    if !may(access) {
-        return Err(denied);
-    }
-    crate::stations::operator_token(&parts.headers)
-        .map(|token| Operator { access, token })
-        .ok_or(denied)
+        .filter(|access| may(*access))
+        .ok_or(Problem::new(StatusCode::FORBIDDEN, Code::ReadOnly))
 }
 
 macro_rules! grant {
     ($(#[$doc:meta])* $name:ident, $may:expr) => {
         $(#[$doc])*
-        pub struct $name(pub Operator);
+        pub struct $name(pub OperatorAccess);
 
         impl<S: Send + Sync> FromRequestParts<S> for $name {
             type Rejection = Problem;
 
             async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Problem> {
-                operator(parts, $may).map(Self)
+                granted(parts, $may).map(Self)
             }
         }
     };
 }
 
-grant!(
-    /// Any signed-in operator, for a read under their own name.
-    Reader,
-    |_| true
-);
 grant!(
     /// An operator with the write grant.
     Writer,
@@ -281,16 +258,21 @@ grant!(
     |access| access.can_write() && access.can_finance()
 );
 grant!(
+    /// An operator with the write or the finance grant.
+    FinanceOrWriter,
+    |access| access.can_write() || access.can_finance()
+);
+grant!(
     /// An operator entrusted with erasure.
     Privacy,
     OperatorAccess::can_privacy
 );
 
 /// Every call that is not a read comes from this desk and carries JSON, so no
-/// other site and no HTML form can start one (SR-148, SR-157, SR-469).
-pub(crate) async fn guard(request: Request, next: Next) -> Response {
+/// other site and no HTML form can start one.
+pub(crate) async fn guard(State(page): State<Arc<Page>>, request: Request, next: Next) -> Response {
     if !matches!(*request.method(), Method::GET | Method::HEAD) {
-        if !crate::stations::same_origin(request.headers()) {
+        if !page.gate.sessions.same_origin(request.headers()) {
             return Problem::new(StatusCode::FORBIDDEN, Code::OtherOrigin).into_response();
         }
         let json = request
@@ -378,12 +360,26 @@ mod tests {
             crate::finance::MonthLines,
             crate::finance::CreditDecision,
             crate::finance::HandoverList,
+            crate::model::Page<crate::finance::InvoiceRow>,
+            crate::finance::InvoiceView,
+            crate::finance::CancellationPreview,
+            crate::finance::Cancelled,
             crate::customer_access::Invitation,
             crate::customer_access::CustomerAccess,
             crate::customer_erasure::ErasureRequests,
             crate::customer_erasure::Erasure,
             crate::roaming::Roaming,
             crate::reliability::Reliability,
+            crate::feed_back::FeedBackView,
+            crate::feed_back::PlanForm,
+            crate::feed_back::GridValues,
+            crate::feed_back::FeedBackMonth<Text>,
+            crate::quota::QuotaYear,
+            crate::quota::Supply,
+            crate::quota::VehicleForm,
+            crate::quota::Sent,
+            crate::sites::Sites,
+            crate::sites::ControlledSite,
         ];
         let definitions = generator.take_definitions(true);
         let now = serde_json::to_string_pretty(&serde_json::json!({
@@ -417,7 +413,6 @@ mod tests {
         ] {
             assert_eq!(Problem::confirmed("empd", Why::Status(status)).code, code);
         }
-        assert_eq!(Problem::read("empd", Why::Refused).code, Code::DeskDenied);
         assert_eq!(Problem::asked("empd", Why::Refused).code, Code::Denied);
     }
 

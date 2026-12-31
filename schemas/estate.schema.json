@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "emob estate",
-  "description": "The whole estate: every section any daemon reads (spec 012).\n\nThe daemons keep their own narrower views — a malformed tariff does not\nstop `empd` — and this one is what `cargo xtask check` and the published JSON\nSchema describe. A section no daemon reads is refused here, so\n`[[subscriber]]` for `[[subscribers]]` is a refusal and not a silence.",
+  "description": "The whole estate: every section any daemon reads.\n\n`cargo xtask check` and the published JSON Schema describe this one; each daemon reads\na narrower view. A section no daemon reads is refused, so `[[subscriber]]` for\n`[[subscribers]]` is an error.",
   "type": "object",
   "properties": {
     "deployment": {
@@ -25,6 +25,20 @@
       "type": "array",
       "items": {
         "$ref": "#/$defs/FeederSpec"
+      }
+    },
+    "sites": {
+      "description": "The sites a grid operator may limit under § 14a `EnWG` (`sited`).",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/SiteSpec"
+      }
+    },
+    "feed_back": {
+      "description": "The points where a car may feed energy back (`csmsd`).",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/FeedBackSpec"
       }
     },
     "security": {
@@ -61,7 +75,7 @@
       "default": []
     },
     "external_points": {
-      "description": "Partner CPOs' points a provider plan may be offered at (spec 043).",
+      "description": "Partner CPOs' points a provider plan may be offered at.",
       "type": "array",
       "items": {
         "$ref": "#/$defs/ExternalPoint"
@@ -119,12 +133,16 @@
         "$ref": "#/$defs/CardStock"
       }
     },
-    "operators": {
-      "description": "Who may read and act.",
-      "type": "array",
-      "items": {
-        "$ref": "#/$defs/Operator"
-      }
+    "staff": {
+      "description": "Where the operator's staff sign in, and what their roles allow.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Staff"
+        },
+        {
+          "type": "null"
+        }
+      ]
     },
     "agents": {
       "description": "Agents that reach a station through `csmsd`'s gate.",
@@ -132,6 +150,17 @@
       "items": {
         "$ref": "#/$defs/Agent"
       }
+    },
+    "agentd": {
+      "description": "`agentd`, which runs the agents emob brings.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Agentd"
+        },
+        {
+          "type": "null"
+        }
+      ]
     },
     "csms": {
       "description": "The OCPP listener.",
@@ -238,6 +267,10 @@
           "type": "null"
         }
       ]
+    },
+    "quota": {
+      "description": "Announcements for the THG-Quote newer than this version knows (`csmsd`).",
+      "$ref": "#/$defs/Quota"
     }
   },
   "additionalProperties": false,
@@ -357,7 +390,7 @@
           "$ref": "#/$defs/Location"
         },
         "receipt_display_minutes": {
-          "description": "How many minutes (1–15) the station's display shows the receipt link\nafter a session — `csmsd` sends it as `SetDisplayMessage`\n`[OCPP 2.0.1 Part 2 §O]` (spec 011). Absent is off: a screen is public,\nand the next person at it can read the link.",
+          "description": "How many minutes (1–15) the station's display shows the receipt link after a\nsession, sent as `SetDisplayMessage` `[OCPP 2.0.1 Part 2 §O]`. Absent is off: the\ndisplay is public, and the next person at it can read the link.",
           "type": [
             "integer",
             "null"
@@ -375,8 +408,19 @@
           ],
           "default": null
         },
+        "register": {
+          "description": "Its entry in the Bundesnetzagentur's register. Without it a public\npoint's kilowatt-hours do not count towards the THG-Quote.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RegisterEntry"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "show_price": {
-          "description": "Whether its display shows the price and the Preisstand — and on OCPP\n2.1 the price page's code — sent after every boot, one message per\ntariff version over that version's window (spec 015). OCPP 1.6 has no\ndisplay message.",
+          "description": "Whether its display shows the price and the Preisstand, and on OCPP 2.1 the price\npage's code. `csmsd` sends one message per tariff version after every boot, over\nthat version's window. OCPP 1.6 has no display message.",
           "type": "boolean"
         }
       },
@@ -473,6 +517,31 @@
         "time_zone"
       ]
     },
+    "RegisterEntry": {
+      "description": "A point's entry in the Bundesnetzagentur's register of charge points.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "description": "The id the register gave it (Ladeeinrichtungs-ID).",
+          "type": "string"
+        },
+        "notified": {
+          "description": "The day its commissioning was notified `[LSV26 §4(1)]`.",
+          "type": "string",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        },
+        "published": {
+          "description": "Whether it is published there, or the operator consented to it\n`[38k §6(3) Nr. 1]`.",
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "notified"
+      ]
+    },
     "FeederSpec": {
       "description": "A feeder the grid operator limits, and the stations on it.\n\nA start at one of these stations is admitted only into the power free under\n`rating_kw` less `margin_percent`, and waits a random delay of up to\n`delay_seconds` (`emob_smart::Feeder`). List only stations that do smart charging: one\nwithout it ignores the start's profile and still answers `Accepted`\n`[OCPP 2.0.1 F01.FR.12]`.",
       "type": "object",
@@ -513,6 +582,239 @@
         "id",
         "rating_kw",
         "stations"
+      ]
+    },
+    "SiteSpec": {
+      "description": "`[[sites]]`: the stations behind one low-voltage connection, and the control\nbox that limits them.\n\nOne `sited` runs per site, at the site: it has the site's own certificate,\njournal and token, so a box that is lost or fails concerns one site.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "description": "Its short name: lowercase letters, digits and `-`, 1 to 32. `SITED_SITE`\nnames it when the estate has more than one.",
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{0,31}$"
+        },
+        "name": {
+          "description": "What people call it.",
+          "type": "string"
+        },
+        "connection_kw": {
+          "description": "What the whole site is connected at, in kW.",
+          "type": "string",
+          "pattern": "^\\d+(\\.\\d+)?$"
+        },
+        "failsafe_kw": {
+          "description": "The power held while the control box is silent, in kW\n(`failsafeConsumptionActivePowerLimit` `[LPC-021]`). The site's\nMindestleistung `[BK6-22-300 Ziff. 4.5]` when it is not given, and never\nless. The control box may write another.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^\\d+(\\.\\d+)?$",
+          "default": null
+        },
+        "failsafe_hours": {
+          "description": "How long it is held before the site runs on its own again, 2 to 24 hours\n`[LPC-022]`.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 2,
+          "maximum": 24,
+          "default": 2
+        },
+        "stations": {
+          "description": "Its charge points, in the order they are served when power is short\n`[BK6-22-300 Ziff. 4.5.2]`.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SiteStation"
+          }
+        },
+        "url": {
+          "description": "`sited`'s address, where the desk reads it.",
+          "type": "string"
+        },
+        "token_env": {
+          "description": "The variable holding the token this site's `sited` presents to `csmsd`.\nIt opens this site's stations and nothing else, so every site has its\nown.",
+          "$ref": "#/$defs/EnvRef"
+        },
+        "eebus": {
+          "description": "The EEBUS side: this controller's identity and the control box.",
+          "$ref": "#/$defs/Eebus"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "name",
+        "connection_kw",
+        "stations",
+        "url",
+        "token_env",
+        "eebus"
+      ]
+    },
+    "SiteStation": {
+      "description": "One charge point of a site.",
+      "type": "object",
+      "properties": {
+        "identity": {
+          "description": "The OCPP identity of a `[[stations]]` entry that is not publicly\naccessible.",
+          "type": "string"
+        },
+        "control": {
+          "description": "How the grid operator reaches it `[BK6-22-300 Ziff. 4.4]`: `ems` through\nthe site's one setpoint, `direct` with a setpoint of its own. It decides\nthe Mindestleistung.",
+          "type": "string",
+          "enum": [
+            "ems",
+            "direct"
+          ],
+          "default": "ems"
+        },
+        "phases": {
+          "description": "On how many phases it is wired.",
+          "type": "integer",
+          "format": "uint8",
+          "minimum": 1,
+          "maximum": 3,
+          "default": 3
+        },
+        "switches_to_one_phase": {
+          "description": "Whether it can change to one phase while charging, which takes its lowest\npower from 4.14 kW to 1.38 kW.",
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "identity"
+      ]
+    },
+    "EnvRef": {
+      "description": "The name of an environment variable that holds a secret.",
+      "type": "string"
+    },
+    "Eebus": {
+      "description": "The EEBUS side of a site.",
+      "type": "object",
+      "properties": {
+        "listen": {
+          "description": "Where the control box connects (SHIP, TCP).",
+          "type": "string"
+        },
+        "certificate": {
+          "description": "This controller's certificate, PEM, relative to the estate file.\n`sited identity` writes it and prints its SKI for the installer.",
+          "type": "string"
+        },
+        "key": {
+          "description": "Its private key, PEM, readable by `sited` alone.",
+          "type": "string"
+        },
+        "control_box_ski": {
+          "description": "The SKI printed on the control box: 40 hexadecimal digits, spaces\nallowed. No other peer is admitted.",
+          "type": "string"
+        },
+        "announce": {
+          "description": "Whether the controller announces itself on the local network, so that the\ncontrol box finds it.",
+          "type": "boolean",
+          "default": true
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "listen",
+        "certificate",
+        "key",
+        "control_box_ski"
+      ]
+    },
+    "FeedBackSpec": {
+      "description": "`[[feed_back]]`: bidirectional points behind one grid connection.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "description": "Its short name: lowercase letters, digits and `-`, 1 to 32.",
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{0,31}$"
+        },
+        "name": {
+          "description": "What people call it.",
+          "type": "string"
+        },
+        "stations": {
+          "description": "The OCPP identities of its bidirectional stations. Each speaks OCPP 2.1:\nthe versions before it cannot ask a car to feed back.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "metering_concept": {
+          "description": "The metering concept the grid operator approved. Without one the energy\nis recorded and shown, and nobody is paid for it.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MeteringConcept"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "plan_token_env": {
+          "description": "The variable holding the token of an energy management system that sets\nthis site's plan. Without one only the staff set it.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EnvRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "name",
+        "stations"
+      ]
+    },
+    "MeteringConcept": {
+      "description": "What the operator declares about a site's meters `[MiSpeL]`.\n\nA declaration, not a finding: which quantities the grid operator accepts at\nthis connection is decided by its approval.",
+      "type": "object",
+      "properties": {
+        "reference": {
+          "description": "The grid operator's reference of the approval.",
+          "type": "string"
+        },
+        "approved_on": {
+          "description": "The day it was approved. A car that fed back before is not paid.",
+          "type": "string",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        },
+        "formelsatz": {
+          "description": "`A2`: a meter behind the points beside the grid meter. `A11`: the grid\nmeter alone, where nothing else generates `[MiSpeL A1 4.1.2, 10.3.1]`.",
+          "type": "string",
+          "pattern": "^(A2|A11)$"
+        },
+        "assigned_from": {
+          "description": "The first day the installation is assigned on this basis\n`[MiSpeL Tenor 5]`.",
+          "type": "string",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        },
+        "first_assignment": {
+          "description": "Whether that is the first assignment of a new installation, the only one\nthat may start inside a month `[MiSpeL A1 11]`.",
+          "type": "boolean",
+          "default": false
+        },
+        "operator_consent": {
+          "description": "Whether the grid and metering operators consented, which the rules need\nuntil 30.09.2027 `[MiSpeL Tenor 9]`.",
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "reference",
+        "approved_on",
+        "formelsatz",
+        "assigned_from"
       ]
     },
     "Security": {
@@ -649,7 +951,7 @@
           "pattern": "^[A-Z]{3}$"
         },
         "time_zone": {
-          "description": "The IANA zone its times are read in (D175).",
+          "description": "The IANA zone its times are read in.",
           "type": "string"
         },
         "energy": {
@@ -689,8 +991,17 @@
           "pattern": "^\\d+(\\.\\d+)?$",
           "default": null
         },
+        "feed_back": {
+          "description": "What the driver is paid per kWh the car feeds back, when the tariff pays\nfor it. It needs `[billing] feed_back_vat`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^\\d+(\\.\\d+)?$",
+          "default": null
+        },
         "valid_from": {
-          "description": "From when this version is in force (RFC 3339, on a quarter hour) —\nspec 015. A tariff id may appear once per version; the version without\none has always been in force, and each version ends where the next\nbegins.",
+          "description": "From when this version is in force (RFC 3339, on a quarter hour).\n\nA tariff id may appear once per version. The version without `valid_from` has\nalways been in force, and each version ends where the next begins.",
           "type": [
             "string",
             "null"
@@ -915,6 +1226,17 @@
             }
           ]
         },
+        "account_system": {
+          "description": "Where the account system keeps what it owes; without it, its invoices\nare not handed over.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PartnerAccount"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "register": {
           "description": "Register with it from this side: its versions URL and the Token A it\nhanded over out of band. Without it, the partner registers with emob.",
           "anyOf": [
@@ -948,10 +1270,6 @@
           "const": "emsp"
         }
       ]
-    },
-    "EnvRef": {
-      "description": "The name of an environment variable that holds a secret.",
-      "type": "string"
     },
     "Billing": {
       "description": "The party details an invoice needs.",
@@ -1038,6 +1356,29 @@
         "iban"
       ]
     },
+    "PartnerAccount": {
+      "description": "A partner's contract account at the account system.",
+      "type": "object",
+      "properties": {
+        "account": {
+          "description": "The contract account (Vertragskonto) that owes the invoices.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "contract": {
+          "description": "The contract they are owed under: `emob:partner/<id>`. The account\nsystem takes from emob only what is emob's own.",
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^emob:[a-z][a-z0-9-]*/\\S+$"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "account",
+        "contract"
+      ]
+    },
     "Registering": {
       "description": "`register` on a partner: where emob starts the OCPI registration.",
       "type": "object",
@@ -1065,6 +1406,11 @@
           "description": "The invoice number series prefix.",
           "type": "string"
         },
+        "time_zone": {
+          "description": "The time zone of months, invoice dates and the year in an invoice number.",
+          "type": "string",
+          "default": "Europe/Berlin"
+        },
         "seller": {
           "description": "The CPO seller on partner invoices.",
           "$ref": "#/$defs/Billing"
@@ -1084,6 +1430,18 @@
           "description": "The standard VAT rate, in percent, where the energy is supplied.",
           "type": "string",
           "pattern": "^-?\\d+(\\.\\d+)?$"
+        },
+        "feed_back_vat": {
+          "description": "How energy a private person feeds back is taxed. Needed as soon as a\ntariff pays for it, and never assumed.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FeedBackVat"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         },
         "iban": {
           "description": "The operator's account, paid into by transfer (BT-84).",
@@ -1139,6 +1497,16 @@
         "vat_rate"
       ]
     },
+    "FeedBackVat": {
+      "description": "`[billing] feed_back_vat`: how energy a private person feeds back is taxed.\n\nNo default: whether the person acts as an entrepreneur is for a tax adviser.\nA driver who is one is owed a credit note of their own (Gutschrift)\n`[UStG §14(2)]`, which emob does not issue, so there is no word for it here.",
+      "oneOf": [
+        {
+          "description": "The drivers act outside a business: no VAT on what they are paid\n`[UStG §1(1) Nr. 1, §2(1)]`.",
+          "type": "string",
+          "const": "not_subject"
+        }
+      ]
+    },
     "InvoiceContact": {
       "description": "The seller's contact on an invoice (BG-6), which `XRechnung` requires.",
       "type": "object",
@@ -1164,7 +1532,7 @@
       ]
     },
     "InvoiceDelivery": {
-      "description": "`[billing.delivery]` — the operator system (ERP, Peppol provider) every\nissued invoice is handed to, signed (spec 010).",
+      "description": "`[billing.delivery]`: the operator system (ERP, Peppol provider) every issued invoice\nis handed to, signed.",
       "type": "object",
       "properties": {
         "url": {
@@ -1442,267 +1810,40 @@
         "uid"
       ]
     },
-    "Operator": {
-      "description": "`[[operators]]` — a named credential for estate reads and optional writes.",
+    "Staff": {
+      "description": "`[staff]`: the provider the operator's staff sign in at.\n\n`deskd` is its client. Every daemon checks a person's access token against\n`sign_in.audience` and reads their roles from it. An agent's token comes from\nthe same provider, for `agent_audience`.",
       "type": "object",
       "properties": {
-        "name": {
-          "description": "Who this is: the name every journal record and log line this operator\ncauses carries (`operator:<name>`), 1 to 64 of `[A-Za-z0-9*._:=+|@ -]`\nwith no surrounding spaces.",
-          "type": "string"
-        },
-        "token_env": {
-          "description": "The variable holding the bearer token.",
-          "$ref": "#/$defs/EnvRef"
-        },
-        "write": {
-          "description": "Permit named operator actions. Omit for read-only access.",
-          "type": "boolean",
-          "default": false
-        },
-        "finance": {
-          "description": "Permit finance reads: the handovers to the account system, the partner invoices, the credits.",
-          "type": "boolean",
-          "default": false
-        },
-        "privacy": {
-          "description": "Permit a named reviewer to erase customer portal access bindings.",
-          "type": "boolean",
-          "default": false
-        }
-      },
-      "additionalProperties": false,
-      "required": [
-        "name",
-        "token_env"
-      ]
-    },
-    "Agent": {
-      "description": "`[[agents]]`: an agent that reaches a station through `csmsd`'s gate.\n\nIts bearer token is good on `POST /v1/csmsd/agent/calls` and nowhere else;\nwhat it may ask for is the manifest's to say.",
-      "type": "object",
-      "properties": {
-        "name": {
-          "description": "Who this is: the name its journal records carry (`agent:<name>`), the\nmanifest's `metadata.name`. Lowercase letters, digits and `_`, 1 to 32.",
-          "type": "string",
-          "pattern": "^[a-z][a-z0-9_]{0,31}$"
-        },
-        "party": {
-          "description": "The party whose stations it may act on.",
-          "type": "string",
-          "pattern": "^[A-Z]{2}\\*?[A-Z0-9]{3}$"
-        },
-        "token_env": {
-          "description": "The variable holding its bearer token.",
-          "$ref": "#/$defs/EnvRef"
-        },
-        "key_file": {
-          "description": "The file holding its Ed25519 signing key: the 32-byte seed in hex.",
-          "type": "string"
-        },
-        "public_key": {
-          "description": "The key's public half in hex, as whoever verifies the records holds it.",
-          "type": "string",
-          "pattern": "^[0-9a-f]{64}$"
-        },
-        "manifest": {
-          "description": "The agentplane manifest that grants its tools.",
-          "type": "string"
-        }
-      },
-      "additionalProperties": false,
-      "required": [
-        "name",
-        "party",
-        "token_env",
-        "key_file",
-        "public_key",
-        "manifest"
-      ]
-    },
-    "Csms": {
-      "description": "`[csms]` — how `csmsd`'s OCPP listener is exposed.\n\nEvery path is relative to the estate file (see [`Csms::path`]).",
-      "type": "object",
-      "properties": {
-        "tls_cert": {
-          "description": "The server certificate chain, PEM.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "tls_key": {
-          "description": "Its private key, PEM.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "client_ca": {
-          "description": "The CA a profile-3 station's certificate must chain to, PEM.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "tls_terminated_by_proxy": {
-          "description": "TLS is terminated in front of `csmsd` by a proxy the operator runs.",
-          "type": "boolean",
-          "default": false
-        },
-        "max_connections": {
-          "description": "The most simultaneous station sessions.",
-          "type": "integer",
-          "format": "uint",
-          "minimum": 0,
-          "default": 1024
-        },
-        "messages_per_minute": {
-          "description": "The most messages one connection may send per minute.",
-          "type": "integer",
-          "format": "uint32",
-          "minimum": 0,
-          "default": 120
-        },
-        "idle_timeout_secs": {
-          "description": "How long a session may stay silent before it is closed.",
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0,
-          "default": 900
-        },
-        "plug_and_charge": {
-          "description": "The Plug & Charge ecosystems whose contracts `csmsd` accepts at\n`Authorize`. Empty: a forwarded contract certificate is refused.",
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/PlugAndChargePool"
-          }
-        },
-        "agent_store": {
-          "description": "The file the agents' signed records are kept in; required with `[[agents]]`.",
-          "type": [
-            "string",
-            "null"
-          ],
-          "default": null
-        },
-        "agent_actions_per_hour": {
-          "description": "The most actions agents may send one station in an hour.",
-          "type": "integer",
-          "format": "uint32",
-          "minimum": 0,
-          "default": 4
-        }
-      },
-      "additionalProperties": false
-    },
-    "PlugAndChargePool": {
-      "description": "`[[csms.plug_and_charge]]`: one Plug & Charge ecosystem (Hubject,\nGIREVE, `CharIN`, …) and the roots it publishes. A contract must reach one\nof *this* pool's roots `[V2G2-925]`.",
-      "type": "object",
-      "properties": {
-        "pool": {
-          "description": "The pool's name, as the journal and the desk show it.",
-          "type": "string"
-        },
-        "roots": {
-          "description": "The pool's V2G or Mobility Operator roots, PEM files, for ISO 15118-2\nand ISO 15118-20 alike.",
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
-        },
-        "ocsp": {
-          "description": "The pool's OCSP responders, `http` or `https` URLs. A station's\n`GetCertificateStatus` is relayed only to a responder some pool names.",
-          "type": "array",
-          "items": {
-            "type": "string"
-          },
-          "default": []
-        }
-      },
-      "additionalProperties": false,
-      "required": [
-        "pool",
-        "roots"
-      ]
-    },
-    "Desk": {
-      "description": "What the operator page reads with; the daemons themselves are reached at\ntheir `[services]` addresses.",
-      "type": "object",
-      "properties": {
-        "poid": {
-          "description": "Optional POI publication service for the operator delivery view.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "token_env": {
-          "description": "The variable holding the operator token `deskd` reads the read models\nwith — a read-only `[[operators]]` credential.",
-          "$ref": "#/$defs/EnvRef"
-        },
-        "time_zone": {
-          "description": "The IANA zone the page tells the time and \"today\" in.",
-          "type": "string"
-        },
-        "ocpp_url": {
-          "description": "Where stations reach the CSMS, as an installer types it\n(`wss://csms.example.com/ocpp`) — printed on the onboarding sheet.",
-          "type": [
-            "string",
-            "null"
-          ],
-          "default": null
-        },
-        "public_url": {
-          "description": "The origin operators and their assistants reach the desk at\n(`https://desk.example.com`). The desk's MCP endpoint answers only\nrequests for this host or loopback, against DNS rebinding (spec 046).",
-          "type": [
-            "string",
-            "null"
-          ],
-          "default": null
-        }
-      },
-      "additionalProperties": false,
-      "required": [
-        "token_env",
-        "time_zone"
-      ]
-    },
-    "Portal": {
-      "description": "The origin on which customers use their portal.",
-      "type": "object",
-      "properties": {
-        "public_url": {
-          "description": "External HTTPS origin, or an HTTP loopback origin for a local deployment.",
-          "type": "string"
-        },
-        "imprint_url": {
-          "description": "The operator's imprint, which every portal page links [DDG § 5]: an\nHTTPS URL. Without it `/readyz` says so.",
-          "type": [
-            "string",
-            "null"
-          ],
-          "default": null
-        },
-        "privacy_url": {
-          "description": "The operator's privacy notice, which every portal page links: an HTTPS\nURL. Without it `/readyz` says so.",
-          "type": [
-            "string",
-            "null"
-          ],
-          "default": null
-        },
         "sign_in": {
-          "description": "The identity provider customers sign in at.",
+          "description": "The provider, the desk's client there, and the audience of staff tokens.",
           "$ref": "#/$defs/SignIn"
+        },
+        "roles_claim": {
+          "description": "The claim of the access token that lists a person's roles: a name, or a\npath such as Keycloak's `realm_access.roles`.",
+          "type": "string",
+          "default": "roles"
+        },
+        "roles": {
+          "description": "Which of the provider's roles allow what.",
+          "$ref": "#/$defs/Roles"
+        },
+        "agent_audience": {
+          "description": "Whom an agent's token is for: an absolute URI, never the staff audience.\nRequired when the estate lists `[[agents]]`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
         }
       },
       "additionalProperties": false,
       "required": [
-        "public_url",
-        "sign_in"
+        "sign_in",
+        "roles"
       ]
     },
     "SignIn": {
-      "description": "`[portal.sign_in]`: the `OpenID` Connect provider customers sign in at.\n\n`portald` is its confidential client and keeps the tokens; `empd` checks\nthe access token against `issuer` and `audience`.",
+      "description": "An `OpenID` Connect provider and this estate's client there:\n`[portal.sign_in]` for customers, `[staff.sign_in]` for the operator's staff.\n\n`portald` and `deskd` are the confidential clients and keep the tokens; the\ndaemons check the access token against `issuer` and `audience`.",
       "type": "object",
       "properties": {
         "issuer": {
@@ -1710,7 +1851,7 @@
           "type": "string"
         },
         "client_id": {
-          "description": "The portal's client at the provider.",
+          "description": "The client at the provider.",
           "type": "string"
         },
         "client_secret_env": {
@@ -1754,6 +1895,344 @@
         "audience"
       ]
     },
+    "Roles": {
+      "description": "`[staff.roles]`: the provider's name of the role that allows each thing.\n\nAny of them lets a person read. Somebody with none of them is refused: there\nis no default role.",
+      "type": "object",
+      "properties": {
+        "read": {
+          "description": "Read the desk and the read models.",
+          "type": "string"
+        },
+        "write": {
+          "description": "Act on stations, contracts and partners.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "finance": {
+          "description": "Read what is billed; together with `write`, correct it.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "privacy": {
+          "description": "Review and confirm the erasure of a customer.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "read"
+      ]
+    },
+    "Agent": {
+      "description": "`[[agents]]`: an agent that reads and acts through the services' own gates.\n\nIt asks the staff provider for a short-lived access token with its own client\ncredentials, for `staff.agent_audience`: good on the agents' routes and\nnowhere else, and signs every command with its own key. What it may ask for is\nthe manifest's to say. The agents emob\nbrings run in `agentd`; an outside one is held to the same gate.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "description": "Who this is: the name its journal records carry (`agent:<name>`), the\nmanifest's `metadata.name`. Lowercase letters, digits and `_`, 1 to 32.",
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]{0,31}$"
+        },
+        "party": {
+          "description": "The party whose stations it may act on.",
+          "type": "string",
+          "pattern": "^[A-Z]{2}\\*?[A-Z0-9]{3}$"
+        },
+        "client_id": {
+          "description": "The client it is at the staff provider: the `client_id` of its tokens.",
+          "type": "string"
+        },
+        "manifest": {
+          "description": "The agentplane manifest that grants its tools, relative to the estate\nfile. Without one, an agent emob brings has the manifest it ships with.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "public_key": {
+          "description": "The public half of the Ed25519 key it signs its commands with, 32 bytes in\nbase64: required when its manifest grants one. No service has the private\nhalf. `agentd keys` prints it for the agents that run there.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[A-Za-z0-9+/]{43}=$",
+          "default": null
+        },
+        "signing_key_env": {
+          "description": "The variable holding the private half, 32 random bytes in base64, for an\nagent `agentd` runs.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EnvRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "client_secret_env": {
+          "description": "The variable holding its client secret, for an agent `agentd` runs:\n`station_recovery`, `evidence_triage`, `tariff_review`,\n`compliance_sweep` or `invoice_correction`. An outside agent keeps its\nsecret itself.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EnvRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "party",
+        "client_id"
+      ]
+    },
+    "Agentd": {
+      "description": "`[agentd]`: how the agents emob brings are run.",
+      "type": "object",
+      "properties": {
+        "review_minutes": {
+          "description": "How often `agentd` reads the services itself, in minutes, 1 to 1440: what\na lost event would have said is found then.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 1,
+          "maximum": 1440,
+          "default": 15
+        }
+      },
+      "additionalProperties": false
+    },
+    "Csms": {
+      "description": "`[csms]` — how `csmsd`'s OCPP listener is exposed.\n\nEvery path is relative to the estate file (see [`Csms::path`]).",
+      "type": "object",
+      "properties": {
+        "tls_cert": {
+          "description": "The server certificate chain, PEM.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tls_key": {
+          "description": "Its private key, PEM.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "client_ca": {
+          "description": "The CA a profile-3 station's certificate must chain to, PEM.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "station_ca": {
+          "description": "The CA stations' certificate requests are signed with. Without it a\nstation's `SignCertificate` is answered `NotSupported`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StationCaFiles"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "p384_only": {
+          "description": "Take P-384 alone, for the TLS handshake and for certificate requests:\nfor a fleet that has left P-256 behind (OCA-SecAdv-2026-001).",
+          "type": "boolean",
+          "default": false
+        },
+        "tls_terminated_by_proxy": {
+          "description": "TLS is terminated in front of `csmsd` by a proxy the operator runs.",
+          "type": "boolean",
+          "default": false
+        },
+        "max_connections": {
+          "description": "The most simultaneous station sessions.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "default": 1024
+        },
+        "messages_per_minute": {
+          "description": "The most messages one connection may send per minute.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "default": 120
+        },
+        "idle_timeout_secs": {
+          "description": "How long a session may stay silent before it is closed.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 900
+        },
+        "plug_and_charge": {
+          "description": "The Plug & Charge ecosystems whose contracts `csmsd` accepts at\n`Authorize`. Empty: a forwarded contract certificate is refused.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PlugAndChargePool"
+          }
+        },
+        "agent_actions_per_hour": {
+          "description": "The most actions agents may send one station in an hour.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "default": 4
+        },
+        "agent_interventions_per_hour": {
+          "description": "The most resets and unlocks agents may send in an hour, all stations\ntogether: an outage that looks like a hundred faults does not become a\nhundred resets.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "default": 20
+        }
+      },
+      "additionalProperties": false
+    },
+    "StationCaFiles": {
+      "description": "`[csms.station_ca]`: a CA below `client_ca`, kept for stations alone.",
+      "type": "object",
+      "properties": {
+        "cert": {
+          "description": "Its certificate, PEM.",
+          "type": "string"
+        },
+        "key": {
+          "description": "Its private key, PEM.",
+          "type": "string"
+        },
+        "days": {
+          "description": "How many days a station's certificate is valid; more than 30.",
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 0,
+          "maximum": 65535,
+          "default": 365
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "cert",
+        "key"
+      ]
+    },
+    "PlugAndChargePool": {
+      "description": "`[[csms.plug_and_charge]]`: one Plug & Charge ecosystem (Hubject,\nGIREVE, `CharIN`, …) and the roots it publishes. A contract must reach one\nof *this* pool's roots `[V2G2-925]`.",
+      "type": "object",
+      "properties": {
+        "pool": {
+          "description": "The pool's name, as the journal and the desk show it.",
+          "type": "string"
+        },
+        "roots": {
+          "description": "The pool's V2G or Mobility Operator roots, PEM files, for ISO 15118-2\nand ISO 15118-20 alike.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "ocsp": {
+          "description": "The pool's OCSP responders, `http` or `https` URLs. A station's\n`GetCertificateStatus` is relayed only to a responder some pool names.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "pool",
+        "roots"
+      ]
+    },
+    "Desk": {
+      "description": "`[desk]` — the operator's desk. The daemons it reads are reached at their\n`[services]` addresses.",
+      "type": "object",
+      "properties": {
+        "poid": {
+          "description": "Optional POI publication service for the operator delivery view.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "time_zone": {
+          "description": "The IANA zone the page tells the time and \"today\" in.",
+          "type": "string"
+        },
+        "ocpp_url": {
+          "description": "Where stations reach the CSMS, as an installer types it\n(`wss://csms.example.com/ocpp`) — printed on the onboarding sheet.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "public_url": {
+          "description": "The origin operators and their assistants reach the desk at\n(`https://desk.example.com`). The desk's MCP endpoint answers only requests for\nthis host or loopback, against DNS rebinding.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "time_zone"
+      ]
+    },
+    "Portal": {
+      "description": "The origin on which customers use their portal.",
+      "type": "object",
+      "properties": {
+        "public_url": {
+          "description": "External HTTPS origin, or an HTTP loopback origin for a local deployment.",
+          "type": "string"
+        },
+        "imprint_url": {
+          "description": "The operator's imprint, which every portal page links [DDG § 5]: an\nHTTPS URL. Without it `/readyz` says so.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "privacy_url": {
+          "description": "The operator's privacy notice, which every portal page links: an HTTPS\nURL. Without it `/readyz` says so.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "sign_in": {
+          "description": "The identity provider customers sign in at.",
+          "$ref": "#/$defs/SignIn"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "public_url",
+        "sign_in"
+      ]
+    },
     "ReceiptSection": {
       "description": "`[receipts]` — read by `csmsd`.",
       "type": "object",
@@ -1787,6 +2266,14 @@
         "csmsd": {
           "description": "`csmsd`'s shell base URL: its read model and service calls, not its\nOCPP socket.",
           "type": "string"
+        },
+        "agentd": {
+          "description": "`agentd`'s base URL, when the estate runs emob's agents: `csmsd` tells it\nof a point that changed and a session that was refused.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
         },
         "webhook_secret_env": {
           "description": "The variable holding the Standard Webhooks secret (`whsec_…`).",
@@ -1844,7 +2331,7 @@
       ]
     },
     "Witness": {
-      "description": "`[desk]` — what the operator page reads, and with which token.\n\n`[witness]` — what the witness trusts (spec 008).\n\n`keys` names a daemon's head-verifier key (`emob/<daemon>+<8 hex>+<base64>`,\nwhat `GET /v1/<daemon>/head` sends in `Emob-Verifier-Key`). A daemon not\nnamed is pinned the first time the witness sees it — trust on first use,\nwhich Heute says.",
+      "description": "`[witness]`: what the witness trusts.\n\n`keys` names a daemon's head-verifier key (`emob/<daemon>+<8 hex>+<base64>`, what\n`GET /v1/<daemon>/head` sends in `Emob-Verifier-Key`). A daemon not named is pinned\nthe first time the witness sees it (trust on first use), and Heute says so.",
       "type": "object",
       "properties": {
         "keys": {
@@ -1859,7 +2346,7 @@
       "additionalProperties": false
     },
     "Subscriber": {
-      "description": "`[[subscribers]]` — a system outside the estate that receives events.\n\nEach event a daemon emits whose type one of `types` admits\n([`emob_events::matches`]) is posted to `url` as a structured-mode\n[`emob_events::envelope::CloudEvent`], signed with this subscriber's own secret,\nand retried until it answers `2xx`. A subscriber added later receives what\nis emitted from then on.",
+      "description": "`[[subscribers]]`: a system outside the estate that receives events.\n\nEach event a daemon emits whose type one of `types` admits ([`emob_events::matches`])\nis posted to `url` as a structured-mode [`emob_events::envelope::CloudEvent`], signed\nwith this subscriber's own secret, and retried until it answers `2xx`. A subscriber\nadded later receives what is emitted from then on.",
       "type": "object",
       "properties": {
         "name": {
@@ -1891,7 +2378,7 @@
       ]
     },
     "Sender": {
-      "description": "`[[senders]]` — a system outside the estate that sends it events.\n\nEach sender signs with its own Standard Webhooks secret, and may send only\nthe `dataschemas` listed: role contracts `empd` receives, which `empd`\nchecks, because only it reads this section.",
+      "description": "`[[senders]]`: a system outside the estate that sends it events.\n\nEach sender signs with its own Standard Webhooks secret, and may send only the\n`dataschemas` listed: the role contracts `empd` receives. `empd` checks them, because\nonly it reads this section.",
       "type": "object",
       "properties": {
         "name": {
@@ -1978,6 +2465,122 @@
       "additionalProperties": false,
       "required": [
         "store"
+      ]
+    },
+    "Quota": {
+      "description": "`[quota]` — Bundesanzeiger announcements for the THG-Quote that are newer\nthan this version. A year stated here wins over the one shipped.",
+      "type": "object",
+      "properties": {
+        "emissions": {
+          "description": "Emissions of electricity, one entry per obligation year.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/QuotaEmissions"
+          }
+        },
+        "estimates": {
+          "description": "Estimates per vehicle, each from an obligation year on.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/QuotaEstimates"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "QuotaEmissions": {
+      "description": "The emissions announced for one obligation year `[38k §5(4), §5(5)]`, in kg\nof CO₂ equivalent per GJ.",
+      "type": "object",
+      "properties": {
+        "year": {
+          "description": "The obligation year.",
+          "type": "integer",
+          "format": "int32"
+        },
+        "grid": {
+          "description": "The German average.",
+          "type": "string"
+        },
+        "photovoltaics": {
+          "description": "Photovoltaics.",
+          "type": "string"
+        },
+        "wind_onshore": {
+          "description": "Wind on land.",
+          "type": "string"
+        },
+        "wind_offshore": {
+          "description": "Wind at sea.",
+          "type": "string"
+        },
+        "notice": {
+          "description": "The notice, like `BAnz AT 02.11.2026 B6`.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "year",
+        "grid",
+        "photovoltaics",
+        "wind_onshore",
+        "wind_offshore",
+        "notice"
+      ]
+    },
+    "QuotaEstimates": {
+      "description": "The estimates per vehicle and year `[38k §7(3)]`, in kWh.",
+      "type": "object",
+      "properties": {
+        "from_year": {
+          "description": "The first obligation year they apply to.",
+          "type": "integer",
+          "format": "int32"
+        },
+        "m1": {
+          "description": "Passenger cars.",
+          "type": "string"
+        },
+        "m2": {
+          "description": "Minibuses.",
+          "type": "string"
+        },
+        "m3": {
+          "description": "Buses.",
+          "type": "string"
+        },
+        "n1": {
+          "description": "Light goods vehicles.",
+          "type": "string"
+        },
+        "n2": {
+          "description": "Medium goods vehicles.",
+          "type": "string"
+        },
+        "n3": {
+          "description": "Heavy goods vehicles.",
+          "type": "string"
+        },
+        "other": {
+          "description": "Every other class.",
+          "type": "string"
+        },
+        "notice": {
+          "description": "The notice.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "from_year",
+        "m1",
+        "m2",
+        "m3",
+        "n1",
+        "n2",
+        "n3",
+        "other",
+        "notice"
       ]
     }
   },

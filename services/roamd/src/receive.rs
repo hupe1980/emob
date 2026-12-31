@@ -1,17 +1,14 @@
-//! `POST /v1/deliveries` — the `CloudEvents` `csmsd` emits, routed by
-//! `dataschema`: a `de.emob.cdr.issued` is consigned to the partner whose
-//! card it was charged with; a `de.emob.session.changed` goes to the
-//! card's issuer as an OCPI Session, and a `de.emob.point.changed` to every
-//! partner as an EVSE status (spec 051).
+//! `POST /v1/deliveries`: the `CloudEvents` `csmsd` emits, routed by `dataschema`. A
+//! `de.emob.cdr.issued` is consigned to the partner whose card it was charged with; a
+//! `de.emob.session.changed` goes to the card's issuer as an OCPI Session, and a
+//! `de.emob.point.changed` to every partner as an EVSE status.
 //!
-//! The same order as `billd`'s receiver: capped before read (SR-038), signed
-//! and fresh before parsed (SR-029, SR-030), journalled before answered. A
-//! record this node already consigned is a duplicate and changes nothing — the
-//! delivery id is the record's key.
+//! A delivery is capped before it is read, checked for signature and freshness before it
+//! is parsed, and journalled before it is answered. A record this node already consigned
+//! is a duplicate and changes nothing.
 //!
-//! The document is built **here**, from the estate's own station location and
-//! the signed records as the station sent them, so the bytes the partner
-//! receives are the bytes the journal holds.
+//! The document is built here, from the estate's own station location and the signed
+//! records as the station sent them.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -32,6 +29,7 @@ use emob_service::webhook;
 use emob_service::{Actor, Operators};
 use serde::{Deserialize, Serialize};
 
+use crate::cpo::SessionError;
 use crate::{Delivery, Node};
 
 /// The largest delivery a receiver reads.
@@ -64,8 +62,8 @@ pub struct Body {
     pub signed: Vec<String>,
     /// The station that ran it.
     pub station: String,
-    /// The point and its place (spec 021), so a station registered after
-    /// this daemon started still has a location.
+    /// The point and its place, so a station registered after this daemon started still
+    /// has a location.
     #[serde(default)]
     pub point: Option<crate::daemon::Point>,
 }
@@ -127,9 +125,15 @@ fn live_update<J: Journal>(
         };
         return Some(match shared.cpo.session_changed(&event.data) {
             Ok(()) => Json(serde_json::json!({ "sent": true })).into_response(),
-            Err(error) => {
-                // A session of a card no registered partner issues is taken
-                // and dropped: no retry would change who issued it.
+            // `csmsd` keeps what is answered 503 and sends it again.
+            Err(SessionError::Node(error)) => {
+                refuse(StatusCode::SERVICE_UNAVAILABLE, error.to_string())
+            }
+            Err(error @ SessionError::Unwritable(_)) => {
+                refuse(StatusCode::UNPROCESSABLE_ENTITY, error.to_string())
+            }
+            Err(error @ (SessionError::NoIssuer(_) | SessionError::Older)) => {
+                // Taken and dropped: no retry would change it.
                 tracing::info!(%error, "a session was not sent to a partner");
                 Json(serde_json::json!({ "sent": false, "reason": error.to_string() }))
                     .into_response()
@@ -191,7 +195,7 @@ async fn deliveries<J: Journal>(
     State(shared): State<Shared<J>>,
     request: axum::extract::Request,
 ) -> Response {
-    // Capped before it is read (SR-038).
+    // Capped before it is read.
     let (headers, body) = match emob_service::serve::read_bounded(request, BODY_LIMIT).await {
         Ok(read) => read,
         Err(status) => {
@@ -247,8 +251,8 @@ async fn deliveries<J: Journal>(
         .consignment(&body.cdr.key)
         .map(|consignment| consignment.ended_at);
     if let Some(ended_at) = held {
-        // A retry is answered as a duplicate; another record under the same
-        // key is a conflict, never a silent success (SR-134).
+        // A retry is answered as a duplicate; another record under the same key is a
+        // conflict, never a silent success.
         if ended_at != body.cdr.ended_at {
             return refuse(StatusCode::CONFLICT, "conflicting delivery");
         }
@@ -284,14 +288,15 @@ async fn deliveries<J: Journal>(
     };
     match lock(&shared.node).consign(&Actor::service("csmsd"), &body.cdr, &token, Some(&context)) {
         Ok(_) => Json(serde_json::json!({ "duplicate": false })).into_response(),
-        Err(crate::NodeError::Journal { source, .. }) => {
-            refuse(StatusCode::SERVICE_UNAVAILABLE, source.to_string())
+        Err(error @ crate::NodeError::Dispatch(_)) => {
+            refuse(StatusCode::UNPROCESSABLE_ENTITY, error.to_string())
         }
-        Err(error) => refuse(StatusCode::UNPROCESSABLE_ENTITY, error.to_string()),
+        // The node could not take it, which says nothing about the record.
+        Err(error) => refuse(StatusCode::SERVICE_UNAVAILABLE, error.to_string()),
     }
 }
 
-/// What a caller may ask of the view: nothing else is accepted (SR-089).
+/// What a caller may ask of the view: nothing else is accepted.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Params {
@@ -303,8 +308,8 @@ pub struct Params {
     pub collisions: Option<u64>,
 }
 
-/// The bounded read model (spec 007): the partners, and the newest
-/// consignments a partner has not accepted.
+/// The bounded read model: the partners, and the newest consignments a partner has not
+/// accepted.
 #[derive(Debug, Serialize)]
 pub struct Today {
     /// The rows this answer was cut at.
@@ -315,7 +320,7 @@ pub struct Today {
     pub refused_deliveries: u64,
     /// Consignments no partner has accepted, newest first.
     pub consignments: Page<ConsignmentView>,
-    /// Uids two partners hold, newest first (SR-450).
+    /// Uids two partners hold, newest first.
     pub collisions: Page<CollisionView>,
 }
 
@@ -344,7 +349,7 @@ pub struct PartnerView {
     pub registered: bool,
 }
 
-/// One consignment not yet accepted.
+/// One consignment nobody has accepted.
 #[derive(Debug, Serialize)]
 pub struct ConsignmentView {
     /// The record.
@@ -358,12 +363,12 @@ pub struct ConsignmentView {
 }
 
 impl Today {
-    /// The bounded view of one node: a range of the unaccepted index, never a
-    /// walk over every record sent (SR-091).
+    /// The bounded view of one node: a range of the unaccepted index, never a walk over
+    /// every record sent.
     ///
     /// # Errors
     ///
-    /// [`Refused`] for a `limit` outside `1..=200` (SR-088).
+    /// [`Refused`] for a `limit` outside `1..=200`.
     pub fn of<J: Journal>(node: &Node<J>, refused: u64, params: &Params) -> Result<Self, Refused> {
         let limit = page::limit(params.limit)?;
         let state = node.state();

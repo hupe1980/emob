@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name            = "emobtest"
-# From Cargo.toml, which `tests/test_version.py` holds to the emob workspace.
+# From Cargo.toml, which `tests/test_cli_and_version.py` holds to the emob workspace.
 dynamic         = ["version"]
 description     = "Test & conformance toolkit for EV charging platforms: OCPP stations and cars that drive any CSMS, signed OCMF, Eichrecht, AFIR prices, CloudEvents — on emob's crates"
 readme          = "README.md"
@@ -19,8 +19,7 @@ classifiers = [
     "Programming Language :: Python :: 3 :: Only",
     "Topic :: Software Development :: Testing",
 ]
-# Nothing: everything a standard defines is compiled into the extension, and
-# the rest is the standard library. `pytest` loads the plugin only inside a run.
+# None: the standards are compiled into the extension. `pytest` loads the plugin inside a run.
 dependencies = []
 
 [project.optional-dependencies]

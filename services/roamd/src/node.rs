@@ -1,23 +1,12 @@
-//! The consignment ledger, kept where it outlives the process that wrote it.
+//! The consignment ledger, kept in the journal.
 //!
-//! `[OCPI 2.3.0 §mod_cdrs]`: *"Because a CDR is for billing purposes, it cannot
-//! be changed or replaced once sent to the eMSP."* [`Roamd::consign`] enforces
-//! that by reading a delivery this node recorded — so the seal is exactly as
-//! durable as the place the answer is kept. An empty ledger answers *"nobody
-//! has this"* to every question, which re-opens every record already sent.
+//! [`Roamd::consign`] refuses to send an accepted record again `[OCPI 2.3.0 §mod_cdrs]`
+//! by reading a delivery this node recorded, and a record that arrives twice is one
+//! record. Both have to survive a restart.
 //!
-//! The same holds for the two facts either side of it: a replacement may not
-//! overtake the Credit CDR it depends on, and an inbound record arriving twice
-//! is one record.
-//!
-//! # What is journalled
-//!
-//! The **ledger** and the **outbox**, not the registry and not the policies. A
-//! partner registry and an operator's Cedar set are configuration: they are
-//! meant to change, and a node that replayed an old registry would route
-//! today's records by yesterday's contracts. What is a fact is *what this node
-//! did* — which record went to whom, over which wire, as which document, and
-//! what came back.
+//! What is journalled is the **ledger** and the **outbox**: which record went to whom,
+//! over which wire, as which document, and what came back. The partner registry is not;
+//! it is configuration and read fresh.
 
 use emob_cdr::{Cdr, CdrKey};
 use std::sync::Arc;
@@ -45,8 +34,8 @@ pub enum Event {
         /// What `to_ocpi` lost, by JSON Pointer into that document.
         notes: Vec<emob_roam::Note>,
     },
-    /// A record is about to leave as these bytes: appended before they do,
-    /// once per key and digest (SR-453).
+    /// A record is about to leave as these bytes: appended before they do, once per key
+    /// and digest.
     Sent {
         /// Which record.
         key: CdrKey,
@@ -69,10 +58,8 @@ pub enum Event {
     },
     /// A bootstrap token was handed to a platform out of band.
     ///
-    /// `CREDENTIALS_TOKEN_A`, which reaches `versions` and `credentials` and
-    /// nothing else. Journalled because a node that forgot it cannot complete a
-    /// handshake somebody has already been invited to — as a keyed digest,
-    /// because a journal copy must not be the invitation (SR-044).
+    /// `CREDENTIALS_TOKEN_A`, which reaches `versions` and `credentials` and nothing
+    /// else. Kept as a keyed digest, so a journal copy is not the invitation.
     Offered {
         /// The platform it was handed to.
         peer_id: String,
@@ -97,8 +84,8 @@ pub enum Event {
         /// The session as the partner sent it.
         session: Personal<Box<ocpi_kit::v2_3_0::sessions::Session>>,
     },
-    /// A partner eMSP's card is held, as it pushed or listed it (spec 051).
-    /// The card names a person: it is in the spool.
+    /// A partner eMSP's card is held, as it pushed or listed it. The card names a person:
+    /// it is in the spool.
     CardHeld {
         /// The platform that sent it.
         peer_id: String,
@@ -113,7 +100,7 @@ pub enum Event {
         #[serde(with = "time::serde::rfc3339")]
         at: time::OffsetDateTime,
     },
-    /// A partner sent a command, and it passed the gate (SR-394, SR-399).
+    /// A partner sent a command, and it passed the gate.
     Commanded {
         /// What, for whom, where.
         command: Personal<Box<crate::cpo::Commanded>>,
@@ -125,7 +112,8 @@ pub enum Event {
         /// `ACCEPTED`, `REJECTED`, `FAILED`, …
         outcome: String,
     },
-    /// A session at an emob point, as it was sent to its card's issuer.
+    /// A session at an emob point, owed to its card's issuer until a
+    /// [`Self::SessionDelivered`] follows.
     SessionSent {
         /// The issuer.
         issuer: emob_core::PartyId,
@@ -136,7 +124,16 @@ pub enum Event {
         /// The session, in the spool.
         session: Personal<Box<ocpi_kit::v2_3_0::sessions::Session>>,
     },
-    /// A second partner holds a valid card of a uid (SR-450).
+    /// The issuer answered the last [`Self::SessionSent`] of this session.
+    SessionDelivered {
+        /// The station.
+        station: String,
+        /// The transaction.
+        transaction: String,
+        /// The clause it refused it with; `None` when it took it.
+        refused: Option<String>,
+    },
+    /// A second partner holds a valid card of a uid.
     CollisionRaised {
         /// The keyed digest of the uid.
         card: String,
@@ -148,8 +145,7 @@ pub enum Event {
         #[serde(with = "time::serde::rfc3339")]
         at: time::OffsetDateTime,
     },
-    /// A shared uid was tapped, and what came of asking its holders (SR-447,
-    /// SR-448).
+    /// A shared uid was tapped, and what came of asking its holders.
     CollisionTapped {
         /// The keyed digest of the uid.
         card: String,
@@ -187,9 +183,9 @@ pub enum Event {
         document: Personal<Box<ocpi_kit::v2_3_0::Cdr>>,
         /// What reading it out of the partner's OCPI version lost or assumed.
         loss: Vec<emob_roam::Note>,
-        /// For a charge by this provider's driver, the signed
-        /// `de.emob.cdr.received` owed to billing — in the same fact, so no
-        /// restart separates the record from its handoff (spec 043).
+        /// For a charge by this provider's driver, the signed `de.emob.cdr.received` owed
+        /// to billing, in the same fact, so no restart separates the record from its
+        /// handoff.
         #[serde(default)]
         owed: Option<Personal<String>>,
     },
@@ -217,6 +213,7 @@ impl Kinded for Event {
             Self::Commanded { .. } => "commanded",
             Self::CommandAnswered { .. } => "command_answered",
             Self::SessionSent { .. } => "session_sent",
+            Self::SessionDelivered { .. } => "session_delivered",
             Self::CollisionRaised { .. } => "collision_raised",
             Self::CollisionTapped { .. } => "collision_tapped",
             Self::CollisionEnded { .. } => "collision_ended",
@@ -243,10 +240,9 @@ pub enum NodeError {
 
     /// The node has stopped, because its ledger is ahead of its journal.
     ///
-    /// The seal `[OCPI 2.3.0 §mod_cdrs]` puts on a sent record is the reason
-    /// this is fatal rather than retryable: a node whose journal is missing an
-    /// acceptance will, after the next restart, send again a record the partner
-    /// has already billed.
+    /// Fatal rather than retryable: a node whose journal misses an acceptance would,
+    /// after the next restart, send again a record the partner has billed
+    /// `[OCPI 2.3.0 §mod_cdrs]`.
     #[error(
         "roamd has halted: {why} — the node recorded a delivery its journal could not take, so \
          the seal a CDR carries once it has been sent would not survive a restart. Restarting \
@@ -369,8 +365,7 @@ impl<J: Journal> Node<J> {
     ///
     /// # Errors
     ///
-    /// [`NodeError::Dispatch`] for every reason [`Roamd::consign`] gives —
-    /// including the seal on a record the partner has already taken — and
+    /// [`NodeError::Dispatch`] for every reason [`Roamd::consign`] gives, and
     /// [`NodeError::Journal`] where the decision could not be recorded.
     pub fn consign(
         &mut self,
@@ -384,10 +379,9 @@ impl<J: Journal> Node<J> {
         let consignment = self.folded.state_mut().consign(cdr, token)?.clone();
         let key = consignment.key.clone();
 
-        // Rendered **after** the routing and **before** the record of it, so
-        // the journal holds the bytes that will go out. A record whose document
-        // cannot be built here is routed and carries none, which the drain loop
-        // reports by name rather than sending something it re-derived.
+        // Rendered **after** the routing and **before** the record of it, so the journal
+        // holds the document. A record whose document cannot be built here is routed and
+        // carries none, which the drain loop reports by name.
         let (document, notes) = match context {
             None => (None, Vec::new()),
             Some(context) => {
@@ -403,12 +397,9 @@ impl<J: Journal> Node<J> {
                         return Err(NodeError::from(error));
                     }
                 };
-                // Into the outbox now as well as into the record: this type
-                // decides and mutates in one call and *then* journals, so a
-                // fact that only `apply` wrote would exist on the way up and
-                // not on the way through — the state and its journal agreeing
-                // only after a restart, which is the one disagreement nothing
-                // would notice.
+                // Into the outbox now as well as into the record: this type mutates in
+                // one call and *then* journals, so a fact only `apply` wrote would exist
+                // after a restart and not before.
                 self.folded
                     .state_mut()
                     .hold_document(&key, rendered.clone());
@@ -431,12 +422,12 @@ impl<J: Journal> Node<J> {
         Ok(key)
     }
 
-    /// Record that a receiver took a record — the acceptance that seals it.
+    /// Record that a receiver took a record, which seals it.
     ///
     /// # Errors
     ///
-    /// [`NodeError::Dispatch`] for a record nobody addressed, and
-    /// [`NodeError::Journal`] where the acceptance could not be recorded.
+    /// [`NodeError::Dispatch`] for a record nobody addressed, and [`NodeError::Journal`]
+    /// where the acceptance could not be recorded.
     pub fn accepted(
         &mut self,
         by: &Actor,
@@ -559,9 +550,8 @@ impl<J: Journal> Node<J> {
     ///
     /// # Errors
     ///
-    /// [`NodeError::Journal`] where the registration could not be recorded —
-    /// after which the node halts, because a token it has issued and cannot
-    /// reproduce is one a partner will present to a `401`.
+    /// [`NodeError::Journal`] where the registration could not be recorded. The node
+    /// halts then, because it has issued a token it would not know after a restart.
     pub fn register(
         &mut self,
         by: &Actor,
@@ -599,8 +589,8 @@ impl<J: Journal> Node<J> {
         Ok(())
     }
 
-    /// Append a fact this node decided and fold it in: the CPO side's facts
-    /// (spec 051), which change nothing a record depends on.
+    /// Append a fact this node decided and fold it in: the CPO side's facts, which change
+    /// nothing a record depends on.
     ///
     /// # Errors
     ///
@@ -627,27 +617,18 @@ impl<J: Journal> Node<J> {
         Ok(())
     }
 
-    /// Record what a partner said about a record this node sent.
+    /// Record what a partner said about a record this node sent. Call it after the answer
+    /// came back, never before the `POST`.
     ///
-    /// `digest` is that of the body the answer is to, as [`Self::sending`]
-    /// recorded it.
+    /// `digest` is that of the body the answer is to, as [`Self::sending`] recorded it.
     ///
-    /// The **order** this type exists for: the answer comes back from the wire
-    /// first, and only then does it reach the ledger. A node that recorded a
-    /// delivery before the `POST` would seal — `[OCPI 2.3.0 §mod_cdrs]` — a
-    /// record nobody has.
-    ///
-    /// [`Answer::Unreached`] records **nothing**, deliberately. A connection
-    /// that timed out is not a verdict: the partner may hold the record and may
-    /// not, and the only safe reading is that this node still owes it. Writing
-    /// that down as a refusal would take a record out of the queue that nobody
-    /// ever saw, and writing it down as an acceptance would seal one that was
-    /// never delivered.
+    /// [`Answer::Deferred`] and [`Answer::Unreached`] record **nothing**: neither is a
+    /// verdict, and this node still owes the record.
     ///
     /// # Errors
     ///
-    /// [`NodeError::Dispatch`] for a record nobody addressed, and
-    /// [`NodeError::Journal`] where the answer could not be recorded.
+    /// [`NodeError::Dispatch`] for a record nobody addressed, and [`NodeError::Journal`]
+    /// where the answer could not be recorded.
     pub fn answered(
         &mut self,
         by: &Actor,
@@ -665,56 +646,34 @@ impl<J: Journal> Node<J> {
                 at,
                 reason: reason.clone(),
             },
-            Answer::Unreached { .. } => return Ok(()),
+            Answer::Deferred { .. } | Answer::Unreached { .. } => return Ok(()),
         };
         self.delivered(by, key, delivery, Some(digest))
     }
 
     /// Take a partner's record, and write down that it was taken.
     ///
-    /// The verdict is the node's; what is journalled is only the half that is a
-    /// **fact about this node** — that the record is now in the inbound ledger,
-    /// so the retry a partner sends tomorrow is still a retry after a restart
-    /// tonight.
+    /// An accepted record is journalled, so the retry a partner sends tomorrow is still a
+    /// retry after a restart. `document` comes with what its version's crossing lost or
+    /// assumed, and billing is owed what `handoff` makes of an accepted record: `None`
+    /// for one that is not this provider's driver's. A refused document journals nothing.
     ///
     /// # Errors
     ///
-    /// [`NodeError::Journal`] where the acceptance could not be recorded, after
-    /// which the node is halted. A refused document journals nothing, because
-    /// nothing about this node changed.
+    /// [`NodeError::Journal`] where the acceptance could not be recorded, after which the
+    /// node is halted.
     pub fn receive(
-        &mut self,
-        by: &Actor,
-        from: &emob_service::Principal,
-        document: &ocpi_kit::v2_3_0::Cdr,
-        evidence: Option<emob_cdr::EvidenceRef>,
-        at: time::OffsetDateTime,
-    ) -> Result<Verdict, NodeError> {
-        let document = emob_roam::Crossing::lossless(document.clone());
-        self.receive_handing(by, from, &document, evidence, at, |_| None)
-    }
-
-    /// As [`Self::receive`], for a document with what its version's crossing
-    /// lost or assumed, owing billing what `handoff` makes of an
-    /// accepted record — `None` for a record that is not this provider's
-    /// driver's (spec 043).
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::receive`].
-    pub fn receive_handing(
         &mut self,
         by: &Actor,
         from: &emob_service::Principal,
         document: &emob_roam::Crossing<ocpi_kit::v2_3_0::Cdr>,
         evidence: Option<emob_cdr::EvidenceRef>,
-        at: time::OffsetDateTime,
         handoff: impl FnOnce(&emob_roam::ocpi::inbound::Inbound) -> Option<String>,
     ) -> Result<Verdict, NodeError> {
         self.guard()?;
         let verdict = self
             .state()
-            .evaluate_received(from, &document.value, evidence, at);
+            .evaluate_received(from, &document.value, evidence);
         if let Verdict::Accepted(inbound) = &verdict {
             let key = inbound.cdr.key.to_string();
             let event = Event::Received {
@@ -806,6 +765,11 @@ impl Roamd {
                     self.cpo.sent(issuer, station, transaction, *session);
                 }
             }
+            Event::SessionDelivered {
+                station,
+                transaction,
+                ..
+            } => self.cpo.delivered(station, transaction),
             Event::CollisionRaised {
                 card,
                 uid,

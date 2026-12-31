@@ -1,29 +1,26 @@
-//! Handing each issued invoice to the operator system (spec 010).
+//! Handing each issued invoice to the operator system.
 //!
-//! `[UStG §14(1)]` makes the structured file the invoice; billd writes it and
-//! does not transmit it — no SMTP, no Peppol access point. What it does is the
-//! csmsd outbox's pattern pointed outward: every document whose submission is
-//! still `Issued` is posted, signed, to the operator's ERP or Peppol provider,
-//! until that system answers. The pending set is the fold's — nothing is
-//! journalled to send — and the answer is the `Submitted` fact the books
-//! already wait for.
+//! `[UStG §14(1)]` makes the structured file the invoice. billd sends no e-mail
+//! and is no Peppol access point: it posts every document whose submission is
+//! still `Issued`, signed, to the operator's ERP or Peppol provider until that
+//! system answers. What is pending follows from the fold; only the answer is
+//! journalled, as `Submitted`.
 //!
-//! # What an answer means (SR-120)
+//! # What an answer means
 //!
 //! | Answer | Recorded | Why |
 //! |---|---|---|
 //! | `2xx` | accepted, with the optional `reference`; then booked | the recipient's platform took it |
-//! | `401`, `408`, `429`, `5xx`, no answer | nothing — retried | a secret being rotated, a system starting, a system down |
+//! | `401`, `408`, `429`, `5xx`, no answer | nothing; retried | a secret being rotated, a system starting, a system down |
 //! | any other `4xx` | rejected, with the body as reason | the system read it and said no; the number stays spent |
 //!
-//! # What is sent (SR-119)
+//! # What is sent
 //!
 //! A `de.emob.invoice.issued` `CloudEvent` ([`event`]) whose `data` is the
-//! page's own file bytes ([`crate::invoice_page::file`]) as `application/xml`,
-//! subject `invoice/<number>`, the page link as the `invoiceurl` extension —
-//! signed under Standard Webhooks at the attempt's instant with `webhook-id` =
-//! the invoice number, the receiver's idempotency key, because a number is
-//! issued once.
+//! page's own file ([`crate::invoice_page::file`]) as `application/xml`, with
+//! subject `invoice/<number>` and the page link in the `invoiceurl` extension.
+//! It is signed under Standard Webhooks at the attempt's instant. `webhook-id`
+//! is the invoice number, which the receiver can use as its idempotency key.
 //!
 //! # Subscribers
 //!
@@ -41,8 +38,8 @@ use emob_service::journal::Journal;
 use emob_service::webhook::{self, transport};
 use transport::Disposition;
 
-use crate::Books;
 use crate::invoice_page::{Invoices, file};
+use crate::{Books, Issued};
 
 /// The extension attribute carrying the page's absolute link, where the
 /// estate states one.
@@ -50,9 +47,9 @@ pub const PAGE_EXTENSION: &str = "invoiceurl";
 
 /// The `de.emob.invoice.issued` event for one document, encoded.
 ///
-/// Its `time` is the document's issue date at 00:00 UTC: an invoice's
-/// occurrence is the date it states `[UStG §14(4) Nr. 3]`, and the event has
-/// to be byte-identical on every retry and every recovery, so no clock is read.
+/// Its `time` is the start of the document's issue date in the billing time
+/// zone `[UStG §14(4) Nr. 3]`. No clock is read, because the event has to be
+/// byte-identical on every retry.
 ///
 /// # Errors
 ///
@@ -60,7 +57,7 @@ pub const PAGE_EXTENSION: &str = "invoiceurl";
 pub fn event(
     emitter: &Emitter,
     number: &str,
-    issued_on: time::Date,
+    issued_at: time::OffsetDateTime,
     file: &str,
     page: Option<&str>,
 ) -> Result<String, String> {
@@ -70,7 +67,7 @@ pub fn event(
             &emob_events::invoice::ISSUED,
             format!("invoice/{number}"),
             &emob_events::envelope::Cause::by(&emob_service::Actor::Timer),
-            issued_on.midnight().assume_utc(),
+            issued_at,
             file.to_owned(),
         )
         .map_err(|error| error.to_string())?
@@ -82,10 +79,20 @@ pub fn event(
     serde_json::to_string(&event).map_err(|error| error.to_string())
 }
 
-/// The most of a refusal's body kept as its reason (SR-121).
+/// The start of a document's issue date, on the billing time zone's clocks.
+#[must_use]
+pub fn issued_at(zone: &emob_core::TimeZone, issued_on: time::Date) -> time::OffsetDateTime {
+    let start = zone
+        .instant_at(issued_on, time::Time::MIDNIGHT)
+        .unwrap_or_else(|| issued_on.midnight().assume_utc());
+    time::UtcOffset::from_whole_seconds(zone.local(start).offset_seconds)
+        .map_or(start, |offset| start.to_offset(offset))
+}
+
+/// The most of a refusal's body kept as its reason, in characters.
 pub const REASON_LIMIT: usize = 512;
 
-/// The most of an accepting reference kept (SR-121).
+/// The most of an accepting reference kept, in characters.
 pub const REFERENCE_LIMIT: usize = 256;
 
 /// Who answered: the operator system, which the estate configures.
@@ -93,7 +100,7 @@ const ANSWERED_BY: &str = "erp";
 
 /// Why a delivery target is refused at start.
 #[derive(Debug, thiserror::Error)]
-#[error("billing.delivery.url {url:?} must be https, or http on a loopback host (SR-121)")]
+#[error("billing.delivery.url {url:?} must be https, or http on a loopback host")]
 pub struct InsecureTarget {
     url: String,
 }
@@ -123,6 +130,16 @@ pub enum Attempt {
     Refused(String),
     /// Try again later; why not now.
     Again(String),
+}
+
+/// Post what the operator system took and a crash left out of the accounts.
+/// One that cannot be posted is logged and tried again on the next drain.
+pub(crate) fn book_accepted<J: Journal>(books: &mut Books<J>) {
+    match books.book_accepted(&Actor::service(ANSWERED_BY)) {
+        Ok(0) => {}
+        Ok(posted) => tracing::warn!(posted, "accepted invoices were not booked: posted now"),
+        Err(error) => tracing::error!(%error, "an accepted invoice could not be booked"),
+    }
 }
 
 /// Whether a target may be posted to: `https`, or `http` on loopback.
@@ -170,12 +187,12 @@ impl Dispatcher {
     pub async fn attempt(
         &self,
         number: &str,
-        issued_on: time::Date,
+        issued_at: time::OffsetDateTime,
         body: &str,
         page: Option<&str>,
         at: time::OffsetDateTime,
     ) -> Attempt {
-        let body = match event(&self.emitter, number, issued_on, body, page) {
+        let body = match event(&self.emitter, number, issued_at, body, page) {
             Ok(body) => body,
             Err(error) => return Attempt::Again(error),
         };
@@ -211,24 +228,34 @@ impl Dispatcher {
         books: &Arc<Mutex<Books<J>>>,
         invoices: &Invoices,
     ) -> usize {
-        let pending: Vec<(String, time::Date, Result<String, String>)> = {
-            let books = books.lock().unwrap_or_else(PoisonError::into_inner);
+        let zone;
+        let pending: Vec<String> = {
+            let mut books = books.lock().unwrap_or_else(PoisonError::into_inner);
+            book_accepted(&mut books);
+            zone = books.state().zone().clone();
             books
                 .state()
                 .documents()
                 .filter(|d| d.submission == crate::Submission::Issued)
-                .map(|d| {
-                    (
-                        d.invoice.number.clone(),
-                        d.invoice.issued_on,
-                        file(d, d.delivery_syntax).map_err(|e| e.to_string()),
-                    )
-                })
+                .map(|d| d.invoice.number.clone())
                 .collect()
         };
         let mut recorded = 0;
-        for (number, issued_on, body) in pending {
-            let body = match body {
+        for number in pending {
+            // Read now and not with the list: a cancellation goes once the
+            // invoice it names was answered, which may have happened since.
+            let Some(document) = ({
+                let books = books.lock().unwrap_or_else(PoisonError::into_inner);
+                let state = books.state();
+                state
+                    .issued(&number)
+                    .filter(|d| state.may_be_sent(d))
+                    .cloned()
+            }) else {
+                continue;
+            };
+            let issued_at = issued_at(&zone, document.invoice.issued_on);
+            let body = match file(&document, document.delivery_syntax) {
                 Ok(body) => body,
                 Err(error) => {
                     tracing::error!(%number, %error, "an issued document could not be written");
@@ -238,17 +265,18 @@ impl Dispatcher {
             let now = time::OffsetDateTime::now_utc();
             let page = invoices.url(&number);
             let attempt = self
-                .attempt(&number, issued_on, &body, page.as_deref(), now)
+                .attempt(&number, issued_at, &body, page.as_deref(), now)
                 .await;
             let by = Actor::service(ANSWERED_BY);
+            let today = zone.local(now).date;
             let mut books = books.lock().unwrap_or_else(PoisonError::into_inner);
             let outcome = match attempt {
                 Attempt::Accepted(reference) => books
-                    .accepted(&by, &number, now.date(), reference)
-                    .and_then(|()| books.book(&by, &number).map(|_| ())),
+                    .accepted(&by, &number, today, reference)
+                    .and_then(|()| books.book_accepted(&by).map(|_| ())),
                 Attempt::Refused(reason) => {
                     tracing::error!(%number, "the operator system refused an invoice — a person has to read why");
-                    books.rejected(&by, &number, now.date(), reason)
+                    books.rejected(&by, &number, today, reason)
                 }
                 Attempt::Again(why) => {
                     tracing::warn!(%number, %why, "an invoice was not handed over yet");
@@ -311,13 +339,14 @@ impl Subscribers {
             self.list.clone(),
             emob_events::invoice::ISSUED.kind,
             move |subscriber, number| {
-                let issued = {
+                let (zone, issued) = {
                     let books = books.lock().unwrap_or_else(PoisonError::into_inner);
-                    books
+                    let issued = books
                         .state()
                         .issued(number)
                         .filter(|d| d.owed_to.iter().any(|s| s == subscriber))
-                        .cloned()
+                        .cloned();
+                    (books.state().zone().clone(), issued)
                 };
                 issued
                     .map(|d| {
@@ -326,7 +355,7 @@ impl Subscribers {
                         event(
                             &emitter,
                             number,
-                            d.invoice.issued_on,
+                            issued_at(&zone, d.invoice.issued_on),
                             &file,
                             invoices.url(number).as_deref(),
                         )
@@ -350,51 +379,85 @@ impl Subscribers {
         books: &Arc<Mutex<Books<J>>>,
         invoices: &Invoices,
     ) -> usize {
-        let owed: Vec<(String, time::Date, String, Result<String, String>)> = {
+        let (zone, (count, owed)) = {
             let books = books.lock().unwrap_or_else(PoisonError::into_inner);
-            books
-                .state()
-                .documents()
-                .flat_map(|d| {
-                    let file = file(d, d.delivery_syntax).map_err(|e| e.to_string());
-                    d.unannounced()
-                        .map(move |to| {
-                            (
-                                d.invoice.number.clone(),
-                                d.invoice.issued_on,
-                                to.to_owned(),
-                                file.clone(),
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .collect()
+            (books.state().zone().clone(), self.owed(books.state()))
         };
-        emob_service::metrics::owed("billd", owed.len());
+        emob_service::metrics::owed("billd", count);
         let mut recorded = 0;
-        for (number, issued_on, to, file) in owed {
+        for document in owed {
+            // Written once, outside the lock, for every subscriber owed it.
+            let number = &document.invoice.number;
+            let body = file(&document, document.delivery_syntax)
+                .map_err(|error| error.to_string())
+                .and_then(|file| {
+                    event(
+                        &self.emitter,
+                        number,
+                        issued_at(&zone, document.invoice.issued_on),
+                        &file,
+                        invoices.url(number).as_deref(),
+                    )
+                });
+            match body {
+                Ok(body) => recorded += self.announce(books, &document, &body).await,
+                Err(error) => {
+                    tracing::error!(%number, %error, "an issued document could not be written");
+                }
+            }
+        }
+        recorded
+    }
+
+    /// How many events are owed, and the documents of those this estate can
+    /// send: a document everybody answered for is not looked at again.
+    fn owed(&self, state: &crate::Billd) -> (usize, Vec<Issued>) {
+        let mut count = 0;
+        let mut documents = Vec::new();
+        for document in state.documents() {
+            count += document.unannounced().count();
+            if document
+                .unannounced()
+                .any(|to| self.list.iter().any(|s| s.name == to))
+            {
+                documents.push(document.clone());
+            }
+        }
+        (count, documents)
+    }
+
+    /// Send one document's event to each subscriber still owed it.
+    async fn announce<J: Journal>(
+        &self,
+        books: &Arc<Mutex<Books<J>>>,
+        document: &Issued,
+        body: &str,
+    ) -> usize {
+        let number = &document.invoice.number;
+        let mut recorded = 0;
+        for to in document.unannounced() {
             let Some(subscriber) = self.list.iter().find(|s| s.name == to) else {
                 continue; // no longer in the estate: stays owed
             };
-            let body = match file.and_then(|file| {
-                event(
-                    &self.emitter,
-                    &number,
-                    issued_on,
-                    &file,
-                    invoices.url(&number).as_deref(),
-                )
-            }) {
-                Ok(body) => body,
-                Err(error) => {
-                    tracing::error!(%number, %error, "an issued document could not be written");
-                    continue;
-                }
-            };
+            // A cancellation goes once this subscriber answered for its invoice.
+            if !books
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .state()
+                .may_be_told(document, to)
+            {
+                continue;
+            }
             let now = time::OffsetDateTime::now_utc();
             let reply = match self
                 .client
-                .post(&subscriber.url, &subscriber.secret, &number, body, now)
+                .post(
+                    &subscriber.url,
+                    &subscriber.secret,
+                    number,
+                    body.to_owned(),
+                    now,
+                )
                 .await
             {
                 Ok(reply) => reply,
@@ -417,11 +480,11 @@ impl Subscribers {
                     ))
                 }
             };
-            let Ok(by) = Actor::subscriber(&to) else {
+            let Ok(by) = Actor::subscriber(to) else {
                 continue;
             };
             let mut books = books.lock().unwrap_or_else(PoisonError::into_inner);
-            match books.announced(&by, &number, &to, refused) {
+            match books.announced(&by, number, to, refused) {
                 Ok(()) => recorded += 1,
                 Err(error) => tracing::error!(%number, %error, "the answer could not be recorded"),
             }
@@ -443,6 +506,73 @@ mod tests {
         assert!(!secure("http://erp.example/in"));
         assert!(!secure("http://127.0.0.1.evil.example/"));
         assert!(!secure("ftp://erp.example/"));
+    }
+
+    /// A document every subscriber answered for is counted, copied and written
+    /// no more, and one owed only to a removed subscriber is counted.
+    // 068-audit-fixes/FR-033
+    #[test]
+    fn only_documents_still_owed_are_taken_up() {
+        use time::macros::date;
+        let mut state = crate::Billd::new(
+            "emob",
+            emob_core::TimeZone::utc(),
+            crate::Numbering::series("R"),
+        );
+        let party = |name| {
+            emob_billing::Counterparty::new(
+                name,
+                "Musterstadt",
+                emob_billing::TaxStatus::business("DE", "DE123456789"),
+            )
+        };
+        for (period, to) in [("2026-05", "dwh"), ("2026-06", "dwh"), ("2026-07", "gone")] {
+            let number = state
+                .issue(period, date!(2026 - 07 - 01), |number| {
+                    let june = (date!(2026 - 06 - 01), date!(2026 - 06 - 30));
+                    let (seller, buyer) = (party("CPO"), party("MSP"));
+                    let fee = emob_billing::Subscription::new("access", 5.into(), june.0, june.1);
+                    let builder = emob_billing::InvoiceBuilder::new(
+                        number,
+                        date!(2026 - 07 - 01),
+                        june,
+                        emob_core::TimeZone::new("Europe/Berlin").unwrap(),
+                        seller,
+                        buyer,
+                    );
+                    Ok(builder
+                        .subscription_currency(emob_core::Currency::EUR)
+                        .supplied_from("DE", 19.into())
+                        .due_on(date!(2026 - 07 - 15))
+                        .subscription(fee)
+                        .build()?
+                        .value)
+                })
+                .unwrap()
+                .invoice
+                .number
+                .clone();
+            state.owe(&number, &[to.to_owned()]);
+        }
+        state.answer("R-2026-0001", "dwh", None);
+
+        let deployment =
+            emob_service::estate::Deployment::new("http://127.0.0.1", "musterstadt").unwrap();
+        let subscribers = Subscribers::new(
+            vec![Subscription {
+                name: "dwh".to_owned(),
+                url: "http://127.0.0.1:9/in".to_owned(),
+                secret: webhook::Secret::standard("whsec_c2VjcmV0LXNlY3JldC1zZWNyZXQ=").unwrap(),
+                types: vec!["de.emob.invoice.*".to_owned()],
+            }],
+            Emitter::new(&deployment, "billd"),
+            std::time::Duration::from_secs(1),
+        )
+        .unwrap();
+        let (count, documents) = subscribers.owed(&state);
+        assert_eq!(count, 2, "dwh's June and the removed subscriber's");
+        let numbers: Vec<_> = documents.iter().map(|d| &d.invoice.number).collect();
+        assert_eq!(numbers, ["R-2026-0002"]);
     }
 
     #[test]

@@ -28,7 +28,7 @@ use crate::{Csmsd, Shared};
 /// The probe `/readyz` names while it waits.
 pub const PROVISIONING: &str = "provisioning";
 /// The key registry: empty is not ready, because every session would be
-/// refused (SR-005).
+/// refused.
 pub const KEY_REGISTRY: &str = "key-registry";
 
 /// What a `csmsd` is started with.
@@ -54,13 +54,12 @@ pub struct Options {
 }
 
 /// The variable holding the data key csmsd's journal is sealed under
-/// (SR-048): 32 random bytes, base64.
+///: 32 random bytes, base64.
 pub const DATA_KEY: &str = "CSMSD_DATA_KEY";
 
-/// csmsd's journal: every record body sealed under [`DATA_KEY`], the card's
-/// UID in the spool (SR-048), every append signed under `CSMSD_SIGNING_KEY`
-/// and the head kept beside it, so a journal cut at its end does not start
-/// (SR-096). On a shared store (`[journal] store`) a standby instance waits on
+/// csmsd's journal: every record body sealed under [`DATA_KEY`], the card's UID in the spool,
+/// every append signed under `CSMSD_SIGNING_KEY` and the head kept beside it, so a journal cut
+/// at its end does not start. On a shared store (`[journal] store`) a standby instance waits on
 /// the lease and takes over by claiming the next segment.
 pub type Journal = Store;
 
@@ -201,10 +200,11 @@ pub async fn run(options: Options) -> Result<Running> {
         .expecting(KEY_REGISTRY);
 
     estate::validate_public_plans(&estate.public_plans, &estate.receipts.public_url)?;
-    let provisioning = crate::estate::provisioning(&estate)?;
+    crate::estate::fleet(&estate)?;
     let registry = crate::estate::registry(&estate.meter_keys)?;
     let zone = crate::estate::zone(&estate)?;
-    let operators = estate::operator_tokens(&estate.operators, &env)?;
+    let operators =
+        emob_service::Operators::of(estate.staff.as_ref(), emob_service::system_clock())?;
     let secret = estate::webhook_secret(&estate.services, &env)?;
     let subscriptions = estate::subscriptions(&estate.subscribers, &env)?;
     estate::separate_subscriber_keys(&subscriptions, &secret)?;
@@ -213,16 +213,17 @@ pub async fn run(options: Options) -> Result<Running> {
         .filter(|s| s.takes(emob_events::cdr::ISSUED.kind))
         .map(|s| s.name.clone())
         .collect();
-    let service_token = estate::service_credential(&estate.services, &env, &operators)?;
+    let service_token = estate::service_credential(&estate.services, &env)?;
+    let sites = crate::site::Sites::of(
+        estate::sites(&estate.sites, &estate.stations)?,
+        &estate.services,
+        &env,
+        shutdown.clone(),
+    )?;
 
-    if provisioning.is_empty() {
-        readiness.set(
-            PROVISIONING,
-            Probe::down("the estate lists no stations, so every connection would be answered 404"),
-        );
-    } else {
-        readiness.up(PROVISIONING);
-    }
+    let feed_back =
+        crate::feed_back::Sites::of(crate::estate::feed_back(&estate)?, &estate.services, &env)?;
+
     if registry.is_empty() {
         readiness.set(
             KEY_REGISTRY,
@@ -289,7 +290,10 @@ pub async fn run(options: Options) -> Result<Running> {
         .context("folding csmsd's journal")?
         .with_clock(clock)
         .pricing(crate::estate::tariffs(&estate)?)
+        .claiming(crate::quota::Terms::of(&estate)?)
         .on_feeders(crate::estate::feeders(&estate)?)
+        .steering(sites)
+        .feeding_back(feed_back)
         .with_public_plans(&estate.public_plans)
         .with_external_points(&estate.external_points)
         .delivering_to(issued_to)
@@ -300,11 +304,16 @@ pub async fn run(options: Options) -> Result<Running> {
                 .map(|s| (s.name.clone(), s.types.clone()))
                 .collect(),
         )
+        .telling_agentd(estate.services.agentd.is_some())
         .issuing_receipts(receipts)
         .trusting(crate::estate::plug_and_charge(&estate.csms)?)
-        .relaying_ocsp(crate::estate::ocsp_responders(&estate.csms)?),
+        .relaying_ocsp(crate::estate::ocsp_responders(&estate.csms)?)
+        .signing_for_stations(crate::certificates::StationCa::from_estate(
+            &estate.csms,
+            emob_service::system_clock()(),
+        )?),
     );
-    // Spec 021: the estate seeds the registry; afterwards the registry rules.
+    // The estate seeds the registry; afterwards the registry rules.
     if csmsd.with_state(|state| state.offer_archive.has_terms()) {
         estate::validate_public_origin(&estate.receipts.public_url)?;
     }
@@ -330,6 +339,14 @@ pub async fn run(options: Options) -> Result<Running> {
     let seeded = csmsd.seed(&estate.stations).map_err(|error| {
         anyhow::anyhow!("seeding the station registry from the estate: {error}")
     })?;
+    if csmsd.registered_count() == 0 {
+        readiness.set(
+            PROVISIONING,
+            Probe::down("no station is registered, so every connection is answered 404"),
+        );
+    } else {
+        readiness.up(PROVISIONING);
+    }
     tracing::info!(
         seeded,
         registered = csmsd.registered_count(),
@@ -338,20 +355,18 @@ pub async fn run(options: Options) -> Result<Running> {
     let sites = crate::receipt::sites(&estate.stations);
     tracing::info!(
         settled = csmsd.settled(),
-        pending = csmsd.with_state(|state| state.pending().count()),
+        pending = csmsd.with_state(|state| state.owed()),
         head = csmsd.with_journal(|journal| journal.head().map(|h| h.position).unwrap_or_default()),
         "the ledger is what the journal says it is"
     );
 
-    // Every version csmsd speaks: the gate pins each station to the one it
-    // was provisioned for, so a station registered on any of them connects
-    // at once, and one that also speaks a newer version stays on its own.
+    // Every version csmsd speaks. The gate pins each station to the one it was provisioned for.
     let versions = [
         ocpp_kit::Version::V2_1,
         ocpp_kit::Version::V2_0_1,
         ocpp_kit::Version::V1_6,
     ];
-    // Spec 005: the credential each station's profile requires, TLS or a
+    // The credential each station's profile requires, TLS or a
     // reason there is none, and the limits — all in `edge`.
     let security = Arc::new(Security::from_estate(&estate.csms, &estate.stations, ocpp)?);
     let edge = Arc::new(Edge::new(&estate.csms)?);
@@ -370,11 +385,9 @@ pub async fn run(options: Options) -> Result<Running> {
         builder = builder.tls(tls);
     }
     let csms = builder.build()?;
-    // Spec 011: the stations that show their receipt link on their display.
-    csmsd.showing_receipts(
-        crate::display::Display::from_estate(&estate.stations)?,
-        csms.handle(),
-    );
+    // The stations that show their receipt link on their display.
+    crate::display::check(&estate.stations)?;
+    csmsd.reaching(csms.handle());
 
     let mut tasks = Vec::new();
     if let Some(lease) = lease {
@@ -385,7 +398,7 @@ pub async fn run(options: Options) -> Result<Running> {
         let run = async {
             loop {
                 let mut work = tokio::task::JoinSet::new();
-                for id in connected.sessions().await {
+                for id in connected.sessions() {
                     if work.len() >= 8 {
                         work.join_next().await;
                     }
@@ -407,8 +420,19 @@ pub async fn run(options: Options) -> Result<Running> {
             () = stopping.wait() => {}
         }
     }));
-    // Spec 012: a station silent past its heartbeat becomes `Offline`, once;
-    // spec 025: a reservation past its time ends.
+    let (standing, stopping) = (
+        Arc::clone(&csmsd).keep_standing(csms.handle()),
+        shutdown.clone(),
+    );
+    tasks.push(tokio::spawn(async move {
+        tokio::select! { () = standing => {}, () = stopping.wait() => {} }
+    }));
+    let (steering, stopping) = (Arc::clone(&csmsd), shutdown.clone());
+    tasks.push(tokio::spawn(async move {
+        tokio::select! { () = steering.steer_feed_back() => {}, () = stopping.wait() => {} }
+    }));
+    // A station silent past its heartbeat becomes `Offline`, once, and a reservation past its time
+    // ends.
     let (presence, stopping) = (Arc::clone(&csmsd), shutdown.clone());
     tasks.push(tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(60));
@@ -418,7 +442,7 @@ pub async fn run(options: Options) -> Result<Running> {
                     if let Err(error) = presence.sweep() {
                         tracing::error!(%error, "the presence sweep could not record a fact");
                     }
-                    // Spec 025: a held point frees on time, whatever the station says.
+                    // A held point frees on time, whatever the station says.
                     let expired = presence.expire_reservations();
                     if expired > 0 {
                         tracing::info!(expired, "reservations expired");
@@ -459,13 +483,16 @@ pub async fn run(options: Options) -> Result<Running> {
             Ok(delivery.map(|delivery| crate::outbox::with_receipt(&archive, &delivery).body))
         },
     );
-    let dispatcher = Dispatcher::new(
-        &estate.services.billd,
-        &estate.services.roamd,
-        secret,
-        Duration::from_secs(10),
-    )?
-    .with_subscribers(subscriptions);
+    let dispatcher = Arc::new(
+        Dispatcher::new(
+            &estate.services.billd,
+            &estate.services.roamd,
+            secret,
+            Duration::from_secs(10),
+        )?
+        .with_agentd(estate.services.agentd.as_deref())
+        .with_subscribers(subscriptions),
+    );
     let retry = Duration::from_secs(estate.services.retry_secs.max(1));
     let outbox = Arc::clone(&csmsd);
     let stopping = shutdown.clone();
@@ -480,36 +507,19 @@ pub async fn run(options: Options) -> Result<Running> {
     }));
 
     // The agents: refused here, by name, before anything listens.
-    let agents = crate::agent::configured(
-        &estate.agents,
-        Some(&estate.csms),
-        &estate.csms.dir,
-        &env,
-        &operators,
-        Some(&service_token),
-    )?;
-    let agent_tokens = agents
-        .iter()
-        .map(|agent| {
-            Ok((
-                emob_service::Actor::agent(&agent.credential.name)?,
-                agent.credential.token.clone(),
-            ))
-        })
-        .collect::<Result<Vec<_>, emob_service::ActorError>>()?;
-    let gate = match &estate.csms.agent_store {
-        Some(store) if !agents.is_empty() => Some(Arc::new(
-            crate::agent::Gate::open(
-                Arc::clone(&csmsd),
-                agents,
-                &estate.csms.dir.join(store),
-                estate.csms.agent_actions_per_hour,
-            )
-            .map_err(anyhow::Error::msg)
-            .context("opening the agents' gate")?,
-        )),
-        _ => None,
-    };
+    let agents = crate::agent::configured(&estate.agents, &estate.csms.dir)?;
+    let agents_signed_in =
+        crate::agent::signed_in(&agents, estate.staff.as_ref(), emob_service::system_clock())?;
+    let gate = (!agents.is_empty()).then(|| {
+        Arc::new(crate::agent::Gate::new(
+            Arc::clone(&csmsd),
+            agents,
+            crate::agent::Limits {
+                station: estate.csms.agent_actions_per_hour,
+                interventions: estate.csms.agent_interventions_per_hour,
+            },
+        ))
+    });
 
     let http_listener = tokio::net::TcpListener::bind(http)
         .await
@@ -519,12 +529,14 @@ pub async fn run(options: Options) -> Result<Running> {
         .await
         .with_context(|| format!("binding {ops}"))?;
     let ops = ops_listener.local_addr()?;
+    let operators_for_agents = operators.clone();
     let shell = Server::new(identity, readiness.clone(), shutdown.clone())
         .public(Some(estate.receipts.public_url.clone()))
         .disclosing(estate.security.as_ref())
         .with(recovery)
-        .with(emob_service::serve::operator_only(
+        .with(emob_service::serve::head_only(
             head::router("csmsd", latest),
+            emob_service::Token::new(service_token.expose()),
             operators.clone(),
         ))
         .with(crate::read::router(
@@ -536,7 +548,14 @@ pub async fn run(options: Options) -> Result<Running> {
             Arc::clone(&csmsd),
             emob_service::Token::new(service_token.expose()),
         ))
-        .with(crate::agent::router(gate.clone(), agent_tokens))
+        .with(crate::site::router(Arc::clone(&csmsd)))
+        .with(crate::feed_back::http::own_router(Arc::clone(&csmsd)))
+        .with(crate::agent::read::desk(gate.clone(), operators_for_agents))
+        .with(crate::agent::read::standing(
+            gate.clone(),
+            emob_service::Token::new(service_token.expose()),
+        ))
+        .with(crate::agent::router(gate.clone(), agents_signed_in))
         .with(crate::receipt::router(Arc::clone(&csmsd), sites))
         .with(crate::reliability::router(Arc::clone(&csmsd)))
         .with(crate::price::router(Arc::clone(&csmsd), estate.operator()))

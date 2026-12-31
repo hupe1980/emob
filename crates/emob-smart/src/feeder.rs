@@ -1,24 +1,19 @@
 //! Starts on one feeder: under the grid operator's limit, and not all at once.
 //!
-//! # Why a price signal alone is a herd
+//! Every car on one tariff sees the same cheap hour, so without this they all start in
+//! its first second and overload the transformer.
 //!
-//! Every car on one tariff sees the same cheap hour, so every car starts at its first
-//! second. Spot-price charging overloaded the transformers of 42 % of customers at full EV
-//! share in Swedish low-voltage grids, and a household power tariff still 6.9 %
-//! (arXiv 2611.35944). Two things are needed, and neither is enough alone:
-//!
-//! - **A cap.** The grid operator names what the feeder may carry. A start is admitted only
-//!   into the power that is free under it, less a margin, and a start that does not fit is
-//!   refused with the free power named, never admitted at a number the station cannot hold.
-//! - **A randomised delay.** A random delay per start moves the herd's edge over a window
-//!   instead of one second. It is the UK's rule for smart charge points (up to 600 s by
+//! - **A cap.** The grid operator names what the feeder may carry. A start is admitted
+//!   into the power that is free under it, less a margin, or refused with the free power
+//!   named.
+//! - **A randomised delay**, which spreads the starts over a window. German law
+//!   prescribes none; the model is the UK's rule for smart charge points (up to 600 s by
 //!   default, at most 1800 s, `[SI 2021/1467 reg. 11]`) and OCPP 2.1's `randomizedDelay`
-//!   `[OCPP 2.1 K01.FR.96]`. German law prescribes none; it is a design reference here.
-//!   The delay alone only moves the herd ten minutes later, which is why it comes second.
+//!   `[OCPP 2.1 K01.FR.96]`.
 //!
-//! [`admit`](Feeder::admit) is the one entry point for every start on a feeder. The random
-//! draw is an argument, like every instant in this crate: a start is reproduced from its
-//! draw, and [`draw`] derives one from what names the start.
+//! [`admit`](Feeder::admit) is the entry point for every start on a feeder. The random
+//! draw is an argument, so a start can be reproduced; [`draw`] derives one from what
+//! names the start.
 
 use rust_decimal::Decimal;
 
@@ -189,9 +184,8 @@ pub fn floor_kw(phases: u8) -> Decimal {
 
 /// A draw derived from the words that name a start (the feeder, the start's id).
 ///
-/// FNV-1a over the parts, finished by `SplitMix64`, so neighbouring ids land far apart. It is
-/// a spreading function, not a secret: anyone who knows the start can predict its delay,
-/// which is what makes a start reproducible in a dispute.
+/// FNV-1a over the parts, finished by `SplitMix64`, so neighbouring ids land far apart.
+/// Predictable by anyone who knows the start: not a secret.
 #[must_use]
 pub fn draw(parts: &[&str]) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;

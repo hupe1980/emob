@@ -1,17 +1,8 @@
-//! `poid` — the daemon that publishes an operator's charge points.
+//! `poid`: the daemon that publishes an operator's charge points.
 //!
-//! Sockets, a clock and a cadence. The documents are [`emob_poi`]'s and the
-//! decisions about what may be said are its; what this process adds is *when* a
-//! snapshot goes out and *whether the access point took it* — see [`poid`].
-//!
-//! # Two rhythms, not one
-//!
-//! `[AFIR Art. 20(2)]` splits the duty in two, and so does the profile: the
-//! **table** is the estate as it stands and goes out on a cadence, while a
-//! **status** message is a change and goes out when there is one. They are not
-//! interchangeable — a status message references a facility at the version the
-//! table published it at, so a status that outran its own table is a document
-//! every consumer drops without a word.
+//! `[AFIR Art. 20(2)]` splits the duty in two, and so does the profile: the **table** is
+//! the estate as it stands and goes out on a cadence, a **status** message is a change
+//! and goes out when there is one. See [`poid`].
 
 use std::net::SocketAddr;
 
@@ -36,19 +27,12 @@ async fn main() -> Result<()> {
     let readiness = Readiness::new().expecting(INVENTORY);
     let shutdown = Shutdown::new();
 
-    // A real deployment loads the estate from the register and the prices from
-    // what `tariffd` published. Both are arguments here for the reason every
-    // instant in this workspace is one: a snapshot replayed two years later has
-    // to produce the same bytes.
-    // Which snapshot the access point actually holds is a fact about the past,
-    // so it comes back from the journal rather than starting empty — a service
-    // that forgot it answers *"no snapshot has ever been accepted"*, which is
-    // safe (`status` refuses) and still wrong: it republishes the whole estate
-    // after every restart, which is what an access point rate-limits.
+    // Which snapshot the access point holds comes back from the journal. Without it the
+    // whole estate would be published again after every restart, which an access point
+    // rate-limits.
     //
-    // Its head is signed after every append, so a copy cut short — a restored
-    // backup, an edited file — refuses to start rather than republishing as if
-    // the access point held an older snapshot (SR-096).
+    // The journal's head is signed after every append, so a copy cut short by a restored
+    // backup or an edit refuses to start.
     let journal_path = emob_service::journal::dir().join("poid");
     tracing::info!(path = %journal_path.display(), "folding the journal");
     let journal = emob_service::journal::Store::options()
@@ -66,16 +50,17 @@ async fn main() -> Result<()> {
     let estate: poid::http::Estate =
         estate::load(&path).with_context(|| format!("reading the estate at {}", path.display()))?;
     let env = estate::process_env();
-    let operators = estate::operator_tokens(&estate.operators, &env)?;
+    let operators =
+        emob_service::Operators::of(estate.staff.as_ref(), emob_service::system_clock())?;
+    let service = estate::service_credential(&estate.services, &env)?;
     let sites = poid::http::sites(&estate)?;
     let mut view = poid::http::View::of(&sites, held.clone());
     if estate.mobilithek.is_none() {
         view.dynamic.problem = Some("No registered Mobilithek offers configured".to_owned());
     }
 
-    // The identifier the national access point issued (spec 012): refused
-    // when absent rather than published as a placeholder nobody at the
-    // Mobilithek ever issued.
+    // The identifier the national access point issued: refused when absent rather than
+    // published as a placeholder.
     let publisher = Publisher {
         country: estate.parties.operator.country_code().to_owned(),
         national_identifier: std::env::var("POID_NAP_IDENTIFIER")
@@ -89,8 +74,11 @@ async fn main() -> Result<()> {
     };
     let table = Facility::new(format!("{}-TABLE", estate.parties.operator));
     // Checked now, so a tariff or a [mobilithek] section that cannot work
-    // refuses the start rather than the first round.
-    poid::rates(&estate, time::OffsetDateTime::now_utc())?;
+    // refuses the start rather than the first round. A price the profile
+    // cannot state costs only its own points their price.
+    for (tariff, reason) in poid::unpublishable(&estate.tariffs, time::OffsetDateTime::now_utc())? {
+        tracing::error!(%tariff, %reason, "this tariff's price is left out of the feed");
+    }
     let client = estate
         .mobilithek
         .as_ref()
@@ -117,7 +105,7 @@ async fn main() -> Result<()> {
             .timeout(std::time::Duration::from_secs(5))
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
-        let token = estate::desk_read_credential(&estate.desk, &env, &operators)?;
+        let token = service.clone();
         let checkpoint = ledger.last_dynamic()?;
         shared
             .write()
@@ -180,9 +168,13 @@ async fn main() -> Result<()> {
     tokio::spawn(async move { signal.on_signal().await });
 
     Server::new(me, readiness, shutdown)
-        .with(poid::http::router(shared, operators.clone()).merge(
-            emob_service::serve::operator_only(head::router("poid", latest), operators),
-        ))
+        .with(
+            poid::http::router(shared, operators.clone()).merge(emob_service::serve::head_only(
+                head::router("poid", latest),
+                emob_service::Token::new(service.expose()),
+                operators,
+            )),
+        )
         .draining_for(std::time::Duration::from_secs(3))
         .listen(http)
         .await?;

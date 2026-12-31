@@ -1,13 +1,8 @@
 //! Turning `ocpp-kit`'s version-neutral view into this crate's vocabulary.
 //!
-//! # One funnel, not three
-//!
-//! [`ocpp_kit::csms::events`] reduces OCPP 1.6, 2.0.1 and 2.1 to one
-//! [`DomainEvent`] carrying everything a billable session needs: the signed
-//! meter values verbatim, the reading context each one arrived under, whether
-//! energy was flowing, and which EVSE. So this module is a `match`.
-//!
-//! The unwrapping is protocol knowledge and lives in the protocol crate:
+//! [`ocpp_kit::csms::events`] reduces OCPP 1.6, 2.0.1 and 2.1 to one [`DomainEvent`] with the
+//! signed meter values, the reading context, the charging state and the EVSE. `ocpp-kit` also
+//! unwraps the values:
 //!
 //! | Fact | Where |
 //! |---|---|
@@ -16,43 +11,31 @@
 //! | The `publicKey` envelope, in both shapes the field is sent in `[OCA SMV §3.2.2]` | `metering::decode_public_key` |
 //! | The signed values themselves | `DomainEvent`'s own `signed` field |
 //!
-//! # What is still a judgement
-//!
-//! Two mappings stay, because they are about **what emob does with a fact**
-//! rather than about what the wire said:
-//!
-//! - a reading context this build does not know becomes `Sample.Periodic`, so
-//!   it can never promote an assumption into a measurement;
-//! - a stop reason it does not know becomes [`EndReason::Other`], because how a
-//!   session ended shapes a dispute and never the arithmetic.
+//! Two mappings are decided here. An unknown reading context becomes `Sample.Periodic`, so it
+//! never counts as a clock-aligned measurement. An unknown stop reason becomes
+//! [`EndReason::Other`], because it never changes the arithmetic.
 
-use emob_core::Activity;
+use emob_core::{Activity, Energy};
 use emob_session::{EndReason, ReadingContext};
-use ocpp_kit::csms::events::DomainEvent;
+use ocpp_kit::csms::events::{ChargingState, DomainEvent};
+use ocpp_kit::csms::ledger::EventKind;
+use ocpp_kit::csms::telemetry::{Measurements, Unit};
 use ocpp_kit::types::DateTime;
 
 use crate::transaction::{SignedReading, TransactionEvent};
 
-/// An OCPP timestamp as an instant.
-///
-/// `ocpp-kit` carries time as Unix nanoseconds, UTC by construction; `time::OffsetDateTime` is what the rest of this workspace
-/// speaks. Nanoseconds survive, and the offset is UTC because that is what the
-/// source actually knows — a station's local offset is not on the wire.
+/// An OCPP timestamp as an instant, to the nanosecond and in UTC: a station's local offset is
+/// not on the wire.
 #[must_use]
 pub fn instant(at: DateTime) -> time::OffsetDateTime {
     time::OffsetDateTime::from_unix_timestamp_nanos(at.as_unix_nanos())
         .unwrap_or(time::OffsetDateTime::UNIX_EPOCH)
 }
 
-/// A `ReadingContext` from its wire spelling.
+/// A `ReadingContext` from its wire spelling, which is the same in OCPP 1.6, 2.0.1 and 2.1.
 ///
-/// One function for all three generations: OCPP spells these identically in
-/// 1.6, 2.0.1 and 2.1, which is why the funnel hands them over as text.
-///
-/// An unrecognised context becomes `Sample.Periodic` — the schema's own default
-/// and the **conservative** answer. Only `Sample.Clock` makes a settlement slot
-/// measured rather than interpolated, so a context this build does not know can
-/// never promote an assumption into a measurement.
+/// An unknown context becomes `Sample.Periodic`, the schema's own default. Only `Sample.Clock`
+/// makes a settlement slot measured rather than interpolated.
 #[must_use]
 pub fn reading_context(wire: Option<&str>) -> ReadingContext {
     match wire.unwrap_or("Sample.Periodic") {
@@ -67,11 +50,8 @@ pub fn reading_context(wire: Option<&str>) -> ReadingContext {
     }
 }
 
-/// Why a transaction stopped, from its wire spelling.
-///
-/// A reason this build does not know becomes [`EndReason::Other`] rather than a
-/// failure: how a session ended shapes a dispute and never the arithmetic, so
-/// an unrecognised one is worth recording and never worth refusing a CDR over.
+/// Why a transaction stopped, from its wire spelling. An unknown reason becomes
+/// [`EndReason::Other`]: it is recorded and never blocks a CDR.
 #[must_use]
 pub fn end_reason(wire: Option<&str>) -> EndReason {
     match wire.unwrap_or("Other") {
@@ -85,90 +65,91 @@ pub fn end_reason(wire: Option<&str>) -> EndReason {
     }
 }
 
-/// What a `chargingState` says the session was doing.
+/// What a `chargingState` says the session was doing `[OCPP 2.1 ChargingStateEnumType]`.
 ///
-/// # Three answers, because OCPP gives three and money needs all of them
-///
-/// `[OCPP 2.1 ChargingStateEnumType]` distinguishes the two ways a plugged-in
-/// vehicle can be drawing nothing, and they are not the same fact:
-///
-/// | `chargingState` | | |
+/// | `chargingState` | Meaning | Activity |
 /// |---|---|---|
 /// | `Charging` | energy is flowing | [`Activity::Charging`] |
-/// | `SuspendedEV` | the **vehicle** is not asking | [`Activity::Parked`] |
-/// | `SuspendedEVSE` | the **point** is not offering | [`Activity::Withheld`] |
+/// | `SuspendedEV` | the vehicle is not asking | [`Activity::Parked`] |
+/// | `SuspendedEVSE` | the point is not offering | [`Activity::Withheld`] |
 /// | `EVConnected`, `Idle` | plugged in, nothing yet | [`Activity::Parked`] |
 ///
-/// Reading all four of the non-charging states as occupancy is the reading
-/// `[OCPI 2.3.0 §mod_cdrs_chargingperiod_class]` corrected out of its own
-/// specification: a driver whose charge is being held at zero by the operator's
-/// own charging profile — a `[EnWG §14a]` dimming, a load-management ceiling, a
-/// grid limit — would be billed a loitering fee for it. `SuspendedEVSE` is the
-/// state that says so, and it is the one this function keeps apart.
+/// `SuspendedEVSE` is kept apart because no occupancy fee is due while the operator holds the
+/// power back, for example under `[EnWG §14a]` `[OCPI 2.3.0 §mod_cdrs_chargingperiod_class]`.
 ///
-/// A station that sends no `chargingState` is reporting a transaction in
-/// progress, so the answer is [`Activity::Charging`]: the alternative would
-/// price a whole session as occupancy on a missing optional field. OCPP 1.6
-/// never sends one — it says the same thing through `StatusNotification` — so a
-/// 1.6 fleet needs that event to reach the same conclusion.
+/// `None` for a state this build does not know: the session goes on doing what it did. OCPP 1.6
+/// says it through `StatusNotification`, and [`DomainEvent::charging_state`] reads both.
 #[must_use]
-pub fn activity_from(wire: Option<&str>) -> Activity {
-    match wire {
-        Some("SuspendedEVSE") => Activity::Withheld,
-        Some("EVConnected" | "SuspendedEV" | "Idle") => Activity::Parked,
-        _ => Activity::Charging,
+pub fn activity_from(state: &ChargingState) -> Option<Activity> {
+    match state {
+        ChargingState::Charging => Some(Activity::Charging),
+        ChargingState::SuspendedEVSE => Some(Activity::Withheld),
+        ChargingState::EVConnected | ChargingState::SuspendedEV | ChargingState::Idle => {
+            Some(Activity::Parked)
+        }
+        _ => None,
     }
 }
 
-/// The transaction event a [`DomainEvent`] describes, if it describes one.
+/// The transaction event a [`DomainEvent`] describes, if it describes one. `None` for boot,
+/// heartbeat, status and authorization requests.
 ///
-/// `None` for everything that is not about a transaction — boot, heartbeat,
-/// status, an authorization request. Those are the CSMS's business and not this
-/// crate's.
+/// The protocol's own numeric register, [`TransactionReport::energy`], is not read: in the
+/// OCA's example `meterStop` is the meter's lifetime register `[OCA SMV §5.2]`.
 ///
-/// The protocol's own numeric registers — `meter_start`, `meter`, `meter_stop`
-/// — are **not read**, and that is the whole seam: they are telemetry, and in
-/// the OCA's own example message `meterStop` reports the meter's lifetime
-/// register while the signed data set reports the session `[OCA SMV §5.2]`.
+/// [`TransactionReport::energy`]: ocpp_kit::csms::events::TransactionReport::energy
 #[must_use]
 pub fn event_from(event: &DomainEvent) -> Option<TransactionEvent> {
     match event {
-        DomainEvent::TransactionStarted {
-            signed, timestamp, ..
-        } => Some(TransactionEvent::started(
-            instant(*timestamp),
-            readings(signed),
-        )),
-        DomainEvent::TransactionUpdated {
-            signed,
-            charging_state,
-            timestamp,
-            ..
-        } => Some(TransactionEvent {
-            activity: activity_from(charging_state.as_deref()),
-            ..TransactionEvent::updated(instant(*timestamp), readings(signed))
-        }),
-        DomainEvent::TransactionEnded {
-            signed,
-            stopped_reason,
-            timestamp,
-            ..
-        } => Some(TransactionEvent::ended(
-            instant(*timestamp),
-            readings(signed),
-            end_reason(stopped_reason.as_deref()),
-        )),
+        DomainEvent::Transaction(report) => {
+            let at = instant(report.timestamp);
+            let signed = readings(&report.signed);
+            let said = match report.kind {
+                EventKind::Started => TransactionEvent::started(at, signed),
+                EventKind::Updated => TransactionEvent::updated(at, signed),
+                EventKind::Ended => TransactionEvent::ended(
+                    at,
+                    signed,
+                    end_reason(report.stopped_reason.as_deref()),
+                ),
+            };
+            let activity = report.charging_state.as_ref().and_then(activity_from);
+            Some(TransactionEvent {
+                activity: activity.or(said.activity),
+                unsigned_export: exported(&report.measurements),
+                ..said
+            })
+        }
         // `MeterValues` outside a transaction event is 1.6's mid-session
         // reporting. It belongs to a transaction when it names one, and the
         // caller routes it by that id.
         DomainEvent::MeterValues {
             signed,
             timestamp,
+            measurements,
             transaction_id: Some(_),
             ..
-        } => timestamp.map(|at| TransactionEvent::updated(instant(at), readings(signed))),
+        } => timestamp.map(|at| TransactionEvent {
+            unsigned_export: exported(measurements),
+            ..TransactionEvent::updated(instant(at), readings(signed))
+        }),
         _ => None,
     }
+}
+
+/// The export register a message reported, in the protocol's own unsigned words
+/// `[OCPP 2.1 MeasurandEnumType]`.
+fn exported(measurements: &Measurements) -> Option<Energy> {
+    let reported = measurements.latest("Energy.Active.Export.Register", None)?;
+    if reported.unit != Unit::Wh {
+        return None;
+    }
+    let wh = rust_decimal::Decimal::try_from_i128_with_scale(
+        i128::from(reported.value.mantissa()),
+        u32::from(reported.value.scale()),
+    )
+    .ok()?;
+    Energy::from_wh(wh).ok()
 }
 
 /// The funnel's readings, in this crate's spelling.
@@ -219,7 +200,7 @@ mod tests {
             "the protocol is the only thing that knows why a reading was taken"
         );
 
-        // …and the record inside is the session's, not the protocol's register.
+        // The record inside is the session's, not the protocol's register.
         let record = crate::record_of(&event.signed[0].value).unwrap();
         assert_eq!(
             record.record().unwrap().payload().readings()[1]
@@ -239,8 +220,8 @@ mod tests {
 
     #[test]
     fn an_unknown_reading_context_never_promotes_an_assumption() {
-        // `Sample.Clock` is the one context that makes a settlement slot
-        // measured. A context this build does not know must not be it.
+        // Only `Sample.Clock` makes a settlement slot measured, so an unknown context must not
+        // become it.
         assert_eq!(
             reading_context(Some("Sample.Clock")),
             ReadingContext::SampleClock
@@ -254,10 +235,8 @@ mod tests {
 
     #[test]
     fn every_reading_context_survives_the_round_trip() {
-        // `ReadingContext::as_str` writes the wire spelling and this reads it.
-        // They are in different crates, so nothing but this test keeps them
-        // each other's inverse — and a drift would silently demote a
-        // `Sample.Clock` to an assumption.
+        // `ReadingContext::as_str` writes the wire spelling and this reads it. They are in
+        // different crates, so only this test keeps them each other's inverse.
         for context in [
             ReadingContext::TransactionBegin,
             ReadingContext::TransactionEnd,
@@ -285,28 +264,35 @@ mod tests {
 
     #[test]
     fn a_charging_state_says_what_a_meter_cannot() {
-        assert_eq!(activity_from(Some("Charging")), Activity::Charging);
         assert_eq!(
-            activity_from(None),
-            Activity::Charging,
-            "a missing optional field is not occupancy"
+            activity_from(&ChargingState::Charging),
+            Some(Activity::Charging)
         );
-        for parked in ["EVConnected", "SuspendedEV", "Idle"] {
-            assert_eq!(activity_from(Some(parked)), Activity::Parked, "{parked}");
+        assert_eq!(activity_from(&ChargingState::from_wire("Dreaming")), None);
+        for parked in [
+            ChargingState::EVConnected,
+            ChargingState::SuspendedEV,
+            ChargingState::Idle,
+        ] {
+            assert_eq!(activity_from(&parked), Some(Activity::Parked), "{parked:?}");
         }
-    }
-
-    #[test]
-    fn the_point_withholding_power_is_not_the_driver_loitering() {
         // The distinction [OCPI 2.3.0 §mod_cdrs_chargingperiod_class] corrected
         // its own definition of PARKING_TIME to make: a charging profile
         // holding the point at zero is not a driver leaving a full car on it.
-        assert_eq!(activity_from(Some("SuspendedEVSE")), Activity::Withheld);
-        assert_ne!(
-            activity_from(Some("SuspendedEVSE")),
-            activity_from(Some("SuspendedEV")),
-            "one of these owes an occupancy fee and the other does not"
+        assert_eq!(
+            activity_from(&ChargingState::SuspendedEVSE),
+            Some(Activity::Withheld)
         );
+    }
+
+    #[test]
+    fn a_start_with_the_car_only_plugged_in_is_not_a_charge() {
+        let at = DateTime::parse("2023-05-19T13:55:48Z").unwrap();
+        let mut report = ocpp_kit::csms::events::TransactionReport::new(EventKind::Started, at);
+        report.charging_state = Some(ChargingState::EVConnected);
+        let event = event_from(&DomainEvent::Transaction(report)).unwrap();
+        assert_eq!(event.kind, crate::EventKind::Started);
+        assert_eq!(event.activity, Some(Activity::Parked));
     }
 
     #[test]

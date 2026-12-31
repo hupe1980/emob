@@ -262,7 +262,7 @@ pub async fn read<J: Journal>(books: &Mutex<Books<J>>, system: &System, now: Off
         let record = |facts: Vec<Event>| {
             let mut books = lock(books);
             for fact in facts {
-                if let Err(error) = books.retail(&Actor::Timer, fact, "feed") {
+                if let Err(error) = books.record(&Actor::Timer, fact, "feed") {
                     tracing::error!(%error, "a feed entry could not be recorded");
                     return false;
                 }

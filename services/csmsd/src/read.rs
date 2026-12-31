@@ -1,22 +1,16 @@
-//! `GET /v1/csmsd/today` — what the operator page reads (specs 004, 007).
+//! `GET /v1/csmsd/today`: what the operator page reads.
 //!
-//! Bounded by the page and the estate, never by how long the platform has run:
-//! the success rate for **today** and **the seven days ending today**, the
-//! newest refused sessions and the silent stations, each a [`Page`] of at most
-//! `limit` rows with its total and the cursor for the older ones. A refusal's
-//! cursor is its position in the outcome list, which only grows, so "show
-//! older" is the same page however many sessions arrived since (US3).
+//! It holds the success rate for today and the seven days ending today, the newest refused
+//! sessions and the silent stations, each a [`Page`] of at most `limit` rows with its total and
+//! the cursor for the older ones. A refusal's cursor is its position in the outcome list, which
+//! only grows, so "show older" is stable while sessions arrive.
 //!
-//! Nothing here scans history: the refusals are indexed in the fold
-//! (`State::refusals`), the tally is kept per day, and a page is a binary
-//! search plus `limit` rows (SR-091). The whole-history view this replaced is
-//! gone (SR-094).
+//! Nothing here scans history: the refusals are indexed in the fold (`State::refusals`), the
+//! tally is kept per day, and a page is a binary search plus `limit` rows.
 //!
-//! Behind the estate's operator tokens (SR-034). An authorisation answer is
-//! not shown at all, so no uid is (SR-057).
-//!
-//! Presence is journalled as transitions (spec 012), so "silent since"
-//! survives a restart; between two sweeps the last message heard decides.
+//! For signed-in staff only. An authorisation answer is not shown, so no uid is. "Silent since"
+//! comes from the journalled transitions and survives a restart; between two sweeps the last
+//! message heard decides.
 
 use std::sync::Arc;
 
@@ -32,6 +26,7 @@ use emob_service::ui::Lang;
 use emob_session::success::{Rate, Tally};
 use serde::{Deserialize, Serialize};
 
+use crate::certificates::{self, StationCertificate};
 pub use crate::investigation::Explanation;
 use crate::journal::State;
 use crate::{Csmsd, Outcome};
@@ -42,7 +37,7 @@ pub const WORST: usize = 3;
 /// The days the longer window spans, today included.
 pub const WEEK_DAYS: i64 = 7;
 
-/// What a caller may ask: nothing else is accepted (SR-089).
+/// What a caller may ask: nothing else is accepted.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Params {
@@ -74,7 +69,7 @@ pub struct Today {
     /// Stations currently registered in this estate.
     pub station_count: usize,
     /// Agents' commands no station has answered: each holds its station
-    /// until it boots, reports, or the desk settles it (spec 064).
+    /// until it boots, reports, or the desk settles it.
     pub agent_holds: Page<AgentHold>,
     /// The rows per list this answer was cut at.
     pub limit: usize,
@@ -87,9 +82,66 @@ pub struct Today {
     /// The stations heard from too long ago, the most recently silent first.
     pub silent: Page<StationView>,
     /// Each mobile network with a silent station: how many of its stations
-    /// are silent, the most silent first (spec 022). Forty stations silent on
+    /// are silent, the most silent first. Forty stations silent on
     /// one network is one outage, not forty faults.
     pub networks: Vec<NetworkShare>,
+    /// The stations' certificates that need somebody.
+    pub certificates: Certificates,
+    /// What the THG-Quote needs before its next deadline.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quota: Option<crate::quota::Reminder>,
+    /// The months of feeding back that wait for somebody.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub feed_back: Vec<crate::feed_back::month::Reminder>,
+}
+
+/// Which station certificates to renew.
+#[derive(Debug, Serialize)]
+pub struct Certificates {
+    /// How many stations still present a P-256 one; the station search lists
+    /// them for `P-256`.
+    pub p256: u64,
+    /// Those that expire within 30 days, the soonest first.
+    pub expiring: Page<ExpiringCertificate>,
+}
+
+/// A station whose certificate expires soon, or has.
+#[derive(Debug, Clone, Serialize)]
+pub struct ExpiringCertificate {
+    /// Which station.
+    pub identity: String,
+    /// Its certificate.
+    #[serde(flatten)]
+    pub certificate: StationCertificate,
+}
+
+impl Certificates {
+    /// Of the registered stations, at the real instant `now`: a certificate
+    /// expires in real time, whatever clock prices a charge.
+    fn of(state: &State, now: time::OffsetDateTime, limit: usize) -> Self {
+        let held = state
+            .registry
+            .keys()
+            .filter_map(|identity| Some((identity, &state.stations.get(identity)?.certificate)))
+            .filter_map(|(identity, held)| Some((identity, &held.as_ref()?.0)));
+        let mut p256 = 0;
+        let mut expiring = Vec::new();
+        for (identity, certificate) in held {
+            p256 += u64::from(certificate.key == certificates::P256);
+            if certificate.expires - now <= certificates::RENEW_BEFORE {
+                expiring.push(ExpiringCertificate {
+                    identity: identity.clone(),
+                    certificate: certificate.clone(),
+                });
+            }
+        }
+        expiring.sort_by_key(|row| row.certificate.expires);
+        let total = expiring.len() as u64;
+        Self {
+            p256,
+            expiring: Page::from_offset(expiring.into_iter(), total, 0, limit),
+        }
+    }
 }
 
 /// One mobile network with a silent station.
@@ -186,15 +238,15 @@ pub struct StationView {
     /// Its newest note — what the person who drives out reads first.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
-    /// `14:30` when the silent point is held for a driver (spec 025) — who
+    /// `14:30` when the silent point is held for a driver — who
     /// will arrive at a station that does not answer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reserved_until: Option<String>,
 }
 
-/// A station is silent once nothing has been heard from it for longer than its
-/// heartbeat interval — since it was last heard, or since this process started
-/// when it has not been heard at all.
+/// A station is silent once nothing has been heard from it for longer than
+/// [`OFFLINE_AFTER`](crate::OFFLINE_AFTER), counted from when it was last heard, or from this
+/// process's start.
 #[must_use]
 pub fn silent_since(
     last_heard: Option<time::OffsetDateTime>,
@@ -202,7 +254,7 @@ pub fn silent_since(
     now: time::OffsetDateTime,
 ) -> Option<time::OffsetDateTime> {
     let since = last_heard.unwrap_or(started);
-    (now - since > time::Duration::seconds(i64::from(crate::HEARTBEAT_SECS))).then_some(since)
+    (now - since > crate::OFFLINE_AFTER).then_some(since)
 }
 
 fn window(tally: &Tally, from: time::Date, to: time::Date) -> Window {
@@ -227,7 +279,7 @@ impl Today {
     ///
     /// # Errors
     ///
-    /// [`Refused`] for a `limit` outside `1..=200` (SR-088).
+    /// [`Refused`] for a `limit` outside `1..=200`.
     pub fn of<J: Journal>(
         csmsd: &Csmsd<J>,
         stations: &[(String, String)],
@@ -257,17 +309,18 @@ impl Today {
                 params.agent.unwrap_or(0),
                 limit,
             );
+            view.certificates = Certificates::of(state, emob_service::system_clock()(), limit);
+            view.quota = crate::quota::reminder(csmsd, state);
+            view.feed_back = crate::feed_back::month::reminders(csmsd, state);
             view
         });
         view.networks = networks;
         Ok(view)
     }
 
-    /// The part of the view that is the fold's: the two windows ending on
-    /// `now`'s day in the estate zone, and the refusals strictly older than
-    /// `refused` — a binary search over the index, then `limit` rows (SR-090,
-    /// SR-091). What it costs is independent of how many sessions settled.
-    /// The agents' holds are [`Self::of`]'s to page.
+    /// The part of the view that is the fold's: the two windows ending on `now`'s day in the estate
+    /// zone, and the refusals strictly older than `refused`. Its cost does not depend on how many
+    /// sessions settled. The agents' holds are [`Self::of`]'s to page.
     #[must_use]
     pub fn from_state(
         state: &State,
@@ -340,6 +393,12 @@ impl Today {
             refused,
             silent,
             networks: Vec::new(),
+            certificates: Certificates {
+                p256: 0,
+                expiring: Page::from_offset(std::iter::empty(), 0, 0, limit),
+            },
+            quota: None,
+            feed_back: Vec::new(),
         }
     }
 }
@@ -472,7 +531,6 @@ pub fn router<J: Journal>(
             axum::routing::post(crate::investigation::search::<J>)
                 .layer(axum::extract::DefaultBodyLimit::max(2048)),
         )
-        .route("/v1/csmsd/public-points", get(public_points::<J>))
         .route("/v1/csmsd/stations", get(search_stations::<J>))
         .route("/v1/csmsd/map", get(map::<J>))
         .route("/v1/csmsd/stations/{identity}", get(station::<J>))
@@ -503,6 +561,10 @@ pub fn router<J: Journal>(
             axum::routing::post(new_password::<J>),
         )
         .route(
+            "/v1/csmsd/stations/{identity}/certificate",
+            axum::routing::post(renew_certificate::<J>),
+        )
+        .route(
             "/v1/csmsd/stations/{identity}/notes",
             axum::routing::post(note::<J>),
         )
@@ -522,9 +584,16 @@ pub fn router<J: Journal>(
             "/v1/csmsd/stations/{identity}/reservations/{number}/cancel",
             axum::routing::post(cancel_reservation::<J>),
         )
-        .with_state((csmsd, certificates));
+        .with_state((Arc::clone(&csmsd), certificates));
+    let feed_back = crate::feed_back::http::router(Arc::clone(&csmsd), operators.clone());
+    let quota = (csmsd, certificates);
     emob_service::serve::operator_only(reads, operators.clone())
-        .merge(emob_service::serve::operator_write(writes, operators))
+        .merge(emob_service::serve::operator_write(
+            writes,
+            operators.clone(),
+        ))
+        .merge(crate::quota::router(quota, operators))
+        .merge(feed_back)
         .layer(axum::middleware::map_response(
             |mut response: Response| async move {
                 response.headers_mut().insert(
@@ -544,15 +613,15 @@ pub(crate) struct RegistryQuery {
     offset: usize,
 }
 
-async fn public_points<J: Journal>(
-    Extract((csmsd, _)): Extract<Shared<J>>,
+pub(crate) async fn public_points<J: Journal>(
+    Extract(csmsd): Extract<Arc<Csmsd<J>>>,
     Query(query): Query<RegistryQuery>,
 ) -> Response {
     public_page(&csmsd, &query)
 }
 
 /// One page of the public points: what `poid` publishes to the national
-/// access point and `roamd` to its partners as Locations (spec 051).
+/// access point and `roamd` to its partners as Locations.
 pub(crate) fn public_page<J: Journal>(csmsd: &Csmsd<J>, query: &RegistryQuery) -> Response {
     use emob_service::publication::{PublicPoint, RegistryPage};
     const LIMIT: usize = 100;
@@ -618,8 +687,7 @@ pub(crate) fn public_page<J: Journal>(csmsd: &Csmsd<J>, query: &RegistryQuery) -
     })
 }
 
-/// What a registration answers — the only place a minted password appears
-/// (SR-144).
+/// What a registration answers — the only place a minted password appears.
 #[derive(Debug, Serialize)]
 pub struct Registered {
     /// The station.
@@ -642,7 +710,7 @@ fn malformed(error: &axum::extract::rejection::JsonRejection) -> Response {
     })
 }
 
-/// `POST /v1/csmsd/stations` — register a station (spec 021). The body is a
+/// `POST /v1/csmsd/stations` — register a station. The body is a
 /// station as the estate spells one, without a credential: the password is
 /// minted and answered once.
 async fn register_station<J: Journal>(
@@ -695,10 +763,9 @@ pub struct Change {
     pub new_password: bool,
 }
 
-/// `PUT /v1/csmsd/stations/{identity}` — change a station, keeping its
-/// credential unless `new_password` asks for one. `If-Match` names the version
-/// the change was made on: without it `428`, and `412` when the record has
-/// changed since.
+/// `PUT /v1/csmsd/stations/{identity}`: change a station, keeping its credential unless
+/// `new_password` asks for one. `If-Match` names the version the change was made on: without it
+/// `428`, and `412` when the record has changed since.
 async fn update_station<J: Journal>(
     Extract((csmsd, _)): Extract<Shared<J>>,
     axum::Extension(by): axum::Extension<emob_service::Actor>,
@@ -752,7 +819,7 @@ async fn update_station<J: Journal>(
 }
 
 /// `POST /v1/csmsd/stations/{identity}/password` — mint a new password for a
-/// station, its record otherwise unchanged; answered once (SR-144).
+/// station, its record otherwise unchanged; answered once.
 async fn new_password<J: Journal>(
     Extract((csmsd, _)): Extract<Shared<J>>,
     axum::Extension(by): axum::Extension<emob_service::Actor>,
@@ -776,6 +843,36 @@ async fn new_password<J: Journal>(
             "the station changed while its password was minted; mint it again",
         ),
         Err(refusal) => refused_write(&refusal),
+    }
+}
+
+/// `POST /v1/csmsd/stations/{identity}/certificate`: ask the station to
+/// request a new certificate. `204` when it will; `422` with the
+/// reason when it will not, is not connected, or `csmsd` signs none.
+async fn renew_certificate<J: Journal>(
+    Extract((csmsd, _)): Extract<Shared<J>>,
+    axum::extract::Path(identity): axum::extract::Path<String>,
+) -> Response {
+    let Some(station) = csmsd.registered(&identity) else {
+        return axum::http::StatusCode::NOT_FOUND.into_response();
+    };
+    let refused = |why: String| {
+        refused_write(&crate::registry::Refusal {
+            field: "certificate".to_owned(),
+            reason: why,
+        })
+    };
+    if !csmsd.signs_certificates() {
+        return refused("the estate names no [csms.station_ca] to sign with".to_owned());
+    }
+    match csmsd.ask_for_certificate_request(&station).await {
+        None => refused("the station is not connected".to_owned()),
+        Some(Ok(status)) if status == "Accepted" => {
+            axum::http::StatusCode::NO_CONTENT.into_response()
+        }
+        Some(Ok(said) | Err(said)) => {
+            refused(format!("the station requests no certificate: {said}"))
+        }
     }
 }
 
@@ -821,7 +918,7 @@ pub struct Written {
 }
 
 /// `POST /v1/csmsd/stations/{identity}/notes` — a note on a station, under
-/// the operator who wrote it (spec 023, SR-156).
+/// the operator who wrote it.
 async fn note<J: Journal>(
     Extract((csmsd, _)): Extract<Shared<J>>,
     axum::Extension(by): axum::Extension<emob_service::Actor>,
@@ -882,12 +979,12 @@ async fn settle_agent_hold<J: Journal>(
     }
 }
 
-/// A reservation asked for (spec 025).
+/// A reservation asked for.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReserveBody {
     /// The card's UID, as the station reads it. Sent to the station and to
-    /// the provider, journalled as the provider's reference only (SR-176).
+    /// the provider, journalled as the provider's reference only.
     pub uid: String,
     /// How long, 5–1440.
     pub minutes: u32,
@@ -916,10 +1013,12 @@ async fn reserve<J: Journal>(
         Ok(Json(body)) => body,
         Err(error) => return malformed(&error),
     };
-    match csmsd
-        .reserve(&by, &identity, &body.uid, body.minutes, &body.reason)
-        .await
-    {
+    let reserve = async move {
+        csmsd
+            .reserve(&by, &identity, &body.uid, body.minutes, &body.reason)
+            .await
+    };
+    match crate::remote::commanded(reserve).await {
         Ok((number, until)) => (
             axum::http::StatusCode::CREATED,
             Json(Held { number, until }),
@@ -938,7 +1037,8 @@ async fn cancel_reservation<J: Journal>(
     axum::Extension(by): axum::Extension<emob_service::Actor>,
     axum::extract::Path((identity, number)): axum::extract::Path<(String, u64)>,
 ) -> Response {
-    match csmsd.cancel_reservation(&by, &identity, number).await {
+    let cancel = async move { csmsd.cancel_reservation(&by, &identity, number).await };
+    match crate::remote::commanded(cancel).await {
         Ok(()) => axum::http::StatusCode::NO_CONTENT.into_response(),
         Err(_) => axum::http::StatusCode::NOT_FOUND.into_response(),
     }
@@ -956,7 +1056,7 @@ pub struct Search {
     /// Skip this many matches.
     pub offset: Option<u64>,
     /// Only stations inside `west,south,east,north`, in decimal degrees
-    /// (spec 022) — what a cell of the map links to.
+    /// — what a cell of the map links to.
     pub area: Option<String>,
 }
 
@@ -988,8 +1088,7 @@ impl Area {
     ///
     /// # Errors
     ///
-    /// [`Refused`] naming the shape when it is not four degrees in order
-    /// (SR-151).
+    /// [`Refused`] naming the shape when it is not four degrees in order.
     pub fn parse(text: &str) -> Result<Self, Refused> {
         use rust_decimal::Decimal;
         let refused = || {
@@ -1057,13 +1156,16 @@ pub struct StationRow {
     pub network: Option<String>,
     /// Who runs that network, when the table knows.
     pub carrier: Option<&'static str>,
+    /// The certificate it presented last; `None` for a station with a password.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub certificate: Option<StationCertificate>,
     /// WGS 84, as registered.
     pub latitude: rust_decimal::Decimal,
     /// WGS 84, as registered.
     pub longitude: rust_decimal::Decimal,
     /// Its newest note.
     pub note: Option<String>,
-    /// `14:30` while it is held for a driver (spec 025).
+    /// `14:30` while it is held for a driver.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reserved_until: Option<String>,
     /// Every note it holds, for the search only.
@@ -1071,10 +1173,8 @@ pub struct StationRow {
     notes: String,
 }
 
-/// `GET /v1/csmsd/stations?q=&limit=&offset=` — the estate's stations, in
-/// estate order, filtered by words (spec 012). Bounded by `limit` and by the
-/// estate, never by history: the first question after a vendor advisory —
-/// "which stations run firmware X" — is one request.
+/// `GET /v1/csmsd/stations?q=&limit=&offset=`: the estate's stations, in estate order, filtered
+/// by words and bounded by `limit`.
 async fn search_stations<J: Journal>(
     Extract((csmsd, _)): Extract<Shared<J>>,
     params: Result<Query<Search>, QueryRejection>,
@@ -1101,10 +1201,9 @@ async fn search_stations<J: Journal>(
     .into_response()
 }
 
-/// The search itself: words, case-insensitive, all of them in a station's
-/// identity, EVSE, OCPP version, presence, vendor, model, firmware, network or
-/// carrier, inside `area` when one is given — under one lock, so ten thousand
-/// stations cost one pass (spec 021, SC-002).
+/// The search itself: words, case-insensitive, all of them in a station's identity, EVSE, OCPP
+/// version, presence, vendor, model, firmware, network or carrier, inside `area` when one is
+/// given. One pass under one lock.
 #[must_use]
 pub fn search_registry<J: Journal>(
     csmsd: &Csmsd<J>,
@@ -1120,6 +1219,7 @@ pub fn search_registry<J: Journal>(
 
 fn matches<J: Journal>(csmsd: &Csmsd<J>, query: &str, area: Option<Area>) -> Vec<StationRow> {
     let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+    let now = csmsd.now();
     csmsd.with_registry(|registry, state| {
         registry
             .values()
@@ -1128,7 +1228,7 @@ fn matches<J: Journal>(csmsd: &Csmsd<J>, query: &str, area: Option<Area>) -> Vec
                     area.holds(entry.location.latitude, entry.location.longitude)
                 })
             })
-            .map(|entry| StationRow::from_parts(entry, state.stations.get(&entry.identity)))
+            .map(|entry| StationRow::from_parts(entry, state.stations.get(&entry.identity), now))
             .filter(|row| {
                 let haystack = row.haystack();
                 words.iter().all(|word| haystack.contains(word.as_str()))
@@ -1137,14 +1237,13 @@ fn matches<J: Journal>(csmsd: &Csmsd<J>, query: &str, area: Option<Area>) -> Vec
     })
 }
 
-/// The most stations the map draws one by one; above this it draws a grid
-/// (SR-151).
+/// The most stations the map draws one by one; above this it draws a grid.
 pub const MAP_POINTS: usize = 300;
 
 /// The grid's cells per side: at most `MAP_GRID²` cells, whatever the fleet.
 pub const MAP_GRID: i64 = 16;
 
-/// What the map draws (spec 022): every match as a point, or — above
+/// What the map draws: every match as a point, or — above
 /// [`MAP_POINTS`] — a grid over the matches' extent.
 #[derive(Debug, Serialize)]
 pub struct Map {
@@ -1186,7 +1285,7 @@ pub struct Cell {
     pub silent: u64,
 }
 
-/// `GET /v1/csmsd/map?q=&area=` (spec 022).
+/// `GET /v1/csmsd/map?q=&area=`.
 async fn map<J: Journal>(
     Extract((csmsd, _)): Extract<Shared<J>>,
     params: Result<Query<MapQuery>, QueryRejection>,
@@ -1203,7 +1302,7 @@ async fn map<J: Journal>(
 }
 
 /// The map of a search: bounded by [`MAP_POINTS`] and `MAP_GRID²`, never by the
-/// fleet (SR-151). The grid is laid in hundredths of a degree, so it is exact.
+/// fleet. The grid is laid in hundredths of a degree, so it is exact.
 #[must_use]
 pub fn map_of<J: Journal>(csmsd: &Csmsd<J>, query: &str, area: Option<Area>) -> Map {
     let rows = matches(csmsd, query, area);
@@ -1282,6 +1381,7 @@ impl StationRow {
     fn from_parts(
         entry: &emob_service::estate::Station,
         known: Option<&crate::journal::Known>,
+        now: time::OffsetDateTime,
     ) -> Self {
         use crate::journal::Presence;
         let known = known.cloned().unwrap_or_default();
@@ -1310,13 +1410,14 @@ impl StationRow {
                 .and_then(|s| s.network.as_deref())
                 .and_then(crate::carrier::name),
             network: said.and_then(|s| s.network),
+            certificate: known.certificate.map(|(certificate, _)| certificate),
             latitude: entry.location.latitude,
             longitude: entry.location.longitude,
             note: known.notes.last().map(|note| note.text.clone()),
             reserved_until: known
                 .reservation
                 .as_ref()
-                .filter(|held| held.until > time::OffsetDateTime::now_utc())
+                .filter(|held| held.until > now)
                 .map(|held| crate::reservation::wall_clock(&entry.location.time_zone, held.until)),
             notes: known
                 .notes
@@ -1343,6 +1444,7 @@ impl StationRow {
             .chain(&self.meter_firmware)
             .chain(&self.network)
             .map(String::as_str)
+            .chain(self.certificate.as_ref().map(|held| held.key.as_str()))
             .chain(self.carrier)
             .chain(Some(self.notes.as_str()))
         {
@@ -1361,9 +1463,8 @@ const fn ocpp_name(ocpp: emob_service::estate::Ocpp) -> &'static str {
     }
 }
 
-/// `GET /v1/csmsd/stations/{identity}` — one station as the platform knows it
-/// (spec 012, `contracts/station-view.md`). An identity the estate does not
-/// list is an empty `404` that does not echo it (SR-139).
+/// `GET /v1/csmsd/stations/{identity}`: one station as the platform knows it. An identity the
+/// estate does not list is an empty `404` that does not echo it.
 async fn station<J: Journal>(
     Extract((csmsd, _)): Extract<Shared<J>>,
     axum::extract::Path(identity): axum::extract::Path<String>,
@@ -1443,6 +1544,8 @@ pub struct StationPage {
     pub rated_power_kw: String,
     /// In service since, as the estate says.
     pub commissioned: Option<String>,
+    /// Its entry in the Bundesnetzagentur's register.
+    pub register: Option<emob_service::estate::RegisterEntry>,
     /// The tariff it is priced by.
     pub tariff: String,
     /// Its connector.
@@ -1453,6 +1556,8 @@ pub struct StationPage {
     pub location: emob_service::estate::Location,
     /// Online or offline, and since when; `None` before it was ever heard.
     pub presence: Option<PresenceView>,
+    /// Its certificate, for a station that proves itself with one.
+    pub certificate: Option<CertificateView>,
     /// What it said at its last boot.
     pub reported_identity: Option<ReportedIdentity>,
     /// Firmware changes, newest first — the intervention record.
@@ -1467,22 +1572,38 @@ pub struct StationPage {
     pub success: StationSuccess,
     /// Its last sessions, newest first.
     pub recent: Vec<RecentView>,
-    /// Operators' notes, newest first (spec 023).
+    /// Operators' notes, newest first.
     pub notes: Vec<crate::journal::Note>,
-    /// Agents' commands it has not answered, one per tool at most (spec 064).
+    /// Agents' commands it has not answered, one per tool at most.
     pub agent_holds: Vec<AgentHold>,
-    /// The reservation holding it, if one is open (spec 025).
+    /// The reservation holding it, if one is open.
     pub reservation: Option<ReservationView>,
     /// The price a session starting now is rated with, as the price page
-    /// shows it (spec 015).
+    /// shows it.
     pub price: Option<PriceView>,
     /// What it has shown of the duties binding from 1 January 2027: card
-    /// payment and Plug & Charge per ISO 15118 generation (spec 058).
+    /// payment and Plug & Charge per ISO 15118 generation.
     pub afir: crate::journal::Afir,
 }
 
+/// A station's certificate, on its page.
+#[derive(Debug, Serialize)]
+pub struct CertificateView {
+    /// What it presented last.
+    #[serde(flatten)]
+    pub presented: StationCertificate,
+    /// Since when it presents it.
+    #[serde(with = "time::serde::rfc3339")]
+    pub since: time::OffsetDateTime,
+    /// Signed here after that and not presented yet: when.
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub signed_unused: Option<time::OffsetDateTime>,
+    /// Whether this CSMS can sign it a new one.
+    pub renewable: bool,
+}
+
 /// A reservation, as the asset card shows it — the card's tail, never its
-/// UID (SR-176).
+/// UID.
 #[derive(Debug, Serialize)]
 pub struct ReservationView {
     /// The reservation itself.
@@ -1531,7 +1652,7 @@ pub struct ReportedIdentity {
     /// What it said.
     #[serde(flatten)]
     pub identity: crate::station::StationIdentity,
-    /// Who runs its network, when the table knows (spec 022).
+    /// Who runs its network, when the table knows.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub carrier: Option<&'static str>,
     /// When.
@@ -1590,6 +1711,8 @@ pub struct RecentView {
     pub billed: bool,
     /// The receipt path, when this CSMS issues receipts.
     pub receipt: Option<String>,
+    /// What the car fed back, when it did and the energy is known.
+    pub fed_back_kwh: Option<emob_core::Energy>,
 }
 
 /// The station's success rate.
@@ -1667,11 +1790,22 @@ impl StationPage {
             security_profile: entry.security_profile.number(),
             rated_power_kw: entry.rated_power_kw.to_string(),
             commissioned: entry.commissioned.clone(),
+            register: entry.register.clone(),
             tariff: entry.tariff.clone(),
             connector: entry.connector,
             receipt_display_minutes: entry.receipt_display_minutes,
             location: entry.location.clone(),
             presence,
+            certificate: known.certificate.map(|(presented, since)| CertificateView {
+                signed_unused: known
+                    .signed
+                    .last()
+                    .filter(|(at, last)| *at >= since && last.serial != presented.serial)
+                    .map(|(at, _)| *at),
+                renewable: csmsd.signs_certificates(),
+                presented,
+                since,
+            }),
             reported_identity: known.identity.map(|(identity, at)| ReportedIdentity {
                 carrier: identity.network.as_deref().and_then(crate::carrier::name),
                 identity,
@@ -1693,6 +1827,10 @@ impl StationPage {
                 .rev()
                 .map(|recent| RecentView {
                     position: recent.position,
+                    fed_back_kwh: csmsd.with_state(|state| {
+                        let key = (entry.identity.clone(), recent.transaction.clone());
+                        state.feed_back.discharge(&key)?.energy
+                    }),
                     receipt: csmsd.with_state(|state| {
                         csmsd.filed_receipt_path(
                             state,
@@ -1749,8 +1887,8 @@ mod tests {
     fn a_station_is_silent_only_past_its_heartbeat_and_never_before_the_start() {
         let started = datetime!(2026-11-18 08:00 UTC);
         let heard = datetime!(2026-11-18 09:00 UTC);
-        let within = heard + time::Duration::seconds(300);
-        let past = heard + time::Duration::seconds(301);
+        let within = heard + time::Duration::seconds(600);
+        let past = heard + time::Duration::seconds(601);
         assert_eq!(silent_since(Some(heard), started, within), None);
         assert_eq!(silent_since(Some(heard), started, past), Some(heard));
         // Never heard: silent since the process started, not since forever.

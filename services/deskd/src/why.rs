@@ -1,11 +1,9 @@
-//! "Warum?" — each finding of the evidence chain in plain words, and what would
-//! have made the session billable.
+//! "Warum?": each finding of the evidence chain in plain words, in German and English, and what
+//! would have made the session billable.
 //!
-//! The words are the page's; the decision is the chain's. Which kind a finding
-//! is, and the paragraph it rests on, come from `emob-eichrecht`
-//! ([`FindingKind`], [`FindingKind::citation`]); this module only says them in
-//! German and English. The `match` is exhaustive, so a kind the domain adds is
-//! a build failure here rather than a refusal the page cannot explain.
+//! The kind and its citation come from `emob-eichrecht` ([`FindingKind`],
+//! [`FindingKind::citation`]). The `match` is exhaustive, so a kind added there does not build
+//! until it has words here.
 
 use emob_eichrecht::{Disqualifies, Finding, FindingKind};
 use emob_service::ui::Lang;
@@ -147,9 +145,9 @@ const fn words(kind: FindingKind) -> Words {
     }
 }
 
-/// The one sentence a refused session's row leads with: the first finding in
-/// plain words, or — for a refusal that did not come from the evidence — the
-/// domain's own sentence. With the citation, when there is one.
+/// The sentence a refused session's row leads with: the first finding in plain words, or the
+/// domain's own sentence for a refusal that did not come from the evidence. With the citation,
+/// when there is one.
 #[must_use]
 pub fn headline(
     lang: Lang,
@@ -173,7 +171,7 @@ pub fn headline(
 }
 
 /// Why a session was refused, in plain English and without markup, for an
-/// operator's assistant (spec 046): what went wrong, what would have made it
+/// operator's assistant: what went wrong, what would have made it
 /// billable, and the paragraph, when the evidence names one.
 #[must_use]
 pub fn plain(findings: &[Finding], reasons: &[String]) -> serde_json::Value {
@@ -254,6 +252,11 @@ pub fn explain(
         omitted_findings,
         omitted_reasons,
     }
+}
+
+/// What a kind of finding means, in one sentence.
+pub(crate) fn cause(kind: FindingKind) -> Text {
+    Text::of(|lang| pick(lang, words(kind).what))
 }
 
 const fn pick(lang: Lang, pair: (&'static str, &'static str)) -> &'static str {

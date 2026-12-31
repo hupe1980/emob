@@ -8,13 +8,11 @@ use std::collections::BTreeMap;
 
 use emob_eichrecht::KeyRegistry;
 use emob_service::estate::{
-    Csms, EstateError, MeterKey, Ocpp, Operator, Parties, Services, Station, TariffSpec,
+    Csms, EstateError, MeterKey, Ocpp, Parties, Services, Staff, Station, TariffSpec,
 };
 use ocpp_kit::Version;
 use ocpp_kit::types::Identity;
 use serde::Deserialize;
-
-use crate::{ChargePoint, Provisioning};
 
 /// What `csmsd` reads of the estate.
 #[derive(Debug, Clone, Deserialize)]
@@ -29,7 +27,7 @@ pub struct Estate {
     /// The fleet.
     pub stations: Vec<Station>,
     /// The keys that make energy billable. Empty is allowed and keeps the
-    /// daemon unready (SR-005).
+    /// daemon unready.
     #[serde(default)]
     pub meter_keys: Vec<MeterKey>,
     /// The tariffs stations name.
@@ -37,36 +35,45 @@ pub struct Estate {
     /// Explicitly approved public provider plans (AFIR Art. 5(5)).
     #[serde(default)]
     pub public_plans: Vec<emob_service::estate::PublicPlan>,
-    /// Partner CPOs' points a plan may be offered at (spec 043).
+    /// Partner CPOs' points a plan may be offered at.
     #[serde(default)]
     pub external_points: Vec<emob_service::estate::ExternalPoint>,
-    /// Who may read the read model.
+    /// Where the staff sign in, and what each role lets them do.
     #[serde(default)]
-    pub operators: Vec<Operator>,
+    pub staff: Option<Staff>,
     /// Where `empd`, `billd` and `roamd` are.
     pub services: Services,
     /// How the OCPP listener is exposed; loopback without TLS when absent.
     #[serde(default)]
     pub csms: Csms,
-    /// Agents that reach a station through the gate (spec 064).
+    /// Agents that reach a station through the gate.
     #[serde(default)]
     pub agents: Vec<emob_service::estate::Agent>,
-    /// Where receipt links point (spec 003).
+    /// Where receipt links point.
     pub receipts: ReceiptSection,
     /// The one key of the operator page's section `csmsd` reads.
     pub desk: DeskZone,
-    /// The grid operator's feeders (spec 060).
+    /// The grid operator's feeders.
     #[serde(default)]
     pub feeders: Vec<emob_service::estate::FeederSpec>,
+    /// The § 14a sites, whose `sited` limits their stations.
+    #[serde(default)]
+    pub sites: Vec<emob_service::estate::SiteSpec>,
+    /// The points where a car may feed energy back.
+    #[serde(default)]
+    pub feed_back: Vec<emob_service::estate::FeedBackSpec>,
     /// Systems outside the estate that receive events.
     #[serde(default)]
     pub subscribers: Vec<emob_service::estate::Subscriber>,
     /// A shared journal store, for a standby instance.
     #[serde(default)]
     pub journal: Option<emob_service::estate::JournalStore>,
-    /// The seller, whom the price page names as the operator (spec 015).
+    /// The seller, whom the price page names as the operator.
     #[serde(default)]
     pub billing: Option<emob_service::estate::BillingSection>,
+    /// Newer announcements for the THG-Quote.
+    #[serde(default)]
+    pub quota: emob_service::estate::Quota,
 }
 
 impl Estate {
@@ -92,7 +99,7 @@ impl Estate {
 }
 
 /// `[desk] time_zone` — the zone the operator page tells "today" in, which is
-/// the zone an attempt is counted on its day in (spec 007). The rest of
+/// the zone an attempt is counted on its day in. The rest of
 /// `[desk]` is `deskd`'s.
 #[derive(Debug, Clone, Deserialize)]
 pub struct DeskZone {
@@ -130,46 +137,38 @@ pub const fn version(ocpp: Ocpp) -> Version {
     }
 }
 
-/// The fleet: identity → charge point with its tariff.
+/// Every listed station, checked before one is seeded.
 ///
 /// # Errors
 ///
 /// [`EstateError::Invalid`] for an identity OCPP cannot carry, a tariff no
-/// `[[tariffs]]` entry defines, or a station listed twice.
-pub fn provisioning(estate: &Estate) -> Result<Provisioning, EstateError> {
+/// `[[tariffs]]` entry defines or the point may not offer, or a station listed twice.
+pub fn fleet(estate: &Estate) -> Result<(), EstateError> {
     let tariffs = tariffs(estate)?;
-    let mut fleet = Provisioning::new();
+    let mut listed = std::collections::BTreeSet::new();
     for (index, station) in estate.stations.iter().enumerate() {
-        let identity = Identity::new(&station.identity)
-            .map_err(|e| invalid(format!("stations[{index}].identity"), e))?;
+        let key = || format!("stations[{index}].identity");
+        Identity::new(&station.identity).map_err(|e| invalid(key(), e))?;
         // Every fact the station causes is journalled under its identity, so
         // one that is not an actor would be a station whose facts nobody can
-        // attribute (SR-101).
-        emob_service::Actor::station(&station.identity)
-            .map_err(|e| invalid(format!("stations[{index}].identity"), e))?;
-        if fleet.knows(&identity) {
+        // attribute.
+        emob_service::Actor::station(&station.identity).map_err(|e| invalid(key(), e))?;
+        if !listed.insert(&station.identity) {
             return Err(invalid(
-                format!("stations[{index}].identity"),
+                key(),
                 format!("{} is listed twice", station.identity),
             ));
         }
-        let tariff = tariffs.get(&station.tariff).cloned().ok_or_else(|| {
-            invalid(
+        let Some(tariff) = tariffs.get(&station.tariff) else {
+            return Err(invalid(
                 format!("stations[{index}].tariff"),
                 format!("no [[tariffs]] entry has the id {:?}", station.tariff),
-            )
-        })?;
-        fleet = fleet.with(
-            identity,
-            ChargePoint {
-                evse_id: station.evse.clone(),
-                rated_power_kw: station.rated_power_kw,
-                tariff,
-                ocpp: version(station.ocpp),
-            },
-        );
+            ));
+        };
+        crate::registry::check_price(station, tariff, time::OffsetDateTime::now_utc())
+            .map_err(|refusal| invalid(format!("stations[{index}].tariff"), refusal.reason))?;
     }
-    Ok(fleet)
+    Ok(())
 }
 
 /// The feeders, each with the stations on it.
@@ -239,6 +238,21 @@ pub fn tariffs(
     emob_service::estate::histories(&estate.tariffs)
 }
 
+/// The feed-back sites, and whether what the tariffs pay for it may be paid.
+///
+/// # Errors
+///
+/// As [`emob_service::estate::feed_back`] and
+/// [`emob_service::estate::check_feed_back_price`].
+pub fn feed_back(estate: &Estate) -> Result<Vec<emob_service::estate::FeedBackSite>, EstateError> {
+    let vat = estate
+        .billing
+        .as_ref()
+        .and_then(|billing| billing.feed_back_vat);
+    emob_service::estate::check_feed_back_price(&estate.tariffs, vat)?;
+    emob_service::estate::feed_back(&estate.feed_back, &estate.stations)
+}
+
 /// The key registry, each key with the provenance the estate states.
 ///
 /// # Errors
@@ -249,7 +263,7 @@ pub fn registry(keys: &[MeterKey]) -> Result<KeyRegistry, EstateError> {
 }
 
 /// The Plug & Charge pools `[[csms.plug_and_charge]]` names, read from their
-/// PEM files (spec 053). A pool with no root, a root that is not PEM, and
+/// PEM files. A pool with no root, a root that is not PEM, and
 /// two pools with one name are refused, each with its key.
 ///
 /// # Errors
@@ -305,7 +319,7 @@ pub fn plug_and_charge(csms: &Csms) -> Result<emob_pnc::PoolRegistry, EstateErro
 }
 
 /// The OCSP responders the `[[csms.plug_and_charge]]` pools name under
-/// `ocsp` (spec 054). A URL that is not `http` or `https` is refused with its
+/// `ocsp`. A URL that is not `http` or `https` is refused with its
 /// key.
 ///
 /// # Errors
@@ -342,8 +356,9 @@ mod tests {
     #[test]
     fn the_demo_estate_provisions_its_station_with_its_tariff_and_key() {
         let estate = demo();
-        let fleet = provisioning(&estate).unwrap();
-        let point = fleet.get(&Identity::new("CP-1").unwrap()).unwrap();
+        fleet(&estate).unwrap();
+        let point =
+            crate::registry::charge_point(&estate.stations[0], &tariffs(&estate).unwrap()).unwrap();
         assert_eq!(point.evse_id.to_string(), "DE*ABC*E00001");
         assert_eq!(point.ocpp, Version::V1_6);
         assert_eq!(registry(&estate.meter_keys).unwrap().len(), 2);
@@ -353,8 +368,23 @@ mod tests {
     fn sr_036_a_station_naming_a_tariff_nobody_defined_is_refused_by_key() {
         let mut estate = demo();
         estate.stations[0].tariff = "night".to_owned();
-        let error = provisioning(&estate).expect_err("no such tariff");
+        let error = fleet(&estate).expect_err("no such tariff");
         assert!(error.to_string().contains("stations[0].tariff"), "{error}");
+    }
+
+    /// 068-audit-fixes/FR-005: before anybody charges, not at the settlement.
+    #[test]
+    fn a_price_a_point_may_not_offer_is_refused_with_its_rule() {
+        let mut estate = demo();
+        let point = &estate.stations[0];
+        assert!(point.rated_power_kw >= rust_decimal::Decimal::from(50));
+        let id = point.tariff.clone();
+        for version in estate.tariffs.iter_mut().filter(|t| t.id == id) {
+            version.per_minute = Some("0.10".parse().unwrap());
+        }
+        let error = fleet(&estate).expect_err("charging time priced at a fast point");
+        assert!(error.to_string().contains("stations[0].tariff"), "{error}");
+        assert!(error.to_string().contains("AFIR"), "{error}");
     }
 
     #[test]
@@ -378,7 +408,7 @@ mod tests {
         assert!(error.to_string().contains("meter_keys[0].curve"), "{error}");
     }
 
-    /// Spec 053: a pool without a root, a root that is not PEM, and a name
+    /// A pool without a root, a root that is not PEM, and a name
     /// used twice are refused at start, each naming its key.
     // 053-afir-2027-at-the-station/SR-401
     #[test]

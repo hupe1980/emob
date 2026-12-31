@@ -1,28 +1,17 @@
-//! The DATEX II AFIR Recharging profile, version 01-00-00.
-//!
-//! `[AFIR Art. 20]` obliges an operator of publicly accessible recharging
-//! points to make static and dynamic data available through the national access
-//! point, free of charge and without discrimination. From **14 April 2026** the
-//! German access point — the Mobilithek — requires that data in this profile
-//! `[DATEX-II-Profil]`, which is DATEX II version 3 with AFIR extensions and is
-//! proposed as a future CEN standard.
-//!
-//! Two publications, and they are not symmetrical:
+//! The DATEX II AFIR Recharging profile, version 01-00-00: what the German national
+//! access point (Mobilithek) requires from 14 April 2026 `[AFIR Art. 20]`,
+//! `[DATEX-II-Profil]`.
 //!
 //! | | [`table`] | [`status`] |
 //! |---|---|---|
 //! | Carries | the infrastructure and its prices | references and live state |
-//! | Changes when | somebody sends an engineer | somebody plugs in |
+//! | Changes when | the infrastructure changes | a vehicle plugs in |
 //! | AFIR | Art. 20(2)(a)–(b) | Art. 20(2)(f) |
 //! | Wrapper | a bare `payload` | a `messageContainer` with exchange metadata |
 //!
-//! # Whose types these are
-//!
-//! The documents are built from [`datex2`]'s model of DATEX II version 3 and
-//! written by its Mobilithek writer, which spells the profile's dialect and
-//! refuses what the profile's schemas would reject, naming the member and the
-//! rule. This module decides what the documents *say* — which facility, which
-//! price, which literal — and nothing about how they are spelled.
+//! This module decides what the documents say. [`datex2`] models DATEX II version 3 and
+//! writes them; it refuses what the profile's schemas would reject, naming the member and
+//! the rule.
 
 pub mod status;
 pub mod table;
@@ -41,19 +30,13 @@ use emob_core::{AdHocPayment, ConnectorType, CurrentType, V2gCommunication};
 use crate::rate::{PriceType, RatePolicy};
 use crate::status::PointStatus;
 
-/// How `[AFIR Art. 5(1)]`'s payment instruments are spelled in the profile.
+/// How `[AFIR Art. 5(1)]`'s payment instruments are spelled in the profile
+/// (`[DATEX-II-Profil]`, `AuthenticationAndIdentificationEnum`):
 ///
-/// `[DATEX-II-Profil]`'s `AuthenticationAndIdentificationEnum` is a list of
-/// twenty; the mapping that matters is the one that keeps a driver's actual
-/// options truthful:
-///
-/// - a card reader is `creditCard`, `debitCard` and `nfc` — the article names a
-///   payment card reader **or** a contactless device, and a terminal that reads
-///   cards contactlessly is all three;
-/// - a QR code is `website`, because that is what it opens. It is deliberately
-///   **not** `apps`: `[AFIR Art. 5(1)(c)]` requires payment without an app, and
-///   publishing `apps` for a QR code claims the opposite of the duty it is
-///   meant to satisfy.
+/// - a card reader is `creditCard`, `debitCard` and `nfc`, because the terminal reads
+///   cards contactlessly too;
+/// - a QR code is `website`, not `apps`: `[AFIR Art. 5(1)(c)]` requires payment without
+///   an app.
 #[must_use]
 pub fn authentication_methods(payment: AdHocPayment) -> Vec<Authentication> {
     match payment {
@@ -69,25 +52,16 @@ pub fn authentication_methods(payment: AdHocPayment) -> Vec<Authentication> {
 
 /// The `VehicleToGridCommunicationTypeEnum` value for a point's generations.
 ///
-/// The trap this function exists for: the profile defines its `iso15118`
-/// literal as "Communication according to **ISO15118-20**"
-/// `[DATEX-II-Profil Tab. A.130]` — the 2022 generation specifically, not the
-/// 2016 one everybody calls ISO 15118. A point that speaks only ISO 15118-2 and
-/// publishes `iso15118` is claiming readiness for exactly the duty AFIR and
-/// `[DA-656 Anh. 2.1.3]` phase in from 2027, and a market that reads the feed
-/// would count it as compliant.
-///
-/// So `iso15118` is written only for a point that really does -20. A -2-only
-/// point is `other`, which is the truth: the enumeration has no literal for it.
+/// The profile defines its `iso15118` literal as "Communication according to ISO15118-20"
+/// `[DATEX-II-Profil Tab. A.130]`. So it is written only for a point that does -20; a
+/// point with only -2 is `other`, or it would claim the duty of `[DA-656 Anh. 2.1.3]`.
 #[must_use]
 pub const fn v2g_type(v2g: V2gCommunication) -> V2gType {
     if v2g.iso15118_20 {
         V2gType::Iso15118
     } else if v2g.iso15118_2 || v2g.din70121 {
-        // Neither has a literal. DIN SPEC 70121 is high-level communication
-        // over PLC and most of the pre-2020 European DC fleet speaks it, so
-        // `none` would be false about it in exactly the way `iso15118` would be
-        // false about a -2 point.
+        // Neither has a literal. DIN SPEC 70121 is high-level communication over PLC, so
+        // `none` would be false.
         V2gType::Other
     } else {
         // PWM is signalling, not a vehicle-to-grid exchange. The enumeration's

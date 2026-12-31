@@ -11,7 +11,7 @@ import pytest
 
 from test_against_emob import PARTNER_GROSS, ROAMED_GROSS, _desk, _refused
 
-READ_ONLY = ("EMOB_DESK_READ_TOKEN", "EMOB_OPERATOR_TOKEN", "EMOB_PRIVACY_TOKEN")
+READ_ONLY = ("EMOB_READER_TOKEN", "EMOB_OPERATOR_TOKEN", "EMOB_PRIVACY_TOKEN")
 
 
 def _get(url, credential):

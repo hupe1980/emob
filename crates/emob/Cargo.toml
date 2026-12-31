@@ -32,7 +32,6 @@ time           = { workspace = true }
 tokio          = { workspace = true, features = ["rt", "macros", "io-std"] }
 
 [dev-dependencies]
-emob-eichrecht = { workspace = true }
 hex            = { workspace = true }
 ocmf           = { workspace = true }
 p256           = { workspace = true }

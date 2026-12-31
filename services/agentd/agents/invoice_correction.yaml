@@ -1,0 +1,23 @@
+# Prepares the cancellation of an invoice whose record was corrected. billd keeps
+# the proposal; only a person confirms it, on a route no agent's token opens.
+apiVersion: agentplane.hupe1980.github.io/v1alpha1
+kind: Agent
+metadata:
+  name: invoice_correction
+  version: "1.0.0"
+  annotations:
+    emob.de/title-de: "Rechnungen korrigieren"
+    emob.de/title-en: "Invoice correction"
+    emob.de/purpose-de: "Bereitet die Stornierung vor, wenn ein Beleg einer Rechnung korrigiert wurde. Bestätigen muss ein Mensch."
+    emob.de/purpose-en: "Prepares the cancellation when a record on an invoice was corrected. A person confirms it."
+spec:
+  capabilities: { provides: [emob.agent.invoice_correction] }
+  budgets: { max_effects: 20 }
+  tools:
+    - ref: "tool://billd/cancellations"
+      mutates: false
+    - ref: "tool://billd/propose_cancellation"
+      mutates: true
+      protected_fields:
+        - path: ""
+          allowed_sources: ["peer:agent:invoice_correction"]

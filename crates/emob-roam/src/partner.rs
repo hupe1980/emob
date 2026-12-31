@@ -1,42 +1,24 @@
-//! Who this node peers with, and which of them a record is for.
+//! Who this node peers with, and which of them receives a record.
 //!
-//! # A record goes to the party whose card it was
+//! A record goes to the party whose card it was. The token names its issuer in
+//! `(country_code, party_id, uid)` `[OCPI 2.3.0 §mod_tokens_token_object]`, and
+//! [`PartnerRegistry::reach`] routes by that party. The contract id does not decide it: "The
+//! `party_id` and `country_code` given here have no direct link with the eMSP that issued the
+//! contract". A partner that issues under another party id says so in [`Partner::issues`].
 //!
-//! The token names its issuer: `(country_code, party_id, uid)` is what
-//! identifies it `[OCPI 2.3.0 §mod_tokens_token_object]`, and the issuer is the
-//! partner that allowed the charge. [`PartnerRegistry::reach`] routes by that
-//! party. The contract id's prefix does not decide it: *"The `party_id` and
-//! `country_code` given here have no direct link with the eMSP that issued
-//! the contract"*, and two partners may hold one uid.
-//!
-//! A partner that issues under a namespace it does not peer under says so in
-//! [`Partner::issues`].
-//!
-//! # A hub is not a peer with more addresses
-//!
-//! Sending to a hub is sending to *whoever the hub decides*, which is a real
-//! choice with a real cost — the hub sees the record, and the CPO gives up
-//! knowing which provider settled it. So a hub is a distinct
-//! [`Reach`](Reach::Hub) rather than a partner that happens to match
-//! everything, and [`PartnerRegistry::reach`] prefers a direct peer wherever
-//! it has one.
+//! A hub is a [`Reach`](Reach::Hub) of its own: it sees the record and decides who gets it. A
+//! direct peer is preferred.
 
 use emob_core::{PartyId, Role};
 
-/// The settlement window a partner is assumed to have agreed to until it says
-/// otherwise.
-///
-/// A day: short enough that a queue nobody is draining is noticed, and short
-/// enough that it is obviously not a figure anybody negotiated. See
-/// [`Partner::settles_within`].
+/// The settlement window a partner is assumed to have agreed to until it says otherwise: one
+/// day. See [`Partner::settles_within`].
 pub const DEFAULT_SETTLEMENT_WINDOW: time::Duration = time::Duration::days(1);
 
 /// Which roaming protocol a partner is reached on.
 ///
-/// Not derivable from the role, which is why it is a field. Hubject is a hub
-/// **and** speaks OICP; GIREVE is a hub and speaks eMIP and OCPI; an ordinary
-/// peer is neither a hub nor on OICP. A service that inferred the wire from
-/// `Role::Hub` would send an OCPI document to a broker that parses none.
+/// It does not follow from the role: Hubject is a hub and speaks OICP, GIREVE is a hub and
+/// speaks eMIP and OCPI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Wire {
@@ -71,11 +53,8 @@ impl core::fmt::Display for Wire {
 pub enum Reach {
     /// Straight to the provider that holds the contract.
     Direct(PartyId),
-    /// Through a hub, which decides the rest.
-    ///
-    /// The second field is the card's issuer, kept because the CPO still has
-    /// to be able to answer *"who settled this"* even where it did not choose
-    /// the recipient.
+    /// Through a hub, which decides the rest. The second field is the card's issuer, so the CPO can
+    /// still say who settled the session.
     Hub {
         /// The hub the record is handed to.
         hub: PartyId,
@@ -107,33 +86,18 @@ pub struct Partner {
     pub wire: Wire,
     /// How long after a session this partner has agreed to be sent its record.
     ///
-    /// # Why this is contractual and not a constant
-    ///
-    /// `[OCPI 2.3.0 §mod_cdrs]` is explicit that the cadence is an agreement
-    /// rather than a protocol rule: *"there is no requirement to send CDRs in
-    /// (semi-) realtime, it is seen as good practice to send them as soon as
-    /// possible. But if there is an agreement between parties to send them, for
-    /// example, once a month, that is also allowed by OCPI."*
-    ///
-    /// So a record that has not been accepted is only **late** against the
-    /// window this peer agreed to, and a node peering with a partner on monthly
-    /// settlement and one on same-day settlement has two answers to one
-    /// question. A single constant would report the first in breach every day.
-    ///
-    /// The default is a day: short enough that a stuck queue is noticed, and
-    /// nothing anybody agreed to.
+    /// The two parties agree on it: "it is seen as good practice to send them as soon as possible.
+    /// But if there is an agreement between parties to send them, for example, once a month, that
+    /// is also allowed by OCPI" `[OCPI 2.3.0 §mod_cdrs]`. A record is late only against this
+    /// window. The default is one day.
     pub settles_within: time::Duration,
     /// The contract namespaces it issues under, where they differ from its own
     /// `party_id`.
     ///
     /// Empty is the ordinary case and means "the ones matching my own id".
     pub issues: Vec<PartyId>,
-    /// Whether this partner settles on signed metering data.
-    ///
-    /// A partner billing German sessions does `[MessEG §33]`, and a CDR
-    /// reaching it without the records is one it cannot put in front of a
-    /// driver who disputes the number. Set here rather than assumed, because
-    /// the same node peers with parties in jurisdictions that do not ask.
+    /// Whether this partner settles on signed metering data. A partner billing German sessions
+    /// needs it `[MessEG §33]`; others may not.
     pub requires_signed_data: bool,
 }
 
@@ -194,11 +158,8 @@ impl Partner {
         self
     }
 
-    /// The window this partner agreed a record would reach it in.
-    ///
-    /// See [`Self::settles_within`]: `[OCPI 2.3.0 §mod_cdrs]` makes the cadence
-    /// an agreement between the two parties, so it is stated per partner rather
-    /// than assumed once.
+    /// The window this partner agreed a record would reach it in. See [`Self::settles_within`]
+    /// `[OCPI 2.3.0 §mod_cdrs]`.
     #[must_use]
     pub const fn settling_within(mut self, window: time::Duration) -> Self {
         self.settles_within = window;
@@ -230,13 +191,8 @@ pub struct PartnerRegistry {
 }
 
 impl PartnerRegistry {
-    /// An empty registry that knows only who it is.
-    ///
-    /// Knowing that is not bookkeeping. A session between this operator's own
-    /// EMP and its own CPO — the German normal case, where one company wears
-    /// both hats — is **self-roaming**, and the point of routing it through
-    /// the same path as a partner's is that going multi-party later changes
-    /// the transport and nothing about the arithmetic.
+    /// An empty registry that knows only who it is, which is how it recognises self-roaming: a
+    /// session between this operator's own EMP and its own CPO.
     #[must_use]
     pub const fn new(me: PartyId) -> Self {
         Self {
@@ -270,12 +226,8 @@ impl PartnerRegistry {
         self.partners.iter().find(|p| &p.party == party)
     }
 
-    /// Who receives a CDR of a card `issuer` issued.
-    ///
-    /// A direct peer claiming the issuer wins; failing that, a hub; failing
-    /// that, nothing — which is [`RoamError::NoRoute`], because a record sent
-    /// to a party that never had the driver is settlement money leaving for
-    /// the wrong company.
+    /// Who receives a CDR of a card `issuer` issued: a direct peer claiming the issuer, else a hub,
+    /// else nobody, which is [`RoamError::NoRoute`].
     ///
     /// [`RoamError::NoRoute`]: crate::RoamError::NoRoute
     #[must_use]

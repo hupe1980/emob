@@ -7,7 +7,7 @@ use axum::Json;
 use axum::extract::State;
 use axum::routing::get;
 use emob_service::Operators;
-use emob_service::estate::{EstateError, Operator, Parties, TariffSpec};
+use emob_service::estate::{EstateError, Parties, Staff, TariffSpec};
 use serde::{Deserialize, Serialize};
 
 use crate::Tariffd;
@@ -19,9 +19,9 @@ pub struct Estate {
     pub parties: Parties,
     /// The tariffs.
     pub tariffs: Vec<TariffSpec>,
-    /// Who may read the read model.
+    /// Where the staff sign in, and what each role lets them do.
     #[serde(default)]
-    pub operators: Vec<Operator>,
+    pub staff: Option<Staff>,
 }
 
 /// A service holding every estate tariff.
@@ -31,8 +31,8 @@ pub struct Estate {
 /// [`EstateError::Invalid`] naming `tariffs[index]` for a tariff that does not
 /// build or whose history does not hold.
 pub fn published(estate: &Estate) -> Result<Tariffd, EstateError> {
-    // The same histories `csmsd` rates with (spec 015): one function, so the
-    // version published is the version billed.
+    // The same histories `csmsd` rates with, so the version published is the version
+    // billed.
     let mut service = Tariffd::new();
     for history in emob_service::estate::histories(&estate.tariffs)?.into_values() {
         service.publish(history);

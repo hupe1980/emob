@@ -1,8 +1,7 @@
 //! The canonical charge detail record onto OICP 2.3, and back.
 //!
-//! See the [module documentation](super) for the two things that make this
-//! wire different from OCPI: the record carries **no money**, and it carries
-//! **four** timestamps rather than two.
+//! It differs from OCPI in two ways: the record carries no money, and it has four timestamps.
+//! See the [module documentation](super).
 
 use emob_cdr::Cdr;
 use emob_core::{Direction, Energy};
@@ -24,54 +23,34 @@ const SIGNED_VALUE_LIMIT: usize = 3000;
 
 /// The register at the two ends of a session.
 ///
-/// # Why it is an argument rather than a field on the record
-///
-/// A canonical [`Cdr`] states the energy a session **delivered**; the register
-/// readings it opened and closed at are the meter's, and they live in the
-/// evidence store beside the signed records that vouch for them. OICP wants
-/// both, and *defines* `ConsumedEnergy` as the difference — so supplying them
-/// turns that definition into a check this crate can run before Hubject does.
-///
-/// Optional, because a record re-rated from a partner has no register of ours
-/// behind it. Omitting them costs a note rather than the crossing.
+/// It is an argument because the readings live in the evidence store, not on a [`Cdr`]. OICP
+/// defines `ConsumedEnergy` as their difference, which is checked here before Hubject does.
+/// Without them the crossing adds a note.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MeterWindow {
     /// The reading the session opened at.
     pub start: Energy,
-    /// …and the one it closed at.
+    /// The one it closed at.
     pub end: Energy,
 }
 
 /// Everything the wire needs that a canonical CDR deliberately does not carry.
 #[derive(Debug, Clone)]
 pub struct Context<'a> {
-    /// The token the session was authorised with — see [`crate::token`] for
-    /// why it is an argument rather than a field.
+    /// The token the session was authorised with. See [`crate::token`].
     pub token: &'a RoamingToken,
-    /// The session identifier Hubject issued when it authorised the session.
-    ///
-    /// **The broker's, not ours.** OICP opens a session at `AuthorizeStart` and
-    /// a CDR settles the session the broker opened; one carrying an id the
-    /// broker never issued is refused with `SessionIsInvalid`, after the driver
-    /// has gone. So the id comes from the authorisation that started this
-    /// session rather than from the record, which never held one.
+    /// The session identifier Hubject issued when it authorised the session, at `AuthorizeStart`. A
+    /// CDR with any other id is refused with `SessionIsInvalid`.
     pub session_id: String,
     /// The register at the two ends, when the evidence store can supply it.
     pub meter: Option<MeterWindow>,
     /// The signed records, when the evidence store could supply them.
     pub signed: Vec<SignedPayload>,
-    /// The public key the records were checked against, as the registry holds
-    /// it.
-    ///
-    /// A **claim**, as on the OCPI side: a key that arrives beside the record
-    /// it signs proves only that whoever sent both owns a private key. It is
-    /// carried so the partner can compare it with theirs.
+    /// The public key the records were checked against, as the registry holds it. It is sent for
+    /// comparison only: the receiver verifies with its own registry.
     pub public_key: Option<String>,
-    /// The pricing product this session is billed under.
-    ///
-    /// The **only** thing on an OICP CDR that says anything about money, and it
-    /// says it by naming an agreement rather than by carrying a figure. See
-    /// [`to_oicp`].
+    /// The pricing product this session is billed under. It names an agreement and carries no
+    /// amount. See [`to_oicp`].
     pub product_id: Option<String>,
     /// The conformity-assessment id of the metering system, in the shape the
     /// certifying authority issues it — `PTB - X-X-XXXX : V1 : 01Jan2020`.
@@ -82,28 +61,22 @@ pub struct Context<'a> {
 
 /// Carry a canonical CDR onto OICP 2.3.
 ///
-/// # The money does not cross, and that is the headline note
-///
-/// OICP's charge detail record has no cost field of any kind. The provider
-/// re-derives what it owes from the `PartnerProductID` and the pricing product
-/// behind it, so the number this side computed — from the record's own periods,
-/// through the one door every price goes through — is not the number that
-/// settles. It is reported on every record rather than treated as an
-/// exception, because it is how the protocol works.
+/// OICP's charge detail record has no cost field. The provider computes what it owes from the
+/// `PartnerProductID` and its pricing product, so the price computed here is reported in a note
+/// on every record.
 ///
 /// # Errors
 ///
-/// [`RoamError::ExportNotExpressible`] for a V2G discharge, because
-/// `ConsumedEnergy` carries no sign and a discharge would settle backwards;
-/// [`RoamError::AutoChargeNotExpressible`] for a MAC-address session, because
-/// OICP's only vehicle-borne identification names ISO 15118;
-/// [`RoamError::NoPeriods`] for a record with nothing behind its total;
-/// [`RoamError::SignedDataRequired`] when the partner settles on signed
-/// metering data and none was supplied; [`RoamError::SignedValueTooLong`] for a
-/// record the wire cannot carry whole; [`RoamError::RegisterDisagrees`] when the
-/// supplied readings do not produce the record's own total; and
-/// [`RoamError::InvalidString`] or [`RoamError::TooLong`] for a value that does
-/// not fit the shape OICP bounds it to.
+/// - [`RoamError::ExportNotExpressible`] for energy the car fed back: `ConsumedEnergy` has no
+///   sign.
+/// - [`RoamError::AutoChargeNotExpressible`] for a MAC-address session.
+/// - [`RoamError::NoPeriods`] for a record with nothing behind its total.
+/// - [`RoamError::SignedDataRequired`] when the partner settles on signed metering data and
+///   none was supplied.
+/// - [`RoamError::SignedValueTooLong`] for a record the wire cannot carry whole.
+/// - [`RoamError::RegisterDisagrees`] when the readings do not produce the record's own total.
+/// - [`RoamError::InvalidString`] or [`RoamError::TooLong`] for a value OICP's field does not
+///   hold.
 pub fn to_oicp(
     cdr: &Cdr,
     partner: &Partner,
@@ -129,14 +102,14 @@ pub fn to_oicp(
     let (charging_start, charging_end) = metered_window(cdr);
     account(cdr, context, charging_start, charging_end, &mut crossing);
 
-    // ── The energy, and OICP's own defining equation ────────────────────────
+    // The energy, and OICP's own defining equation
     let consumed = Number::new(cdr.total_energy.kwh());
     let (meter_start, meter_end) = register(cdr, context, &mut crossing)?;
 
-    // ── The identification ──────────────────────────────────────────────────
+    // The identification
     let identification = identification(cdr.auth_path, context.token)?;
 
-    // ── The signed records ──────────────────────────────────────────────────
+    // The signed records
     let signed = signed_values(&context.signed, &mut crossing)?;
     let calibration = calibration_info(cdr, context);
 
@@ -185,11 +158,8 @@ pub fn to_oicp(
         .maybe_calibration_law_verification_info(calibration)
         .build_unchecked();
 
-    // The kit's own schema, before a broker sees the document. Hubject
-    // validates a CDR on submission and an EMP validates it again at billing,
-    // by which time the session is over and a rejected record is a written-off
-    // sale — the same argument `emob-ocpp` makes for checking a tariff against
-    // `ocpp-kit` before a station is given one.
+    // Checked with the kit's schema first: Hubject validates a CDR on submission, when the session
+    // is already over.
     if let Err(violations) = record.validate() {
         return Err(RoamError::NotConformant {
             violations: violations
@@ -204,13 +174,7 @@ pub fn to_oicp(
     Ok(crossing.map(|()| record))
 }
 
-/// Everything this crossing does **not** carry, said in the order a reader
-/// meets it.
-///
-/// Extracted because the account is the point of the crossing rather than a
-/// detail of it: the largest omission — the money — has to come first, before
-/// the sub-second arithmetic, and a reader skimming it should not have to find
-/// that among the builder calls.
+/// Everything this crossing does not carry, the largest omission first: the money.
 fn account(
     cdr: &Cdr,
     context: &Context<'_>,
@@ -218,17 +182,8 @@ fn account(
     charging_end: time::OffsetDateTime,
     crossing: &mut Crossing<()>,
 ) {
-    // ── The money ───────────────────────────────────────────────────────────
-    //
-    // Said first because it is the largest thing this crossing does not carry,
-    // and because a reader skimming the account has to meet it before the
-    // sub-second arithmetic below.
-    // `Cost::gross` rather than `cost.rated.total()`: a record's price is the
-    // session **and** the reservation that preceded it, and the second figure
-    // read the session alone — so a partner was told a record priced at €4.90
-    // that the record itself says is €7.90 (D250, one wire further along). It is
-    // also the basis a payer reads, where `total()` is whichever basis the
-    // tariff happened to be written in.
+    // The money: `Cost::gross` is the session and its reservation together, in the basis a payer
+    // reads. `cost.rated.total()` would leave out the reservation.
     let priced = cdr
         .cost
         .as_ref()
@@ -252,7 +207,7 @@ fn account(
         );
     }
 
-    // ── The four timestamps, which is where this wire is richer ─────────────
+    // The four timestamps, which is where this wire is richer
     let connected = (charging_start - cdr.started_at).whole_seconds()
         + (cdr.ended_at - charging_end).whole_seconds();
     if connected > 0 {
@@ -267,16 +222,9 @@ fn account(
         );
     }
 
-    // ── What is inside the measured value ───────────────────────────────────
-    //
-    // The same account the OCPI crossing already gives, on the wire that had
-    // not been given it. `CL` states how much of the register is cable or
-    // rectification rather than vehicle `[OCMF Tab. 7, CL]`; nothing is
-    // subtracted, because the compensation is already inside the value that
-    // settles — and a partner disputing the energy asks exactly this.
-    // `[REA 6-A §3.2]` makes telling the affected party what is inside a
-    // measured value a duty rather than a courtesy, and a settlement partner is
-    // one (D253).
+    // How much of the register is cable or rectification `[OCMF Tab. 7, CL]`. It is already inside
+    // the value that settles and is not subtracted. The affected party has to be told
+    // `[REA 6-A §3.2]`.
     if let Some(loss) = cdr.evidence.as_ref().and_then(|e| e.compensated_loss) {
         crossing.note(
             "/ConsumedEnergy",
@@ -289,7 +237,7 @@ fn account(
         );
     }
 
-    // ── The periods, which do not cross ─────────────────────────────────────
+    // The periods, which do not cross
     if cdr.periods.len() > 1 {
         crossing.note(
             "/MeterValueInBetween",
@@ -305,12 +253,8 @@ fn account(
     }
 }
 
-/// The two register readings, checked against the record they belong to.
-///
-/// OICP *defines* `ConsumedEnergy` as `MeterValueEnd − MeterValueStart` and
-/// Hubject validates it, so supplying the readings turns that definition into a
-/// check this side runs first — the difference between a note to an operator and
-/// a record refused after the driver has gone.
+/// The two register readings, checked against the record they belong to: OICP defines
+/// `ConsumedEnergy` as `MeterValueEnd − MeterValueStart`.
 fn register(
     cdr: &Cdr,
     context: &Context<'_>,
@@ -340,22 +284,11 @@ fn register(
     ))
 }
 
-/// The span energy actually flowed in, from the record's own periods.
+/// The span energy flowed in, from the record's own periods.
 ///
-/// # Not the periods' outer bounds
-///
-/// `ChargingStart` and `ChargingEnd` bound the **energy**, and a canonical
-/// record's period list covers the whole session: the split holds the register
-/// flat across the intervals the session says nothing flowed in, so the first
-/// period of an ordinary 2.0.1 transaction is the wait before the charge begins
-/// (D190). Taking the outer bounds would put `ChargingStart` at the moment the
-/// cable went in and hand the provider five minutes of charging that no meter
-/// reading supports — which is precisely the inference OICP's second pair of
-/// timestamps exists to remove.
-///
-/// A record whose periods are all non-charging falls back to the session's own
-/// window, and the caller has already been refused for an empty list, so
-/// neither fallback invents a span.
+/// Not the periods' outer bounds: they cover the whole session, and the first period of an
+/// ordinary 2.0.1 transaction is the wait before the charge begins. A record without any
+/// charging period falls back to the session's own window.
 fn metered_window(cdr: &Cdr) -> (time::OffsetDateTime, time::OffsetDateTime) {
     let mut charging = cdr
         .periods
@@ -375,13 +308,8 @@ fn metered_window(cdr: &Cdr) -> (time::OffsetDateTime, time::OffsetDateTime) {
 
 /// Who charged, in the one shape OICP has for it.
 ///
-/// # `AutoCharge` has no home here, and inventing one would be a false statement
-///
-/// OCPI collapses Plug & Charge and `AutoCharge` into a single `AUTH_REQUEST`
-/// that names neither, and the crossing there reports the lost distinction.
-/// OICP's `PlugAndChargeIdentification` **names** ISO 15118, so writing a
-/// MAC-address session into it asserts a contract certificate that was never
-/// presented — which is a lie rather than a loss, and gets a refusal (D233).
+/// `AutoCharge` is refused: `PlugAndChargeIdentification` names ISO 15118 and would claim a
+/// contract certificate that was never presented.
 fn identification(path: AuthPath, token: &RoamingToken) -> Result<Identification, RoamError> {
     use oicp_kit::types::{
         PlugAndChargeIdentification, QrCodeIdentification, RemoteIdentification,
@@ -431,12 +359,8 @@ fn identification(path: AuthPath, token: &RoamingToken) -> Result<Identification
                 .evco_id(contract()?)
                 .build_unchecked(),
         ),
-        // `AuthPath` is `#[non_exhaustive]`, and a path a later release adds
-        // must not become an RFID card by falling through. A wrong
-        // identification bills the session to somebody else's contract, and
-        // nothing downstream can tell that it was a default rather than a fact
-        // — the same reason `disqualifies` is total over the upstream
-        // vocabulary one crate down.
+        // `AuthPath` is `#[non_exhaustive]`. An unknown path must not become an RFID card by
+        // default, because that would bill the session to somebody else's contract.
         other => {
             return Err(RoamError::NotOnTheWire {
                 field: "Identification",
@@ -492,10 +416,8 @@ fn signed_values(
     Ok(Some(out))
 }
 
-/// The three values OICP has for where in a session a reading was taken.
-///
-/// `None` for anything else, which is the honest answer: an OCMF record's
-/// nature carries the format's own pagination and OICP has three words.
+/// The three values OICP has for where in a session a reading was taken. `None` for anything
+/// else, such as OCMF's own pagination.
 fn metering_status(nature: &str) -> Option<MeteringStatus> {
     match nature.trim().to_ascii_lowercase().as_str() {
         "start" | "begin" => Some(MeteringStatus::Start),
@@ -550,17 +472,13 @@ fn text<const N: usize>(value: &str) -> Result<Text<N>, String> {
     Text::<N>::new(value).map_err(|_| value.to_owned())
 }
 
-/// The energy the periods account for, as a check on the record that carries
-/// them.
-///
-/// The OICP counterpart of [`crate::ocpi::cdr::check_conserves`]: a partner's
-/// record is checked against its own arithmetic before anything is read out of
-/// it.
+/// The energy an OICP record states, checked against its own register readings. The counterpart
+/// of [`crate::ocpi::cdr::check_conserves`].
 ///
 /// # Errors
 ///
-/// [`RoamError::RegisterDisagrees`] when the two register readings do not
-/// produce the stated `ConsumedEnergy`, which is what OICP defines it to be.
+/// [`RoamError::RegisterDisagrees`] when the two register readings do not produce the stated
+/// `ConsumedEnergy`.
 pub fn check_conserves(record: &ChargeDetailRecord) -> Result<Energy, RoamError> {
     let stated = record.consumed_energy.get();
     if let Some(metered) = record.metered_energy()
@@ -577,11 +495,8 @@ pub fn check_conserves(record: &ChargeDetailRecord) -> Result<Energy, RoamError>
     })
 }
 
-/// The signed records on an arriving document, for the registry to check.
-///
-/// The mirror of [`crate::ocpi::cdr::inbound_payloads`]: verification is
-/// the receiver's, against the receiver's own registry, and the payloads come
-/// back verbatim so the bytes the meter signed are the bytes that are checked.
+/// The signed records on an arriving document, verbatim and not verified. Verify them against
+/// this side's own registry, as with [`crate::ocpi::cdr::inbound_payloads`].
 #[must_use]
 pub fn inbound_payloads(record: &ChargeDetailRecord) -> Vec<SignedPayload> {
     record
@@ -617,10 +532,8 @@ mod tests {
             Some(MeteringStatus::Progress)
         );
 
-        // OCMF's own pagination — `T3`, `F1` — is not one of the three words,
-        // and inventing a placement for it would tell a provider that a reading
-        // was taken at the end of the session when nothing said so. `None` is
-        // the honest answer and the field is optional for exactly this.
+        // OCMF's own pagination, `T3` or `F1`, says nothing about the reading's place in the
+        // session. The field is optional.
         assert_eq!(metering_status("T3"), None);
         assert_eq!(metering_status(""), None);
     }

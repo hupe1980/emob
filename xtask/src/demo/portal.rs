@@ -12,13 +12,7 @@ pub(super) const FLEET_CARDS: [&str; 2] = ["04AB0000000007", "04AB0000000008"];
 
 /// Keep both fleet sessions on one calendar invoice even with a custom start at month end.
 pub(super) fn fleet_sessions(sessions: &[super::story::Session]) -> [usize; 2] {
-    let month = |index: usize| {
-        sessions[index]
-            .charged
-            .ended_at
-            .to_offset(time::UtcOffset::UTC)
-            .month()
-    };
+    let month = |index: usize| super::estate::billing_day(sessions[index].charged.ended_at).month();
     if month(5) == month(8) {
         [5, 8]
     } else if month(5) == month(7) {
@@ -28,10 +22,10 @@ pub(super) fn fleet_sessions(sessions: &[super::story::Session]) -> [usize; 2] {
     }
 }
 
-async fn post(client: &Client, url: &str, operator: &str, body: &Value) -> Result<Value> {
+async fn post(client: &Client, url: &str, token: &str, body: &Value) -> Result<Value> {
     Ok(client
         .post(url)
-        .bearer_auth(operator)
+        .bearer_auth(token)
         .json(body)
         .send()
         .await?
@@ -94,56 +88,21 @@ pub(super) async fn grant_private(
     Ok(())
 }
 
-/// A customer's way in, as a browser walks it: the portal sends to the
-/// provider, the provider back, and the overview then shows `agreement`.
-pub(super) async fn signs_in(portald: std::net::SocketAddr, agreement: &str) -> Result<()> {
-    use reqwest::header::{COOKIE, LOCATION, SET_COOKIE};
-    let client = Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?;
-    let header = |answer: &reqwest::Response, name| -> Result<String> {
-        let value = answer.headers().get(&name).with_context(|| {
-            format!(
-                "{} answered {} without {name}",
-                answer.url().path(),
-                answer.status()
-            )
-        })?;
-        Ok(value.to_str()?.to_owned())
-    };
-    // The cookie as the browser sends it back: its name and value.
-    let cookie = |answer: &reqwest::Response| -> Result<String> {
-        let set = header(answer, SET_COOKIE)?;
-        Ok(set.split(';').next().unwrap_or_default().to_owned())
-    };
-    let base = format!("http://{portald}/customer");
-    let begun = client.get(format!("{base}/signin")).send().await?;
-    let binding = cookie(&begun)?;
-    let authorize = reqwest::Url::parse(&header(&begun, LOCATION)?)?;
-    let mut form: Vec<(String, String)> = authorize.query_pairs().into_owned().collect();
-    form.push(("sub".into(), super::idp::PERSON.into()));
-    let mut page = authorize.clone();
-    page.set_query(None);
-    let approved = client.post(page).form(&form).send().await?;
-    let finished = client
-        .get(header(&approved, LOCATION)?)
-        .header(COOKIE, binding)
+/// A page as `who` sees it after signing in at the provider from `start`.
+pub(super) async fn signed_in(
+    idp: &super::idp::Idp,
+    start: &str,
+    who: &str,
+    page: &str,
+) -> Result<String> {
+    let cookie = idp.enter(start, who).await?;
+    let client = Client::builder().no_proxy().build()?;
+    let answer = client
+        .get(page)
+        .header(reqwest::header::COOKIE, cookie)
         .send()
         .await?;
-    let session = cookie(&finished)?;
-    let overview = client
-        .get(format!("{base}/"))
-        .header(COOKIE, session)
-        .send()
-        .await?
-        .text()
-        .await?;
-    ensure!(
-        overview.contains(agreement),
-        "the overview after sign-in lacks the customer's agreement"
-    );
-    Ok(())
+    Ok(answer.error_for_status()?.text().await?)
 }
 
 /// Close one account's month; the account and its period.
@@ -156,7 +115,7 @@ pub(super) async fn close(
 ) -> Result<(String, String)> {
     let client = Client::builder().no_proxy().build()?;
     let base = format!("http://{}/v1/billd/retail", ports.billd);
-    let ended = ended.to_offset(time::UtcOffset::UTC);
+    let ended = super::estate::billing_day(ended);
     let period = format!("{:04}-{:02}", ended.year(), u8::from(ended.month()));
     let mut query = json!({"account":account,"period":period});
     let review = post(&client, &format!("{base}/review"), writer, &query).await?;

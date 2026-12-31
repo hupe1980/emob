@@ -1,9 +1,9 @@
-//! A point held for one card (spec 025): `ReserveNow` and `CancelReservation`
-//! on each OCPP version, and the station's answer as the one word it said.
+//! A point held for one card: `ReserveNow` and `CancelReservation` on each OCPP version, and
+//! the station's answer.
 //!
-//! The station has one connector and one EVSE as emob provisions it, so a
-//! reservation names connector 1 (1.6) or EVSE 1 (2.x). The UID travels to
-//! the station — it must, to recognise the card — and nowhere else (SR-176).
+//! emob provisions a station with one connector and one EVSE, so a reservation names connector
+//! 1 (1.6) or EVSE 1 (2.x). The UID travels to the station, which needs it to recognise the
+//! card, and nowhere else.
 
 use ocpp_kit::transport::CsmsHandle;
 use ocpp_kit::types::Identity;
@@ -13,7 +13,7 @@ use serde_json::json;
 use crate::display::{TIMEOUT, failure_name, wire};
 use emob_service::estate::Ocpp;
 
-/// The shortest and longest a point may be held, in minutes (SR-177).
+/// The shortest and longest a point may be held, in minutes.
 pub const MINUTES: core::ops::RangeInclusive<u32> = 5..=1440;
 
 /// The card as a person recognises it on a screen: `…F6`.

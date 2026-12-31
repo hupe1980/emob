@@ -1,41 +1,24 @@
-//! The module OCPI requires of everybody, and the ledger under it.
+//! Registration: the OCPI Credentials module's receiving half and the token store.
 //!
 //! > *The Credentials module is symmetric and has to be implemented by all OCPI
 //! > implementations: all implementations need to be able to call this module on
 //! > any other platform and handle receiving requests from another party.*
 //! > `[OCPI 2.3.0 §credentials]`
 //!
-//! A node that can push a document and cannot be **registered with** is not an
-//! OCPI implementation. What is here is the receiving half: the versions
-//! endpoint a peer discovers this node through, the credentials handshake it
-//! registers over, and the token store that decides whether a later request is
-//! anybody's.
+//! Registrations are journalled, and the store is a projection of the journal, so the
+//! tokens partners present are known after a restart.
 //!
-//! # Registration is a fact about the past
+//! # Never a token in the journal
 //!
-//! The tokens are the whole of the authentication: a node that forgot them on a
-//! restart answers `401` to every partner it has ever onboarded, and — worse —
-//! re-issues `CREDENTIALS_TOKEN_C` values that partners are still presenting.
-//! So a registration is journalled like every other decision this node makes,
-//! and the store is a projection of the journal rather than a second place the
-//! answer lives.
+//! A token presented *to* this node (`Token A`, `Token C`) is only ever **recognised**,
+//! so it is held as a keyed [`Digest`] under `ROAMD_DATA_KEY`; the token this node
+//! presents (`Token B`) has to be sent again, so it is held [`Sealed`]. The plaintext
+//! exists in memory only while a request is answered or a record is pushed.
 //!
-//! # Never a token in the journal (SR-044)
+//! # What `POST credentials` does before it answers
 //!
-//! A journal copy must not be a credential. A token presented *to* this node
-//! (`Token A`, `Token C`) is only ever **recognised**, so it is held as a keyed
-//! [`Digest`] under `ROAMD_DATA_KEY`; the token this node presents (`Token B`)
-//! has to be sent again, so it is held [`Sealed`]. The plaintext exists in
-//! memory only while a request is answered or a record is pushed.
-//!
-//! # What `POST credentials` must do before it answers
-//!
-//! `[OCPI 2.3.0 §credentials]` requires the receiver to fetch the client's
-//! versions **and** version details with the token it was just given, and to
-//! answer `3001` when that fails. That is the one step a registration cannot
-//! skip: a peer that hands over a token nobody can use has not registered, and
-//! recording it would leave this node holding a credential for a platform it
-//! cannot reach.
+//! It fetches the client's versions **and** version details with the token it was given,
+//! and answers `3001` when that fails `[OCPI 2.3.0 §credentials]`.
 
 use std::sync::{Arc, Mutex};
 
@@ -47,11 +30,10 @@ use ocpi_kit::{ModuleId, VersionNumber};
 
 use emob_service::vault::{DataKey, Digest, Sealed, VaultError};
 
-/// The purpose a token presented **to** this node is digested under — a
-/// `Token A` handed out, a `Token C` issued (SR-044).
+/// The purpose a token presented **to** this node is digested under: a `Token A` handed
+/// out, a `Token C` issued.
 pub const INCOMING: &str = "roamd/incoming-token";
-/// The purpose a token this node presents **to** a peer is sealed under —
-/// `Token B`.
+/// The purpose a token this node presents **to** a peer is sealed under: `Token B`.
 pub const OUTGOING: &str = "roamd/token-b";
 
 /// One endpoint a peer published.
@@ -70,10 +52,10 @@ pub struct Endpoint {
 pub struct Registration {
     /// The platform's own identifier, for logging and for the ledger.
     pub peer_id: String,
-    /// The token **this** node issued, which the peer presents on every later
-    /// request (`CREDENTIALS_TOKEN_C`) — as a keyed digest.
+    /// The token **this** node issued, which the peer presents on every later request
+    /// (`CREDENTIALS_TOKEN_C`), as a keyed digest.
     pub incoming: Digest,
-    /// The token the **peer** issued, which this node presents to it — sealed.
+    /// The token the **peer** issued, which this node presents to it, sealed.
     pub outgoing: Sealed,
     /// Whether the peer compares that token as it was issued, without the
     /// Base64 `[OCPI 2.3.0 §transport_and_format_authorization_header]`
@@ -84,14 +66,10 @@ pub struct Registration {
     /// The version the connection was registered at: what this node sends the
     /// partner, and the only version whose endpoints the partner may call.
     pub version: VersionNumber,
-    /// The endpoints the peer published for that version — module, role, URL.
+    /// The endpoints the peer published for that version: module, role, URL.
     ///
-    /// Read off the version-details document during the handshake and kept,
-    /// because this is the **only** moment they are known and the only place
-    /// they are written down. A node that recorded the versions URL and threw
-    /// the endpoints away knows where a peer's directory is and not where to
-    /// push a record to it, which is rule 1 pointed at a fetch rather than at a
-    /// field (D330).
+    /// Read off the version-details document during the handshake and kept, because this
+    /// is the only moment they are known.
     pub endpoints: Vec<Endpoint>,
     /// The approved business roles exchanged in this registration.
     pub roles: Vec<(PartyId, emob_core::Role)>,
@@ -112,19 +90,15 @@ impl Registration {
             .map(|endpoint| endpoint.url.as_str())
     }
 
-    /// The peer as the **client** addresses it: the token this node presents,
-    /// the version registered, and the endpoints the peer published. `me` is
-    /// this node's operator, the CPO every outbound call speaks as.
-    ///
-    /// Built from the registration and nowhere else, which is the point: a
-    /// second description of a partner is a second answer to *where does a
-    /// record go*, out of date the moment a token is rotated (D330).
+    /// The peer as the **client** addresses it: the token this node presents, the version
+    /// registered, and the endpoints the peer published. `me` is this node's operator,
+    /// the CPO every outbound call speaks as.
     ///
     /// # Errors
     ///
-    /// [`PeerError`] when the sealed token does not open under `key`, when the
-    /// token the peer issued is not one the specification's character set
-    /// allows, or its party is not a party.
+    /// [`PeerError`] when the sealed token does not open under `key`, when the token the
+    /// peer issued is not one the specification's character set allows, or its party is
+    /// not a party.
     pub fn as_client_peer(
         &self,
         key: &DataKey,
@@ -217,13 +191,11 @@ impl Registration {
 #[derive(Debug, Default)]
 pub struct Peers {
     pub(crate) registered: Vec<Registration>,
-    /// `CREDENTIALS_TOKEN_A`s issued out of band, each naming the platform it
-    /// was handed to.
+    /// `CREDENTIALS_TOKEN_A`s issued out of band, each naming the platform it was handed
+    /// to.
     ///
-    /// Kept apart from the registrations rather than in the same list, because
-    /// what a `Token A` may reach is different: `versions` and `credentials`
-    /// and nothing else `[OCPI 2.3.0 §transport_and_format]`. One list with a
-    /// role field would make that a value somebody has to check.
+    /// Apart from the registrations, because a `Token A` reaches `versions` and
+    /// `credentials` and nothing else `[OCPI 2.3.0 §transport_and_format]`.
     pub(crate) bootstrap: Vec<(Digest, String)>,
 }
 
@@ -254,11 +226,8 @@ impl Peers {
     /// Record a completed registration, replacing any earlier one for the same
     /// platform.
     pub fn register(&mut self, registration: Registration) {
-        // The bootstrap token is spent the moment the registration completes:
-        // `[OCPI 2.3.0 §credentials]` makes `Token A` valid only until the
-        // exchange is finished, and a node that left it working would keep a
-        // second credential for the same platform with a wider window than the
-        // one it just issued.
+        // The bootstrap token is spent the moment the registration completes: `Token A`
+        // is valid only until the exchange is finished `[OCPI 2.3.0 §credentials]`.
         self.bootstrap
             .retain(|(_, peer)| peer != &registration.peer_id);
         self.registered
@@ -292,16 +261,11 @@ impl Peers {
     }
 }
 
-/// A [`TokenStore`] over the node's own folded state.
+/// A [`TokenStore`] over the node's own folded state ([`crate::Node`]), so the tokens a
+/// partner presents after a restart are the ones this node issued before it.
 ///
-/// Reading through [`crate::Node`] rather than through a second copy is the
-/// point: the registrations are journalled, so the tokens a partner presents
-/// after a restart are the ones this node issued before it. A store beside the
-/// node would be a second place the answer lives, and rule 16's own sentence.
-///
-/// The lookup is a linear scan with a constant-time digest comparison per
-/// entry, which is the kit's own trade-off and the right one up to a few
-/// thousand peers.
+/// The lookup is a linear scan with a constant-time digest comparison per entry, fit for
+/// up to a few thousand peers.
 pub struct Registry<J: emob_service::journal::Journal>(Arc<Mutex<crate::Node<J>>>);
 
 impl<J: emob_service::journal::Journal> Clone for Registry<J> {

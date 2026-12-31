@@ -35,6 +35,10 @@ pub const SCHEMAS: &[(&str, &str)] = &[
         include_str!("../schemas/events/v1/de.emob.session.changed.json"),
     ),
     (
+        "https://hupe1980.github.io/emob/schemas/events/v1/de.emob.session.refused.json",
+        include_str!("../schemas/events/v1/de.emob.session.refused.json"),
+    ),
+    (
         "https://hupe1980.github.io/emob/schemas/events/v1/de.emob.point.changed.json",
         include_str!("../schemas/events/v1/de.emob.point.changed.json"),
     ),

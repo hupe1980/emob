@@ -1,31 +1,25 @@
-//! Who caused a fact — the one field every journal record and every request
-//! log line carries.
+//! Who caused a fact: the field every journal record and every request log line carries,
+//! so that an incident can be attributed `[NIS2 Art. 21(2)]`.
 //!
-//! `[NIS2 Art. 21(2)]` asks an essential entity for incident handling, and an
-//! incident nobody can attribute is one nobody can write up: which operator
-//! blocked the card, which partner pushed the record, which station sent the
-//! transaction. So the answer is a value set where the caller was
-//! **authenticated** — the socket's identity, the credential's party, the
-//! operator token's estate name — and never what a request says about itself.
+//! It is set where the caller was authenticated, never from what a request says about
+//! itself.
 
 use core::fmt;
 
-/// Who caused a fact: the principal a daemon authenticated, or the daemon's
-/// own loop.
+/// Who caused a fact: the principal a daemon authenticated, or the daemon's own loop.
 ///
-/// A closed set, written `kind:id` (`station:CP-1`, `partner:DE*MSP`,
-/// `operator:leitstelle`, `service:csmsd`, `subscriber:erp`, `agent:support`, `timer`, `estate`). The id is 1 to
-/// 64 characters of `[A-Za-z0-9*._:=+|@ -]` — enough for an OCPP identity, an
-/// OCPI party and an operator's name, and nothing that can carry a token, a
-/// card UID in free text, a newline into a log, or a quote into a page. A
-/// value outside it is refused at construction and when a record is read.
+/// Written `kind:id` (`station:CP-1`, `partner:DE*MSP`, `operator:<43 characters>`,
+/// `service:csmsd`, `subscriber:erp`, `agent:support`, `timer`, `estate`). The id is 1 to
+/// 64 characters of `[A-Za-z0-9*._:=+|@ -]`, which keeps newlines and quotes out of logs
+/// and pages. Any other value is refused at construction and when a record is read.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Actor {
     /// A station, by the identity its socket authenticated as.
     Station(String),
     /// A roaming partner, by the OCPI party its credential belongs to.
     Partner(String),
-    /// An operator, by the estate's `[[operators]] name` — never the token.
+    /// A person, by the digest of the provider's `iss` and `sub` — never a name
+    /// or the token.
     Operator(String),
     /// Another daemon of the estate, by name: a signed delivery or the
     /// service token.

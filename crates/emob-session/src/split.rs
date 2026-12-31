@@ -1,88 +1,41 @@
 //! Splitting a session across quarter hours, exactly.
 //!
-//! # Why this exists
+//! Under pass-through charging (NZR-EMob, Modell 2) the operator assigns each
+//! quarter hour's energy to the balance group of the driver's supplier
+//! `[A6 §IV.1]`, so the slots must add up to the session.
 //!
-//! A charging session that runs from 10:07 to 11:23 has to be settled against
-//! six quarter hours. Under German pass-through charging (NZR-EMob / Modell 2)
-//! the operator assigns each quarter hour's energy to the balance group of the
-//! supplier the driver chose, quarter hour by quarter hour `[A6 §IV.1]`, and
-//! `mako-emob` will not accept a set of numbers that does not add up.
-//!
-//! So this module has one hard requirement and one honest one.
-//!
-//! # Conservation is by construction, not by reconciliation
-//!
-//! The naive approach computes each slot's energy independently and then
-//! discovers the sum is a few milliwatt-hours off the session total, because
-//! rounding happened six times. The usual fix is to shove the difference into
-//! the last slot, which silently misattributes energy to whoever held 11:15.
-//!
-//! Instead, this computes the **cumulative** energy at each quarter-hour
-//! *boundary* once, and takes differences:
+//! The split computes the cumulative energy at each boundary once and takes
+//! differences:
 //!
 //! ```text
 //! slot[i] = cumulative(boundary[i+1]) − cumulative(boundary[i])
 //! ```
 //!
-//! The sum telescopes: every interior boundary appears once positive and once
-//! negative and cancels exactly, whatever it was rounded to. What is left is
-//! `cumulative(end) − cumulative(start)`, which is the session total, to the
-//! last digit, always. [`SessionSplit::conserves`] proves it, and a property
-//! test runs it over hundreds of generated sessions.
+//! Every interior boundary appears once positive and once negative, so the sum
+//! is the session total whatever a boundary was rounded to.
 //!
-//! # The grid is not the only thing that cuts a session
+//! # Cuts and idle time
 //!
-//! A quarter hour is where the *energy* settles. It is not where the *price*
-//! changes: `[AFIR Art. 5(4)]` lets a fast charger add an occupancy fee per
-//! minute for the time a vehicle is connected and **not** charging, and a
-//! vehicle stops charging when it stops charging, not at `:15:00`. A slot that
-//! ran from 10:15 to 10:30 with the charge finishing at 10:20 is ten minutes of
-//! occupancy and five minutes of charging, and one flag cannot say so.
-//!
-//! So [`into_periods`] takes extra cut instants beside the grid — the session's
-//! own state changes, for the caller that has them — and every one of them is
-//! just another boundary in the same telescoping sum. Conservation is
-//! unaffected: interior boundaries cancel whatever they were rounded to,
-//! wherever they fall. [`Session::split`] passes the session's history, so a
-//! CDR built from it prices each minute at the rate that minute earned.
+//! [`into_periods`] also cuts at the session's state changes, because time
+//! connected and not charging has a price of its own `[AFIR Art. 5(4)]`. It
+//! holds the register flat across idle intervals and spreads a gap's energy
+//! over the charging time. If a gap has no charging time and the register moved
+//! anyway, it draws a line across the whole gap and leaves the contradiction
+//! for the CDR builder to report. [`Session::split`] passes both from the
+//! session's history.
 //!
 //! [`Session::split`]: crate::Session::split
 //!
-//! # Where the numbers come from is recorded
+//! # Provenance
 //!
-//! A boundary that a `Sample.Clock` reading landed on exactly is
-//! [`Provenance::Measured`]. A boundary between two readings is
-//! [`Provenance::Interpolated`] — and that assumes constant power across the
-//! gap, which a tapering charge curve does not deliver. The error lands on
-//! whichever supplier held the boundary, so the assumption travels with the
-//! number rather than being forgotten.
+//! A boundary on a `Sample.Clock` reading is [`Provenance::Measured`]. Between
+//! two readings it is [`Provenance::Interpolated`] at constant power, which a
+//! tapering charge does not keep.
 //!
-//! # …and constant power means constant power *while charging*
+//! # Clock changes
 //!
-//! A straight line between two readings is the honest guess across a gap the
-//! session says nothing about. It is a wrong guess across a gap the session
-//! says something about: a transaction that opens `EVConnected`, starts
-//! charging thirty seconds later and sends its next meter value at the quarter
-//! hour — the ordinary OCPP 2.0.1 shape — has a register that did not move for
-//! those thirty seconds, and a line drawn from the opening reading attributes
-//! thirty seconds' worth of energy to an interval the operator's own state
-//! machine calls suspended. The CDR builder then refuses the record for a
-//! contradiction the arithmetic invented.
-//!
-//! So [`into_periods`] takes the session's **idle intervals** beside its cuts,
-//! and interpolates over *charging time only*: the register is held flat across
-//! an idle interval and the gap's energy is spread over the seconds that remain.
-//! Where a gap has no charging time at all and the register moved anyway, the
-//! line is drawn across the whole gap and the contradiction is left standing for
-//! the builder to report — it is now a real one.
-//!
-//! # Quarter hours and daylight saving
-//!
-//! A quarter hour here is an instant plus fifteen minutes of real time. Every
-//! civil UTC offset in the world is a whole number of quarter hours, so a UTC
-//! quarter-hour boundary is a local quarter-hour boundary everywhere — and the
-//! 92- and 100-slot days of a clock change are simply days with fewer or more
-//! instants in them. Nothing here counts to 96, and there is no DST branch.
+//! Every civil UTC offset is a whole number of quarter hours, so a UTC boundary
+//! is a local one. Days with 92 or 100 slots need no special case.
 
 use emob_core::{Direction, Energy, QuarterHour, apportion};
 use rust_decimal::Decimal;
@@ -94,24 +47,17 @@ use crate::meter::{MeterSeries, ReadingContext};
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
 pub enum Provenance {
-    /// A meter reading landed on this instant. The station measured it.
+    /// A meter reading landed on this instant.
     Measured,
-    /// The register was **held** at a measured reading's value across an
-    /// interval the session says nothing flowed in.
+    /// The register was held at a measured value across an interval in which
+    /// the session says nothing flowed.
     ///
-    /// The value is exact, on the session's own account: between the reading
-    /// and this instant the vehicle was connected and not charging, so the
-    /// register cannot have moved. What it rests on is the operator's state
-    /// machine rather than a second reading — which is why it is a third answer
-    /// rather than [`Self::Measured`], and why a settlement may still treat the
-    /// number as authoritative where it may not treat an interpolated one so.
+    /// Exact, but on the word of the state machine and not of a second reading.
     Held,
     /// Derived by assuming constant power between two readings.
     ///
-    /// Which a tapering charge curve does not deliver: a car at 80 % state of
-    /// charge draws far less at the end of a gap than at its start, so a
-    /// straight line over-allocates to the later side. The error is bounded by
-    /// the gap, which is why `AlignedDataInterval = 900` matters.
+    /// A tapering charge draws less at the end of a gap, so this gives too much
+    /// to the later side. `AlignedDataInterval = 900` avoids it.
     Interpolated,
 }
 
@@ -127,8 +73,7 @@ impl Provenance {
         }
     }
 
-    /// Whether the number this provenance describes is exact — measured, or
-    /// held at a measurement — rather than assumed.
+    /// Whether the number is exact: measured, or held at a measurement.
     #[must_use]
     pub const fn is_exact(self) -> bool {
         !matches!(self, Self::Interpolated)
@@ -146,32 +91,20 @@ impl Provenance {
 
 /// One slice of a session, inside one quarter hour.
 ///
-/// The settlement slot and the measured window are separate fields, and that is
-/// the whole point of the type. A session whose readings run 10:07 to 10:23 has
-/// its first slot reported under the quarter hour beginning **10:00** — that is
-/// the settlement period the energy belongs to `[A6 §IV.1]` — while the energy
-/// itself was measured over **10:07 to 10:15**. Both statements are true and
-/// they are different instants, and a consumer that reconstructs one from the
-/// other has to guess.
-///
-/// One quarter hour may hold **more than one slot**, whenever a cut passed to
-/// [`into_periods`] falls inside it — a session that stops charging at 10:20
-/// yields a charging slice and an occupancy slice, both under the quarter hour
-/// beginning 10:15. [`SessionSplit::market_series`] sums them back together for
-/// the market side, which settles per period and not per slice.
+/// A session measured from 10:07 has its first slot in the quarter hour that
+/// begins at 10:00 `[A6 §IV.1]`, while `from` is 10:07. A quarter hour holds
+/// several slots when a cut falls inside it; [`SessionSplit::market_series`]
+/// sums them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Slot {
     /// Which quarter hour this energy settles in.
     pub quarter_hour: QuarterHour,
-    /// The first instant the meter series covers inside that quarter hour.
-    ///
-    /// Equal to [`QuarterHour::start`] for every slot but the first, and to the
-    /// first reading's instant for that one.
+    /// The first instant the readings cover inside that quarter hour: its
+    /// start, the first reading or a cut.
     #[cfg_attr(feature = "serde", serde(with = "time::serde::rfc3339"))]
     pub from: time::OffsetDateTime,
-    /// The last instant it covers — [`QuarterHour::end`] except in the final
-    /// slot, which stops at the last reading.
+    /// The last instant they cover: its end, the last reading or a cut.
     #[cfg_attr(feature = "serde", serde(with = "time::serde::rfc3339"))]
     pub to: time::OffsetDateTime,
     /// How much energy the session moved inside it.
@@ -189,11 +122,8 @@ impl Slot {
         self.to - self.from
     }
 
-    /// Whether the slot's readings cover its whole quarter hour.
-    ///
-    /// False for the first and last slot of a session that began or ended
-    /// mid-quarter — which is most of them — and for every slice of a quarter
-    /// hour a cut divided.
+    /// Whether the slot covers its whole quarter hour. Usually false for a
+    /// session's first and last slot, and for every slice that a cut divided.
     #[must_use]
     pub fn covers_the_whole_quarter_hour(&self) -> bool {
         self.from == self.quarter_hour.start() && self.to == self.quarter_hour.end()
@@ -213,11 +143,7 @@ pub struct SessionSplit {
 }
 
 impl SessionSplit {
-    /// Whether the slots add up to the total, exactly.
-    ///
-    /// Always true by construction; asserted anyway, because a conservation
-    /// property that is never checked is a conservation property that quietly
-    /// stops holding.
+    /// Whether the slots add up to the total. True by construction.
     #[must_use]
     pub fn conserves(&self) -> bool {
         self.slots.iter().map(|s| s.energy).sum::<Energy>() == self.total
@@ -230,36 +156,19 @@ impl SessionSplit {
             .filter(|s| s.provenance == Provenance::Interpolated)
     }
 
-    /// Whether every slot's energy is exact — measured at both its boundaries,
-    /// or held at a measurement across an interval the session says nothing
-    /// flowed in — with nothing interpolated anywhere.
-    ///
-    /// The question a settlement process should ask before treating the split
-    /// as authoritative.
+    /// Whether nothing in the split is interpolated. Ask this before treating
+    /// it as authoritative for settlement.
     #[must_use]
     pub fn fully_measured(&self) -> bool {
         self.slots.iter().all(|s| s.provenance.is_exact())
     }
 
-    /// The series in the form the market side reads it: each period labelled by
-    /// its **end**.
+    /// The series as the market reads it: one entry per quarter hour, labelled
+    /// by its end `[PTB-A 50.7 §3.1.7.2]`, as MSCONS and `mako-emob` do.
     ///
-    /// The one conversion that separates this workspace's grid from a German
-    /// load profile. Internally a quarter hour is named by its start, because
-    /// that is the only spelling in which `containing()` is a truncation;
-    /// `[PTB-A 50.7 §3.1.7.2]` labels a Messperiode by its end, and so do
-    /// MSCONS and `mako-emob`. Mixing the two shifts every slot by fifteen
-    /// minutes — an error that sums to zero across the session and is wrong for
-    /// every individual balance group `[A6 §IV.1]`.
-    ///
-    /// So the conversion happens once, here, rather than in each adapter that
-    /// needs it.
-    ///
-    /// Slices of one quarter hour are summed back together. A cut at a state
-    /// change divides a slot for *pricing* — an occupancy fee is a price per
-    /// minute `[AFIR Art. 5(4)]` — and the market side settles a whole
-    /// Messperiode against one balance group, so handing it two entries for one
-    /// timestamp would be a file no `mako-emob` allocation can read.
+    /// Internally a quarter hour is named by its start. Mixing the two shifts
+    /// every slot by fifteen minutes. Slices of one quarter hour are summed,
+    /// because the market settles a whole Messperiode `[A6 §IV.1]`.
     #[must_use]
     pub fn market_series(&self) -> Vec<(time::OffsetDateTime, Energy)> {
         let mut series: Vec<(time::OffsetDateTime, Energy)> = Vec::new();
@@ -301,42 +210,21 @@ impl SessionSplit {
 ///
 /// # Errors
 ///
-/// [`SplitError`] when the series cannot be split — a zero-length session, or
-/// one so long that splitting it is a corruption rather than a charge.
+/// [`SplitError`] when the session has no duration or spans more than a year.
 pub fn into_quarter_hours(series: &MeterSeries) -> Result<SessionSplit, SplitError> {
     into_periods(series, &[], &[])
 }
 
-/// An interval `[from, to)` in which the session says no energy flowed.
-///
-/// What [`into_periods`] holds the register flat across. The session's own
-/// history is the source — [`crate::Session::idle_intervals`] derives them —
-/// and a meter series never produces one, because a meter cannot tell a taper
+/// An interval `[from, to)` in which the session says no energy flowed, from
+/// [`crate::Session::idle_intervals`]. A meter series alone cannot tell a taper
 /// from a suspension.
 pub type Idle = (time::OffsetDateTime, time::OffsetDateTime);
 
 /// Split a session's meter series across quarter hours, cutting also at every
 /// instant in `cuts` and interpolating only across the time outside `idle`.
 ///
-/// The grid says where the *energy* settles `[A6 §IV.1]`; `cuts` say where
-/// anything else about the session changed. The caller with the session's own
-/// state machine passes its transition instants, and each resulting slice
-/// carries one answer to "was the vehicle charging here" instead of one answer
-/// for a quarter hour that held two.
-///
-/// `idle` is the same history read the other way: the intervals in which the
-/// session says nothing flowed. A boundary that falls inside one takes the
-/// register value at the interval's start, and a gap between two readings
-/// spreads its energy over the seconds that were **not** idle — because a
-/// straight line across a suspension attributes energy to an interval the
-/// operator's own record says moved none, and the CDR builder then refuses a
-/// contradiction the arithmetic invented. See the module documentation.
-///
-/// Cuts outside the series, and cuts that land on a boundary the grid already
-/// produced, cost one comparison and change nothing; so do idle intervals
-/// outside the series. Conservation is unaffected whatever they are: every
-/// interior boundary still appears once positive and once negative in the
-/// telescoping sum.
+/// Cuts and idle intervals outside the series change nothing, nor does a cut on
+/// a boundary of the grid. See the module documentation.
 ///
 /// ```
 /// use emob_session::{MeterReading, MeterSeries, ReadingContext, split};
@@ -377,9 +265,8 @@ pub fn into_periods(
         return Err(SplitError::NoDuration { at: start });
     }
 
-    // A corruption guard, not a regulatory bound: a "session" spanning more
-    // than a year is a clock fault or a parsing error, and allocating it would
-    // build 35 000 slots before anybody noticed.
+    // A guard against corrupt input, not a rule: more than a year is a clock
+    // fault and would build 35 000 slots.
     let span = end - start;
     if span > time::Duration::days(366) {
         return Err(SplitError::ImplausiblyLong {
@@ -387,12 +274,8 @@ pub fn into_periods(
         });
     }
 
-    // The boundaries: the session start, every quarter-hour boundary strictly
-    // inside it, every cut strictly inside it, and the session end. Note that
-    // the first and last are *not* quarter-hour boundaries in general — a
-    // session starting at 10:07 has its first slot run 10:07 to 10:15, and that
-    // slot is still reported under the quarter hour beginning 10:00, because
-    // that is the settlement period the energy belongs to.
+    // The first and last boundary are the session's own and usually not on the
+    // grid.
     let mut boundaries: Vec<time::OffsetDateTime> = vec![start];
     let mut cursor = QuarterHour::containing(start).next();
     while cursor.start() < end {
@@ -401,13 +284,11 @@ pub fn into_periods(
     }
     boundaries.extend(cuts.iter().copied().filter(|&at| at > start && at < end));
     boundaries.push(end);
-    // A cut that coincides with a grid boundary is the same boundary, and a
-    // duplicate would produce a slice of no duration and no energy.
+    // A cut on a grid boundary would make an empty slice.
     boundaries.sort_unstable();
     boundaries.dedup();
 
-    // Each boundary's cumulative register value, computed exactly once. This is
-    // what makes the sum telescope.
+    // Each boundary's cumulative value is computed once, so the sum telescopes.
     let idle = normalised_idle(idle, start, end);
     let cumulative = cumulative_along(series, &boundaries, &idle);
 
@@ -420,10 +301,8 @@ pub fn into_periods(
         })?;
         slots.push(Slot {
             quarter_hour: QuarterHour::containing(boundaries[i]),
-            // The window the readings actually cover, which is the boundary
-            // pair this slot's energy was taken between — never the quarter
-            // hour clamped to the session, because the two differ whenever the
-            // session's own window is wider than its meter series.
+            // The window the readings cover, not the quarter hour clamped to
+            // the session.
             from: boundaries[i],
             to: boundaries[i + 1],
             energy,
@@ -442,9 +321,6 @@ pub fn into_periods(
         direction: series.direction(),
     };
 
-    // The invariant this whole module exists for. If it ever fails, the bug is
-    // here and not in the caller, so it is worth saying so loudly rather than
-    // returning a number nobody can use.
     debug_assert!(
         split.conserves(),
         "the telescoping sum must equal the total exactly"
@@ -456,11 +332,8 @@ pub fn into_periods(
 /// The register's cumulative value at every boundary, and how each was arrived
 /// at.
 ///
-/// `boundaries` is ascending, and so are the readings, so the two are walked
-/// **together** rather than the readings being searched once per boundary. A
-/// month-long session sampled every five minutes has thousands of each, and
-/// the nested form is quadratic in a function that runs before anything is
-/// billed.
+/// Boundaries and readings are both ascending and are walked together, which
+/// keeps this linear for month-long sessions.
 fn cumulative_along(
     series: &MeterSeries,
     boundaries: &[time::OffsetDateTime],
@@ -468,15 +341,14 @@ fn cumulative_along(
 ) -> Vec<(Decimal, Provenance)> {
     let readings = series.readings();
     let last = &readings[readings.len() - 1];
-    // The index of the last reading at or before the current boundary. It only
-    // ever moves forward, which is what makes the whole walk linear.
+    // The last reading at or before the current boundary. It only moves
+    // forward.
     let mut index = 0usize;
 
     boundaries
         .iter()
         .map(|&at| {
-            // Before the first or after the last reading: the endpoints. Both
-            // are measured — they *are* readings.
+            // At or beyond an endpoint, the value is that reading's.
             if at <= readings[0].at {
                 return (readings[0].register.kwh(), Provenance::Measured);
             }
@@ -492,21 +364,15 @@ fn cumulative_along(
             }
             let after = &readings[index + 1];
 
-            // Linear interpolation: constant power across the gap — across the
-            // part of it the session was charging in. The register is held
-            // flat over an idle interval, so the gap's energy is spread over
-            // the seconds that remain. A gap with no charging time at all in
-            // which the register nonetheless moved is a contradiction between
-            // the meter and the state machine; the line is then drawn across
-            // the whole gap, and the CDR builder reports the disagreement.
+            // Constant power across the charging time of the gap. A gap without
+            // charging time in which the register moved is interpolated across
+            // its whole length, and the CDR builder reports it.
             let (gap, offset) = {
-                let active_gap = charging_seconds(before.at, after.at, idle);
+                let active_gap = charging_nanos(before.at, after.at, idle);
                 if active_gap > 0 {
-                    let active_offset = charging_seconds(before.at, at, idle);
-                    // No charging time between a reading and this boundary:
-                    // the register cannot have moved, so the value is the
-                    // reading's — held, not interpolated — from whichever
-                    // side the idle stretch touches.
+                    let active_offset = charging_nanos(before.at, at, idle);
+                    // No charging time between a reading and this boundary: the
+                    // value is that reading's, held.
                     if active_offset == 0 {
                         return (
                             before.register.kwh(),
@@ -522,8 +388,8 @@ fn cumulative_along(
                     (active_gap, active_offset)
                 } else {
                     (
-                        (after.at - before.at).whole_seconds(),
-                        (at - before.at).whole_seconds(),
+                        (after.at - before.at).whole_nanoseconds(),
+                        (at - before.at).whole_nanoseconds(),
                     )
                 }
             };
@@ -531,17 +397,10 @@ fn cumulative_along(
                 return (before.register.kwh(), Provenance::Interpolated);
             }
             let delta = after.register.kwh() - before.register.kwh();
-            // The same arithmetic the rating engine places a tariff threshold
-            // with, through the same function: multiply before dividing, and
-            // quote the result at a scale a *sum* of such values can carry, so
-            // the telescoping identity this module rests on holds as written.
+            // Multiplies before dividing, at a scale that sums of such values
+            // can carry.
             (
-                apportion(
-                    before.register.kwh(),
-                    delta,
-                    offset.unsigned_abs(),
-                    gap.unsigned_abs(),
-                ),
+                apportion(before.register.kwh(), delta, nanos(offset), nanos(gap)),
                 Provenance::Interpolated,
             )
         })
@@ -549,8 +408,7 @@ fn cumulative_along(
 }
 
 /// The idle intervals clipped to the series, sorted, and merged where they
-/// touch or overlap — so [`charging_seconds`] can subtract them without
-/// counting a second twice.
+/// touch or overlap, so that [`charging_nanos`] subtracts each second once.
 fn normalised_idle(
     idle: &[Idle],
     start: time::OffsetDateTime,
@@ -572,28 +430,28 @@ fn normalised_idle(
     merged
 }
 
-/// The whole seconds of `[from, to)` that lie outside every idle interval.
+/// The nanoseconds of `[from, to)` outside every idle interval.
 ///
-/// `idle` is [`normalised_idle`]'s output: disjoint and ascending, so each
-/// interval's overlap with the window is subtracted exactly once.
-fn charging_seconds(from: time::OffsetDateTime, to: time::OffsetDateTime, idle: &[Idle]) -> i64 {
-    let total = (to - from).whole_seconds();
-    let idle_inside: i64 = idle
+/// `idle` is [`normalised_idle`]'s output, disjoint and ascending. Whole
+/// seconds would not do: rounding each interval on its own would move the
+/// register while the car was idle.
+fn charging_nanos(from: time::OffsetDateTime, to: time::OffsetDateTime, idle: &[Idle]) -> i128 {
+    let total = (to - from).whole_nanoseconds();
+    let idle_inside: i128 = idle
         .iter()
-        .map(|&(a, b)| (b.min(to) - a.max(from)).whole_seconds().max(0))
+        .map(|&(a, b)| (b.min(to) - a.max(from)).whole_nanoseconds().max(0))
         .sum();
     total - idle_inside
 }
 
-/// A reading that lands on a boundary counts as measuring it only when it was
-/// *meant* to.
-///
-/// A `Sample.Periodic` reading that happens to fall on `:15:00` measured the
-/// register, certainly — but the station chose that instant for its own
-/// reasons, and treating the coincidence as a clock-aligned measurement would
-/// report a settlement as authoritative on a day when the phase drifted.
-/// Transaction boundaries count because the session genuinely begins and ends
-/// there.
+/// A span inside a split, which is refused past 366 days: far below `u64::MAX`.
+fn nanos(span: i128) -> u64 {
+    u64::try_from(span).unwrap_or(0)
+}
+
+/// Whether a reading counts as measuring its boundary. A `Sample.Periodic`
+/// reading at `:15:00` does not, because its phase may drift; transaction
+/// boundaries do.
 const fn measured_if_useful(context: ReadingContext) -> Provenance {
     if context.is_clock_aligned() || context.is_transaction_boundary() {
         Provenance::Measured
@@ -676,13 +534,9 @@ mod tests {
 
     #[test]
     fn an_interpolation_that_does_not_terminate_still_conserves() {
-        // The boundary at 10:15 falls 840/1260 of the way through 10:01 →
-        // 10:22, and `7 × 840 / 1260` is 4.666… — a ratio no decimal states.
-        // The value is the workspace's one apportionment, quoted at the scale
-        // a *sum* of such values can carry: without that floor two of them
-        // spend the whole 96-bit mantissa on their fractions and cannot be
-        // added exactly, which is a conservation check failing in the last
-        // place of the assertion that exists to prove there is none.
+        // The boundary falls 840/1260 of the way through 10:01 to 10:22, and
+        // `7 × 840 / 1260` has no finite decimal. It is quoted at a scale that
+        // still adds exactly.
         let s = series(&[
             (1, "0", ReadingContext::TransactionBegin),
             (22, "7", ReadingContext::TransactionEnd),
@@ -699,8 +553,29 @@ mod tests {
     }
 
     #[test]
+    fn a_state_change_within_a_second_moves_no_energy_into_the_idle_time() {
+        let second =
+            |s: i64, ms: i64| at(0) + time::Duration::seconds(s) + time::Duration::milliseconds(ms);
+        let half = second(14 * 60 + 30, 500);
+
+        // The slot after the transition carries nothing.
+        let s = series(&[
+            (0, "0", ReadingContext::TransactionBegin),
+            (30, "10", ReadingContext::TransactionEnd),
+        ]);
+        let split = into_periods(&s, &[half], &[(half, at(30))]).unwrap();
+        assert_eq!(split.slots[0].energy.to_string(), "10 kWh");
+        assert!(split.slots[1..].iter().all(|slot| slot.energy.is_zero()));
+
+        // Idle across a boundary: the register never runs backwards.
+        let back = second(15 * 60 + 10, 500);
+        let split = into_periods(&s, &[half, back], &[(half, back)]).unwrap();
+        assert!(split.conserves());
+    }
+
+    #[test]
     fn a_session_starting_mid_slot_reports_under_the_slot_it_belongs_to() {
-        // 10:07 → 10:23 touches the quarter hours beginning 10:00 and 10:15.
+        // 10:07 to 10:23 touches the quarter hours beginning 10:00 and 10:15.
         let s = series(&[
             (7, "100.0", ReadingContext::TransactionBegin),
             (23, "108.0", ReadingContext::TransactionEnd),
@@ -711,8 +586,6 @@ mod tests {
         assert_eq!(split.slots[0].quarter_hour.to_string(), "2026-01-02T10:00");
         assert_eq!(split.slots[1].quarter_hour.to_string(), "2026-01-02T10:15");
 
-        // The settlement slot and the measured window are different instants,
-        // and the slot carries both rather than leaving a consumer to guess.
         assert_eq!(split.slots[0].from, at(7), "the readings begin at 10:07");
         assert_eq!(split.slots[0].to, at(15));
         assert_eq!(split.slots[0].duration(), time::Duration::minutes(8));
@@ -721,16 +594,15 @@ mod tests {
         assert_eq!(split.slots[1].to, at(23));
 
         assert!(split.conserves());
-        // Nothing measured 10:15, so both slots inherit the interpolation.
+        // Nothing measured 10:15, so both slots are interpolated.
         assert!(!split.fully_measured());
         assert_eq!(split.interpolated().count(), 2);
     }
 
     #[test]
     fn conservation_survives_a_ratio_that_does_not_divide() {
-        // 10:07 → 10:23 is 16 minutes; the boundary at 10:15 is 8/16 of the
-        // way. Fine. Now make it awkward: 10:01 → 10:22, boundary at 10:15 is
-        // 14/21 = 2/3 of the way, and 7 kWh × 2/3 is a repeating decimal.
+        // 10:15 is 14/21 of the way from 10:01 to 10:22, and 7 kWh × 2/3 is a
+        // repeating decimal.
         let s = series(&[
             (1, "0", ReadingContext::TransactionBegin),
             (22, "7", ReadingContext::TransactionEnd),
@@ -752,8 +624,7 @@ mod tests {
 
     #[test]
     fn a_long_session_conserves_across_many_slots() {
-        // Six hours, readings only at the ends: 24 slots, every interior
-        // boundary interpolated, and the sum still exact.
+        // Six hours with readings only at the ends: 24 slots.
         let s = series(&[
             (0, "0", ReadingContext::TransactionBegin),
             (360, "123.456", ReadingContext::TransactionEnd),
@@ -770,9 +641,7 @@ mod tests {
 
     #[test]
     fn conservation_holds_over_many_generated_sessions() {
-        // A property test without a property-testing dependency: a spread of
-        // start offsets, durations and totals, each of which produces a
-        // different set of awkward ratios.
+        // A spread of start offsets, durations and totals, for awkward ratios.
         let mut checked = 0;
         for start_min in [0_i64, 1, 4, 7, 13, 14] {
             for duration in [3_i64, 16, 21, 47, 90, 133] {
@@ -800,9 +669,7 @@ mod tests {
     #[test]
     fn the_market_series_labels_each_period_by_its_end() {
         // `[PTB-A 50.7 §3.1.7.2]`: "der Zeitstempel 00:15:00 [gehört] zur
-        // ersten Messperiode eines Tages". Handing `mako-emob` a series
-        // labelled by the start would shift every slot by a quarter hour — an
-        // error that sums to zero and is wrong for every balance group.
+        // ersten Messperiode eines Tages".
         let s = series(&[
             (0, "100.000", ReadingContext::TransactionBegin),
             (15, "110.000", ReadingContext::SampleClock),
@@ -821,7 +688,6 @@ mod tests {
             "…and starts at 10:00"
         );
 
-        // The energy is the same energy either way round.
         assert_eq!(
             split
                 .market_series()
@@ -834,9 +700,7 @@ mod tests {
 
     #[test]
     fn a_periodic_sample_on_a_boundary_is_still_interpolated() {
-        // The station chose that instant for its own reasons. Treating the
-        // coincidence as a clock-aligned measurement would report a settlement
-        // as authoritative on a day the phase drifted.
+        // A coincidence, not a clock-aligned measurement.
         let s = series(&[
             (0, "100", ReadingContext::TransactionBegin),
             (15, "110", ReadingContext::SamplePeriodic),
@@ -845,7 +709,7 @@ mod tests {
         let split = into_quarter_hours(&s).unwrap();
         assert!(!split.fully_measured());
 
-        // …and with the same reading marked Sample.Clock, it is.
+        // The same reading marked `Sample.Clock` is one.
         let s = series(&[
             (0, "100", ReadingContext::TransactionBegin),
             (15, "110", ReadingContext::SampleClock),
@@ -936,9 +800,8 @@ mod tests {
 
     #[test]
     fn a_clock_change_needs_no_special_case() {
-        // Europe/Berlin springs forward at 02:00 local on 2026-03-29. The slots
-        // either side are fifteen minutes of real time each; the local clock
-        // jumping is not the split's business.
+        // Europe/Berlin springs forward at 02:00 local on 2026-03-29. Each slot
+        // is still fifteen minutes of real time.
         let before = datetime!(2026-03-29 01:45:00 +1);
         let after = before + time::Duration::minutes(30);
         let s = MeterSeries::new(
@@ -966,9 +829,7 @@ mod tests {
 
     #[test]
     fn a_cut_divides_a_quarter_hour_without_moving_any_energy() {
-        // The charge finishes at 10:20, in the middle of the second quarter
-        // hour. Split on the grid alone, that whole quarter hour carries one
-        // answer to "was the vehicle charging"; cut, it carries two.
+        // The charge finishes at 10:20, inside the second quarter hour.
         let s = series(&[
             (0, "100.000", ReadingContext::TransactionBegin),
             (20, "110.000", ReadingContext::InterruptionBegin),
@@ -997,9 +858,8 @@ mod tests {
 
     #[test]
     fn the_market_series_sums_the_slices_of_one_messperiode() {
-        // A cut divides a slot for *pricing*; the market side settles a whole
-        // Messperiode against one balance group `[A6 §IV.1]`, so two entries
-        // for one timestamp would be a file no allocation can read.
+        // The market settles a whole Messperiode `[A6 §IV.1]`, so there may be
+        // only one entry per timestamp.
         let s = series(&[
             (0, "100.000", ReadingContext::TransactionBegin),
             (30, "110.000", ReadingContext::TransactionEnd),
@@ -1023,22 +883,20 @@ mod tests {
             (30, "118.000", ReadingContext::TransactionEnd),
         ]);
         let plain = into_quarter_hours(&s).unwrap();
-        // Before the start, after the end, on the start, on the end, and on a
-        // grid boundary the split already produced.
+        // Before the start, after the end, on both, and on a grid boundary.
         let cut = into_periods(&s, &[at(-5), at(0), at(15), at(30), at(99)], &[]).unwrap();
         assert_eq!(cut, plain);
-        // …and so does an idle interval that lies outside the series.
+        // An idle interval outside the series changes nothing.
         let idle = into_periods(&s, &[], &[(at(-30), at(-5)), (at(30), at(60))]).unwrap();
         assert_eq!(idle, plain);
     }
 
     #[test]
     fn energy_is_interpolated_over_charging_time_only() {
-        // The ordinary OCPP 2.0.1 shape: the transaction opens `EVConnected`
-        // with a `Transaction.Begin` reading, starts charging thirty seconds
-        // later, and sends its next meter value at the quarter hour. Drawn as
-        // one straight line, the first thirty seconds get 1/30 of the gap's
-        // energy — attributed to an interval the session says moved none.
+        // The usual OCPP 2.0.1 shape: `Transaction.Begin` at `EVConnected`,
+        // charging thirty seconds later, the next meter value at the quarter
+        // hour. A straight line would give the first thirty seconds 1/30 of the
+        // energy.
         let begin = at(0);
         let charging_from = at(0) + time::Duration::seconds(30);
         let s = series(&[
@@ -1061,8 +919,7 @@ mod tests {
         );
         assert_eq!(split.slots[1].energy, kwh("5.000"));
         assert!(split.conserves());
-        // …and both numbers are exact rather than assumed: the boundary at
-        // 10:00:30 is the opening reading's value, held.
+        // 10:00:30 holds the opening reading's value.
         assert_eq!(split.slots[0].provenance, Provenance::Held);
         assert_eq!(split.slots[1].provenance, Provenance::Held);
         assert!(split.fully_measured(), "nothing was interpolated");
@@ -1071,8 +928,7 @@ mod tests {
 
     #[test]
     fn a_held_value_is_only_as_good_as_the_reading_it_is_held_from() {
-        // Held from a `Sample.Periodic` reading — a coincidence rather than a
-        // measurement — is still an assumption.
+        // Held from a `Sample.Periodic` reading is still an assumption.
         let charging_from = at(15) + time::Duration::seconds(30);
         let s = series(&[
             (0, "100.000", ReadingContext::TransactionBegin),
@@ -1100,10 +956,8 @@ mod tests {
 
     #[test]
     fn an_idle_interval_in_the_middle_of_a_gap_moves_energy_to_the_charging_sides() {
-        // Readings at 10:00 and 10:30, 12 kWh between them; suspended from
-        // 10:10 to 10:20. Twenty charging minutes carry the twelve
-        // kilowatt-hours: six before the pause, none during it — on either
-        // side of the 10:15 grid boundary — and six after.
+        // 12 kWh between 10:00 and 10:30, suspended from 10:10 to 10:20: six
+        // before the pause and six after.
         let s = series(&[
             (0, "0", ReadingContext::TransactionBegin),
             (30, "12", ReadingContext::TransactionEnd),
@@ -1120,10 +974,8 @@ mod tests {
 
     #[test]
     fn a_register_that_moves_across_a_wholly_idle_gap_is_left_for_the_builder() {
-        // The session says nothing flowed between the two readings and the
-        // meter says 5 kWh did. There is no charging time to spread it over,
-        // so the line is drawn across the whole gap — the contradiction is
-        // real, and `emob-cdr` is where it is reported.
+        // The session says nothing flowed and the meter says 5 kWh did: the
+        // line covers the whole gap.
         let s = series(&[
             (0, "100", ReadingContext::TransactionBegin),
             (30, "105", ReadingContext::TransactionEnd),
@@ -1140,7 +992,7 @@ mod tests {
             (0, "0", ReadingContext::TransactionBegin),
             (30, "12", ReadingContext::TransactionEnd),
         ]);
-        // 10:10–10:20 stated three times over, in pieces that overlap and touch.
+        // 10:10 to 10:20 in pieces that overlap and touch.
         let messy = [(at(10), at(16)), (at(14), at(18)), (at(18), at(20))];
         let clean = [(at(10), at(20))];
         assert_eq!(

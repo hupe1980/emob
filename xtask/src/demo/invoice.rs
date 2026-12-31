@@ -1,9 +1,8 @@
-//! The demo's invoice, checked the way its recipient would read it (spec 010).
+//! The demo's invoice, checked the way its recipient would read it.
 //!
-//! `--check` fetches `/i/{token}` and both files from the running billd, reads
-//! each file back with `en16931-formats` and validates it with `en16931` — the
-//! consumer of the format, not the writer — and asserts the page links the
-//! receipt the demo printed.
+//! `--check` fetches `/i/{token}` and both files from the running billd, reads each file
+//! back with `en16931-formats`, validates it with `en16931`, and asserts the page links
+//! the receipt the demo printed.
 
 /// What the recipient sees, fetched.
 pub struct Fetched {

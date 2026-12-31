@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from test_against_emob import _desk, _provider_decision, _refused
+from test_against_emob import _actor, _desk, _provider_decision, _refused
 from test_customer_portal import Customer, customer_id, state
 from test_handover import handovers, payable, taken
 
@@ -72,7 +72,7 @@ def test_review_erase_and_reopen_the_durable_receipt():
     assert preview["state"] == "ready"
     operation = {**SUBJECT, "operation": preview["operation"]}
     assert state()["private_agreement"] in mika.read()
-    for token in ("EMOB_OPERATOR_TOKEN", "EMOB_FINANCE_TOKEN", "EMOB_DESK_READ_TOKEN"):
+    for token in ("EMOB_OPERATOR_TOKEN", "EMOB_FINANCE_TOKEN", "EMOB_READER_TOKEN"):
         _refused(403, lambda token=token: _desk(ROOT + "/review", SUBJECT, token=os.environ[token]))
     _refused(
         403,
@@ -85,7 +85,8 @@ def test_review_erase_and_reopen_the_durable_receipt():
     )
     receipt = privacy("/confirm", operation)
     assert receipt == privacy("/confirm", operation)
-    assert receipt["state"] == "erased" and "privacy officer" in receipt["actor"]
+    assert receipt["state"] == "erased"
+    assert receipt["actor"] == _actor(os.environ["EMOB_PRIVACY_TOKEN"])
     assert state()["private_agreement"] not in json.dumps(receipt)
     assert state()["private_agreement"] not in mika.read()
     nothing_linked()

@@ -1,4 +1,4 @@
-//! Spec 023: notes on a station — bounded in the fold, numbered once.
+//! Notes on a station — bounded in the fold, numbered once.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -44,8 +44,7 @@ fn station(n: usize) -> Station {
     .expect("a station")
 }
 
-#[test]
-fn sr_154_twelve_notes_leave_the_newest_ten_and_numbers_are_never_reused() {
+fn csmsd() -> Csmsd<Memory> {
     let tariff = emob_service::estate::TariffSpec {
         id: "ad-hoc".to_owned(),
         currency: emob_core::Currency::EUR,
@@ -55,12 +54,13 @@ fn sr_154_twelve_notes_leave_the_newest_ten_and_numbers_are_never_reused() {
         per_minute: None,
         occupancy_per_minute: None,
         session_fee: None,
+        feed_back: None,
         valid_from: None,
     }
     .to_tariff(0)
     .unwrap();
     let tariff = emob_tariff::TariffHistory::single(tariff).unwrap();
-    let csmsd = Csmsd::open(
+    Csmsd::open(
         PartyId::new("DE", "ABC").unwrap(),
         KeyRegistry::new(),
         Arc::new(Nobody),
@@ -72,7 +72,12 @@ fn sr_154_twelve_notes_leave_the_newest_ten_and_numbers_are_never_reused() {
         ),
     )
     .unwrap()
-    .pricing(BTreeMap::from([("ad-hoc".to_owned(), tariff)]));
+    .pricing(BTreeMap::from([("ad-hoc".to_owned(), tariff)]))
+}
+
+#[test]
+fn sr_154_twelve_notes_leave_the_newest_ten_and_numbers_are_never_reused() {
+    let csmsd = csmsd();
     csmsd.seed(&[station(1)]).unwrap();
     let by = emob_service::Actor::operator("demo").unwrap();
     for n in 1..=12 {
@@ -98,4 +103,33 @@ fn sr_154_twelve_notes_leave_the_newest_ten_and_numbers_are_never_reused() {
         csmsd.note(&by, "CP-99999", "x").unwrap_err().field,
         "identity"
     );
+}
+
+#[test]
+fn a_point_belongs_to_one_station_however_it_is_claimed() {
+    let csmsd = csmsd();
+    csmsd.seed(&[station(1), station(2)]).unwrap();
+    let by = emob_service::Actor::operator("demo").unwrap();
+
+    let mut taking = station(2);
+    taking.evse = station(1).evse;
+    let refused = csmsd
+        .update(&by, taking, "moved to the first bay", false, None)
+        .unwrap_err();
+    assert_eq!(refused.field, "evse");
+
+    let mut third = station(3);
+    third.evse = station(1).evse;
+    assert_eq!(csmsd.register(&by, third).unwrap_err().field, "evse");
+
+    // Its own point is still its own.
+    csmsd
+        .update(&by, station(2), "nothing about it moved", false, None)
+        .unwrap();
+
+    // An estate that lists one point twice seeds nothing.
+    let mut fourth = station(4);
+    fourth.evse = station(3).evse;
+    assert!(csmsd.seed(&[station(3), fourth]).is_err());
+    assert_eq!(csmsd.registered_count(), 2);
 }

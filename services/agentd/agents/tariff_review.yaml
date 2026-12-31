@@ -1,0 +1,17 @@
+# Checks each tariff at the power it is offered at. It reads and reports.
+apiVersion: agentplane.hupe1980.github.io/v1alpha1
+kind: Agent
+metadata:
+  name: tariff_review
+  version: "1.0.0"
+  annotations:
+    emob.de/title-de: "Tarife prüfen"
+    emob.de/title-en: "Tariff review"
+    emob.de/purpose-de: "Findet Punkte, an denen ein Tarif nicht zulässig ist, auch einen künftigen."
+    emob.de/purpose-en: "Finds points where a tariff is unlawful, a future one included."
+spec:
+  capabilities: { provides: [emob.agent.tariff_review] }
+  budgets: { max_effects: 20 }
+  tools:
+    - ref: "tool://csmsd/offers"
+      mutates: false

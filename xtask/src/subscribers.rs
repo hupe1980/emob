@@ -1,16 +1,13 @@
-//! `cargo xtask subscribers test <name>` — the "send test webhook" button, as a
-//! command (spec 012).
+//! `cargo xtask subscribers test <name>`: send a test webhook.
 //!
-//! One signed sample of every type the subscriber takes, sent exactly the way
-//! a daemon sends the real one — structured-mode CloudEvent, Standard Webhooks
-//! signature under the subscriber's own secret — so a receiver is proven before
-//! the first real record reaches it. A sample is marked `emobtest = true` and
-//! its id starts `test-`; a receiver must not book it, and nothing is
-//! journalled (SR-143). The URL is checked by the estate's own rules first,
-//! and the secret is never printed.
+//! One signed sample of every type the subscriber takes, sent the way a daemon sends the
+//! real one: a structured-mode `CloudEvent` with a Standard Webhooks signature under the
+//! subscriber's own secret. A sample is marked `emobtest = true` and its id starts
+//! `test-`; a receiver must not book it, and nothing is journalled. The URL is checked by
+//! the estate's own rules first, and the secret is never printed.
 //!
-//! Exit status: `0` every sample answered `2xx` · `1` one did not · `2` usage
-//! or an estate that names no such subscriber.
+//! Exit status: `0` every sample answered `2xx` · `1` one did not · `2` usage or an
+//! estate that names no such subscriber.
 
 use std::io::Write;
 use std::time::{Duration, Instant};
@@ -220,6 +217,12 @@ fn sample(emitter: &Emitter, entry: &'static events::EventType, id: &str) -> Str
                          "contract_id": "DE-TST-C00000000"},
                 "state": "active", "started_at": stamp, "kwh": "0", "currency": "EUR", "at": stamp,
             }),
+            false,
+        )
+    } else if entry == &events::session::REFUSED {
+        (
+            "point/DE*TST*E0000".to_owned(),
+            serde_json::json!({"station": "TEST", "evse": "DE*TST*E0000", "at": stamp}),
             false,
         )
     } else if entry == &events::point::CHANGED {

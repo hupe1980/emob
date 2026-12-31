@@ -1,10 +1,6 @@
-//! The contract itself: what this platform holds between one verification and
-//! the next, and the two installation seams either side of it.
+//! The contracts this platform holds: which vehicle, which provider, which ecosystem.
 //!
-//! # What the pools do, and what is left
-//!
-//! `[OPCP]` splits the ecosystem into four services, and three of them are
-//! somebody else's server:
+//! `[OPCP]` splits the ecosystem into four services, all outside this crate:
 //!
 //! | Service | Holds |
 //! |---|---|
@@ -13,35 +9,18 @@
 //! | Certificate Provisioning Service | signs contract data for a Mobility Operator |
 //! | Contract Certificate Pool | the signed contract data, *"assigned to their respective PCID"* |
 //!
-//! None of that is here. What is here is the half a platform cannot fetch: the
-//! **relationship** between a vehicle, a provider and an ecosystem, and the two
-//! rules that hold across it.
+//! # A vehicle can hold several contracts
 //!
-//! # A vehicle holds several contracts, and it is not an edge case
+//! `[OPCP §Contract Certificate Pool]`: *"The CCP also enables Multiple contracts storing
+//! for each PCID."* So [`ContractBook`] is keyed by **(pool, eMAID)** and carries the
+//! PCID as a field. A re-issued contract replaces the one with the same eMAID.
 //!
-//! `[OPCP §Contract Certificate Pool]`: *"The CCP also enables Multiple
-//! contracts storing for each PCID."* A car with a lease contract and a private
-//! one has two, from two providers, in one pool — and the shape that gets this
-//! wrong is a map from PCID to contract, which is what a platform writes on the
-//! day it has one of each.
+//! # What deletes a contract
 //!
-//! So [`ContractBook`] is keyed by **(pool, eMAID)** and carries the PCID as a
-//! field. That is also the key the ecosystem updates on — *"the update process
-//! overwrites the existing Contract Certificate with the same EMAID"* — so a
-//! re-issued contract replaces the one it re-issues rather than joining it.
-//!
-//! # Which way the deletion runs
-//!
-//! One direction only, and `[OPCP §Provisioning Certificate Pool]` states it:
-//! deleting a provisioning certificate *"triggers a deletion of all existing
-//! Contract Certificates linked to this Provisioning Certificate"*. A vehicle
-//! leaving the ecosystem takes its contracts with it.
-//!
-//! The other direction does not run at all, and
-//! `[OPCP §Root Certificate Pool]` spends a paragraph saying so: a withdrawn
-//! **root** does not delete anything. [`ContractBook::retire_vehicle`] is
-//! therefore the only removal here, and there is deliberately no
-//! `retire_anchor`.
+//! Deleting a vehicle's provisioning certificate *"triggers a deletion of all existing
+//! Contract Certificates linked to this Provisioning Certificate"*
+//! `[OPCP §Provisioning Certificate Pool]`; [`ContractBook::retire_vehicle`] does that. A
+//! withdrawn root deletes nothing `[OPCP §Root Certificate Pool]`.
 
 use std::collections::BTreeMap;
 
@@ -55,14 +34,10 @@ use crate::{Pcid, PoolId, VerifiedContract, VerifiedProvisioning};
 pub struct Contract {
     /// The contract identifier, read off the certificate that carried it.
     pub emaid: Emaid,
-    /// The ecosystem that vouched for it. **A** pool, never *the* pool (R10).
+    /// The ecosystem that vouched for it.
     pub pool: PoolId,
-    /// The vehicle it was installed against, where this platform did the
-    /// installation.
-    ///
-    /// `None` for a contract that was only ever *presented* — at a charge
-    /// point, by a car this platform never provisioned. A CPO sees plenty of
-    /// those and has no business inventing a PCID for them.
+    /// The vehicle it was installed against, where this platform did the installation.
+    /// `None` for a contract a car only presented at a charge point.
     pub vehicle: Option<Pcid>,
     /// The last instant the certificate itself is valid.
     #[cfg_attr(feature = "serde", serde(with = "time::serde::rfc3339"))]
@@ -72,11 +47,8 @@ pub struct Contract {
 }
 
 impl Contract {
-    /// The contract a verification established, with no vehicle behind it.
-    ///
-    /// What a charge point's backend gets: a car presented a chain, it checked
-    /// out, and which vehicle it came from is a fact the certificate does not
-    /// carry.
+    /// The contract a verification established, with no vehicle: a contract certificate
+    /// does not name one.
     #[must_use]
     pub fn presented(verified: &VerifiedContract) -> Self {
         Self {
@@ -88,12 +60,10 @@ impl Contract {
         }
     }
 
-    /// The contract a Mobility Operator installed **for a vehicle it checked**.
+    /// The contract a Mobility Operator installed for a vehicle it checked.
     ///
-    /// Both halves verified, and that is the point: a platform that took the
-    /// PCID as a string beside the contract would link a contract to whichever
-    /// vehicle the caller named. The link this stores is between two chains
-    /// that each reached a root.
+    /// Takes both verified chains, so a contract cannot be linked to a vehicle the caller
+    /// only named.
     #[must_use]
     pub fn installed(verified: &VerifiedContract, vehicle: &VerifiedProvisioning) -> Self {
         Self {
@@ -112,10 +82,8 @@ impl Contract {
     }
 }
 
-/// What this platform holds, keyed the way the ecosystem keys it.
-///
-/// See the module documentation: **(pool, eMAID)**, because one vehicle holds
-/// several contracts and one eMAID is one contract inside one ecosystem.
+/// The contracts this platform holds, keyed by **(pool, eMAID)**; see the module
+/// documentation.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct ContractBook {
@@ -129,17 +97,11 @@ impl ContractBook {
         Self::default()
     }
 
-    /// Record a contract, replacing one with the same identifier in the same
-    /// pool.
+    /// Record a contract, replacing one with the same identifier in the same pool: *"the
+    /// update process overwrites the existing Contract Certificate with the same EMAID"*
+    /// `[OPCP §Contract Certificate Pool]`.
     ///
-    /// Replacement is the specified behaviour rather than a convenience:
-    /// *"the update process overwrites the existing Contract Certificate with
-    /// the same EMAID"* `[OPCP §Contract Certificate Pool]`. A book that
-    /// appended would hold a renewed contract beside the one it renewed, and
-    /// the older one would go on being offered until it expired.
-    ///
-    /// Returns what it replaced, so a caller can tell a renewal from a first
-    /// installation without asking twice.
+    /// Returns the replaced contract, which tells a renewal from a first installation.
     pub fn install(&mut self, contract: Contract) -> Option<Contract> {
         self.contracts.insert(
             (
@@ -162,22 +124,16 @@ impl ContractBook {
         self.contracts.values()
     }
 
-    /// Every contract written against one vehicle, across every pool.
-    ///
-    /// The question `[OPCP §Contract Certificate Pool]`'s *"multiple contracts
-    /// storing for each PCID"* makes real, and the one a map keyed by PCID
-    /// answers with the most recent one and no warning.
+    /// Every contract written against one vehicle, across every pool. There may be
+    /// several `[OPCP §Contract Certificate Pool]`.
     pub fn for_vehicle<'a>(&'a self, pcid: &'a Pcid) -> impl Iterator<Item = &'a Contract> {
         self.contracts
             .values()
             .filter(move |c| c.vehicle.as_ref() == Some(pcid))
     }
 
-    /// Contracts due for renewal at an instant, against a window the operator
-    /// states.
-    ///
-    /// See [`VerifiedContract::renewal_due`] for why the window is an argument
-    /// and not a constant.
+    /// Contracts due for renewal at an instant, within the operator's window. See
+    /// [`VerifiedContract::renewal_due`].
     pub fn renewals_due(
         &self,
         at: time::OffsetDateTime,
@@ -188,19 +144,12 @@ impl ContractBook {
             .filter(move |c| c.valid_until - at <= within)
     }
 
-    /// Remove every contract written against one vehicle, and say how many.
-    ///
-    /// The **one** cascade `[OPCP]` describes: deleting a provisioning
-    /// certificate *"triggers a deletion of all existing Contract Certificates
-    /// linked to this Provisioning Certificate"*
+    /// Remove every contract written against one vehicle, and say how many
     /// `[OPCP §Provisioning Certificate Pool]`.
     ///
-    /// There is deliberately no counterpart for a withdrawn root. A revoked
-    /// root refuses today's validations — see [`crate::revocation`] — and
-    /// deletes nothing, because `[OPCP §Root Certificate Pool]` says in as many
-    /// words that the operator *"should not delete all its certificates, and
-    /// their contract data"*, and because a `retain` that ran on a
-    /// misconfiguration would take an OEM's whole book with it.
+    /// There is no counterpart for a withdrawn root: the operator *"should not delete all
+    /// its certificates, and their contract data"* `[OPCP §Root Certificate Pool]`. A
+    /// revoked root only refuses validations; see [`crate::revocation`].
     pub fn retire_vehicle(&mut self, pcid: &Pcid) -> usize {
         let before = self.contracts.len();
         self.contracts
@@ -226,10 +175,9 @@ mod tests {
 
     #[test]
     fn one_vehicle_holds_several_contracts_and_the_book_says_so() {
-        // `[OPCP §Contract Certificate Pool]`: *"The CCP also enables Multiple
-        // contracts storing for each PCID."* A lease contract and a private
-        // one, two providers, one car. A map keyed by PCID answers this with
-        // whichever arrived second.
+        // `[OPCP §Contract Certificate Pool]`: *"The CCP also enables Multiple contracts
+        // storing for each PCID."* One car, a lease contract and a private one from two
+        // providers.
         let mut book = ContractBook::new();
         book.install(contract(
             "hubject-ccp",

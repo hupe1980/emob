@@ -1,18 +1,9 @@
-//! `[OCPI 2.3.0]`'s own worked examples, with the totals it publishes.
+//! The worked examples of `[OCPI 2.3.0]`, with the totals it publishes: the tariffs in
+//! `mod_tariffs.asciidoc`'s `examples/` directory, the sessions its prose describes and the
+//! figures in its tables.
 //!
-//! Every other test in this crate asserts what *this* engine does. These assert
-//! what the specification says the answer is — the tariffs are the ones in
-//! `mod_tariffs.asciidoc`'s `examples/` directory, the sessions are the ones its
-//! prose walks through, and the expected figures are the ones printed in its own
-//! breakdown tables. A change that keeps every internal test green and moves one
-//! of these has changed what emob charges a driver relative to the document two
-//! companies settle against.
-//!
-//! The rounding rule is the one they exist for. `step_size` is applied **once
-//! per session** for `ENERGY` and **once for `TIME` and `PARKING_TIME`
-//! combined** `[OCPI 2.3.0 §mod_cdrs_step_size]` — never once per price
-//! component, which is the reading that looks right, passes every unit test
-//! written against itself, and over-charges every tiered tariff.
+//! `step_size` is applied once per session for `ENERGY` and once for `TIME` and `PARKING_TIME`
+//! combined `[OCPI 2.3.0 §mod_cdrs_step_size]`, not once per price component.
 
 use emob_core::{Currency, Energy, TimeZone};
 use emob_tariff::{
@@ -41,6 +32,7 @@ fn tariff(elements: Vec<TariffElement>) -> Tariff {
         max_price: None,
         valid_from: None,
         valid_until: None,
+        feed_back: None,
     }
 }
 
@@ -54,11 +46,9 @@ fn line(rated: &Rated, dimension: Dimension, price: &str) -> Option<(Decimal, De
         .map(|l| (l.base_quantity, l.amount))
 }
 
-/// `examples/tariff_14_step_size.json` — the tariff all three time examples use.
-///
-/// € 1.20/h charging before 17:00 in 30-minute blocks, € 2.40/h after in
-/// 15-minute blocks, € 1.00/h parking before 20:00 in 15-minute blocks and no
-/// parking price at all after it.
+/// `examples/tariff_14_step_size.json`, the tariff of all three time examples: € 1.20/h
+/// charging before 17:00 in 30-minute blocks, € 2.40/h after in 15-minute blocks, € 1.00/h
+/// parking before 20:00 in 15-minute blocks, and no parking price after it.
 fn step_size_tariff() -> Tariff {
     tariff(vec![
         TariffElement {
@@ -143,17 +133,15 @@ fn switching_tariff_element_while_charging_then_parking() {
     assert_eq!(rated.total().to_string(), "0.55 EUR");
 }
 
-/// `[OCPI 2.3.0 §mod_tariffs]` "Example: switching to different Tariff
-/// Element #2".
+/// `[OCPI 2.3.0 §mod_tariffs]` "Example: switching to different Tariff Element #2".
 ///
-/// > An EV driver plugs in at 16:35 and charges for 35 minutes … the total
-/// > charging time is rounded up from 35 to 45 minutes. When considering the
-/// > already billed 25 minutes of charging time before 17:00, we are left with
-/// > 20 minutes to bill after 17:00. That leads to a session fee of € 1.30.
+/// > An EV driver plugs in at 16:35 and charges for 35 minutes … the total charging time is
+/// > rounded up from 35 to 45 minutes. When considering the already billed 25 minutes of
+/// > charging time before 17:00, we are left with 20 minutes to bill after 17:00. That leads to
+/// > a session fee of € 1.30.
 ///
-/// The whole of the rule is in that sentence: the block applies to the
-/// session's **total**, with the last component's step size, and the surplus is
-/// billed at the last component's **price** rather than spread across the tiers.
+/// The block applies to the session's total with the last component's step size, and the
+/// surplus is billed at the last component's price.
 #[test]
 fn the_block_rounds_the_session_total_and_the_surplus_takes_the_last_price() {
     let session = Chargeable::new(vec![Period::charging(
@@ -179,19 +167,14 @@ fn the_block_rounds_the_session_total_and_the_surplus_takes_the_last_price() {
     assert_eq!(rated.total().to_string(), "1.30 EUR");
 }
 
-/// `[OCPI 2.3.0 §mod_tariffs]` "Example: switching to Free-of-Charge Tariff
-/// Element".
+/// `[OCPI 2.3.0 §mod_tariffs]` "Example: switching to Free-of-Charge Tariff Element".
 ///
-/// > An EV driver plugs in at 19:40 and charges for 12 minutes (`TIME`). They
-/// > then stop charging but stay plugged in for 20 more minutes. … The total of
-/// > billable parking time for the session is 8 minutes. This is rounded up to
-/// > 15 minutes … So the user is billed € 0.25 for 15 minutes of parking and
-/// > that makes a total session fee of € 0.73.
+/// > An EV driver plugs in at 19:40 and charges for 12 minutes (`TIME`). They then stop
+/// > charging but stay plugged in for 20 more minutes. … The total of billable parking time for
+/// > the session is 8 minutes. This is rounded up to 15 minutes … So the user is billed € 0.25
+/// > for 15 minutes of parking and that makes a total session fee of € 0.73.
 ///
-/// The twelve minutes of parking after 20:00 are priced by nothing, which is
-/// what "free of charge" means here — and they are *reported* as unpriced
-/// rather than silently absent, because a quantity nobody priced is the thing a
-/// dispute is about.
+/// The twelve minutes of parking after 20:00 are free, and they are reported as unpriced.
 #[test]
 fn parking_that_becomes_free_still_rounds_the_part_that_was_not() {
     let session = Chargeable::new(vec![
@@ -231,11 +214,10 @@ fn parking_that_becomes_free_still_rounds_the_part_that_was_not() {
 
 /// `[OCPI 2.3.0 §mod_cdrs_step_size]`, the energy paragraph.
 ///
-/// > Energy costs € 0.20 per kWh before 17:00 and € 0.27 per kWh after 17:00.
-/// > Both Price Components have a `step_size` of 500 Wh. If a driver charges
-/// > 4.3 kWh before 17:00 and 1.1 kWh after 17:00, a total of 5.4 kWh is
-/// > charged. The `step_size` rounds this up to 5.5 kWh total. **It does NOT
-/// > round the energy used after 17:00 to 1.5 kWh.**
+/// > Energy costs € 0.20 per kWh before 17:00 and € 0.27 per kWh after 17:00. Both Price
+/// > Components have a `step_size` of 500 Wh. If a driver charges 4.3 kWh before 17:00 and 1.1
+/// > kWh after 17:00, a total of 5.4 kWh is charged. The `step_size` rounds this up to 5.5 kWh
+/// > total. It does NOT round the energy used after 17:00 to 1.5 kWh.
 #[test]
 fn an_energy_block_rounds_the_session_total_once() {
     let t = tariff(vec![
@@ -393,13 +375,10 @@ fn a_power_restriction_selects_the_band_per_period() {
     assert_eq!(rated.total().to_string(), "20.30 EUR");
 }
 
-/// `[OCPI 2.3.0 §mod_tariffs_tariffrestrictions_class]`: "To stop at end of the
-/// day use: 00:00."
+/// "To stop at end of the day use: 00:00" `[OCPI 2.3.0 §mod_tariffs_tariffrestrictions_class]`.
 ///
-/// Read as the exclusive instant the field otherwise is, a `00:00` end closes
-/// the window before it opens: the element matches nothing, prices nothing, and
-/// leaves the whole session unpriced — silently, on a tariff whose author wrote
-/// exactly what the specification told them to write.
+/// Read as an ordinary exclusive end, `00:00` would close the window before it opens and leave
+/// the session unpriced.
 #[test]
 fn an_end_time_of_midnight_means_the_end_of_the_day() {
     let t = tariff(vec![TariffElement {
@@ -423,17 +402,15 @@ fn an_end_time_of_midnight_means_the_end_of_the_day() {
 
 /// `[OCPI 2.3.0 §mod_cdrs_chargingperiod_class]`, the erratum.
 ///
-/// > Earlier versions of the OCPI 2.3.0 specification document **mistakenly**
-/// > defined `PARKING_TIME` as "Time during this ChargingPeriod not charging".
-/// > Under that definition, drivers would be exposed to penalizing loitering
-/// > fees not only when they leave their vehicle in a charging session after it
-/// > has been fully charged, **but also when the EVSE is not offering energy to
-/// > the vehicle while the vehicle is still requesting power**.
+/// > Earlier versions of the OCPI 2.3.0 specification document mistakenly defined
+/// > `PARKING_TIME` as "Time during this ChargingPeriod not charging". Under that definition,
+/// > drivers would be exposed to penalizing loitering fees not only when they leave their
+/// > vehicle in a charging session after it has been fully charged, but also when the EVSE is
+/// > not offering energy to the vehicle while the vehicle is still requesting power.
 ///
-/// Two sessions, identical in every measurable respect — same duration, same
-/// energy, same tariff, twenty minutes of it with nothing flowing. In one the
-/// **car** stopped asking; in the other the **point** stopped offering. Under
-/// the old boolean they cost the same, and one of them should not.
+/// Two sessions with the same duration, energy and tariff, each with twenty minutes without
+/// power. In one the car stopped asking; in the other the point stopped offering, and those
+/// minutes are not billed.
 #[test]
 fn a_point_withholding_power_owes_no_occupancy_fee() {
     let t = tariff(vec![TariffElement {
@@ -491,19 +468,15 @@ fn a_point_withholding_power_owes_no_occupancy_fee() {
     );
 }
 
-/// `examples/tariff_6_025kwh_start_max_price.json`, and the NOTE beside
-/// `max_price` in `[OCPI 2.3.0 §mod_tariffs_tariff_object]`.
+/// `examples/tariff_6_025kwh_start_max_price.json`, and the note beside `max_price` in
+/// `[OCPI 2.3.0 §mod_tariffs_tariff_object]`.
 ///
-/// > As the taxes on a Charging Session might be different for different parts
-/// > of the Session, there might be situations where the maximum cost after
-/// > taxes is reached earlier or later than the maximum price before taxes. So
-/// > as a rule, **they both apply**.
+/// > As the taxes on a Charging Session might be different for different parts of the Session,
+/// > there might be situations where the maximum cost after taxes is reached earlier or later
+/// > than the maximum price before taxes. So as a rule, they both apply.
 ///
-/// The example is exactly such a session: a session fee at 20 % beside energy
-/// at 10 %, under a € 10 net / € 11 gross ceiling. The two are not proportional,
-/// so a stack that keeps one figure and derives the other lets the total past
-/// whichever ceiling it did not keep — here five cents past a maximum the
-/// operator published to the driver.
+/// A session fee at 20 % beside energy at 10 %, under a ceiling of € 10 net and € 11 gross. The
+/// two are not proportional here, so each has to be checked.
 #[test]
 fn both_limbs_of_a_price_limit_bind() {
     let t = Tariff {
@@ -520,6 +493,7 @@ fn both_limbs_of_a_price_limit_bind() {
         max_price: Some(PriceLimit::net_and_gross(dec("10.00"), dec("11.00"))),
         valid_from: None,
         valid_until: None,
+        feed_back: None,
     };
     let session = |kwh: &str| {
         Chargeable::energy_only(
@@ -530,10 +504,9 @@ fn both_limbs_of_a_price_limit_bind() {
         .expect("a session")
     };
 
-    // "For a charging session where 50 kWh are charged, this tariff will result
-    // in costs of € 10.00 (excl. VAT) or € 11.00 (incl. VAT) due to the price
-    // limit." Both ceilings hold, and the gross one is the tighter of the two:
-    // € 10.00 net at this mix of rates would gross up to € 11.05.
+    // "For a charging session where 50 kWh are charged, this tariff will result in costs of €
+    // 10.00 (excl. VAT) or € 11.00 (incl. VAT) due to the price limit." The gross ceiling is the
+    // tighter one: € 10.00 net at this mix of rates would be € 11.05 gross.
     let capped = rate(&t, &session("50"));
     assert_eq!(capped.gross().to_string(), "11.00 EUR");
     assert!(
@@ -542,8 +515,8 @@ fn both_limbs_of_a_price_limit_bind() {
         capped.total()
     );
 
-    // "If only 30 kWh were charged, the costs would be € 8.00 (excl. VAT) and
-    // € 8.85 (incl. VAT)" — neither ceiling binds, so nothing moves.
+    // "If only 30 kWh were charged, the costs would be € 8.00 (excl. VAT) and € 8.85 (incl. VAT)":
+    // neither ceiling binds.
     let under = rate(&t, &session("30"));
     assert_eq!(under.total().to_string(), "8.00 EUR");
     assert_eq!(under.gross().to_string(), "8.85 EUR");
@@ -597,15 +570,13 @@ fn a_duration_restriction_selects_the_band_the_session_has_reached() {
 
 /// `examples/tariff_13_simple_3hour_5parking.json`.
 ///
-/// > A charging session of 2.5 hours (charging), where the vehicle is parked for
-/// > 42 more minutes after charging ended … will result in total cost of
-/// > € 11.25 (excl. VAT) or € 12.75 (incl. VAT). Because the parking time is
-/// > billed per 5 minutes, the driver has to pay for 45 minutes of parking even
-/// > though they left 42 minutes after their vehicle stopped charging.
+/// > A charging session of 2.5 hours (charging), where the vehicle is parked for 42 more
+/// > minutes after charging ended … will result in total cost of € 11.25 (excl. VAT) or € 12.75
+/// > (incl. VAT). Because the parking time is billed per 5 minutes, the driver has to pay for
+/// > 45 minutes of parking even though they left 42 minutes after their vehicle stopped
+/// > charging.
 ///
-/// Two VAT rates under one session, and the block on the dimension the session
-/// ended on — the two rules that have to hold together for the gross figure to
-/// come out.
+/// Two VAT rates in one session, and a block on the dimension the session ended on.
 #[test]
 fn charging_time_and_parking_at_two_rates() {
     let t = tariff(vec![TariffElement::unrestricted(vec![
@@ -690,13 +661,11 @@ fn a_start_fee_energy_and_parking_at_two_rates() {
 
 /// `examples/tariff_12_025kwh_min_price.json`.
 ///
-/// > This tariff will result in costs of € 5.00 (excl. VAT) or € 5.50 (incl.
-/// > VAT) when 20 kWh are charged. But if less than 2 kWh is charged, € 0.50
-/// > (excl. VAT) or € 0.55 (incl. VAT) will be billed.
+/// > This tariff will result in costs of € 5.00 (excl. VAT) or € 5.50 (incl. VAT) when 20 kWh
+/// > are charged. But if less than 2 kWh is charged, € 0.50 (excl. VAT) or € 0.55 (incl. VAT)
+/// > will be billed.
 ///
-/// The `min_price` here states **both** limbs, and at one VAT rate they agree —
-/// which is exactly why a stack that keeps one figure passes this example and
-/// fails the `max_price` one two sections later.
+/// The `min_price` states both figures, and at one VAT rate they agree.
 #[test]
 fn a_minimum_price_states_both_limbs_and_at_one_rate_they_agree() {
     let mut t = tariff(vec![TariffElement::unrestricted(vec![
@@ -723,16 +692,13 @@ fn a_minimum_price_states_both_limbs_and_at_one_rate_they_agree() {
     assert_eq!(small.gross().to_string(), "0.55 EUR");
 }
 
-/// `examples/tariff_2_alt_text.json` — the rounding, at a rate with a decimal in
-/// it.
+/// `examples/tariff_2_alt_text.json`, with a fractional VAT rate.
 ///
-/// > € 1.90 per hour (excl. VAT), 5.2% VAT, billed per 5 minutes. For a charging
-/// > session of 2.5 hours, this tariff will result in costs of € 4.75 (excl.
-/// > VAT) or € 5.00 (incl. VAT).
+/// > € 1.90 per hour (excl. VAT), 5.2% VAT, billed per 5 minutes. For a charging session of 2.5
+/// > hours, this tariff will result in costs of € 4.75 (excl. VAT) or € 5.00 (incl. VAT).
 ///
-/// `4.75 × 1.052` is `4.9970`, and the published figure is `5.00`: the gross is
-/// rounded to the minor unit **once**, at the tax category, and not carried
-/// through at four decimals.
+/// `4.75 × 1.052` is `4.9970`, and the published figure is `5.00`: the gross is rounded to the
+/// minor unit once, per tax category.
 #[test]
 fn a_fractional_vat_rate_rounds_at_the_category() {
     let t = tariff(vec![TariffElement::unrestricted(vec![
@@ -752,11 +718,8 @@ fn a_fractional_vat_rate_rounds_at_the_category() {
     assert_eq!(rated.gross().to_string(), "5.00 EUR");
 }
 
-// ── Reservations ────────────────────────────────────────────────────────────
-//
-// `[OCPI 2.3.0]` prices a reservation through a restriction rather than a
-// dimension, over a window that has already run before any session begins. Four
-// worked examples, each with the breakdown table the specification prints.
+// Reservations: `[OCPI 2.3.0]` prices one through a restriction, over a window that ends
+// before the session begins.
 
 use emob_tariff::{Reservation, ReservationRestriction, rate_reservation};
 
@@ -822,8 +785,7 @@ fn a_reservation_is_priced_beside_the_session_it_led_to() {
     assert_eq!(reservation.total().to_string(), "1.25 EUR");
     assert_eq!(reservation.gross().to_string(), "1.50 EUR");
 
-    // The session is rated by the unrestricted element, and the reservation
-    // element does not reach it — which is the whole point of the split.
+    // The unrestricted element rates the session, and the reservation element does not reach it.
     let session = rate(&t, &twenty_kwh());
     assert_eq!(session.total().to_string(), "5.50 EUR");
     assert_eq!(
@@ -894,18 +856,16 @@ fn a_reservation_fee_and_a_reservation_rate_are_two_lines() {
 
 /// `examples/tariff_17_reservation_with_expire_fee.json`.
 ///
-/// > If the driver did not start a charging session and the reservation expired
-/// > after the reserved time of 1 hour, the tariff would have resulted in costs
-/// > of € 6.00 (excl. VAT) or € 7.20 (incl. VAT).
+/// > If the driver did not start a charging session and the reservation expired after the
+/// > reserved time of 1 hour, the tariff would have resulted in costs of € 6.00 (excl. VAT) or
+/// > € 7.20 (incl. VAT).
 ///
 /// | Dimension | Quantity | Price ex VAT | Cost ex VAT | VAT |
 /// |---|---|---|---|---|
 /// | Flat | 1 | 4.00 | 4.00 | 20 % |
 /// | Time | 60 minutes | 2.00 per hour | 2.00 | 20 % |
 ///
-/// The tariff's unrestricted € 0.50 session fee is **not** on that list. There
-/// is no charging session, so it has no subject — and a stack that reached for
-/// it would bill € 6.50.
+/// The tariff's unrestricted session fee of € 0.50 is not charged: there is no session.
 #[test]
 fn an_expired_reservation_takes_the_expiry_fee_and_nothing_from_the_session_leg() {
     let t = tariff(vec![
@@ -974,13 +934,13 @@ fn an_expired_reservation_takes_the_expiry_fee_and_nothing_from_the_session_leg(
 
 /// `examples/tariff_18_reservation_with_expire_time.json`.
 ///
-/// > If the driver did not start a charging session and the reservation expired
-/// > after the reserved time of 1.5 hours, the tariff would have resulted in
-/// > costs of € 9.00 (excl. VAT) or € 10.80 (incl. VAT).
+/// > If the driver did not start a charging session and the reservation expired after the
+/// > reserved time of 1.5 hours, the tariff would have resulted in costs of € 9.00 (excl. VAT)
+/// > or € 10.80 (incl. VAT).
 ///
-/// Both elements price `TIME`, and the specification says which wins: *"the
-/// time based cost of an expired reservation will be calculated based on the
-/// `RESERVATION_EXPIRES` Tariff Element"* — € 6.00 an hour, not € 3.00.
+/// Both elements price `TIME`: "the time based cost of an expired reservation will be
+/// calculated based on the `RESERVATION_EXPIRES` Tariff Element", € 6.00 an hour and not €
+/// 3.00.
 #[test]
 fn an_expiry_element_takes_the_dimension_it_states_from_the_reservation_element() {
     let t = tariff(vec![

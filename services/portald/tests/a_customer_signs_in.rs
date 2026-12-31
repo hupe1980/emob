@@ -4,7 +4,7 @@ mod support;
 use std::sync::atomic::Ordering;
 
 use axum::http::StatusCode;
-use portald::idp::Signer;
+use emob_service::idp::Signer;
 use reqwest::Url;
 use serde_json::json;
 use support::{Browser, COOKIE, Fixture, ORIGIN};
@@ -39,7 +39,7 @@ async fn a_sign_in_is_two_redirects_one_cookie_and_no_token_in_sight() {
     assert!(!page.body.contains("<form") && !page.body.contains("type=\"password\""));
     assert!(page.cookies().is_empty() && browser.cookie.is_none());
 
-    // The first redirect, to the provider, with everything SR-432 names.
+    // The first redirect, to the provider, with everything it needs.
     let first = f
         .get(
             "/customer/signin?return=%2Fcustomer%2F%3Flang%3Den",
@@ -490,7 +490,10 @@ async fn signing_out_ends_the_session_here_and_goes_to_the_provider() {
         to.as_str()
             .starts_with(&format!("{}/logout?", f.idp.issuer))
     );
-    assert_eq!(pair(&to, "post_logout_redirect_uri"), ORIGIN);
+    assert_eq!(
+        pair(&to, "post_logout_redirect_uri"),
+        format!("{ORIGIN}/customer/")
+    );
     assert_eq!(pair(&to, "client_id"), "emob-portal");
     assert_eq!(pair(&to, "id_token_hint").split('.').count(), 3);
     assert!(!out.location().contains("evil"));
@@ -500,10 +503,7 @@ async fn signing_out_ends_the_session_here_and_goes_to_the_provider() {
             "{COOKIE}=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0"
         )]
     );
-    assert_eq!(
-        out.headers["clear-site-data"],
-        r#""cache", "cookies", "storage""#
-    );
+    assert_eq!(out.headers["clear-site-data"], r#""cache", "storage""#);
     assert!(browser.cookie.is_none());
     // The old cookie opens nothing.
     assert!(
@@ -524,13 +524,19 @@ async fn signing_out_ends_the_session_here_and_goes_to_the_provider() {
     let out = f.post("/customer/logout", &[], ORIGIN, &mut browser).await;
     assert_eq!(
         (out.status, out.location()),
-        (StatusCode::SEE_OTHER, ORIGIN)
+        (
+            StatusCode::SEE_OTHER,
+            format!("{ORIGIN}/customer/").as_str()
+        )
     );
     // Signed out already: the same answer, and nothing to end.
     let out = f.post("/customer/logout", &[], ORIGIN, &mut browser).await;
     assert_eq!(
         (out.status, out.location()),
-        (StatusCode::SEE_OTHER, ORIGIN)
+        (
+            StatusCode::SEE_OTHER,
+            format!("{ORIGIN}/customer/").as_str()
+        )
     );
     f.stop().await;
 }

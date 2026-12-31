@@ -1,11 +1,11 @@
 #![deny(unsafe_code)]
-//! `emobtest._native` — what a regulator or a standard defines, from emob's own
-//! crates, so a test asserts with the code that bills.
+//! `emobtest._native`: what a regulator or a standard defines, from emob's own crates, so
+//! a test asserts with the code that bills.
 //!
-//! Every quantity crosses as a decimal **string**, never a float: Python wraps
-//! it in `decimal.Decimal`. A value this side refuses is a `ValueError` naming
-//! why — the convention `emobtest` keeps throughout: `ValueError` means the
-//! test is wrong, `AssertionError` means the system under test is.
+//! Every quantity crosses as a decimal **string**, never a float: Python wraps it in
+//! `decimal.Decimal`. A value this side refuses is a `ValueError` naming why. In all of
+//! `emobtest`, a `ValueError` means the test is wrong and an `AssertionError` means the
+//! system under test is.
 
 mod station;
 
@@ -322,7 +322,10 @@ const TYPES: [(&str, &str); 4] = [
         "de.emob.invoice.issued",
         "https://hupe1980.github.io/emob/schemas/events/v1/de.emob.invoice.issued.json",
     ),
-    ("de.emob.customer.erased", "urn:open-utility-stack:erasure:1"),
+    (
+        "de.emob.customer.erased",
+        "urn:open-utility-stack:erasure:1",
+    ),
     (
         "de.emob.erasure.answered",
         "urn:open-utility-stack:erasure:1:confirmation",
@@ -333,7 +336,10 @@ const ENVELOPE: &str = "https://hupe1980.github.io/emob/schemas/events/v1/envelo
 
 /// Every published schema, by `$id`: emob's own and the role contracts it emits.
 const DOCUMENTS: [(&str, &str); 10] = [
-    (ENVELOPE, include_str!("../../../schemas/events/v1/envelope.json")),
+    (
+        ENVELOPE,
+        include_str!("../../../schemas/events/v1/envelope.json"),
+    ),
     (
         "https://hupe1980.github.io/emob/schemas/events/v1/de.emob.cdr.issued.json",
         include_str!("../../../schemas/events/v1/de.emob.cdr.issued.json"),
@@ -460,16 +466,7 @@ fn matches_schema(text: &str, schema: &str) -> PyResult<bool> {
 /// when the profile takes it or why not.
 #[pyfunction]
 fn feed_report(bytes: &[u8]) -> PyResult<(Vec<String>, Vec<Option<String>>)> {
-    let json = bytes
-        .iter()
-        .find(|b| !b.is_ascii_whitespace())
-        .is_some_and(|b| *b == b'{' || *b == b'[');
-    let document = if json {
-        datex2::v3::json::read(bytes)
-    } else {
-        datex2::v3::read(bytes)
-    }
-    .map_err(|e| refused(format!("not DATEX II v3: {e}")))?;
+    let document = datex2::v3::read(bytes).map_err(|e| refused(format!("not DATEX II v3: {e}")))?;
     Ok((
         document.warnings.iter().map(ToString::to_string).collect(),
         document

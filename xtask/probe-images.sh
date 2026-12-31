@@ -8,9 +8,7 @@ emobtest conformance mcp -- docker run --rm -i --network=none "$cli_image" mcp
 # Only the test client can reach the ephemeral published port on this host.
 container=$(docker run -d --rm -p 127.0.0.1::8080 -p 127.0.0.1::8180 \
     -v "$PWD/deploy/estate.example.toml:/estate.toml:ro" \
-    -e EMOB_ESTATE=/estate.toml \
-    -e "EMOB_OPERATOR_TOKEN=$(openssl rand -hex 32)" \
-    -e "EMOB_DESK_READ_TOKEN=$(openssl rand -hex 32)" "$tariff_image")
+    -e EMOB_ESTATE=/estate.toml "$tariff_image")
 trap 'docker rm -f "$container" >/dev/null 2>&1 || true' EXIT
 url="http://$(docker port "$container" 8080/tcp)"
 ops="http://$(docker port "$container" 8180/tcp)"

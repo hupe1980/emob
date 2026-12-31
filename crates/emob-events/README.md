@@ -1,80 +1,70 @@
 # emob-events
 
-The CloudEvents emob sends: the `de.emob.*` catalogue, the payload types, and the envelope a sender builds and a receiver opens. For an ERP, a data warehouse or another platform that receives emob's events, and for emob's own daemons, from the same code.
+CloudEvents for EV charging: the types, schemas and payloads emob sends (`de.emob.cdr.issued`, `de.emob.invoice.issued` and more), for an ERP, a data warehouse or any other system that receives them.
 
 [![crates.io](https://img.shields.io/crates/v/emob-events.svg)](https://crates.io/crates/emob-events) [![docs.rs](https://img.shields.io/docsrs/emob-events)](https://docs.rs/emob-events) [![MSRV 1.96](https://img.shields.io/badge/MSRV-1.96-blue)](#) [![License](https://img.shields.io/crates/l/emob-events.svg)](#license)
 
 ```toml
 [dependencies]
-emob-events = { version = "0.19", features = ["envelope"] }
+emob-events = { version = "0.20", features = ["envelope"] }
 ```
 
-## Open what arrives
+## Receive an event
 
 ```rust
-use emob_events::{cdr, envelope::open_as};
+use emob_events::cdr;
+use emob_events::envelope::{Refusal, open_as};
 
-// After verifying the Standard Webhooks signature over `body`:
-let event = open_as::<serde_json::Value>(&body, &cdr::ISSUED)?;
-println!("{} for {}", event.kind, event.extensions["partitionkey"]);
+/// `body` is a delivery whose Standard Webhooks signature you verified.
+fn take(body: &[u8]) -> Result<(), Refusal> {
+    let event = open_as::<serde_json::Value>(body, &cdr::ISSUED)?;
+    println!("{} {}: {}", event.id, event.kind, event.data["id"]);
+    Ok(())
+}
 ```
 
-`open_as` reads the body with [`cloudevents-kit`](https://crates.io/crates/cloudevents-kit)'s strict reader first, the rules ems and the other platforms of the stack read by, and refuses:
+`open_as` refuses a body that is no valid CloudEvent, another type or schema, and a classification that is missing or lower than the catalogue's: a record with personal data is at least `confidential` and names `GDPR`. `Refusal::CloudEvent` carries the stable code of [`cloudevents-kit`](https://crates.io/crates/cloudevents-kit).
 
-- a body that is not one valid CloudEvent, another `specversion`, or a missing `time` or `partitionkey`: `Refusal::CloudEvent`, with the kit's stable `code()` and `attribute()`;
-- another `dataschema` or another `type`;
-- a classification that is missing, unknown, or below the entry's (personal data is at least `confidential` under `GDPR`). `dataregulation` is a comma-delimited list: `GDPR,ISO-27001` is personal data; an empty or spaced entry, or a `datacategory` without `GDPR`, is refused.
+## Look up a type
 
-## Filter without parsing
-
-With default features the crate has no dependencies and no `std`:
+This needs no feature, no dependency and no `std`:
 
 ```rust
-use emob_events::{EventType, matches};
+use emob_events::{EventType, Level, matches};
 
-let kind: &EventType = "de.emob.invoice.issued".parse()?;
-assert!(matches("de.emob.invoice.*", kind.kind));
-assert!(kind.classification.personal.is_some());   // confidential, GDPR
+fn main() {
+    let issued: &EventType = "de.emob.cdr.issued".parse().expect("a type emob sends");
+    assert_eq!(issued.classification.level, Level::Confidential);
+    assert!(matches("de.emob.cdr.*", issued.kind));
+    assert!("de.emob.cdr.invented".parse::<&EventType>().is_err());
+}
 ```
 
-## Send
+`ALL` is the whole catalogue. The [interfaces page](https://hupe1980.github.io/emob/docs/interfaces/) lists the types with their JSON Schemas.
+
+## Send an event
 
 ```rust
-use emob_events::{Actor, cdr, envelope::{Cause, Emitter}};
+use emob_events::envelope::{Cause, CloudEvent, Emitter, Envelope};
+use emob_events::{Actor, cdr};
 
-let csmsd = Emitter::new("https://emob.example/tenants/swm/emob/csmsd");
-let event = csmsd.event(id, &cdr::ISSUED, "session/S-1", &Cause::by(&Actor::Timer), at, data)?;
+fn issued(at: time::OffsetDateTime) -> Result<CloudEvent<&'static str>, Envelope> {
+    let csmsd = Emitter::new("https://emob.example/tenants/swm/emob/csmsd");
+    csmsd.event("cdr-1", &cdr::ISSUED, "session/S-1", &Cause::by(&Actor::Timer), at, "the record")
+}
 ```
 
-The entry decides `type`, `dataschema` and the least classification. An emitter may raise the classification and never lower it. The partition key, the cause (`correlationid`, `causationid`, `authtype`, `authid`, `traceparent`) and the instant are arguments, so none of them can be left out. A `traceparent` is written only when it is W3C Trace Context, and one that is not is dropped on reading, so it is never forwarded. Nothing reads a clock or mints an id.
-
-## Role events
-
-Every catalogue entry has a schema emob publishes. A fact that follows another
-system's contract is a role event, declared by the daemon that sends it:
-
-```rust
-use emob_events::{Classification, EventType};
-
-static ERASED: EventType = EventType::role(
-    "de.emob.customer.erased",
-    "urn:example:erasure:1",            // the contract's URN
-    Classification::PERSONAL,
-    "empd",
-);
-```
-
-`EventType::role` is the only way to write an `EventType` outside this crate. It refuses at compile time a type outside `de.emob.`, a `dataschema` that is not a URN, and personal data below `confidential`.
+The catalogue entry sets `type`, `dataschema` and the lowest classification, which a sender may only raise. Id, partition key, cause and time are arguments: nothing reads a clock. An event that follows another system's contract is declared with `EventType::role`, which checks it at compile time.
 
 ## Features
 
 | Feature | Adds |
 |---|---|
-| (none) | the catalogue: `EventType`, `ALL`, `find`, `matches`, classifications, `EventType::role`; `no_std`, no dependencies |
-| `serde` | the payload types: `cdr::RetailAuthorization`, `session::Changed`, `point::Changed` |
+| none | the catalogue: `EventType`, `ALL`, `find`, `matches`, the classification; `no_std`, no dependencies |
+| `serde` | the payload types in `cdr`, `session` and `point` |
 | `envelope` | `envelope::{Emitter, CloudEvent, Cause, open, open_as}` and `Actor` |
 
-The event types and their schemas are listed on the [interfaces page](https://hupe1980.github.io/emob/docs/interfaces/).
+Part of [emob](https://github.com/hupe1980/emob), an open-source EV charging platform.
 
 ## License
 

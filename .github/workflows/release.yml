@@ -1,21 +1,15 @@
 name: Release
 
-# `cargo publish` cannot be undone: a version number is spent the moment it is
-# accepted, and a wrong one is fixed only by burning the next. So the tag is the
-# trigger, and everything before the upload is a gate.
+# The tag is the trigger, and everything before the upload is a gate: a published version cannot be
+# taken back.
 #
-# What a tag produces: the eighteen crates on crates.io (trusted publishing — no
-# stored token), a GitHub release carrying every `.crate`, one CycloneDX SBOM of
-# the workspace and `SHA256SUMS`, all three under a build-provenance
-# attestation, and the ten daemon images plus the `emob` CLI image and the
-# `emob-tools` image (what `just demo` runs without Rust) on ghcr.io with
-# BuildKit provenance.
+# A tag produces the eighteen crates on crates.io, emobtest on PyPI, a GitHub release with every
+# `.crate`, the SBOM and SHA256SUMS under a build-provenance attestation, and the images of the ten
+# daemons, `emob` and `emob-tools` on ghcr.io.
 on:
   push:
     tags: ["v*"]
-  # For rehearsing the whole gate against any commit. Defaults to a dry run, so
-  # the manual path cannot publish by accident — and it never cuts a GitHub
-  # release or pushes an image, whatever the input says.
+  # Rehearses the gate at any commit. A dry run by default; it never cuts a release or pushes an image.
   workflow_dispatch:
     inputs:
       publish:
@@ -23,8 +17,7 @@ on:
         type: boolean
         default: false
 
-# Two releases racing each other would interleave their uploads. Never cancel a
-# run that may already have uploaded a crate.
+# Two releases would interleave their uploads. Never cancel one that may have uploaded a crate.
 concurrency:
   group: release
   cancel-in-progress: false
@@ -58,8 +51,7 @@ jobs:
         with:
           node-version: 24
 
-      # A tag naming a version the manifests do not carry publishes something
-      # nobody asked for, under a name nobody can reissue.
+      # The tag must name the version the manifests carry.
       - name: The tag names the version the workspace carries
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
@@ -72,12 +64,10 @@ jobs:
             exit 1
           fi
 
-      # The same gate CI runs, re-run here rather than trusted from an earlier
-      # commit: a tag can be pushed at any revision, including one CI never saw.
+      # Run again here: a tag can name a commit CI never saw.
       - run: just ci
 
-      # Packages every publishable crate in dependency order and builds each from
-      # its own tarball — the half of the decision that is still cheap.
+      # Packages every published crate in order and builds each from its own tarball.
       - run: cargo publish --workspace --locked --dry-run
 
   interfaces:
@@ -113,19 +103,15 @@ jobs:
     needs: [verify, interfaces, manifests]
     if: startsWith(github.ref, 'refs/tags/v') || inputs.publish
     runs-on: ubuntu-latest
-    # Named so crates.io's trusted publishing can be scoped to it, and where a
-    # required reviewer goes, so an irreversible upload can be held behind an
-    # approval.
+    # crates.io's trusted publishing is scoped to this name; add a required reviewer here to hold an
+    # upload for approval.
     environment:
       name: crates-io
       url: https://crates.io/crates/emob-core
-    # Trusted publishing: GitHub's OIDC identity is exchanged for a crates.io
-    # token that lives about thirty minutes and is revoked when the job ends.
-    # There is no long-lived `CARGO_REGISTRY_TOKEN` in the repository to leak.
-    # Each crate needs its trusted publisher configured once on crates.io
-    # (owner `hupe1980`, repository `emob`, workflow `release.yml`, environment
-    # `crates-io`); a crate without one fails at its own step, and the re-run
-    # after adding it skips everything already uploaded.
+    # GitHub's OIDC identity is exchanged for a crates.io token of about thirty minutes. Each crate needs
+    # its trusted publisher configured once on crates.io (owner `hupe1980`, repository `emob`, workflow
+    # `release.yml`, environment `crates-io`). One without it fails at its own step; run again after
+    # adding it, and what is uploaded is skipped.
     permissions:
       contents: read
       id-token: write
@@ -197,17 +183,9 @@ jobs:
       - name: Publish emob
         run: ./.github/publish.sh emob
 
-  # The GitHub release, and what a consumer checks a release against: every
-  # `.crate` as packaged here, the workspace SBOM, `SHA256SUMS` over both, and a
-  # build-provenance attestation over all of it in the public transparency log
-  # (`gh attestation verify emob-core-<version>.crate --repo hupe1980/emob`).
-  # cargo's tarballs are reproducible, so the `.crate` attested here is the one
-  # crates.io serves.
-  # emobtest to PyPI by trusted publishing (spec 024): one abi3 wheel per
-  # platform serves every Python >= 3.11. No sdist — the extension includes the
-  # event schemas and emob's crates from outside its own directory, so it
-  # builds from this repository, not from a tarball. PyPI trusts `hupe1980/emob`,
-  # workflow `release.yml`, environment `pypi`.
+  # emobtest to PyPI by trusted publishing (repository `hupe1980/emob`, workflow `release.yml`,
+  # environment `pypi`): one abi3 wheel per platform for Python >= 3.11. No sdist: the extension
+  # compiles in crates and schemas from outside its directory.
   emobtest-wheels:
     name: emobtest wheel (${{ matrix.target }})
     needs: verify
@@ -295,8 +273,7 @@ jobs:
           set -euo pipefail
           test -s dist/interface-checks.txt
           test -s dist/image-checks.txt
-          # Only the published crates: the daemons and tools are publish = false
-          # and some depend on path-only crates, which `cargo package` refuses.
+          # The daemons and tools are not published, and some depend on path-only crates.
           cargo metadata --no-deps --format-version 1 \
             | jq -r '.packages[] | select(.publish != []) | "-p", .name' \
             | xargs cargo package --locked --no-verify
@@ -329,11 +306,8 @@ jobs:
             --notes-file "$RUNNER_TEMP/release-notes.md" \
             --verify-tag
 
-  # The ten daemons, the `emob` CLI and the estate tools, from `deploy/docker-bake.hcl`
-  # (the list lives there and only there). Each architecture builds on its own native
-  # runner; a tag pushes every image by digest with BuildKit's SBOM and SLSA provenance,
-  # and `manifests` joins the two digests into one list per image and attests it. The
-  # base images are pinned by digest in deploy/Dockerfile, so nothing moves between runs.
+  # The images of deploy/docker-bake.hcl. Each architecture builds on its own runner and is pushed by
+  # digest with an SBOM and provenance; `manifests` joins the two into one list per image.
   images:
     name: Images (${{ matrix.arch }})
     needs: [verify, interfaces]
@@ -392,9 +366,8 @@ jobs:
           name: digests-${{ matrix.arch }}
           path: ${{ runner.temp }}/digests-${{ matrix.arch }}.json
 
-  # One manifest list per image (amd64 + arm64) under the version and `latest`, then a
-  # build-provenance attestation on each list in the public transparency log
-  # (`gh attestation verify oci://ghcr.io/hupe1980/emob-csmsd:<version> --repo hupe1980/emob`).
+  # One manifest list per image under the version and `latest`, each attested:
+  # `gh attestation verify oci://ghcr.io/hupe1980/emob-csmsd:<version> --repo hupe1980/emob`.
   manifests:
     name: Image manifests
     needs: images

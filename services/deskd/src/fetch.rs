@@ -1,16 +1,12 @@
-//! Reading the bounded operator views, and remembering since when one has not
-//! answered.
+//! Reading the bounded operator views, and remembering since when one has not answered.
 //!
-//! JSON views have a timeout and a body cap (SR-055): the requested views
-//! are bounded by a page or a fixed set of delivery counters, so the cap is
-//! 1 MiB (SR-092). Invoice downloads stream the XML from the authenticated billing owner. A failed read is
-//! described by its **class** — no answer, refused, unreadable — never by the
-//! request, its headers or the body it got back, so the operator token can
-//! never reach the page or a log line through an error message (SR-053).
+//! JSON views have a timeout and a body cap of 1 MiB; invoice downloads stream the XML from
+//! `billd`. A failed read is described by its class only (no answer, refused, unreadable), so a
+//! token can never reach the page or a log line through an error message.
 
 use core::fmt::Write as _;
 use std::collections::BTreeMap;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use emob_service::config::Secret;
@@ -18,6 +14,9 @@ use serde::de::DeserializeOwned;
 
 /// How long one read may take.
 pub const TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How long a change may take: `csmsd` waits ten seconds for a station.
+pub const CHANGE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// The most one view may weigh. Fifty refusals with their findings and the
 /// silent stations of a large estate fit several times over; an endless body
@@ -64,12 +63,13 @@ impl<T> Source<T> {
     }
 }
 
-/// The daemons, and the one piece of memory `deskd` keeps: since when
-/// each has been down. A restart forgets it, and says "since" the restart.
+/// The daemons, asked with one token, and since when each has been down. A
+/// restart forgets that, and says "since" the restart.
+#[derive(Clone)]
 pub struct Reader {
     client: reqwest::Client,
-    token: Secret,
-    down: Mutex<BTreeMap<&'static str, time::OffsetDateTime>>,
+    token: Arc<Secret>,
+    down: Arc<Mutex<BTreeMap<&'static str, time::OffsetDateTime>>>,
 }
 
 impl core::fmt::Debug for Reader {
@@ -91,15 +91,23 @@ impl Reader {
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
                 .build()?,
-            token,
-            down: Mutex::new(BTreeMap::new()),
+            token: Arc::new(token),
+            down: Arc::default(),
         })
     }
 
-    /// Read `name`'s view at `base` + `/v1/<name>/today`, `limit` rows per
-    /// list, each `(list, cursor)` passed on. The query is built from integers
-    /// and fixed names only, so nothing a browser sent reaches the URL as text
-    /// (SR-095).
+    /// The same daemons and the same memory, asked with another token.
+    #[must_use]
+    pub fn with(&self, token: Arc<Secret>) -> Self {
+        Self {
+            token,
+            ..self.clone()
+        }
+    }
+
+    /// Read `name`'s view at `base` + `/v1/<name>/today`, `limit` rows per list, each
+    /// `(list, cursor)` passed on. The query is built from integers and fixed names only, so
+    /// nothing a browser sent reaches the URL as text.
     pub async fn read<T: DeserializeOwned>(
         &self,
         name: &'static str,
@@ -130,6 +138,18 @@ impl Reader {
         Some(self.source("poid", &url, now).await)
     }
 
+    /// Read the view at `path`, which takes no page. `name` is what its silence
+    /// is remembered under.
+    pub async fn view<T: DeserializeOwned>(
+        &self,
+        name: &'static str,
+        base: &str,
+        path: &str,
+        now: time::OffsetDateTime,
+    ) -> Source<T> {
+        self.source(name, &crate::api::at(base, path), now).await
+    }
+
     async fn source<T: DeserializeOwned>(
         &self,
         name: &'static str,
@@ -157,10 +177,8 @@ impl Reader {
         }
     }
 
-    /// `GET <base>/v1/<name>/head`: the signed note and the verifier key the
-    /// daemon sends with it — for the witness (spec 008). A head is a few
-    /// hundred bytes, so the cap is [`HEAD_CAP`]; a failure is reported by
-    /// class only, like every read here (SR-099).
+    /// `GET <base>/v1/<name>/head`: the signed note and the verifier key the daemon sends with it,
+    /// for the witness. The cap is [`HEAD_CAP`], and a failure is reported by class only.
     ///
     /// # Errors
     ///
@@ -193,9 +211,9 @@ impl Reader {
             .ok_or(Why::Unreadable)
     }
 
-    /// One station from `csmsd` (spec 012): `None` when the estate does not
+    /// One station from `csmsd`: `None` when the estate does not
     /// list it. The identity is percent-encoded byte by byte, so nothing a
-    /// browser sent can change the path (SR-095).
+    /// browser sent can change the path.
     ///
     /// # Errors
     ///
@@ -217,8 +235,7 @@ impl Reader {
         }
     }
 
-    /// A write to `csmsd` with the **operator's own** token — never the
-    /// desk's read token (spec 021): `(status, body)`, the body JSON or null.
+    /// A write: `(status, body)`, the body JSON or null.
     ///
     /// # Errors
     ///
@@ -227,14 +244,13 @@ impl Reader {
         &self,
         method: reqwest::Method,
         url: &str,
-        operator: &str,
         body: &serde_json::Value,
     ) -> Result<(u16, serde_json::Value), Why> {
-        self.write_if(method, url, operator, body, None).await
+        self.write_if(method, url, body, None).await
     }
 
-    /// [`Self::write`] on the version the operator read: `If-Match` with it,
-    /// so `csmsd` refuses the write when the record changed since.
+    /// [`Self::write`] on the version the operator read, sent as `If-Match`, so `csmsd` refuses the
+    /// write when the record changed since.
     ///
     /// # Errors
     ///
@@ -243,20 +259,47 @@ impl Reader {
         &self,
         method: reqwest::Method,
         url: &str,
-        operator: &str,
         body: &serde_json::Value,
         version: Option<&str>,
     ) -> Result<(u16, serde_json::Value), Why> {
-        let mut request = self.client.request(method, url).bearer_auth(operator);
+        let mut request = self
+            .client
+            .request(method, url)
+            .timeout(CHANGE_TIMEOUT)
+            .bearer_auth(self.token.expose());
         if let Some(version) = version {
             request = request.header(reqwest::header::IF_MATCH, format!("\"{version}\""));
         }
-        let response = request.json(body).send().await.map_err(|_| Why::NoAnswer)?;
+        Self::written(request.json(body)).await
+    }
+
+    /// [`Self::write`] of a text file, with `PUT`.
+    ///
+    /// # Errors
+    ///
+    /// When `csmsd` does not answer.
+    pub(crate) async fn put_text(
+        &self,
+        url: &str,
+        text: String,
+    ) -> Result<(u16, serde_json::Value), Why> {
+        let request = self
+            .client
+            .put(url)
+            .timeout(CHANGE_TIMEOUT)
+            .bearer_auth(self.token.expose())
+            .header(reqwest::header::CONTENT_TYPE, "text/csv; charset=utf-8")
+            .body(text);
+        Self::written(request).await
+    }
+
+    async fn written(request: reqwest::RequestBuilder) -> Result<(u16, serde_json::Value), Why> {
+        let response = request.send().await.map_err(|_| Why::NoAnswer)?;
         let status = response.status().as_u16();
-        let text = response.text().await.map_err(|_| Why::NoAnswer)?;
+        let body = capped(response, BODY_CAP).await?;
         Ok((
             status,
-            serde_json::from_str(&text).unwrap_or(serde_json::Value::Null),
+            serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null),
         ))
     }
 
@@ -281,7 +324,7 @@ impl Reader {
         self.fetch(&url).await
     }
 
-    /// The map of the same search (spec 022).
+    /// The map of the same search.
     ///
     /// # Errors
     ///
@@ -307,26 +350,24 @@ impl Reader {
         if token {
             request = request.bearer_auth(self.token.expose());
         }
-        let mut response = request.send().await.map_err(|_| Why::NoAnswer)?;
-        match response.status().as_u16() {
-            200 => {}
-            401 | 403 => return Err(Why::Refused),
-            other => return Err(Why::Status(other)),
-        }
+        let response = Self::response(request).await?;
         let headers = response.headers().clone();
-        let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|_| Why::NoAnswer)? {
-            body.extend_from_slice(&chunk);
-            if body.len() > cap {
-                return Err(Why::Unreadable);
-            }
-        }
-        Ok((body, headers))
+        Ok((capped(response, cap).await?, headers))
     }
 
     pub(crate) async fn fetch<T: DeserializeOwned>(&self, url: &str) -> Result<T, Why> {
         self.fetch_request(self.client.get(url).bearer_auth(self.token.expose()))
             .await
+    }
+
+    /// A file, as the daemon made it, of at most `cap` bytes.
+    pub(crate) async fn file(&self, url: &str, cap: usize) -> Result<Vec<u8>, Why> {
+        let request = self
+            .client
+            .get(url)
+            .timeout(CHANGE_TIMEOUT)
+            .bearer_auth(self.token.expose());
+        capped(Self::response(request).await?, cap).await
     }
 
     pub(crate) async fn lookup<T: DeserializeOwned>(
@@ -343,30 +384,29 @@ impl Reader {
         .await
     }
 
-    /// Submit an operator action under the signed-in operator's credential.
-    pub(crate) async fn operator_action<T: DeserializeOwned>(
+    /// A change, or a question whose answer takes as long as one.
+    pub(crate) async fn act<T: DeserializeOwned>(
         &self,
         url: &str,
-        operator: &str,
         body: &serde_json::Value,
     ) -> Result<T, Why> {
-        self.fetch_request(self.client.post(url).bearer_auth(operator).json(body))
-            .await
+        self.fetch_request(
+            self.client
+                .post(url)
+                .timeout(CHANGE_TIMEOUT)
+                .bearer_auth(self.token.expose())
+                .json(body),
+        )
+        .await
     }
 
-    /// Read under the signed-in operator's credential.
-    pub(crate) async fn operator_read<T: DeserializeOwned>(
-        &self,
-        url: &str,
-        operator: &str,
-    ) -> Result<T, Why> {
-        self.fetch_request(self.client.get(url).bearer_auth(operator))
-            .await
-    }
-
-    /// An operator action that answers with a status alone.
-    pub(crate) async fn operator_command(&self, url: &str, operator: &str) -> Result<(), Why> {
-        let request = self.client.post(url).bearer_auth(operator);
+    /// A change that answers with a status alone.
+    pub(crate) async fn command(&self, url: &str) -> Result<(), Why> {
+        let request = self
+            .client
+            .post(url)
+            .timeout(CHANGE_TIMEOUT)
+            .bearer_auth(self.token.expose());
         match request
             .send()
             .await
@@ -384,20 +424,7 @@ impl Reader {
         &self,
         request: reqwest::RequestBuilder,
     ) -> Result<T, Why> {
-        let mut response = Self::response(request).await?;
-        if response
-            .content_length()
-            .is_some_and(|length| length > BODY_CAP as u64)
-        {
-            return Err(Why::Unreadable);
-        }
-        let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|_| Why::NoAnswer)? {
-            if chunk.len() > BODY_CAP - body.len() {
-                return Err(Why::Unreadable);
-            }
-            body.extend_from_slice(&chunk);
-        }
+        let body = capped(Self::response(request).await?, BODY_CAP).await?;
         serde_json::from_slice(&body).map_err(|_| Why::Unreadable)
     }
 
@@ -409,6 +436,24 @@ impl Reader {
             other => Err(Why::Status(other)),
         }
     }
+}
+
+/// A body of at most `cap` bytes.
+async fn capped(mut response: reqwest::Response, cap: usize) -> Result<Vec<u8>, Why> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > cap as u64)
+    {
+        return Err(Why::Unreadable);
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| Why::NoAnswer)? {
+        if chunk.len() > cap - body.len() {
+            return Err(Why::Unreadable);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 /// `&q=…` and `&area=…`, percent-encoded byte by byte.
@@ -429,7 +474,6 @@ fn search(url: &mut String, query: &str, area: Option<&str>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
 
     /// A daemon on loopback that answers every path with `body`, and keeps
     /// the URIs it was asked.

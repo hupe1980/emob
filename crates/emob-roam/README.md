@@ -1,16 +1,8 @@
 # emob-roam
 
-EV roaming for CPOs and eMSPs: carries one canonical charge detail record (CDR), tariff and location onto OCPI 2.3.0 and OICP 2.3 (Hubject) — with an explicit account of what each translation cost — and routes it to the partner whose card it was.
+EV roaming for charge point operators and e-mobility providers: carries CDRs, tariffs and locations onto OCPI 2.3.0 and OICP 2.3 (Hubject), reports what the conversion lost, reads a partner's OCPI CDR, and finds the partner whose card charged.
 
 [![crates.io](https://img.shields.io/crates/v/emob-roam.svg)](https://crates.io/crates/emob-roam) [![docs.rs](https://img.shields.io/docsrs/emob-roam)](https://docs.rs/emob-roam) [![MSRV 1.96](https://img.shields.io/badge/MSRV-1.96-blue)](#) [![License](https://img.shields.io/crates/l/emob-roam.svg)](#license)
-
-Roaming means a CDR (charge detail record) is sent to another company, on
-another protocol version, which pays against it. Translation is where roaming
-money goes missing: a hand-written `From` impl makes every lossy decision
-silently, and weeks later two companies hold two different numbers for one
-session. Every translation here returns a `Crossing` — the document plus a
-reason, by JSON Pointer, for each rounding or each distinction the wire could
-not carry. Nothing opens a socket or reads a clock.
 
 ```console
 cargo add emob-roam
@@ -19,207 +11,76 @@ cargo add emob-roam
 ## Example
 
 ```rust
-use emob_roam::{Partner, PartnerRegistry, Reach};
+use emob_cdr::Cdr;
+use emob_roam::ocpi::cdr::{Context, to_ocpi};
+use emob_roam::{Partner, PartnerRegistry, Reach, RoamError};
 
-let registry = PartnerRegistry::new("DE*CPO".parse()?)
-    .with(Partner::emsp("NL*TNM".parse()?).on_signed_data());
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let partners = PartnerRegistry::new("DE*CPO".parse()?)
+        .with(Partner::hub("DE*HUB".parse()?))
+        .with(Partner::emsp("NL*TNM".parse()?).on_signed_data());
 
-// Routed to the party whose card it was.
-let Some(Reach::Direct(party)) = registry.reach(&"NL*TNM".parse()?) else {
-    unreachable!()
-};
-let partner = registry.get(&party).unwrap();
+    // The issuer of the card decides who gets the record.
+    assert!(matches!(partners.reach(&"NL*TNM".parse()?), Some(Reach::Direct(_))));
+    assert!(matches!(partners.reach(&"FR*XYZ".parse()?), Some(Reach::Hub { .. })));
+    Ok(())
+}
 
-// `context` holds the token, the location, the signed meter records and
-// `last_updated` — see `emob_roam::ocpi::cdr::Context`.
-let crossing = emob_roam::ocpi::cdr::to_ocpi(&cdr, partner, &context)?;
-for reason in crossing.reasons() {
-    eprintln!("{reason}");
-    // /total_time: 1200 s is 0.3333 h rounded to 4 places … the cost beside it
-    // was computed from whole seconds, so re-deriving it will not reproduce it
+/// `context` holds the token, the location, the signed records and the time of writing.
+fn send(cdr: &Cdr, partner: &Partner, context: &Context<'_>) -> Result<(), RoamError> {
+    let crossing = to_ocpi(cdr, partner, context)?;
+    for reason in crossing.reasons() {
+        eprintln!("{reason}"); // for example a duration without an exact decimal in hours
+    }
+    Ok(())
 }
 ```
 
-`to_ocpi` writes OCPI 2.3.0. Carrying the document onto a partner's version is
-the sender's step, at the moment it sends: `roamd` does it with `ocpi-kit`'s
-conversions and folds the cost into the same account with `AbsorbLossy`.
+This crate opens no connection. The daemon [`roamd`](https://github.com/hupe1980/emob/tree/main/services/roamd) is an OCPI node built on it, and converts to a partner's OCPI 2.2.1 or 2.1.1 when it sends.
 
-## What it guarantees
+## The account of a conversion
 
-- **Every loss is stated.** Rounding, dropped distinctions and uncovered spans
-  appear in `Crossing::reasons`, composed with `ocpi-kit`'s own account, so a
-  partner on an older version gets one report rather than two halves.
-- **No V2G discharge crosses as a draw.** `ENERGY_EXPORT` is *Session Only*
-  `[OCPI 2.3.0 §mod_cdrs_cdrdimensiontype_enum]` and `total_energy` has no sign,
-  so a discharge would settle backwards — the provider paying for energy the
-  driver supplied. `to_ocpi` refuses it (`RoamError::ExportNotExpressible`); an
-  inbound CDR with an `ENERGY_EXPORT` volume is blocked in the pre-flight rather
-  than netted or dropped.
-- **No unrated record crosses.** OCPI says *"a `total_cost` of 0.00 means free
-  of charge"*, so a placeholder zero would answer the price question
-  permanently in the partner's favour.
-- **No tariff restriction is dropped or defaulted.** Dropping a restriction
-  widens the element; defaulting a `start_time` to midnight turns a night tariff
-  into an all-day one. Both are `RoamError::RestrictionNotExpressible`, and a
-  test asserts every expressible restriction arrives with its value.
-- **The contract id's check digit is verified before it routes money.**
-  `ocpi-kit` decodes but does not check it (a wire library must not let one bad
-  id poison a page); `RoamingToken::new` refuses an eMAID — the contract
-  identifier — whose check digit fails.
-- **Credit CDRs are never read as sessions.** Inbound, a Credit CDR is refused
-  by name: it repeats the original's kilowatt-hours with negated money.
+Every conversion returns a `Crossing`: the document and a note, with a JSON Pointer, for each value it rounded or could not carry. `AbsorbLossy` adds the notes of `ocpi-kit`'s own version conversions.
 
-## How it works
+| Noted | Why |
+|---|---|
+| a duration | OCPI states hours, and 20 minutes are 0.3333 h; the price came from whole seconds |
+| a gap between two periods | an OCPI period has a start and no end `[OCPI 2.3.0 §mod_cdrs_chargingperiod_class]` |
+| Plug & Charge or AutoCharge | OCPI has one value for both |
+| a tariff's time zone | in OCPI it stands at the location, not at the tariff `[OCPI 2.3.0 §mod_locations_location_object]` |
+| the amount, over OICP | an OICP CDR has no price; `to_oicp_product` makes the pricing product the partners agree on |
 
-### Durations in hours are usually not decimals
+| Refused (`RoamError`) | Why |
+|---|---|
+| energy fed back | an OCPI CDR has no direction, so the partner would pay for it as a draw `[OCPI 2.3.0 §mod_cdrs_cdrdimensiontype_enum]` |
+| a record without a price | in OCPI a total of 0.00 means free of charge |
+| a tariff condition OCPI cannot express | without it the price would apply more widely |
+| a text too long for its field | a cut address names another building |
+| a contract ID with a wrong check digit | the bill would go to another contract |
+| AutoCharge, over OICP | its field asserts an ISO 15118 certificate |
 
-OCPI states `total_time`, `TIME` and `PARKING_TIME` in hours
-`[OCPI 2.3.0 §mod_cdrs_cdr_object]`. 3600 = 2⁴·3²·5², so a duration has an exact
-decimal only when nine divides its seconds: 21 minutes is `0.35`, 20 minutes is
-not. The money was computed from whole seconds, so the crossing notes where a
-partner re-deriving it from the rounded hours gets a different figure. (The same
-arithmetic makes an occupancy fee of €2.50 per hour unlawful under
-`[AFIR Art. 5(4)]`.)
+## A partner's record
 
-### Two different `PARKING_TIME`s
+`preflight` checks the OCPI document as it arrived, then `from_ocpi` converts it. A Credit CDR is refused there: it repeats the energy of a record you already hold. `to_ocpi_credit` writes one, since a sent CDR cannot be changed `[OCPI 2.3.0 §mod_cdrs]`.
 
-After an erratum, the `PARKING_TIME` **dimension** means time the vehicle is
-not requesting power; the CDR **field** `total_parking_time` still means time no
-energy was transferred. They differ by exactly the time the point withheld
-power. The crossing takes the dimension from `Dimension::pricing` and the field
-from `Activity::transfers_energy`. A withheld period crosses with energy and no
-time dimension, and is read back as withheld rather than as occupancy.
-
-### Charging periods have a start and no end
-
-An OCPI period runs to the next one's start. A canonical period has both ends,
-so a gap (authorised at 10:00, first meter value at 10:20) is reported rather
-than filled with an invented zero-energy period.
-
-### Rating notes travel to the partner
-
-OCPI states a quantity and a cost per dimension but nothing about the distance
-between them — a promotional first tier or a `step_size` makes a document that
-does not multiply out. Notes that `emob_tariff::RatingNote::concerns_the_payer`
-selects are attached to that dimension's total; faults in this side's tariff
-stay with the operator.
-
-### Plug & Charge and AutoCharge share one value
-
-`AUTH_REQUEST` covers both an ISO 15118 contract certificate and a spoofable MAC
-address (AutoCharge). The crossing notes the loss and points at the
-identification strength read off the signed meter data, where the distinction
-survives.
-
-### A tariff's `22:00` needs the Location's time zone
-
-Tariff time restrictions are local time at the charge point
-`[OCPI 2.3.0 §mod_tariffs_tariffrestrictions_class]`; the zone lives on the
-Location (`time_zone`) `[OCPI 2.3.0 §mod_locations_location_object]`, not on the
-Tariff. `to_ocpi` for tariffs names the tariff's own zone so you can check every
-Location it applies at carries the same one.
-
-### Routing by the card's issuer
-
-A record goes to the party that issued the card, which is the partner that
-allowed the charge: `PartnerRegistry::reach(&issuer)`. A direct peer beats a
-hub, and a partner that issues under another namespace declares it
-(`Partner::issuing`). Where two partners hold one uid, `collision::settle`
-names the one holder that answered `ALLOWED`, or nobody.
-
-```rust
-let registry = PartnerRegistry::new("DE*CPO".parse()?)
-    .with(Partner::hub("DE*HUB".parse()?))
-    .with(Partner::emsp("NL*TNM".parse()?).on_signed_data());
-
-registry.reach(&"NL*TNM".parse()?);   // Reach::Direct(NL*TNM)
-registry.reach(&"FR*XYZ".parse()?);   // Reach::Hub { issuer: FR*XYZ }
-```
-
-The token UID is an argument, not a CDR field: `emob_session::Authorization`
-stores only a keyed hash because a UID identifies an object a person carries for
-life. OCPI needs the real value, so the party holding the mapping supplies it at
-the edge, for leaving records only.
-
-### Locations come from the AFIR feed's model
-
-A CPO publishes each location twice: to partners in OCPI and to the national
-access point `[AFIR Art. 20(2)(f)]`. This crate has no location model of its
-own; it reads `emob_poi::site`, the same source as the DATEX II feed, so the two
-cannot drift. OCPI length limits are enforced, not truncated — a truncated
-address names a different building.
-
-### Corrections and invoice reconciliation
-
-OCPI cannot amend a CDR. `to_ocpi_credit` writes the Credit CDR (`credit = true`,
-`credit_reference_id`, only `total_cost` negated); the replacement is a new CDR
-whose account says what it replaces.
-
-`[OCPI 2.3.0 §mod_invoice_reconciliation_module]` ties an invoice id to the CDR
-ids it covers. `reconciliation::check` sums this side's canonical records, each
-with its exact rating, and answers in four kinds: an id nobody here holds, an id
-since corrected (reported beside its replacement), a record held unrated, and a
-second currency (which makes the total absent rather than approximate).
-
-```rust
-let record = reconciliation::to_ocpi(&cpo, "rec-2026-03", "R-2026-0001", &covered, now)?;
-let checked = reconciliation::check(&record, &cpo, &ledger);
-assert!(checked.is_conclusive());
-```
-
-### OICP carries no money
-
-An OICP 2.3 CDR has no amount; the price crosses separately as a pricing
-product both parties agreed on (`oicp::pricing::to_oicp_product`). So the
-account on an OICP record opens by stating the amount and that it did not
-travel.
+Two partners may hold cards with the same UID. Ask each of them; `collision::settle` names the one that allowed the charge, or nobody.
 
 ## API at a glance
 
 | Item | Purpose |
 |---|---|
-| `PartnerRegistry`, `Partner`, `Reach`, `Wire` | peers, their protocol, routing by card issuer |
-| `RoamingToken` | the token OCPI requires, with check-digit verification |
-| `ocpi::cdr::to_ocpi`, `ocpi::cdr::to_ocpi_credit` | outbound CDRs in OCPI 2.3.0, and Credit CDRs |
-| `AbsorbLossy` | folds `ocpi-kit`'s version loss into a `Crossing` |
-| `ocpi::tariff::to_ocpi`, `ocpi::location::cdr_location` | outbound tariffs and locations |
-| `preflight`, `from_ocpi` | inbound: OCPI's own checks first, then conversion |
-| `ocpi::reconciliation::to_ocpi`, `ocpi::reconciliation::check` | invoice reconciliation |
-| `oicp::cdr::to_oicp`, `oicp::pricing::to_oicp_product` | OICP 2.3 CDR and pricing product |
-| `Crossing`, `Note`, `RoamError` | the account of a translation; every refusal |
+| `PartnerRegistry`, `Partner`, `Reach`, `Wire` | partners, their protocol, and routing by the card's issuer |
+| `RoamingToken` | the card a CDR names, with its check digit verified |
+| `ocpi::cdr`, `ocpi::tariff`, `ocpi::location` | to OCPI 2.3.0 |
+| `preflight`, `from_ocpi` | from OCPI 2.3.0 |
+| `oicp::cdr::to_oicp`, `oicp::pricing::to_oicp_product` | to OICP 2.3 |
+| `Crossing`, `Note`, `AbsorbLossy`, `RoamError` | what a conversion lost, and why it refused |
 
-## Feature flags
+Locations come from the model of [`emob-poi`](https://crates.io/crates/emob-poi), which also writes the DATEX II feed `[AFIR Art. 20(2)(f)]`. eMIP (GIREVE) is not supported.
 
-| Flag | Default | Effect |
-|---|---|---|
-| `serde` | on | serialises the routing facts (`Wire`, `Reach`) a roaming node records about where a record went |
+No I/O, no clock. The feature `serde` (on by default) adds `Serialize` and `Deserialize` to `Wire` and `Reach`.
 
-## Standards and sources
-
-- OCPI 2.3.0 — CDRs, tariffs, locations, invoice reconciliation, via `ocpi-kit`; 2.2.1 and 2.1.1 are the sender's crossing, accounted with `AbsorbLossy`
-- OICP 2.3 (Hubject) — CDRs and pricing products, via `oicp-kit`
-- `[AFIR Art. 5(4)]`, `[AFIR Art. 20(2)(f)]`
-
-Tests: `tests/the_same_session.rs` runs one genuinely signed session over
-self-roaming and OCPI 2.3.0 and asserts the same money, with the
-signed records re-verified at the far end against the receiver's own key
-registry. `tests/the_same_session_over_oicp.rs` does the same over OICP against
-`oicp-kit`'s in-process broker, which refuses a CDR for a session it never
-opened and a duplicate submission.
-
-## Status
-
-OCPI 2.3.0 in both directions (CDRs, tariffs, locations) and OICP 2.3
-outbound, as a library. Transport, the OCPI receiver and the push queue are
-[`roamd`](../../services/roamd)'s; `roamd` builds OICP documents but does not
-send them. eMIP (GIREVE) is not supported.
-
-## Part of emob
-
-emob is an open-source Rust toolkit for EV charging back offices. This crate
-sits between `emob-cdr` (records) and `roamd` (the roaming daemon). Background
-and regulation: [Roaming](https://hupe1980.github.io/emob/docs/roaming/) on the
-site; see also the [workspace README](../../README.md).
+Background: [Roaming](https://hupe1980.github.io/emob/docs/roaming/). Part of [emob](https://github.com/hupe1980/emob), an open-source EV charging platform.
 
 ## License
 

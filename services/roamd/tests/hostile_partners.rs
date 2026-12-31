@@ -1,32 +1,27 @@
 //! Hostile partners against the running `roamd`.
 //!
-//! `ocpi-kit` fuzzes its own model. What it cannot reach is `roamd`: a push
-//! that parses can still break a session's state, a stored record or a
-//! tenant check. So the kit's own sample objects — sessions and records to
-//! the eMSP side, cards and commands to the CPO side — are pushed by
-//! registered partners in sequences, mutated by `emob-sim`'s field-aware
-//! mutator and by the rules of OCPI: a body whose id disagrees with its path,
-//! a patch of nothing, a record pushed twice with another body, a session
-//! that goes from `COMPLETED` back to `ACTIVE`, an owner the partner never
-//! declared, another partner's token, a document of another OCPI version.
-//! Every partner speaks one version, and the run goes through each version
-//! `roamd` serves.
+//! A push that parses can still break a session's state, a stored record or a tenant
+//! check. So `ocpi-kit`'s own sample objects (sessions and records to the eMSP side,
+//! cards and commands to the CPO side) are pushed by registered partners in sequences,
+//! mutated by `emob-sim`'s field-aware mutator and by the rules of OCPI: a body whose id
+//! disagrees with its path, a patch of nothing, a record pushed twice with another body,
+//! a session that goes from `COMPLETED` back to `ACTIVE`, an owner the partner never
+//! declared, another partner's token, a document of another OCPI version. Every partner
+//! speaks one version, and the run goes through each version `roamd` serves.
 //!
-//! After every sequence the oracles hold, or the run stops with the seed and
-//! the sequence:
+//! After every sequence the oracles hold, or the run stops with the seed and the
+//! sequence:
 //!
-//! - nothing panicked, every request was answered — a compliant one in
-//!   OCPI, at the URL the node advertised — and `versions` still is;
-//! - a stored session only moves forward: from `PENDING` or `RESERVATION`
-//!   to `ACTIVE` to `COMPLETED` or `INVALID`, which are final;
+//! - nothing panicked, every request was answered (a compliant one in OCPI, at the URL
+//!   the node advertised), and `versions` still is;
+//! - a stored session only moves forward: from `PENDING` or `RESERVATION` to `ACTIVE` to
+//!   `COMPLETED` or `INVALID`, which are final;
 //! - a record once stored never changes;
-//! - nothing is stored, and no write succeeds, under a party the partner did
-//!   not declare.
+//! - nothing is stored, and no write succeeds, under a party the partner did not declare.
 //!
-//! `EMOB_FUZZ_SECONDS` (default 3) bounds the run, `EMOB_FUZZ_SEED` (default a
-//! fixed constant, `random` for a fresh one) starts it. A failure is written
-//! to `target/hostile/`; a committed one in `tests/hostile/` is replayed on
-//! every run.
+//! `EMOB_FUZZ_SECONDS` (default 3) bounds the run, `EMOB_FUZZ_SEED` (default a fixed
+//! constant, `random` for a fresh one) starts it. A failure is written to
+//! `target/hostile/`; a committed one in `tests/hostile/` is replayed on every run.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
@@ -48,7 +43,9 @@ use ocpi_kit::v2_3_0::credentials::PartyRole;
 use ocpi_kit::v2_3_0::types::Role;
 use serde_json::{Value, json};
 
-const DEMO: &str = include_str!("../../../deploy/estate.example.toml");
+static DEMO: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    emob_service::idp::shared().in_estate(include_str!("../../../deploy/estate.example.toml"))
+});
 const SEED: u64 = 0x0060_F022;
 const CARD: &str = "04A1B2C3D4E5F6";
 const TOKEN_A_CPO: &str = "token-a-for-de-msp";
@@ -142,8 +139,6 @@ fn env() -> Env {
             "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw",
         ),
         ("EMOB_SERVICE_TOKEN", "service-token"),
-        ("EMOB_DESK_READ_TOKEN", "reader-token"),
-        ("EMOB_OPERATOR_TOKEN", "operator-token"),
         (
             "ROAMD_DATA_KEY",
             "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=",

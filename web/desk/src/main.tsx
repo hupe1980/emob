@@ -1,25 +1,29 @@
-import { Component, type ReactNode, useEffect } from "react";
+import { Component, type ReactNode, useEffect, useRef } from "react";
 import { createRoot } from "react-dom/client";
-import { useRead } from "./api/client.ts";
+import { useEnded, useRead } from "./api/client.ts";
 import type { Session } from "./api/schema.ts";
 import { AREAS } from "./areas";
-import { setZone } from "./format.ts";
-import { useAddress } from "./navigation";
+import { setBillingZone, setZone } from "./format.ts";
+import { followFragment, forget, useAddress } from "./navigation";
 import { begin, usePreferences } from "./preferences";
-import { Page } from "./Shell";
+import { Page, SignOut } from "./Shell";
 import { SessionContext } from "./session";
-import { Button, ButtonLink, Empty, Shown } from "./ui";
+import { Button, ButtonLink, Empty, Notice, Shown } from "./ui";
 import { Contracts } from "./views/Contracts";
 import { Credits } from "./views/Credits";
 import { CustomerAccess } from "./views/CustomerAccess";
 import { CustomerErasure } from "./views/CustomerErasure";
+import { FeedBack, FeedBackMonth, FeedBackSitePage } from "./views/FeedBack";
 import { Gallery } from "./views/Gallery";
 import { Handovers } from "./views/Handovers";
+import { Invoice, Invoices } from "./views/Invoices";
 import { Lookup } from "./views/Lookup";
 import { MonthClose } from "./views/MonthClose";
+import { Quota } from "./views/Quota";
 import { Reliability } from "./views/Reliability";
 import { Roaming } from "./views/Roaming";
 import { SessionEvidence } from "./views/SessionEvidence";
+import { Site, Sites } from "./views/Sites";
 import { Station } from "./views/Station";
 import { StationForm } from "./views/StationForm";
 import { Stations } from "./views/Stations";
@@ -49,12 +53,26 @@ const VIEWS: [RegExp, (url: URL, name: string) => ReactNode][] = [
   [/^\/station\/([^/]+)$/, (_, id) => <Station key={id} identity={id} />],
   [/^\/station\/([^/]+)\/edit$/, (_, id) => <StationForm key={id} identity={id} />],
   [/^\/sessions\/(\d+)$/, (_, at) => <SessionEvidence key={at} position={at} />],
+  [/^\/sites$/, () => <Sites />],
+  [/^\/sites\/([^/]+)$/, (_, id) => <Site key={id} id={id} />],
   [/^\/lookup$/, () => <Lookup />],
   [/^\/contracts$/, () => <Contracts />],
   [/^\/contracts\/withdrawal$/, () => <Withdrawal />],
   [/^\/retail-invoices$/, () => <MonthClose />],
   [/^\/line-credits$/, () => <Credits />],
+  [/^\/invoices$/, (url) => <Invoices url={url} />],
+  [/^\/invoices\/([^/]+)$/, (url, number) => <Invoice key={number} number={number} url={url} />],
   [/^\/handovers$/, (url) => <Handovers url={url} />],
+  [/^\/feed-back$/, (url) => <FeedBack url={url} />],
+  [/^\/feed-back\/([^/]+)$/, (_, id) => <FeedBackSitePage key={id} id={id} />],
+  [
+    /^\/feed-back\/([^/]+)\/\d{4}-\d{2}$/,
+    (url, site) => {
+      const period = url.pathname.slice(-7);
+      return <FeedBackMonth key={site + period} site={site} period={period} />;
+    },
+  ],
+  [/^\/quota$/, (url) => <Quota url={url} />],
   [/^\/customer-access$/, () => <CustomerAccess />],
   [/^\/customer-erasure$/, () => <CustomerErasure />],
   [/^\/roaming$/, () => <Roaming />],
@@ -99,26 +117,67 @@ class Guard extends Component<{ at: string; children: ReactNode }, { broke?: str
   }
 }
 
-function Desk() {
-  const url = useAddress();
-  usePreferences();
+/** A page outside the frame, for somebody the desk shows nothing to. */
+function Outside({ title, children }: { title: string; children: ReactNode }) {
+  const heading = useRef<HTMLHeadingElement>(null);
+  useEffect(() => heading.current?.focus(), []);
+  useEffect(() => {
+    document.title = `${title} · ${t.brand}`;
+  }, [title]);
+  return (
+    <>
+      <header className="flex h-(--topbar) items-center border-b border-separator px-4 font-semibold">
+        {t.brand}
+      </header>
+      <main className="mx-auto grid max-w-(--page-reading) justify-items-start gap-3 p-4">
+        <h1 ref={heading} tabIndex={-1} className="text-title1 font-semibold outline-none">
+          {title}
+        </h1>
+        {children}
+      </main>
+    </>
+  );
+}
+
+const SIGNED_OUT = "/signed-out";
+
+/** The session is over: every view is gone, and with it what it held. Nothing is sent again. */
+function SignedOut({ url }: { url: URL }) {
+  useEffect(forget, []);
+  // Whoever signed out starts at the front page; whoever a session ended for goes on where it did.
+  const left = url.pathname === SIGNED_OUT;
+  const why = left && url.searchParams.get("why");
+  return (
+    <Outside title={t.signedOut.title}>
+      {left ? (
+        (why === "failed" || why === "unavailable") && <Notice tone="critical">{t.signedOut[why]}</Notice>
+      ) : (
+        <p className="measure text-text-2">{t.signedOut.hint}</p>
+      )}
+      <a
+        href={`/signin?${new URLSearchParams({ to: left ? "/" : url.pathname + url.search })}`}
+        className="tap font-semibold"
+      >
+        {t.signedOut.signIn}
+      </a>
+    </Outside>
+  );
+}
+
+function Desk({ url }: { url: URL }) {
   const session = useRead<Session>("/session");
   const zone = session.data?.zone;
   if (zone) setZone(zone);
-  useEffect(() => {
-    if (!session.data || !window.location.hash) return;
-    const id = decodeURIComponent(window.location.hash.slice(1));
-    // The view is still reading; the item is there as soon as it has.
-    const seek = new MutationObserver(() => {
-      const item = document.getElementById(id);
-      if (!item) return;
-      seek.disconnect();
-      item.scrollIntoView({ block: "center" });
-      item.focus({ preventScroll: true });
-    });
-    seek.observe(document.body, { childList: true, subtree: true });
-    return () => seek.disconnect();
-  }, [session.data]);
+  if (session.data) setBillingZone(session.data.billing_zone);
+  const ready = Boolean(session.data);
+  useEffect(() => (ready ? followFragment(url.href) : undefined), [ready, url.href]);
+  if (session.problem?.code === "no_role")
+    return (
+      <Outside title={t.noRole.title}>
+        <p className="measure text-text-2">{t.noRole.hint}</p>
+        <SignOut />
+      </Outside>
+    );
   if (!session.data)
     return (
       <main className="mx-auto max-w-(--page-reading) p-4">
@@ -135,6 +194,13 @@ function Desk() {
   );
 }
 
+function App() {
+  const url = useAddress();
+  usePreferences();
+  const over = useEnded();
+  return over || url.pathname === SIGNED_OUT ? <SignedOut url={url} /> : <Desk url={url} />;
+}
+
 begin();
 const root = document.getElementById("root");
-if (root) createRoot(root).render(<Desk />);
+if (root) createRoot(root).render(<App />);

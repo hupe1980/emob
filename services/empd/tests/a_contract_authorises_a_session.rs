@@ -1,16 +1,10 @@
-//! The provider's four decisions, each one a fact that spans two systems.
-//!
-//! Nothing here re-tests a document. `emob-roam` already knows what a token
-//! looks like on the wire and `emob-tariff` already knows what a price is worth;
-//! every assertion below is about something neither of them can see — a mapping
-//! held behind a key, a contract's window against a clock, a ledger of what is
-//! not yet invoiced, and a price list read as a whole rather than one quote at a
-//! time.
+//! The provider's decisions, each one a fact that spans two systems: a mapping held
+//! behind a key, and a contract's window against a clock.
 
-use emob_core::{ContractId, Currency, Money, PartyId, SessionId};
+use emob_core::{ContractId, Currency, PartyId};
 use emob_roam::TokenType;
 use emob_tariff::{Dimension, PriceComponent, Tariff, TariffKind};
-use empd::{Allowed, ChargedBy, Contract, Counted, Empd, Fee, Markup, ProviderError, Whitelist};
+use empd::{Allowed, Contract, Empd, ProviderError, Whitelist};
 use rust_decimal::Decimal;
 use std::str::FromStr;
 use time::macros::{date, datetime};
@@ -21,14 +15,6 @@ fn dec(s: &str) -> Decimal {
 
 fn me() -> PartyId {
     PartyId::new("DE", "MSP").unwrap()
-}
-
-fn operator() -> PartyId {
-    PartyId::new("DE", "ABC").unwrap()
-}
-
-fn abroad() -> PartyId {
-    PartyId::new("FR", "XYZ").unwrap()
 }
 
 /// The ISO 15118-1 reference vector, check digit and all.
@@ -56,10 +42,8 @@ fn tariff() -> Tariff {
 
 #[test]
 fn the_uid_is_held_here_and_reaches_only_the_record_that_is_leaving() {
-    // The gap `emob_roam::token` documents in as many words: OCPI requires a
-    // uid on every outgoing CDR, `emob_session::Authorization` refuses to store
-    // one, and the resolution was a service with a key rather than a weakened
-    // type on either side.
+    // OCPI requires a uid on every outgoing CDR, `emob_session::Authorization` refuses to
+    // store one, and this service holds the mapping.
     let mut provider = provider();
     let token = provider
         .issue_token(
@@ -100,10 +84,7 @@ fn the_uid_is_held_here_and_reaches_only_the_record_that_is_leaving() {
 
 #[test]
 fn a_mistyped_contract_identifier_is_refused_at_the_counter() {
-    // `emob-roam` verifies the check digit at the crossing, *"because here is
-    // the last place anyone looks"*. This is one place earlier, and it is the
-    // difference between refusing a card and discovering three weeks later that
-    // a month of sessions was billed to somebody else's contract.
+    // Refused at issue, before any session is billed to a mistyped contract.
     let mut provider = Empd::new(me(), emob_service::vault::DataKey::from_bytes(&[1; 32])).with(
         Contract::new("NL-TNM-000122045-X".parse().unwrap(), date!(2026 - 01 - 01)),
     );
@@ -151,150 +132,6 @@ fn a_contracts_window_is_a_clock_question_and_the_answer_is_expired() {
 }
 
 #[test]
-fn no_credit_is_a_question_about_sessions_nobody_has_invoiced() {
-    // The answer that needs a ledger. A document cannot give it: the sessions
-    // it is about are precisely the ones no document has been written for.
-    let mut provider = Empd::new(me(), emob_service::vault::DataKey::from_bytes(&[1; 32])).with(
-        Contract::new(contract(), date!(2026 - 01 - 01))
-            .limited_to(Money::new(dec("50.00"), Currency::EUR)),
-    );
-    let token = provider
-        .issue_token(&contract(), "04A1", TokenType::AppUser, Whitelist::Allowed)
-        .unwrap();
-
-    let first: SessionId = "s-1".parse().unwrap();
-    let second: SessionId = "s-2".parse().unwrap();
-    let late: SessionId = "s-3".parse().unwrap();
-
-    assert_eq!(
-        provider
-            .ran_up(&contract(), &first, Money::new(dec("31.04"), Currency::EUR))
-            .unwrap(),
-        Counted::Added
-    );
-    assert_eq!(
-        provider.authorize(&token, date!(2026 - 06 - 01)).unwrap(),
-        Allowed::Allowed
-    );
-
-    provider
-        .ran_up(
-            &contract(),
-            &second,
-            Money::new(dec("24.70"), Currency::EUR),
-        )
-        .unwrap();
-    assert_eq!(
-        provider.unbilled(&contract()).unwrap().to_string(),
-        "55.74 EUR"
-    );
-    assert_eq!(
-        provider.authorize(&token, date!(2026 - 06 - 01)).unwrap(),
-        Allowed::NoCredit
-    );
-
-    // …and a month that has been invoiced is a driver who may charge again —
-    // for **what the invoice billed**, and no more. A session authorised while
-    // the closing runs is added to this total and would be wiped by a clear:
-    // money nobody collects, and a credit limit handed back unpaid (D299).
-    provider
-        .ran_up(&contract(), &late, Money::new(dec("12.30"), Currency::EUR))
-        .expect("a session started while the month was closing");
-    assert_eq!(
-        provider
-            .invoiced(&contract(), &[first.clone(), second])
-            .expect("the closing billed the sessions the document covers")
-            .map(|left| left.to_string()),
-        Some("12.30 EUR".to_owned()),
-        "the session that arrived after the document survives it"
-    );
-    assert_eq!(
-        provider.authorize(&token, date!(2026 - 06 - 01)).unwrap(),
-        Allowed::Allowed,
-        "and the driver is under the limit again"
-    );
-
-    // …and a closing that bills a session twice is refused by name, rather than
-    // taking a figure off a total that no longer holds it.
-    let error = provider
-        .invoiced(&contract(), std::slice::from_ref(&first))
-        .expect_err("that session has been invoiced already");
-    assert!(
-        matches!(
-            error,
-            ProviderError::InvoicedSessionNotCounted { ref session, .. } if session == "s-1"
-        ),
-        "{error}"
-    );
-
-    // …and the last of it leaves nothing outstanding, which is a different
-    // statement from a balance of zero.
-    assert_eq!(
-        provider
-            .invoiced(&contract(), &[late])
-            .expect("the remainder"),
-        None
-    );
-    assert!(provider.unbilled(&contract()).is_none());
-}
-
-#[test]
-fn a_session_offered_twice_is_counted_once_and_a_re_rating_moves_the_difference() {
-    // A running total cannot tell a second session that cost the same from the
-    // same session offered twice — and offered twice is the ordinary shape of
-    // this seam: a CDR redelivered by a partner, a dispatch retried, a record
-    // re-rated after a tariff correction. Counted twice, the phantom never
-    // leaves: `invoiced` takes off what the document billed, which is the true
-    // figure, and the difference sits on the contract refusing a driver against
-    // a limit they are not over (D309).
-    let mut provider = Empd::new(me(), emob_service::vault::DataKey::from_bytes(&[1; 32])).with(
-        Contract::new(contract(), date!(2026 - 01 - 01))
-            .limited_to(Money::new(dec("50.00"), Currency::EUR)),
-    );
-    let token = provider
-        .issue_token(&contract(), "04A1", TokenType::AppUser, Whitelist::Allowed)
-        .unwrap();
-    let session: SessionId = "s-1".parse().unwrap();
-    let amount = Money::new(dec("31.04"), Currency::EUR);
-
-    assert_eq!(
-        provider.ran_up(&contract(), &session, amount).unwrap(),
-        Counted::Added
-    );
-    assert_eq!(
-        provider.ran_up(&contract(), &session, amount).unwrap(),
-        Counted::Already,
-        "the same record delivered again is not a second session"
-    );
-    assert_eq!(
-        provider.unbilled(&contract()).unwrap().to_string(),
-        "31.04 EUR"
-    );
-
-    // A re-rating moves the total by the **difference**, not by the whole of it.
-    let corrected = Money::new(dec("24.70"), Currency::EUR);
-    assert_eq!(
-        provider.ran_up(&contract(), &session, corrected).unwrap(),
-        Counted::Restated {
-            from: amount,
-            to: corrected
-        }
-    );
-    assert_eq!(
-        provider.unbilled(&contract()).unwrap().to_string(),
-        "24.70 EUR"
-    );
-    assert_eq!(
-        provider.authorize(&token, date!(2026 - 06 - 01)).unwrap(),
-        Allowed::Allowed,
-        "and the driver is not refused against a total the phantom inflated"
-    );
-
-    // …and the closing takes off exactly what this ledger holds for it.
-    assert_eq!(provider.invoiced(&contract(), &[session]).unwrap(), None);
-}
-
-#[test]
 fn the_whitelist_is_a_two_sided_rule_and_both_sides_are_refusals() {
     let mut provider = provider();
     let never = provider
@@ -316,10 +153,8 @@ fn the_whitelist_is_a_two_sided_rule_and_both_sides_are_refusals() {
         Allowed::Allowed
     );
 
-    // ALWAYS means never ask. An operator that asks is one whose list is stale —
-    // and the sessions it is *not* asking about are being started from it,
-    // including for tokens this provider has since blocked. That is the half a
-    // platform answering `ALLOWED` to everything would never notice.
+    // ALWAYS means never ask. An operator that asks has a stale list, and may start
+    // tokens from it that this provider has since blocked.
     let asked = provider.authorize(&always, date!(2026 - 06 - 01));
     assert!(
         matches!(asked, Err(ProviderError::AskedAboutAlways { .. })),
@@ -332,172 +167,12 @@ fn the_whitelist_is_a_two_sided_rule_and_both_sides_are_refusals() {
         Allowed::Allowed
     );
     assert_eq!(Whitelist::Always.as_str(), "ALWAYS");
-    assert_eq!(Allowed::NoCredit.as_str(), "NO_CREDIT");
     assert!(Allowed::Allowed.is_allowed());
 }
 
-#[test]
-fn a_quote_names_the_providers_own_charges_and_passes_the_operators_price_through() {
-    // `[AFIR Art. 5(5)]`: *"all price information specific to that recharging
-    // session … clearly distinguishing all price components, including
-    // applicable e-roaming costs and other fees or charges applied by the
-    // mobility service provider"*.
-    let provider = provider().charging(
-        &operator(),
-        Markup::per_kwh(dec("0.05"))
-            .and_per_session(dec("0.25"))
-            .and_e_roaming(dec("0.10")),
-    );
-    let at = datetime!(2026-06-01 10:00 +2);
-    let quote = provider.quote(&operator(), &tariff(), at).unwrap();
-
-    // The operator's components come first, in `[AFIR Art. 5(4)]`'s order, and
-    // they are the operator's own figures rather than this provider's account of
-    // them. That is the fold the paragraph exists to forbid: a provider that
-    // adds five cents to the kilowatt-hour price and shows one number has named
-    // every component and told the driver nothing.
-    assert!(quote.passes_the_operators_price_through(&tariff(), at));
-    let theirs: Vec<_> = quote.charged_by(ChargedBy::Operator).collect();
-    assert_eq!(theirs.len(), 2);
-    assert_eq!(theirs[0].price, dec("0.49"));
-    assert_eq!(theirs[0].unit, "kWh");
-    assert_eq!(theirs[1].price, dec("0.35"));
-
-    // …and the e-roaming cost is its own component, because the article names it
-    // separately from "other fees or charges".
-    let roaming: Vec<_> = quote.charged_by(ChargedBy::ProviderERoaming).collect();
-    assert_eq!(roaming.len(), 1);
-    assert_eq!(roaming[0].price, dec("0.10"));
-    assert_eq!(quote.charged_by(ChargedBy::Provider).count(), 2);
-    assert_eq!(quote.currency, Currency::EUR);
-    assert_eq!(quote.operator, operator());
-
-    // A partner with no price list is a refusal rather than a free session: a
-    // driver shown a quote is entitled to hold this provider to it.
-    let unknown = provider.quote(&abroad(), &tariff(), at);
-    assert!(
-        matches!(unknown, Err(ProviderError::NoMarkup { .. })),
-        "{unknown:?}"
-    );
-}
-
-#[test]
-fn a_price_list_with_no_country_in_it_cannot_surcharge_the_border() {
-    // `[AFIR Art. 5(5)]` does not ask this to be reasonable and transparent; it
-    // forbids it: *"Mobility service providers shall not apply any extra charges
-    // for cross-border e-roaming."*
-    //
-    // `emob_core::ProviderProfile` takes four booleans, and a boolean somebody
-    // ticked is a claim. Three of these are facts about this service's own data;
-    // the fourth is a fact about the **type**, because `Markup` has no country
-    // in it and a price list that varies with where the point stands is not a
-    // thing this provider can express.
-    let provider = provider()
-        .charging(&operator(), Markup::per_kwh(dec("0.05")))
-        .charging(&abroad(), Markup::per_kwh(dec("0.05")))
-        // …and the one duty on this profile that is a document rather than a
-        // price list: `[MessEG §33(2)]` wants a confirmation from the operator
-        // of every meter whose values are billed on, and *who* those are is
-        // this service's own markup list rather than a claim.
-        .confirmed_by(&operator())
-        .confirmed_by(&abroad());
-
-    let profile = provider.provider_profile();
-    assert_eq!(profile.party, me());
-    assert!(profile.discloses_all_price_components);
-    assert!(profile.discloses_e_roaming_costs);
-    assert!(!profile.surcharges_cross_border_roaming);
-
-    let report = emob_core::obligation::assess_provider(&profile, date!(2026 - 06 - 01));
-    assert_eq!(
-        report.breaches().count(),
-        0,
-        "{:?}",
-        report.breaches().collect::<Vec<_>>()
-    );
-
-    // Adding a peer without its confirmation moves the answer by itself: eight
-    // out of nine is a breach on the ninth.
-    let ninth = provider.charging(
-        &PartyId::new("NL", "QQQ").expect("a party id"),
-        Markup::per_kwh(dec("0.05")),
-    );
-    assert!(
-        !ninth.provider_profile().holds_meter_operator_confirmation,
-        "a peer billed on with no [MessEG §33(2)] confirmation"
-    );
-
-    // A provider that has stated no price list at all discloses nothing, and the
-    // calendar says so rather than assuming the best.
-    let silent =
-        Empd::new(me(), emob_service::vault::DataKey::from_bytes(&[1; 32])).provider_profile();
-    let report = emob_core::obligation::assess_provider(&silent, date!(2026 - 06 - 01));
-    assert!(
-        report
-            .breaches()
-            .any(|finding| finding.obligation.citation == "[AFIR Art. 5(5)]")
-    );
-}
-
-#[test]
-fn the_fee_is_owed_by_a_contract_that_never_charged() {
-    // C-60/23's own reasoning, and the line no ledger of records can produce:
-    // the fee is charged *"regardless of whether the user actually purchased
-    // electricity during the relevant period"*. A month's invoice is assembled
-    // from CDRs, and a contract with no sessions produces none — so a platform
-    // that derived the document from the ledger alone would never bill it.
-    let quiet = contract();
-    let ended = "NL-TNM-000122046-Z".parse::<ContractId>().unwrap();
-    let future = "NL-TNM-000122047-W".parse::<ContractId>().unwrap();
-
-    let provider = Empd::new(me(), emob_service::vault::DataKey::from_bytes(&[1; 32]))
-        .with(
-            Contract::new(quiet.clone(), date!(2026 - 01 - 01))
-                .charging(Fee::monthly("network access", dec("4.99"))),
-        )
-        // Ended inside the period: the access it charges for existed for part of
-        // it, so it is billed. Whether the amount is pro-rated is a commercial
-        // decision, and it is the contract's own figure rather than this
-        // service's arithmetic.
-        .with(
-            Contract::new(ended.clone(), date!(2025 - 01 - 01))
-                .until(date!(2026 - 06 - 15))
-                .charging(Fee::monthly("network access", dec("4.99"))),
-        )
-        // Starts after the period ends: not billed.
-        .with(
-            Contract::new(future, date!(2026 - 08 - 01))
-                .charging(Fee::monthly("network access", dec("4.99"))),
-        );
-
-    let fees = provider.fees_for(date!(2026 - 06 - 01), date!(2026 - 06 - 30));
-    let ids: Vec<_> = fees.iter().map(|(id, _)| id.clone()).collect();
-    assert_eq!(ids, vec![quiet, ended]);
-    assert_eq!(fees[0].1.net, dec("4.99"));
-    assert_eq!(fees[0].1.description, "network access");
-
-    // A contract with no fee produces no line, which is the ordinary pay-as-you-
-    // go driver rather than a zero somebody has to read past.
-    let bare = Empd::new(me(), emob_service::vault::DataKey::from_bytes(&[1; 32]))
-        .with(Contract::new(contract(), date!(2026 - 01 - 01)));
-    assert!(
-        bare.fees_for(date!(2026 - 06 - 01), date!(2026 - 06 - 30))
-            .is_empty()
-    );
-    assert_eq!(bare.contracts().count(), 1);
-    assert!(bare.contract(&contract()).is_some());
-    assert_eq!(bare.party(), &me());
-    assert!(Markup::none().is_free());
-}
-
-// ── …and all three ledgers across a restart ─────────────────────────────────
+// ── …and across a restart ───────────────────────────────────────────────────
 //
-// Every answer above is about the **past** — this token was issued, this card
-// is blocked, this contract has run up these sessions — and none of it survived
-// the process. The direction each fails in is different and only one of them is
-// loud: a lost token store refuses every driver, a lost block **admits** a card
-// its owner reported stolen, and a lost running total authorises every session
-// past the credit limit that was the point of holding it.
+// A lost block would **admit** a card its owner reported stolen.
 
 use emob_service::Actor;
 use emob_service::journal::{Journal, Store};
@@ -576,94 +251,6 @@ fn a_token_issued_before_a_restart_still_authorises_and_a_blocked_one_still_does
 }
 
 #[test]
-fn a_credit_limit_is_judged_against_sessions_the_restart_did_not_forget() {
-    let scratch = Scratch::new("credit");
-
-    let token = {
-        let mut book = scratch.book();
-        book.with(
-            &Actor::Estate,
-            Contract::new(contract(), date!(2026 - 01 - 01))
-                .limited_to(Money::new(dec("50.00"), Currency::EUR)),
-        )
-        .expect("held");
-        let token = book
-            .issue_token(
-                &Actor::Estate,
-                &contract(),
-                "04A1",
-                TokenType::AppUser,
-                Whitelist::Allowed,
-            )
-            .expect("issued");
-        let first: SessionId = "s-1".parse().unwrap();
-        let second: SessionId = "s-2".parse().unwrap();
-        book.ran_up(
-            &Actor::service("csmsd"),
-            &contract(),
-            &first,
-            Money::new(dec("31.04"), Currency::EUR),
-        )
-        .expect("counted");
-        book.ran_up(
-            &Actor::service("csmsd"),
-            &contract(),
-            &second,
-            Money::new(dec("24.70"), Currency::EUR),
-        )
-        .expect("counted");
-        token
-    };
-
-    // 55.74 against a 50.00 limit. A provider that came back at zero would
-    // authorise the next session and every one after it, and nothing would
-    // raise: a limit that is never reached looks exactly like a limit that is
-    // never exceeded.
-    let book = scratch.book();
-    assert_eq!(
-        book.authorize(&token, date!(2026 - 06 - 01))
-            .expect("known"),
-        Allowed::NoCredit
-    );
-}
-
-#[test]
-fn a_session_counted_before_a_restart_is_not_counted_again_after_one() {
-    let scratch = Scratch::new("retry");
-    let session: SessionId = "s-1".parse().unwrap();
-
-    {
-        let mut book = scratch.book();
-        book.with(
-            &Actor::Estate,
-            Contract::new(contract(), date!(2026 - 01 - 01)),
-        )
-        .expect("held");
-        book.ran_up(
-            &Actor::service("csmsd"),
-            &contract(),
-            &session,
-            Money::new(dec("31.04"), Currency::EUR),
-        )
-        .expect("counted");
-    }
-
-    // The partner re-sends after the restart, which is what a partner does.
-    let mut book = scratch.book();
-    assert_eq!(
-        book.ran_up(
-            &Actor::service("csmsd"),
-            &contract(),
-            &session,
-            Money::new(dec("31.04"), Currency::EUR)
-        )
-        .expect("offered again"),
-        Counted::Already,
-        "the ledger is keyed by session precisely so a retry is not a second charge (D309)"
-    );
-}
-
-#[test]
 fn a_journal_edited_in_the_middle_will_not_start_the_provider() {
     let scratch = Scratch::new("tamper");
     {
@@ -673,7 +260,7 @@ fn a_journal_edited_in_the_middle_will_not_start_the_provider() {
             Contract::new(contract(), date!(2026 - 01 - 01)),
         )
         .expect("held");
-        for (n, uid) in ["04A1", "04B2", "04C3"].into_iter().enumerate() {
+        for uid in ["04A1", "04B2", "04C3"] {
             let _ = book
                 .issue_token(
                     &Actor::Estate,
@@ -683,14 +270,6 @@ fn a_journal_edited_in_the_middle_will_not_start_the_provider() {
                     Whitelist::Allowed,
                 )
                 .expect("issued");
-            let session: SessionId = format!("s-{n}").parse().unwrap();
-            book.ran_up(
-                &Actor::service("csmsd"),
-                &contract(),
-                &session,
-                Money::new(dec("1.00"), Currency::EUR),
-            )
-            .expect("counted");
         }
     }
 
@@ -723,16 +302,6 @@ fn the_journal_names_what_kind_of_fact_each_record_is() {
             Whitelist::Allowed,
         )
         .expect("issued");
-    let session: SessionId = "s-1".parse().unwrap();
-    book.ran_up(
-        &Actor::service("csmsd"),
-        &contract(),
-        &session,
-        Money::new(dec("1.00"), Currency::EUR),
-    )
-    .expect("counted");
-    book.invoiced(&Actor::service("csmsd"), &contract(), &[session])
-        .expect("invoiced");
     book.block(&Actor::Estate, &token).expect("blocked");
 
     let kinds: Vec<String> = book
@@ -742,13 +311,9 @@ fn the_journal_names_what_kind_of_fact_each_record_is() {
         .into_iter()
         .map(|r| r.kind)
         .collect();
-    assert_eq!(
-        kinds,
-        ["contracted", "issued", "ran_up", "invoiced", "blocked"]
-    );
+    assert_eq!(kinds, ["contracted", "issued", "blocked"]);
 
-    // SR-100: each fact names who caused it — the estate seeded the contract
-    // and its token, `csmsd`'s requests ran the session up and invoiced it.
+    // SR-100: each fact names who caused it.
     let actors: Vec<String> = book
         .journal()
         .records()
@@ -756,20 +321,10 @@ fn the_journal_names_what_kind_of_fact_each_record_is() {
         .into_iter()
         .map(|r| r.actor.to_string())
         .collect();
-    assert_eq!(
-        actors,
-        [
-            "estate",
-            "estate",
-            "service:csmsd",
-            "service:csmsd",
-            "estate"
-        ]
-    );
+    assert_eq!(actors, ["estate", "estate", "estate"]);
 
-    // SR-046: the one fact it must **not** have written — a token's uid in the
-    // clear. It is sealed under the data key, and the reference beside it is
-    // an HMAC with the key's id (SR-047).
+    // A token's uid is never in the clear: it is sealed under the data key, and the
+    // reference beside it is an HMAC with the key's id.
     let raw = book.journal().records().expect("records");
     assert!(
         !raw.iter().any(|r| r.body.contains("04A1")),
@@ -838,58 +393,6 @@ fn sr_047_the_reference_is_an_hmac_under_the_data_key() {
     let expected =
         emob_service::vault::DataKey::from_bytes(&[1; 32]).digest("empd/token-ref", b"04A1");
     assert_eq!(a.reference_for("04A1").as_str(), expected.hex());
-}
-
-/// A re-rated record moves the total, and the move is a fact.
-///
-/// The near-miss this test exists for: a fold that journalled only the *first*
-/// time a session was counted would rebuild a contract owing the figure the
-/// record was rated at before the correction, and the credit limit would be
-/// judged against a number nothing in the system still believes.
-#[test]
-fn a_re_rated_session_still_moves_the_total_after_a_restart() {
-    let scratch = Scratch::new("restated");
-    let session: SessionId = "s-1".parse().unwrap();
-
-    {
-        let mut book = scratch.book();
-        book.with(
-            &Actor::Estate,
-            Contract::new(contract(), date!(2026 - 01 - 01))
-                .limited_to(Money::new(dec("50.00"), Currency::EUR)),
-        )
-        .expect("held");
-        book.ran_up(
-            &Actor::service("csmsd"),
-            &contract(),
-            &session,
-            Money::new(dec("10.00"), Currency::EUR),
-        )
-        .expect("counted");
-        assert!(matches!(
-            book.ran_up(
-                &Actor::service("csmsd"),
-                &contract(),
-                &session,
-                Money::new(dec("48.00"), Currency::EUR)
-            )
-            .expect("re-rated"),
-            Counted::Restated { .. }
-        ));
-    }
-
-    let mut book = scratch.book();
-    assert_eq!(
-        book.ran_up(
-            &Actor::service("csmsd"),
-            &contract(),
-            &session,
-            Money::new(dec("48.00"), Currency::EUR)
-        )
-        .expect("offered again"),
-        Counted::Already,
-        "the restatement is what the fold must have rebuilt, not the first figure"
-    );
 }
 
 #[test]

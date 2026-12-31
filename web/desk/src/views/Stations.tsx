@@ -1,4 +1,4 @@
-import { useRef } from "react";
+import { useEffect, useRef } from "react";
 import { useRead } from "../api/client.ts";
 import type { StationList, Row as StationRow } from "../api/schema.ts";
 import { count } from "../format.ts";
@@ -129,6 +129,14 @@ export function Stations({ url }: { url: URL }) {
   if (area) asked.set("area", area);
   const read = useRead<StationList>(`/stations?${asked}`, 30_000);
   const timer = useRef(0);
+  const field = useRef<HTMLInputElement>(null);
+  // Back, a link or the palette changed the address: the field says what is shown.
+  useEffect(() => {
+    if (!field.current || field.current.value.trim() === q) return;
+    window.clearTimeout(timer.current);
+    field.current.value = q;
+  }, [q]);
+  useEffect(() => () => window.clearTimeout(timer.current), []);
   // While typing the address follows in place, so Back leaves the list and not a letter.
   const search = (text: string) => navigate(withParams({ q: text.trim(), offset: null }), true);
   const total = read.data ? ` (${count(read.data.total)})` : "";
@@ -144,7 +152,7 @@ export function Stations({ url }: { url: URL }) {
           }}
         >
           <Field
-            key={area}
+            ref={field}
             label={t.stations.hint}
             name="q"
             type="search"

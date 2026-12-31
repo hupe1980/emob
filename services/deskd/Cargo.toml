@@ -18,8 +18,6 @@ emob-service   = { workspace = true }
 
 anyhow         = { workspace = true }
 axum           = { workspace = true }
-# The operator's token, from the browser's Basic credentials, forwarded on a write.
-base64         = { workspace = true }
 # Already in the graph through csmsd and roamd.
 reqwest        = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 rust_decimal   = { workspace = true }
@@ -31,22 +29,20 @@ serde_json     = { workspace = true }
 time           = { workspace = true }
 tokio          = { workspace = true, features = ["rt-multi-thread", "macros", "signal", "time", "net"] }
 tracing        = { workspace = true }
+url            = "2"
 
 [dev-dependencies]
-# The local identity provider signs the customers' tokens in tests.
-portald        = { path = "../portald", features = ["local-idp"] }
-emob-service   = { workspace = true, features = ["oidc"] }
+# The local identity provider signs people in in tests.
+emob-service = { workspace = true, features = ["local-idp"] }
 # The estate, started in-process.
+agentd         = { path = "../agentd" }
 billd          = { path = "../billd" }
 csmsd          = { path = "../csmsd" }
 empd           = { path = "../empd" }
 roamd          = { path = "../roamd" }
+sited          = { path = "../sited" }
 base64         = { workspace = true }
-emob-core      = { workspace = true }
-reqwest        = { version = "0.13", default-features = false, features = ["json"] }
-serde_json     = { workspace = true }
 emob-sim       = { workspace = true }
 ocpp-kit       = { workspace = true, features = ["std", "tokio", "csms", "station", "testkit", "v1_6"] }
 time           = { workspace = true, features = ["macros"] }
 tokio          = { version = "1.45", features = ["rt-multi-thread", "macros", "time", "net"] }
-tower-service  = "0.3"

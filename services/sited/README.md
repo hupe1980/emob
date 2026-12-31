@@ -1,83 +1,77 @@
 # sited
 
-The site controller for § 14a EnWG: receives a grid operator's power limit over EEBUS, shares it among the site's charge points, and turns the result into OCPP charging profiles — designed to run at the site, next to the grid connection.
+The § 14a EnWG site controller for EV charging sites. It takes the grid operator's power limit from the control box over EEBUS, shares it among the site's charge points and has `csmsd` send each station its limit. It runs at the site, one per site.
 
-## Status
+## How a limit reaches a station
 
-| | |
+1. The control box writes a limit. `sited` acknowledges it, or refuses one it cannot read, and journals both. Only the control box whose SKI the estate names is admitted.
+2. The limit is shared among the points in the order the estate gives. A limit below the site's Mindestleistung is acknowledged, and the site is held at the Mindestleistung `[BK6-22-300 Anlage 1 Ziff. 4.5]`.
+3. Power is taken from stations first. It is given to others once the first have confirmed.
+4. `csmsd` sends the limit to each station (OCPP 1.6, 2.0.1 or 2.1) and returns its answer. A station that refuses, does not answer or is offline is counted at the most it can draw, and the others get less.
+
+## What happens on a failure
+
+| What fails | What the site does |
 |---|---|
-| ✅ library | `sited::Sited` reads an EEBUS limit write, tracks the LPC state with a watchdog, allocates power, produces OCPP charging profiles, and keeps the log of instructions and answers — tested in `tests/a_setpoint_arrives_over_the_wire.rs` |
-| ✅ daemon | starts with an **empty** site (0 kW connection, no devices) and logs the LPC state; `GET /v1/sited` shows that state to the estate's operators |
-| — not wired | the site register, the SHIP/EEBUS session (`eebus` with its `runtime` feature) and the OCPP leg. It has no journal, so the instruction log is in memory only |
+| the control box is silent for 120 s | falls to the failsafe power `[LPC-911, LPC-912]` for the configured hours, then runs on its own `[LPC-922]` |
+| `sited` restarts | a limit in force goes on until the control box speaks, the limit ends, or the failsafe hours are over |
+| `sited`, `csmsd` or the link between them dies | each station falls to its standing limit within five minutes |
+| a station loses its limits | `csmsd` puts the standing limit back at the next connection or boot |
 
-## What it owns
+Each station holds a standing profile that never ends and a leased one that ends after 300 seconds unless `sited` renews it. The standing limits together are the failsafe power.
 
-Three crates own every rule; `sited` owns **when**, because telling a setpoint
-from a silence needs a clock and domain crates have none.
+**Limits.** With `csmsd` elsewhere and the WAN down, a new limit does not reach the stations: they fall to their standing limits. Heat pumps, storage and other devices behind the same connection are not steered.
 
-| Crate | Owns |
-|---|---|
-| `emob-eebus` | the exact limit off SPINE's `ScaledNumber`, and which of `[LPC §2.3.2]`'s five states a silence has put the site in |
-| `emob-smart` | what the site may draw, and the minimum it keeps a claim to `[BK6-22-300 Ziff. 4.5]` |
-| `emob-ocpp` | the charging profile a station obeys, at a purpose an optimiser cannot outrank `[BK6-22-300 Ziff. 4.6]` |
+## Set up a site
 
-`Sited::on_limit` reads a write through `emob_eebus::read_limit_write`;
-`Sited::allocate` calls `emob_smart::allocate`; `Sited::charging_profiles` calls
-`emob_ocpp::to_charging_profiles`. None of them chooses a number.
+1. Add a `[[sites]]` entry to the estate ([example](../../deploy/estate.example.toml)).
+2. Create the certificate and enter the SKI it prints at the control box:
 
-### Read the site state
+   ```console
+   $ sited identity
+   site         betriebshof
+   certificate  /etc/emob/sited.pem (new)
+   key          /etc/emob/sited.key
+   SKI          E0F9 F81B DABE 1173 ADBF 139F DE16 0F8B FFE4 3CEA
+   ```
 
-`GET /v1/sited` returns the LPC state as a string, the ceiling stated by that state in kW (null for unlimited operation), and the effective site ceiling after applying the connection capacity and allocation floor. An empty site can report `init` with 4.2 kW configured and 0 kW available.
+3. Start `sited`. The desk shows the site under **Netzsteuerung**.
 
-| Observation | What to check |
-| --- | --- |
-| `init` | After startup, the guard must send a heartbeat followed within 60 seconds by a limit. |
-| A timed limit ends | Compare receipt time and duration. A value-only write retains the deadline. |
-| `failsafe state` | Check the last heartbeat. Both controlled states enter failsafe at 120 seconds of silence. |
-| `unlimited/autonomous` | Failsafe residence elapsed. Check the connection before expecting a new active limit. |
-
-### The evidence § 14a asks for
-
-`[LPC §4.1.5]` makes the **pair** — what the grid operator asked for and what was
-answered, refusals included — the operator's evidence. `Sited::log` is that pair,
-in order.
+An unknown station, a station at two sites, a public fast charger or a failsafe below the Mindestleistung stops the start by name. `cargo xtask check` finds the same before.
 
 ## Configuration
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `EMOB_ESTATE` | `./estate.toml` | `[[operators]]` |
-| `EMOB_OPERATOR_TOKEN`, `EMOB_DESK_READ_TOKEN` | **required** | the example estate’s named operator and background read credentials |
-| `SITED_HTTP_BIND` | `127.0.0.1:9586` | health/readiness shell |
-| `EMOB_HTTP_BIND` | — | estate-wide shell address, used when `SITED_HTTP_BIND` is unset; defaults are loopback, unreachable inside a container |
-| `SITED_FAILSAFE_KW` | `4.2` | failsafe consumption limit in kW `[LPC-901/1]` — the `[BK6-22-300 Ziff. 4.5]` minimum unless the connection contract says otherwise |
-| `RUST_LOG` | `info,sited=debug` | log filter |
-
-The daemon uses a two-hour failsafe residence. The library accepts a configured residence within the LPC range.
-
-## Running
-
-```console
-source .env    # local estate and credentials from `just dev-keys`
-cargo run -p sited
-```
-
-Or `just up` for the whole estate (`sited`'s shell on `localhost:8087`).
+| `EMOB_ESTATE` | `./estate.toml` | `[[sites]]`, `[[stations]]`, `[services] csmsd` |
+| `SITED_SITE` | the only site | which site this process steers |
+| the variable `token_env` names | **required** | the site's own token: `sited` presents it to `csmsd`, the desk to `sited`. The estate's service token and staff sign-ins never reach a site |
+| `SITED_SIGNING_KEY` | **required** | 32 random bytes, base64; signs the journal head |
+| `EMOB_JOURNAL_DIR` | `./var` | the journal is `<dir>/sited` |
+| `SITED_HTTP_BIND` | `127.0.0.1:9586` | HTTP |
+| `SITED_OPS_BIND` | the HTTP port + 100 | probes and metrics |
 
 ## Endpoints
 
 | Path | Answers |
 |---|---|
-| `GET /v1/sited` | operator token: the LPC state |
-| `GET /livez` (operations port) | `200` while the process runs |
-| `GET /readyz` (operations port) | `200` once the site inventory is loaded; `503` listing `site-inventory` until then |
-| `GET /about` | name and version |
+| `GET /v1/sited` | the state, the limit, each point and the latest history |
+| `GET /v1/sited/evidence?from=&to=` | every record of the period (RFC 3339, at most 366 days) as CSV |
+| `GET /v1/sited/head` | the journal's signed head |
 
-## Built on
+All three take the site's token. The journal records what was allowed and what each station answered, not measured power, and names no person. It is never pruned: the evidence has to be kept for at least two years `[BK6-22-300 Anlage 1 Ziff. 7.3]`.
 
-`emob-eebus`, `emob-smart`, `emob-ocpp`, `emob-service`. See
-[Smart charging](https://hupe1980.github.io/emob/docs/smart-charging/) and the
-[workspace README](../../README.md).
+## Try it
+
+`just dev` runs the example site with a simulated control box ([`examples/control_box`](examples/control_box), loopback only):
+
+```console
+echo 4.2 > target/control-box      # limit the site to 4.2 kW
+echo free > target/control-box     # release it
+echo silent > target/control-box   # cut the line
+```
+
+More: [Smart charging](https://hupe1980.github.io/emob/docs/smart-charging/).
 
 ## License
 

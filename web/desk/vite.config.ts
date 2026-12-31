@@ -9,14 +9,14 @@ export default defineConfig({
   plugins: [react(), tailwindcss()],
   server: {
     host: "127.0.0.1",
-    proxy: {
-      "/api": {
-        target: desk,
-        changeOrigin: true,
-        // deskd takes a write only from its own origin; here that is this server's proxy.
-        headers: { origin: desk },
-      },
-    },
+    // deskd takes a write only from its own origin; here that is this server's proxy. Signing in
+    // ends at deskd's own port, and the cookie holds for both.
+    proxy: Object.fromEntries(
+      ["/api", "/signin", "/signout"].map((path) => [
+        path,
+        { target: desk, changeOrigin: true, headers: { origin: desk } },
+      ]),
+    ),
   },
   build: {
     // One script and one stylesheet under fixed names: deskd compiles them in by path.

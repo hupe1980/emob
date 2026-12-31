@@ -1,31 +1,26 @@
 //! Hostile traffic: seeded messages that parse, or nearly do, and break the
 //! rules a daemon's own handlers keep.
 //!
-//! The protocol kits fuzz their parsers. What they cannot reach is what a
-//! daemon does with a message that *parses*: a session state, a tariff, a
-//! tenant check. This module writes that traffic for OCPP 1.6, 2.0.1 and 2.1:
+//! The protocol kits fuzz their parsers. This module tests what a daemon does
+//! with a message that parses, for OCPP 1.6, 2.0.1 and 2.1:
 //!
-//! - **sessions** — with cards the provider knows and readings a meter
-//!   signed, which no generator can make;
-//! - **chatter** — any other call a station sends, from `ocpp-kit`'s
-//!   `testkit::Gen`;
-//! - **field breaks** — one field changed by the kit's field-aware mutation,
-//!   with the error code its strict decoder answers, in [`Sequence::refused`];
-//! - **sequence breaks** — a state reached with compliant messages, then a
-//!   non-compliant one: a stop before its start, an end twice, an update
-//!   after the end, a register that runs backwards, a transaction nobody
-//!   started, a message id reused, an answer nobody asked for, an action of
-//!   another version (`EVSEFuzz`'s third shape, arXiv 2610.32902).
+//! - sessions, with cards the provider knows and readings a meter signed;
+//! - chatter: any other call a station sends, from `ocpp-kit`'s `testkit::Gen`;
+//! - field breaks: one field changed by the kit's field-aware mutation, with
+//!   the error code its strict decoder answers, in [`Sequence::refused`];
+//! - sequence breaks: a state reached with compliant messages, then a
+//!   non-compliant one, such as a stop before its start or a register that runs
+//!   backwards (`EVSEFuzz`'s third shape, arXiv 2610.32902).
 //!
-//! Everything is a pure function of a seed. No clock: the instant a sequence
-//! is dated by is an argument. Every identity is synthetic.
+//! Everything is a function of a seed and the instant passed in, and every
+//! identity is synthetic.
 //!
 //! An OCPP 1.6 CSMS allocates the transaction id in its answer to
 //! `StartTransaction`, so a 1.6 sequence refers to it by a placeholder that
-//! [`resolve`] fills in with what the CSMS answered.
+//! [`resolve`] fills in.
 //!
-//! [`break_text`] writes what no JSON value holds into a document, for the
-//! OCPI partners' pushes; `ocpi-kit`'s generator breaks everything a value can.
+//! [`break_text`] writes what no JSON value holds into a document, for the OCPI
+//! partners' pushes; `ocpi-kit`'s generator breaks everything a value can.
 
 use std::collections::BTreeMap;
 
@@ -35,8 +30,8 @@ use ocpp_kit::testkit::{Gen, Verdict};
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
 
-/// The actions a session is made of: `emob-sim` writes these itself, with
-/// cards the provider knows and readings a meter signed.
+/// The actions a session is made of, which `emob-sim` writes itself; the kit's
+/// generator makes the others.
 pub const SESSION: [&str; 6] = [
     "BootNotification",
     "Authorize",
@@ -99,10 +94,9 @@ pub struct Sequence {
     pub mutations: Vec<String>,
     /// The WebSocket text frames, with 1.6 transaction placeholders.
     pub frames: Vec<String>,
-    /// The CALLERROR code `ocpp-kit`'s strict decoder answers, by frame, for
-    /// a frame a field-level break made invalid. Keyed by the whole frame: a
-    /// frame a later mutation changed, or whose id another frame reuses, is
-    /// judged by no verdict but its own.
+    /// The CALLERROR code `ocpp-kit`'s strict decoder answers, by frame, for a
+    /// frame a field-level break made invalid. Keyed by the whole frame,
+    /// because a later mutation may change it or reuse its id.
     pub refused: BTreeMap<String, String>,
 }
 
@@ -156,8 +150,8 @@ pub fn placeholder(n: usize) -> String {
 /// An id no CSMS allocated, for a placeholder whose start was never answered.
 const UNALLOCATED: i64 = 2_000_000_000;
 
-/// `frame` with every quoted placeholder replaced by the id the CSMS
-/// allocated — or, for a start it never answered, by one it did not.
+/// `frame` with every quoted placeholder replaced by the id the CSMS allocated,
+/// or by an unallocated one for a start it never answered.
 #[must_use]
 pub fn resolve(frame: &str, allocated: &[i64]) -> String {
     let mut out = String::with_capacity(frame.len());
@@ -274,8 +268,7 @@ impl Hostile {
         }
 
         let mut mutations = Vec::new();
-        // One sequence in eight stays compliant: the baseline every oracle
-        // holds hardest.
+        // One sequence in eight stays compliant, as the baseline.
         let count = if self.rng.one_in(8) {
             0
         } else {
@@ -585,8 +578,8 @@ impl Hostile {
 
     /// Anything a station says outside a session.
     #[allow(clippy::too_many_lines)]
-    /// A message no session needs: any CALL a station sends in this
-    /// version but the ones a session is made of, as `ocpp-kit` generates it.
+    /// Any call a station sends in this version outside a session, as
+    /// `ocpp-kit` generates it.
     fn chatter(&mut self) -> Call {
         let version = self.version();
         let names: Vec<&'static str> = match self.dialect {
@@ -762,8 +755,8 @@ impl Hostile {
             }
             return false;
         }
-        // The last reading carries the first one's register, and the first
-        // the last's: every signature still verifies.
+        // The first and the last reading swap registers: every signature still
+        // verifies.
         let (first, last) = (registers[0].clone(), registers[registers.len() - 1].clone());
         set_first_sample(&mut calls[first.0].payload, last.1);
         set_first_sample(&mut calls[last.0].payload, first.1);
@@ -1054,9 +1047,7 @@ fn sentinel(raws: &mut Vec<String>, text: String) -> Value {
     Value::String(format!("RAW⟦{}⟧", raws.len() - 1))
 }
 
-/// `payload` as JSON text, with each sentinel replaced by its raw text — a
-/// number no `f64` holds, a lone surrogate, nesting no serializer would
-/// write.
+/// `payload` as JSON text, with each sentinel replaced by its raw text.
 #[must_use]
 pub fn render_payload(payload: &Value, raws: &[String]) -> String {
     let mut text = payload.to_string();
@@ -1171,8 +1162,8 @@ const DATES: &[&str] = &[
 
 /// Put one hostile text into `value` and name it.
 ///
-/// Raw text a `Value` cannot hold — `1e400`, a lone surrogate, a key twice,
-/// nesting deeper than a serializer recurses — goes into `raws` behind a
+/// Raw text a `Value` cannot hold (`1e400`, a lone surrogate, a key twice,
+/// nesting deeper than a serializer recurses) goes into `raws` behind a
 /// sentinel, and [`render_payload`] puts it in.
 pub fn break_text(rng: &mut Rng, value: &mut Value, raws: &mut Vec<String>) -> &'static str {
     let mut paths = Vec::new();

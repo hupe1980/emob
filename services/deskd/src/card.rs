@@ -3,7 +3,6 @@
 
 use std::sync::Arc;
 
-use axum::extract::State;
 use axum::routing::post;
 use axum::{Json, Router};
 use schemars::JsonSchema;
@@ -14,6 +13,7 @@ use time::OffsetDateTime;
 use crate::Page;
 use crate::api::{Answer, Body, Problem, Writer, valid_reference};
 use crate::fetch::Why;
+use crate::signin::Desk;
 
 pub(crate) fn routes() -> Router<Arc<Page>> {
     Router::new()
@@ -140,12 +140,12 @@ impl CardReview {
     }
 }
 
-fn endpoint(desk: &Page, action: &str) -> String {
+fn endpoint(desk: &Desk, action: &str) -> String {
     format!("{}/v1/empd/cards/{action}", desk.empd.trim_end_matches('/'))
 }
 
 /// Ask the provider for cards with the desk's read credential.
-pub(crate) async fn ask(desk: &Page, query: &Value) -> Result<Cards, Why> {
+pub(crate) async fn ask(desk: &Desk, query: &Value) -> Result<Cards, Why> {
     let mut found: Cards = desk.reader.lookup(&endpoint(desk, "lookup"), query).await?;
     for card in &mut found.items {
         let reference = card.reference.clone();
@@ -156,13 +156,13 @@ pub(crate) async fn ask(desk: &Page, query: &Value) -> Result<Cards, Why> {
 }
 
 /// The one card a reference names.
-pub(crate) async fn one(desk: &Page, reference: &str) -> Result<Card, Problem> {
+pub(crate) async fn one(desk: &Desk, reference: &str) -> Result<Card, Problem> {
     if !valid_reference(reference) {
         return Err(Problem::invalid());
     }
     let mut found = ask(desk, &json!({ "kind": "reference", "value": reference }))
         .await
-        .map_err(|why| Problem::read("empd", why))?
+        .map_err(|why| Problem::asked("empd", why))?
         .items;
     match (found.pop(), found.is_empty()) {
         (None, _) => Err(Problem::not_found()),
@@ -171,11 +171,7 @@ pub(crate) async fn one(desk: &Page, reference: &str) -> Result<Card, Problem> {
     }
 }
 
-async fn preview(
-    State(desk): State<Arc<Page>>,
-    Writer(operator): Writer,
-    Body(asked): Body<Proposal>,
-) -> Answer<CardReview> {
+async fn preview(desk: Desk, _: Writer, Body(asked): Body<Proposal>) -> Answer<CardReview> {
     if !valid_reference(&asked.reference)
         || !reasons(asked.blocked).contains(&asked.reason.as_str())
     {
@@ -183,7 +179,7 @@ async fn preview(
     }
     let review = desk
         .reader
-        .operator_action::<CardReview>(&endpoint(&desk, "preview"), &operator.token, &json!(asked))
+        .act::<CardReview>(&endpoint(&desk, "preview"), &json!(asked))
         .await
         .map_err(|why| Problem::asked("empd", why))?;
     if !review.answers(&asked) {
@@ -194,17 +190,13 @@ async fn preview(
 
 /// The change that took effect. The desk reads the card again on its own: a
 /// failed read after it must not look like a failed change.
-async fn confirm(
-    State(desk): State<Arc<Page>>,
-    Writer(operator): Writer,
-    Body(asked): Body<Confirm>,
-) -> Answer<CardChange> {
+async fn confirm(desk: Desk, _: Writer, Body(asked): Body<Confirm>) -> Answer<CardChange> {
     if !(valid_reference(&asked.operation) && valid_reference(&asked.reference)) {
         return Err(Problem::invalid());
     }
     let change = desk
         .reader
-        .operator_action::<CardChange>(&endpoint(&desk, "confirm"), &operator.token, &json!(asked))
+        .act::<CardChange>(&endpoint(&desk, "confirm"), &json!(asked))
         .await
         .and_then(|change| {
             let answers =

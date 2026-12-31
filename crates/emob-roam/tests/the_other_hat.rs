@@ -1,23 +1,9 @@
-//! The EMP half: a partner's record, re-rated at this side's retail price and
-//! invoiced to a driver.
+//! The EMP half: a partner's record, re-rated at this side's retail price and invoiced to a
+//! driver.
 //!
-//! # Why this test spans four crates
-//!
-//! [OVERVIEW.md] claims the two roles are one platform: the CPO that sells a
-//! session to an eMSP and the eMSP that sells the same session to its driver.
-//! The CPO half is proven by `the_same_session.rs` — one signed session settles
-//! at the same money over three wires. **This is the other half**, and until it
-//! existed the claim rested on a path with no composition test and, underneath
-//! that, on an API that did not exist: `from_ocpi` lands a partner's record
-//! unpriced and nothing re-rated it.
-//!
-//! Doing it by hand — `rate(&retail, &cdr.chargeable()?)` — is the obvious way
-//! and it silently skips every gate the issuing side applies. So the path is
-//! `Cdr::rerated_with`, the same door the CPO's own builder uses, and this
-//! asserts the whole chain: partner document → canonical record → this side's
-//! price → the driver's invoice → the books.
-//!
-//! [OVERVIEW.md]: https://github.com/hupe1980/emob
+//! `the_same_session.rs` covers the CPO half. This is the chain from the partner's document to
+//! the canonical record, this side's price, the driver's invoice and the books. The price comes
+//! from `Cdr::rerated_with`, which applies the same checks as the CPO's builder.
 
 use emob_billing::invoice::{Counterparty, InvoiceBuilder};
 use emob_billing::tax::TaxStatus;
@@ -154,7 +140,7 @@ fn session() -> Session {
     session
 }
 
-/// What the **CPO** charges the provider: 0.49 gross per kWh.
+/// What the CPO charges the provider: 0.49 gross per kWh.
 fn wholesale() -> Tariff {
     Tariff::simple(
         "cpo-ad-hoc".parse().unwrap(),
@@ -165,7 +151,7 @@ fn wholesale() -> Tariff {
     )
 }
 
-/// What the **eMSP** charges its own driver: 0.59 gross per kWh, under a
+/// What the eMSP charges its own driver: 0.59 gross per kWh, under a
 /// contract rather than ad hoc.
 fn retail() -> Tariff {
     Tariff::simple(
@@ -207,7 +193,7 @@ fn point() -> ChargingPoint {
 
 #[test]
 fn a_partners_record_becomes_this_sides_invoice() {
-    // ── 1. The CPO's side, as `the_same_session.rs` already proves ──────────
+    // 1. The CPO's side, as `the_same_session.rs` already proves
     let texts = raw_records();
     let records: Vec<_> = texts
         .iter()
@@ -254,8 +240,8 @@ fn a_partners_record_becomes_this_sides_invoice() {
         .expect("a rated import CDR crosses")
         .into_value_discarding_notes();
 
-    // ── 2. …and this side is the eMSP receiving it ──────────────────────────
-    // The payloads are verified against **our** registry, never the key the
+    // 2. …and this side is the eMSP receiving it
+    // The payloads are verified against our registry, never the key the
     // document carries.
     let payloads = emob_roam::ocpi::cdr::inbound_payloads(&wire);
     let received: Vec<_> = payloads
@@ -285,11 +271,8 @@ fn a_partners_record_becomes_this_sides_invoice() {
         Some("auth-77")
     );
 
-    // ── 3. The eMSP prices it with its **own** retail tariff ───────────────
-    // Through the same door the issuer used, so every gate applies: a retail
-    // tariff not in force, a version the meter says was superseded mid-session,
-    // a duration the signed records do not vouch for, and the clock resolution
-    // under a per-minute fee.
+    // 3. The eMSP prices it with its own retail tariff, with the same checks the issuer's builder
+    //    applies.
     let retail = retail();
     let mine = inbound
         .cdr
@@ -313,14 +296,13 @@ fn a_partners_record_becomes_this_sides_invoice() {
         "the comparison a settlement conversation is about"
     );
 
-    // ── 4. …and the driver's invoice comes out of it ────────────────────────
-    // `[UStG §3g]` does **not** move this leg: the eMSP supplies its own
-    // customer, who consumes what they buy, so the supply is taxed where the
-    // electricity was drawn.
+    // 4. The driver's invoice. `[UStG §3g]` does not move this supply: the eMSP supplies its own
+    //    customer, who consumes the electricity, so it is taxed where it was drawn.
     let crossing = InvoiceBuilder::new(
         "EMP-2026-0001",
         date!(2026 - 07 - 01),
         (date!(2026 - 06 - 01), date!(2026 - 06 - 30)),
+        emob_core::TimeZone::new("Europe/Berlin").unwrap(),
         Counterparty::new(
             "Nederlandse Mobiliteit",
             "Amsterdam",
@@ -351,7 +333,7 @@ fn a_partners_record_becomes_this_sides_invoice() {
             .all(emob_billing::InvoiceLine::reconciles)
     );
 
-    // …and the books balance on the eMSP's own side.
+    // The books balance on the eMSP's own side.
     let books = emob_billing::postings::postings_for(&invoice);
     assert!(books.balances(), "{books:?}");
     assert_eq!(books.debits().to_string(), "17.41 EUR");
@@ -369,9 +351,7 @@ fn a_partners_record_becomes_this_sides_invoice() {
 
 #[test]
 fn re_rating_a_partners_record_applies_the_gates_the_issuer_applied() {
-    // The reason `rerated_with` exists rather than leaving the composition to a
-    // caller. `rate(&retail, &cdr.chargeable()?)` is the obvious way to do it
-    // and it skips all four gates — silently, on every record.
+    // `rate(&retail, &cdr.chargeable()?)` would skip the checks that `rerated_with` makes.
     let texts = raw_records();
     let records: Vec<_> = texts
         .iter()
@@ -390,8 +370,8 @@ fn re_rating_a_partners_record_applies_the_gates_the_issuer_applied() {
         .build()
         .unwrap();
 
-    // A retail tariff that was not in force when the session ran did not price
-    // it, whatever its numbers say `[AFIR Art. 5(4)]`.
+    // A retail tariff that was not in force when the session ran does not price it
+    // `[AFIR Art. 5(4)]`.
     let future = retail().valid_between(Some(at(45)), None);
     assert!(matches!(
         issued.rerated_with(&future),
@@ -414,8 +394,7 @@ fn re_rating_a_partners_record_applies_the_gates_the_issuer_applied() {
         Err(emob_cdr::CdrError::DurationNotBillable { .. })
     ));
 
-    // …and a tariff change the meter signed inside the session contradicts any
-    // single price, including this side's.
+    // A tariff change the meter signed inside the session contradicts any single price.
     let mut changed = issued.clone();
     changed.evidence.as_mut().unwrap().tariff_changes = vec![at(15)];
     assert!(matches!(

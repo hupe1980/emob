@@ -512,23 +512,40 @@ export function Refusal<I, O>({
   says?: ComponentProps<typeof Failure>["says"];
   check?: { words: string; go: () => void };
 }) {
-  const { problem, sent } = act;
+  const { problem } = act;
   if (!problem) return null;
   return (
     <Failure problem={problem} says={says}>
       {problem.code === "unconfirmed" && (
         <Row>
           {check && <Button onClick={check.go}>{check.words}</Button>}
-          {sent !== undefined && (
-            <Button icon="renew" onClick={() => void act.run(sent)}>
-              {t.problems.same}
-            </Button>
-          )}
+          <Button icon="renew" onClick={act.repeat}>
+            {t.problems.same}
+          </Button>
         </Row>
       )}
     </Failure>
   );
 }
+
+/** Back from a review to its form. The confirmation of the old review goes with it. */
+export const Revise = ({
+  review,
+  confirm,
+}: {
+  review: { reset: () => void };
+  confirm: { busy: boolean; reset: () => void };
+}) => (
+  <Button
+    disabled={confirm.busy}
+    onClick={() => {
+      confirm.reset();
+      review.reset();
+    }}
+  >
+    {t.common.change}
+  </Button>
+);
 
 /** What is missing from what is shown. */
 export const Partial = ({ children }: { children: ReactNode }) => (

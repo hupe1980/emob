@@ -133,6 +133,8 @@ impl Credit {
 pub(super) struct Credits {
     /// What was credited on each handed-over line.
     lines: BTreeMap<String, Decimal>,
+    /// A re-closed month's line, and the one whose credits it carries.
+    carried: BTreeMap<String, String>,
     reviews: BTreeMap<String, Credit>,
     /// By the handover that sends it.
     handovers: BTreeMap<String, String>,
@@ -143,6 +145,12 @@ impl Credits {
         self.lines.get(line).copied().unwrap_or_default()
     }
 
+    pub(super) fn carry(&mut self, line: &str, from: &super::Carried) {
+        let amount: Decimal = from.amount.parse().unwrap_or_default();
+        *self.lines.entry(line.to_owned()).or_default() += amount;
+        self.carried.insert(line.to_owned(), from.line.clone());
+    }
+
     /// What the credit line `reference` takes back, if it is one.
     pub(super) fn amount(&self, reference: &str) -> Option<Decimal> {
         self.reviews
@@ -151,10 +159,15 @@ impl Credits {
             .map(Credit::amount)
     }
 
-    /// The approved withdrawal's credits on `line`, if any.
+    /// The approved withdrawal's credit on `line`, or on the line of an
+    /// earlier close whose credits it carries.
     pub(super) fn of_withdrawal(&self, line: &str, agreement: &str) -> Option<&Credit> {
+        let earlier: Vec<&str> = std::iter::successors(Some(line), |line| {
+            self.carried.get(*line).map(String::as_str)
+        })
+        .collect();
         self.reviews.values().find(|credit| {
-            credit.line() == line
+            earlier.contains(&credit.line())
                 && credit
                     .withdrawal
                     .as_ref()
@@ -188,6 +201,25 @@ impl Ledger {
 fn handover_reference(line: &handover::Line) -> String {
     let tag = line.reference.rsplit('/').next().unwrap_or_default();
     format!("credit/{}/{}/{tag}", line.account, line.period)
+}
+
+/// The handover a credit makes due.
+fn handover_of(
+    line: &handover::Line,
+    revision: u32,
+    at: time::OffsetDateTime,
+) -> crate::handover::Due {
+    crate::handover::Due {
+        reference: handover_reference(line),
+        account: line.account.clone(),
+        kind: crate::handover::Kind::Credit,
+        period: Some(line.period.clone()),
+        revision: Some(revision),
+        valid_from: None,
+        holder_digest: None,
+        receivable: None,
+        at,
+    }
 }
 
 /// Review or confirm one credit. `purpose` separates the tokens of a finance
@@ -277,16 +309,7 @@ pub(super) fn decide<J: Journal>(
         return Err(StatusCode::CONFLICT);
     }
     let at = (owner.clock)();
-    let due = crate::handover::Due {
-        reference: handover_reference(&negative),
-        account: choice.account.clone(),
-        kind: crate::handover::Kind::Credit,
-        period: Some(choice.period.clone()),
-        revision: Some(month.revision),
-        valid_from: None,
-        holder_digest: None,
-        at,
-    };
+    let due = handover_of(&negative, month.revision, at);
     let credit = Credit {
         actor: actor.clone(),
         choice,
@@ -355,6 +378,8 @@ async fn lookup<J: Journal>(
         .lines
         .iter()
         .zip(ledger.standing(month))
+        // Energy fed back is a credit already: there is nothing to take off it.
+        .filter(|(_, (line, _))| line.gross >= Decimal::ZERO)
         .skip((req.page as usize).saturating_mul(50));
     let lines = rows
         .by_ref()

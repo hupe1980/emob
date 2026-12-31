@@ -1,19 +1,17 @@
 //! A journal on an object store, and the lease that says which instance writes.
 //!
-//! factlog's object journal writes one create-only segment per append, so the
-//! store itself decides the one writer: an instance that opens the journal
-//! claims the next segment, and the previous writer's next append is refused as
+//! factlog's object journal writes one create-only segment per append, so the store
+//! itself decides the one writer: an instance that opens the journal claims the next
+//! segment, and the previous writer's next append is refused as
 //! [deposed](super::JournalError::Deposed). The chain never forks and nothing
-//! acknowledged is lost — that is safety, and it needs no lease.
+//! acknowledged is lost, with or without the lease.
 //!
-//! What the lease adds is **liveness**: an instance that finds the lease
-//! renewed within [`Lease::TIMEOUT`] stays a standby instead of deposing a
-//! healthy writer, and one that finds it stale takes over. A wrong reading
-//! costs one deposed writer, never a second chain.
+//! The lease keeps a healthy writer in place: an instance that finds it renewed within
+//! [`Lease::TIMEOUT`] stays a standby, and one that finds it stale takes over.
 //!
-//! The object journal is async and [`super::Journal`] is not, so the journal
-//! runs on a thread of its own with a single-threaded runtime; an append waits
-//! for the store's acknowledgement the way a file append waits for `fsync`.
+//! The object journal is async and [`super::Journal`] is not, so the journal runs on a
+//! thread of its own with a single-threaded runtime; an append waits for the store's
+//! acknowledgement the way a file append waits for `fsync`.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -186,8 +184,8 @@ pub(super) fn open(
 }
 
 impl Backing for Thread {
-    fn append(&mut self, fact: factlog::Fact) -> Result<factlog::Head, factlog::Error> {
-        self.call(move |r| r.runtime.block_on(r.journal.append(fact)))
+    fn append(&mut self, facts: Vec<factlog::Fact>) -> Result<factlog::Head, factlog::Error> {
+        self.call(move |r| r.runtime.block_on(r.journal.append_all(facts)))
     }
 
     fn records(&mut self) -> Result<Vec<factlog::Record>, factlog::Error> {

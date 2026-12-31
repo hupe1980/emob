@@ -1,44 +1,11 @@
 //! The invoice, as bookkeeping.
 //!
-//! # Why this crate names roles and not accounts
+//! [`postings_for`] produces [`Posting`]s addressed by [`Role`], not by account: which
+//! account a role is, is the operator's chart (SKR03 and SKR04 already differ). The entry
+//! balances by construction ([`Postings::balances`]).
 //!
-//! An invoice moves three things: a receivable comes into existence, revenue is
-//! earned, and — where the supply is taxed — VAT becomes payable to a tax
-//! authority. Which *accounts* those are is an operator's decision. SKR03 and
-//! SKR04 disagree about the numbers, an operator with an IFRS group reporting
-//! line disagrees with both, and a domain crate that shipped a chart of accounts
-//! would be telling a finance department how to keep its books.
-//!
-//! So this produces [`Posting`]s addressed by [`Role`]. The arithmetic — which
-//! side, how much, and that the two sides are equal — is here, because that is
-//! the part that can be wrong.
-//!
-//! # Balanced before anything is mapped
-//!
-//! [`Postings::balances`] holds by construction and is asserted anyway. A ledger
-//! would refuse an unbalanced entry, but it would refuse it after the account
-//! mapping, where the diagnostic is about an account id and not about an
-//! invoice — and the fault, if there ever is one, is this module's.
-//!
-//! # And the ledger is a service's
-//!
-//! There is no bridge here into a bookkeeping engine. Posting into a journal
-//! needs a **journal** — accounts, a calendar, a policy, a database — none of
-//! which can live in a crate that promises to read no clock. `mako` declares
-//! `doubleentry` in the manifest of its bookkeeping service, and in no crate;
-//! `billd` is where it belongs here.
-//!
-//! Nor is it only layering: `doubleentry` salts a memo from the OS random
-//! source, which a crate that promises replay may not call. `just purity`
-//! greps this workspace's source and cannot see into a dependency, so that
-//! promise is kept by what the manifests do not declare as much as by what the
-//! code does not call.
-//!
-//! What crosses the seam is [`Postings`]: a currency, a booking date, and a
-//! balanced set of role-addressed movements. A service maps [`Role`] onto its
-//! own chart, and a role its chart cannot place is a refusal rather than a
-//! dropped posting — a dropped posting is an entry that does not balance and a
-//! trial balance that is quietly wrong.
+//! A service maps each [`Role`] onto its chart and posts to its own ledger. Refuse a role
+//! the chart cannot place: a dropped posting leaves an entry that does not balance.
 
 use emob_core::{Currency, Money};
 use rust_decimal::Decimal;
@@ -48,9 +15,7 @@ use crate::tax::VatCategory;
 
 /// What an account is *for*, on a charging invoice.
 ///
-/// Four roles, which is the whole of what issuing one moves. A payment, a
-/// write-off and a partner settlement move others, and they are not this
-/// document's postings.
+/// These are what issuing an invoice moves. A payment or a write-off moves others.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
@@ -59,30 +24,15 @@ pub enum Role {
     Receivable,
     /// Revenue from delivered energy.
     EnergyRevenue,
-    /// Revenue from time — a charging-time rate, an occupancy fee, a session
-    /// fee, a minimum charge.
-    ///
-    /// Kept apart from energy because the two are different supplies for
-    /// accounting even where one invoice carries both, and an operator that
-    /// cannot see the split cannot answer what its occupancy fees earned.
+    /// Revenue from time: a charging-time rate, an occupancy fee, a session fee, a
+    /// minimum charge. Kept apart from energy, so an operator can see what each earned.
     ServiceRevenue,
     /// VAT owed to **one** tax authority, at one rate.
     ///
-    /// # Two fields, because a liability has a creditor
-    ///
-    /// The rate is here because an operator posts 19 % and 7 % to different
-    /// accounts and a role that could not say which would collapse them. The
-    /// **place of supply** is here for the sharper version of the same reason: a
-    /// VAT liability is owed to a named tax authority, and a document may now
-    /// carry two.
-    ///
-    /// C-60/23 is what makes that ordinary rather than exotic. A German
-    /// provider's monthly fee to a private driver is taxed in Germany
-    /// `[UStG §3a(1)]` while the electricity beside it is taxed where it was
-    /// drawn `[UStG §3g]`, so one invoice can owe 19 % in two countries — and
-    /// where the two rates happen to be equal, a role keyed on the rate alone
-    /// posts them to one account and an operator files one of them in the wrong
-    /// country (D270).
+    /// The place of supply is part of the role because one document can owe VAT in two
+    /// countries: a German provider's monthly fee to a private driver is taxed in Germany
+    /// `[UStG §3a(1)]`, the electricity beside it where it was drawn. Two countries can
+    /// have the same rate, so the rate alone does not tell them apart.
     VatPayable {
         /// The rate, as a percentage.
         rate: Decimal,
@@ -183,35 +133,19 @@ impl Postings {
 
 /// The postings an invoice makes.
 ///
-/// Debit the receivable with the amount due (BT-115); credit revenue with the
-/// taxable amount and any stated rounding (BT-114), split between energy and
-/// everything else; credit VAT with the tax.
+/// Debit the receivable with the amount due (BT-115); credit revenue with the taxable
+/// amount and any stated rounding (BT-114), split between energy and everything else;
+/// credit VAT with the tax.
 ///
-/// # The revenue is the **taxable** amount, not the line total
+/// The revenue is the **taxable** amount (BT-109), not the line total (BT-106): a
+/// tariff's minimum or maximum is a document level charge or allowance
+/// ([`DocumentAdjustment`]). Each moves the role of the largest line of the record it
+/// belongs to, the choice [`emob_tariff::Adjustment::vat`] makes about the rate, or
+/// service revenue where the record has no lines. A reduction is a **debit** to that
+/// role, not a negative credit.
 ///
-/// A tariff's minimum or maximum is a document level charge or allowance rather
-/// than a line (see [`DocumentAdjustment`]), so `BT-106` and `BT-109` are two
-/// different figures the moment a bound moves a session. Booking the lines
-/// would credit revenue the invoice does not demand: a session capped at ten
-/// euros whose lines come to twelve would show twelve of revenue against ten of
-/// receivable, and the entry would not balance at all.
-///
-/// So each adjustment moves the revenue it belongs to, and which role that is
-/// follows the largest line by amount **of the record the bound belongs to** —
-/// the same choice [`emob_tariff::Adjustment::vat`] makes about the rate, at the
-/// same scope: a bound is economically more of whatever *that session* mostly
-/// was (D214). With no lines at all — a driver who plugged in, drew nothing and
-/// owes a minimum — it is service revenue.
-/// A reduction is posted as a **debit** to that role rather than as a negative
-/// credit, so a journal reads it the way an accountant would write it.
-///
-/// # Under a reverse charge there is no tax posting
-///
-/// …and that is the point of deciding the treatment before the books rather
-/// than after. `[UStG §13b]` moves the liability to the recipient, so the
-/// supplier's own VAT account never moves — a platform that posts 19 % here and
-/// removes it from the invoice has books that disagree with the document it
-/// sent.
+/// Under a reverse charge there is no tax posting: the liability is the recipient's
+/// `[UStG §13b]`.
 ///
 /// [`DocumentAdjustment`]: crate::invoice::DocumentAdjustment
 #[must_use]
@@ -271,10 +205,7 @@ pub fn postings_for(invoice: &Invoice) -> Postings {
     }
 
     for subtotal in &invoice.tax {
-        // A VAT liability has a rate by definition, and the one category that
-        // states none — `O`, outside the scope — has no liability to post
-        // either. The two conditions are the same fact seen twice, and the
-        // `let Some` is what makes that structural rather than remembered.
+        // The category without a rate, `O`, has no liability to post either.
         if let Some(rate) = subtotal.rate
             && subtotal.category == VatCategory::Standard
             && !subtotal.tax.is_zero()
@@ -290,12 +221,7 @@ pub fn postings_for(invoice: &Invoice) -> Postings {
         }
     }
 
-    // A credit note reverses the entry. Every side flips and no amount changes,
-    // which is the same arithmetic an accountant writes and the reason EN 16931
-    // states a credit note's figures as positive: the direction is the document
-    // type, here and there (D229). Booking a `Stornorechnung` the same way as
-    // the invoice it cancels doubles the revenue and the VAT liability, and the
-    // books then disagree with the two documents that were sent.
+    // A credit note reverses the entry: every side flips and no amount changes.
     if invoice.kind.is_credit_note() {
         for posting in &mut postings {
             posting.side = match posting.side {
@@ -328,20 +254,11 @@ fn revenue(invoice: &Invoice, is_energy: bool) -> Decimal {
         .sum()
 }
 
-/// Whether the largest line by amount **of one record** is an energy line —
-/// which role that record's document level adjustment belongs to.
+/// Whether the largest line by amount **of one record** is an energy line, which decides
+/// the role of that record's document level adjustment.
 ///
-/// The scope is the record because the bound is: `[OCPI 2.3.0 §Tariff]` states a
-/// minimum or maximum on the tariff that priced one session, and
-/// `DocumentAdjustment::cdr` names which. Asked of the whole document instead, a
-/// month of energy sessions plus one pure-occupancy session that hit a minimum
-/// books that minimum to **energy revenue** — while its VAT comes off the
-/// occupancy line, because [`emob_tariff::Adjustment::vat`] asks per session
-/// (D214).
-///
-/// `false` where the record has no lines at all — a driver who plugged in, drew
-/// nothing and owes a minimum — because there was no energy for the bound to be
-/// more of.
+/// Asked per record, because a tariff's bound applies to one session
+/// `[OCPI 2.3.0 §Tariff]`. `false` where the record has no lines.
 fn dominant_is_energy(invoice: &Invoice, cdr: &emob_cdr::CdrKey) -> bool {
     invoice
         .lines
@@ -409,10 +326,6 @@ mod tests {
             authorization_reference: None,
             clock: emob_core::ClockResolution::conforming(),
             // The record's own periods are the ones the price was rated from.
-            // They used to be a single charging period covering the whole hour
-            // while the cost charged half an hour of *occupancy* — which the
-            // record accounted none of, and which `emob_cdr::validate` blocks
-            // and `InvoiceBuilder` now refuses (D232).
             periods: vec![
                 ChargingPeriod {
                     quarter_hour: QuarterHour::containing(at(0)),
@@ -433,12 +346,8 @@ mod tests {
             ],
             total_energy: Energy::from_kwh(dec("29.500")).unwrap(),
             direction: Direction::Import,
-            // Signed, because `[MessEG §33]` lets a measured value be used in
-            // German commercial dealings only where it is traceable to the
-            // measurement, and requires an invoice resting on one to be
-            // checkable by the person it is addressed to. Every fixture here
-            // bills German kilowatt-hours, so every one of them needs a record
-            // behind it (D232).
+            // Signed, because a German invoice resting on measured values has to be
+            // checkable `[MessEG §33]`.
             evidence: Some(emob_cdr::EvidenceRef {
                 encoding_method: "OCMF".into(),
                 payload_digests: vec![[1u8; 32]],
@@ -462,6 +371,7 @@ mod tests {
             "R-1",
             date!(2026 - 07 - 01),
             (date!(2026 - 06 - 01), date!(2026 - 06 - 30)),
+            emob_core::TimeZone::new("Europe/Berlin").unwrap(),
             Counterparty::new(
                 "CPO",
                 "Musterstadt",
@@ -532,12 +442,8 @@ mod tests {
             }],
             total_energy: energy,
             direction: Direction::Import,
-            // Signed, because `[MessEG §33]` lets a measured value be used in
-            // German commercial dealings only where it is traceable to the
-            // measurement, and requires an invoice resting on one to be
-            // checkable by the person it is addressed to. Every fixture here
-            // bills German kilowatt-hours, so every one of them needs a record
-            // behind it (D232).
+            // Signed, because a German invoice resting on measured values has to be
+            // checkable `[MessEG §33]`.
             evidence: Some(emob_cdr::EvidenceRef {
                 encoding_method: "OCMF".into(),
                 payload_digests: vec![[1u8; 32]],
@@ -561,6 +467,7 @@ mod tests {
             "R-2",
             date!(2026 - 07 - 01),
             (date!(2026 - 06 - 01), date!(2026 - 06 - 30)),
+            emob_core::TimeZone::new("Europe/Berlin").unwrap(),
             Counterparty::new(
                 "CPO",
                 "Musterstadt",
@@ -578,10 +485,8 @@ mod tests {
 
     #[test]
     fn a_capped_session_still_balances_and_the_cap_comes_off_the_revenue_it_belongs_to() {
-        // A cap is a document level allowance rather than a line, so BT-106 and
-        // BT-109 are two different figures the moment one moves a session.
-        // Booking the lines would credit twelve euros of revenue against ten of
-        // receivable, and the entry would not balance at all.
+        // A cap is an allowance, so BT-106 and BT-109 differ. Booking the lines would
+        // credit twelve euros of revenue against ten of receivable.
         let invoice = bounded(None, Some(dec("10.00")), "29.500");
         assert_eq!(invoice.line_total().to_string(), "12.15 EUR");
         assert_eq!(invoice.taxable_total().to_string(), "8.40 EUR");
@@ -607,11 +512,9 @@ mod tests {
 
     #[test]
     fn a_minimum_on_a_session_that_delivered_nothing_is_its_own_line() {
-        // The load-bearing minimum-charge case: a driver plugged in, drew
-        // nothing and owes the minimum. There is no priced dimension for a
-        // document level charge to sit beside, and `BR-16` requires an invoice
-        // to have at least one line — so the bound is the line, and it is a
-        // per-session fee, which the books read as service revenue.
+        // A driver plugged in, drew nothing and owes the minimum. `BR-16` requires at
+        // least one line, so the bound is the line, and the books read it as service
+        // revenue.
         let invoice = bounded(Some(dec("5.95")), None, "0");
         assert_eq!(invoice.lines.len(), 1, "{:?}", invoice.lines);
         assert!(
@@ -727,12 +630,8 @@ mod tests {
             periods: cdr_periods,
             total_energy: energy,
             direction: Direction::Import,
-            // Signed, because `[MessEG §33]` lets a measured value be used in
-            // German commercial dealings only where it is traceable to the
-            // measurement, and requires an invoice resting on one to be
-            // checkable by the person it is addressed to. Every fixture here
-            // bills German kilowatt-hours, so every one of them needs a record
-            // behind it (D232).
+            // Signed, because a German invoice resting on measured values has to be
+            // checkable `[MessEG §33]`.
             evidence: Some(emob_cdr::EvidenceRef {
                 encoding_method: "OCMF".into(),
                 payload_digests: vec![[1u8; 32]],
@@ -755,17 +654,10 @@ mod tests {
 
     #[test]
     fn a_bound_is_booked_against_its_own_record_and_not_against_the_month() {
-        // Twenty-nine kilowatt-hours in one session, and a second session that
-        // delivered nothing and sat there for half an hour under a cap. Energy
-        // dominates the *document* by a wide margin; the capped record is pure
-        // occupancy.
-        //
-        // Asked of the document — which this did — the cap comes off **energy
-        // revenue**, for a session that delivered no energy. And the same
-        // bound's VAT rate came from the occupancy line, because
-        // `emob_tariff::Adjustment::vat` asks per session: one question, two
-        // scopes, two crates. Every fixture was a single-record invoice, which
-        // is the only shape where the two agree (D214).
+        // Twenty-nine kilowatt-hours in one session, and a second session that delivered
+        // nothing and sat there for half an hour under a cap. Energy dominates the
+        // document; the capped record is pure occupancy, so the cap comes off service
+        // revenue.
         let energy_session = record_for("c-e", "29.500", 0, None, None);
         let parked_session = record_for("c-p", "0", 30, None, Some(dec("1.00")));
 
@@ -773,6 +665,7 @@ mod tests {
             "R-2",
             date!(2026 - 07 - 01),
             (date!(2026 - 06 - 01), date!(2026 - 06 - 30)),
+            emob_core::TimeZone::new("Europe/Berlin").unwrap(),
             Counterparty::new(
                 "CPO",
                 "Musterstadt",

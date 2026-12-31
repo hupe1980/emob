@@ -1,20 +1,17 @@
-//! `driver-tariff.v1` — a tariff as a seller imports it instead of typing it
-//! (spec 016, asked for by esales).
+//! `driver-tariff.v1`: a tariff as a seller imports it instead of typing it.
 //!
-//! A system that sells a driver contract — a web shop, a fleet portal, the
-//! sibling `esales` — should hold a reference to the tariff, not a copy of its
-//! price. So each version is one JSON document at a stable, versioned
-//! address:
+//! A system that sells a driver contract, such as a web shop or a fleet portal, holds a
+//! reference to the tariff, not a copy of its price. Each version is one JSON document at
+//! a stable address:
 //!
 //! - `GET /v1/driver-tariffs/{id}`: the version in force at request time.
-//! - `GET /v1/driver-tariffs/{id}/{version}`: that version while it is retained in the history. A
-//!   contract sold on it refers to its exact fingerprint.
+//! - `GET /v1/driver-tariffs/{id}/{version}`: that version while it is retained in the
+//!   history. A contract sold on it refers to its exact fingerprint.
 //!
-//! Every figure in it is `emob-tariff`'s: the components with their unit and
-//! basis, the lines a driver must be shown, worked totals rated by the
-//! function that bills, and the tariff itself as `emob-tariff` serialises it,
-//! so a seller can recompute any session to the last digit. Public, and with
-//! nothing about any customer in it. The schema is
+//! Every figure in it is `emob-tariff`'s: the components with their unit and basis, the
+//! lines a driver must be shown, worked totals rated by the function that bills, and the
+//! tariff itself as `emob-tariff` serialises it, so a seller can recompute any session to
+//! the last digit. It is public and holds nothing about any customer. The schema is
 //! `schemas/driver-tariff.v1.json`.
 
 use std::sync::{Arc, Mutex};

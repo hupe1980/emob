@@ -1,5 +1,5 @@
 //! A session lives as long as the provider lets it: refresh, key rotation,
-//! the caps, and the page when the provider is gone (SR-439, SR-440, SR-441).
+//! the caps, and the page when the provider is gone.
 mod support;
 
 use std::time::{Duration, Instant};
@@ -76,7 +76,7 @@ async fn a_new_key_is_one_fetch_and_a_withdrawn_one_is_trusted_no_longer_than_th
         assert_eq!(f.idp.asked().keys, 2);
     }
 
-    // The provider publishes the key no longer: the cache trusts it for its hour.
+    // The provider no longer publishes the key: the cache trusts it for its hour.
     f.idp.retire();
     f.advance(3599);
     let mut browser = Browser::default();

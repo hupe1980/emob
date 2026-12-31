@@ -6,8 +6,9 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use emob_service::webhook;
+use rust_decimal::Decimal;
 use serde_json::{Value, json};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 /// One request it took.
@@ -34,6 +35,13 @@ pub(super) struct Konto {
     answers: Arc<Mutex<VecDeque<Answer>>>,
     pages: Arc<Mutex<VecDeque<(u16, String)>>>,
     asked: Arc<Mutex<Vec<String>>>,
+    booked: Arc<Mutex<BTreeMap<String, Booked>>>,
+}
+
+/// An invoice in its books.
+struct Booked {
+    content: Value,
+    cancelled_by: Option<String>,
 }
 
 fn invalid(urn: &str, document: &Value) -> Option<String> {
@@ -55,6 +63,7 @@ impl Konto {
             .route("/v1/accounts/{account}/holder", axum::routing::post(holder))
             .route("/v1/events", axum::routing::post(events))
             .route("/v1/feed", axum::routing::get(feed))
+            .route("/v1/receivables", axum::routing::post(receivables))
             .with_state(konto.clone());
         tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
         konto
@@ -95,6 +104,107 @@ impl Konto {
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
         panic!("{count} requests never came: {:#?}", self.seen());
+    }
+
+    /// What it holds a partner to owe, over all invoices it booked.
+    pub(super) fn owed(&self) -> Decimal {
+        self.booked
+            .lock()
+            .unwrap()
+            .values()
+            .map(|b| decimal(&b.content["gross"]))
+            .sum()
+    }
+
+    /// Book `invoice` by konto's rules, or say why not.
+    fn book(&self, invoice: &Value) -> Result<StatusCode, (u16, &'static str, String)> {
+        let no = |code, why: String| Err((422, code, why));
+        let number = invoice["number"].as_str().unwrap_or_default().to_owned();
+        let known = [
+            "number",
+            "digest",
+            "account",
+            "issue_date",
+            "due_date",
+            "items",
+            "gross",
+            "mandate",
+            "cancels",
+        ];
+        for field in invoice.as_object().unwrap().keys() {
+            if !known.contains(&field.as_str()) {
+                return no("invalid_request", format!("unknown field {field}"));
+            }
+        }
+        let digest = invoice["digest"].as_str().unwrap_or_default();
+        let hex = digest.strip_prefix("sha256:").unwrap_or(digest);
+        if hex.len() != 64 || number.is_empty() || number.len() > 64 {
+            return no("invalid_id", format!("{number} {digest}"));
+        }
+        if invoice["due_date"].as_str() < invoice["issue_date"].as_str() {
+            return no("due_before_issue", number);
+        }
+        let mut groups: BTreeMap<(String, Decimal), (Decimal, Decimal, i64)> = BTreeMap::new();
+        for item in invoice["items"].as_array().unwrap() {
+            let contract = item["contract"].as_str().unwrap();
+            if !contract.starts_with("emob:") {
+                return Err((403, "foreign_contract", contract.to_owned()));
+            }
+            let (rate, net, tax) = (
+                decimal(&item["rate"]),
+                decimal(&item["net"]),
+                decimal(&item["tax"]),
+            );
+            let category = item["category"].as_str().unwrap();
+            let taxed = category == "S";
+            if !["S", "Z", "E", "AE", "O"].contains(&category)
+                || taxed != (rate > Decimal::ZERO)
+                || (!taxed && !tax.is_zero())
+                || net.scale() > 2
+                || tax.scale() > 2
+            {
+                return no("invalid_amount", item.to_string());
+            }
+            let group = groups.entry((category.to_owned(), rate)).or_default();
+            *group = (group.0 + net, group.1 + tax, group.2 + 1);
+        }
+        for ((_, rate), (net, tax, items)) in &groups {
+            if (tax - net * rate / Decimal::ONE_HUNDRED).abs() > Decimal::new(*items, 2) {
+                return no("invalid_amount", format!("{rate} % of {net} is not {tax}"));
+            }
+        }
+        let sum: Decimal = groups.values().map(|(net, tax, _)| net + tax).sum();
+        if sum != decimal(&invoice["gross"]) || sum.is_zero() {
+            return no("invalid_amount", format!("the items add up to {sum}"));
+        }
+        let mut booked = self.booked.lock().unwrap();
+        if let Some(held) = booked.get(&number) {
+            return if held.content == *invoice {
+                Ok(StatusCode::OK)
+            } else {
+                no("duplicate_id", number)
+            };
+        }
+        if let Some(original) = invoice["cancels"].as_str() {
+            let Some(held) = booked.get_mut(original) else {
+                return Err((404, "not_booked", original.to_owned()));
+            };
+            if held.cancelled_by.is_some()
+                || !held.content["cancels"].is_null()
+                || legs(&held.content, Decimal::ONE) != legs(invoice, Decimal::NEGATIVE_ONE)
+            {
+                return no("cancellation_mismatch", original.to_owned());
+            }
+            held.cancelled_by = Some(number.clone());
+        }
+        booked.insert(
+            number,
+            Booked {
+                content: invoice.clone(),
+                cancelled_by: None,
+            },
+        );
+        Ok(StatusCode::CREATED)
     }
 
     fn take(&self, path: String, id: &str, body: &Bytes, checked: Option<String>) -> Response {
@@ -145,6 +255,60 @@ async fn holder(
         invalid(billd::handover::ACCOUNT_HOLDER, &document)
     };
     konto.take(format!("accounts/{account}/holder"), key, &body, checked)
+}
+
+fn decimal(value: &Value) -> Decimal {
+    value.as_str().unwrap().parse().unwrap()
+}
+
+/// The account and the signed amounts of an invoice.
+fn legs(invoice: &Value, sign: Decimal) -> Vec<(String, Decimal, Decimal)> {
+    let mut legs: Vec<_> = invoice["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| {
+            (
+                format!(
+                    "{}/{}/{}/{}/{}",
+                    invoice["account"],
+                    item["contract"],
+                    item["section"],
+                    item["category"],
+                    item["rate"]
+                ),
+                decimal(&item["net"]) * sign,
+                decimal(&item["tax"]) * sign,
+            )
+        })
+        .collect();
+    legs.sort();
+    legs
+}
+
+async fn receivables(State(konto): State<Konto>, headers: HeaderMap, body: Bytes) -> Response {
+    assert_eq!(headers["authorization"], format!("Bearer {KONTO_TOKEN}"));
+    let invoice: Value = serde_json::from_slice(&body).unwrap();
+    let scripted = !konto.answers.lock().unwrap().is_empty();
+    let number = invoice["number"].as_str().unwrap_or_default().to_owned();
+    let taken = konto.take("receivables".to_owned(), &number, &body, None);
+    if scripted {
+        return taken;
+    }
+    match konto.book(&invoice) {
+        Ok(status) => status.into_response(),
+        Err((status, code, detail)) => (
+            StatusCode::from_u16(status).unwrap(),
+            json!({
+                "type": format!("urn:konto:refusal:{code}"),
+                "title": code,
+                "status": status,
+                "detail": detail,
+            })
+            .to_string(),
+        )
+            .into_response(),
+    }
 }
 
 async fn events(State(konto): State<Konto>, headers: HeaderMap, body: Bytes) -> Response {

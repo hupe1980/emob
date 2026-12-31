@@ -1,15 +1,11 @@
-// The JSON paths of the Mobilithek's published reference instances.
+// The JSON paths of the Mobilithek's published reference instances: the two example
+// documents shipped with `[DATEX-II-Profil]` version 01-00-00, revision 2 of 10.04.2026,
+// with array indices collapsed to `[]`.
 //
-// Derived mechanically from the two example documents shipped with
-// `[DATEX-II-Profil]` version 01-00-00, revision 2 of 10.04.2026, with array
-// indices collapsed to `[]` so a path names a shape rather than an occurrence.
-// Included by `the_profile.rs`, which asserts that everything this crate emits
-// appears here.
-//
-// Regenerating: take the two `*_rev2.json` files from
+// To regenerate, take the two `*_rev2.json` files from
 // `Releases/Version 01-00-00/Schema und Beispiele` in
-// <https://github.com/MobilithekDE/AFIR-DATEX-II-Recharging-Profil> and list
-// every path in them.
+// <https://github.com/MobilithekDE/AFIR-DATEX-II-Recharging-Profil> and list every path
+// in them.
 
 /// Every path in `EnergyInfrastructureTablePublication_rev2.json`.
 const TABLE_PATHS: [&str; 506] = [

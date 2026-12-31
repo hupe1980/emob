@@ -14,21 +14,25 @@
   {%- set meta_type = "website" %}
   {%- set meta_url = section.permalink %}
 {%- else %}
-  {%- set meta_title = config.title ~ " — " ~ config.extra.tagline %}
+  {%- set meta_title = config.title ~ " · " ~ config.extra.tagline %}
   {%- set meta_desc = config.description %}
   {%- set meta_type = "website" %}
-  {%- set meta_url = config.base_url %}
+  {%- set meta_url = config.base_url ~ "/" %}
 {%- endif %}
 <title>{{ meta_title }}</title>
 <meta name="description" content="{{ meta_desc }}">
+{%- if page is defined or section is defined %}
 <link rel="canonical" href="{{ meta_url }}">
+<meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1">
+{%- else %}
+<meta name="robots" content="noindex">
+{%- endif %}
 {%- if page is defined and page.extra.csp %}
 <meta http-equiv="Content-Security-Policy" content="{{ page.extra.csp }}">
 {%- endif %}
 <meta name="color-scheme" content="light dark">
 <meta name="theme-color" content="#b8410f" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#0f1216" media="(prefers-color-scheme: dark)">
-<meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1">
 
 <meta property="og:site_name" content="{{ config.title }}">
 <meta property="og:locale" content="en_GB">
@@ -39,7 +43,7 @@
 <meta property="og:image" content="{{ get_url(path='og.png') }}">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="emob — the open-source e-mobility operating stack">
+<meta property="og:image:alt" content="emob, open source, Rust: a value that does not verify does not bill">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="{{ meta_title }}">
 <meta name="twitter:description" content="{{ meta_desc }}">
@@ -47,7 +51,6 @@
 
 <link rel="icon" href="{{ get_url(path='favicon.svg') }}" type="image/svg+xml">
 <link rel="sitemap" type="application/xml" href="{{ get_url(path='sitemap.xml') }}">
-<link rel="alternate" type="application/atom+xml" title="{{ config.title }}" href="{{ get_url(path='atom.xml') }}">
 {% block schema %}
 <script type="application/ld+json">
 {
@@ -57,7 +60,6 @@
       "@type": "WebSite",
       "@id": "{{ config.base_url }}/#website",
       "name": "{{ config.title }}",
-      "alternateName": "emob — open-source EV charging operations",
       "url": "{{ config.base_url }}/",
       "description": {{ config.description | json_encode | safe }},
       "inLanguage": "en",
@@ -72,19 +74,20 @@
       "sameAs": ["{{ config.extra.repository }}"]
     },
     {
-      "@type": "SoftwareSourceCode",
+      "@type": "SoftwareApplication",
+      "@id": "{{ config.base_url }}/#software",
       "name": "{{ config.title }}",
       "description": {{ config.description | json_encode | safe }},
       "url": "{{ config.base_url }}/",
-      "codeRepository": "{{ config.extra.repository }}",
-      "programmingLanguage": "Rust",
-      "runtimePlatform": "Rust {{ config.extra.msrv }}",
-      "license": ["https://spdx.org/licenses/MIT.html", "https://spdx.org/licenses/Apache-2.0.html"],
+      "image": "{{ get_url(path='og.png') }}",
       "applicationCategory": "BusinessApplication",
-      "applicationSubCategory": "Electric vehicle charging operations (CPO / eMSP)",
-      "operatingSystem": "Linux, macOS, Windows",
-      "keywords": "{{ config.extra.keywords }}",
+      "operatingSystem": "Linux, macOS",
+      "softwareRequirements": "Docker, or Rust {{ config.extra.msrv }}",
+      "license": "https://spdx.org/licenses/MIT.html",
+      "keywords": {{ config.extra.keywords | json_encode | safe }},
       "isAccessibleForFree": true,
+      "sameAs": "{{ config.extra.repository }}",
+      "publisher": { "@id": "{{ config.base_url }}/#org" },
       "offers": { "@type": "Offer", "price": "0", "priceCurrency": "EUR" }
     }
   ]
@@ -92,8 +95,8 @@
 </script>
 {% endblock %}
 <style>
-:root{--fg:#12151a;--muted:#5b6472;--bg:#fff;--accent:#b8410f;--line:#e4e7ec;--code:#f6f7f9;--soft:#fbfcfd}
-@media(prefers-color-scheme:dark){:root{--fg:#e6e9ee;--muted:#98a2b3;--bg:#0f1216;--accent:#ff8a4c;--line:#242a33;--code:#161a20;--soft:#131820}}
+:root{--fg:#12151a;--muted:#5b6472;--bg:#fff;--accent:#b8410f;--line:#e4e7ec;--code:#f6f7f9;--soft:#fbfcfd;--on:#fff}
+@media(prefers-color-scheme:dark){:root{--fg:#e6e9ee;--muted:#98a2b3;--bg:#0f1216;--accent:#ff8a4c;--line:#242a33;--code:#161a20;--soft:#131820;--on:#14100d}}
 *{box-sizing:border-box}
 html{scroll-behavior:smooth}
 body{margin:0;font:16px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;color:var(--fg);background:var(--bg);text-rendering:optimizeLegibility}
@@ -101,8 +104,9 @@ a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}p a
 .skip{position:absolute;left:-999px}
 .skip:focus{left:.5rem;top:.5rem;background:var(--bg);border:1px solid var(--accent);padding:.4rem .7rem;border-radius:4px;z-index:20}
 header{border-bottom:1px solid var(--line);position:sticky;top:0;background:var(--bg);z-index:10}
-nav{max-width:56rem;margin:0 auto;padding:.9rem 1.25rem;display:flex;gap:1.25rem;align-items:baseline;flex-wrap:wrap}
+header nav{max-width:56rem;margin:0 auto;padding:.9rem 1.25rem;display:flex;gap:1.25rem;align-items:baseline;flex-wrap:wrap}
 nav .brand{font-weight:700;font-size:1.15rem;color:var(--fg)}
+nav .brand img{vertical-align:-.2em}
 nav .spacer{flex:1}
 nav a[aria-current=page]{font-weight:600;color:var(--fg)}
 /* A navigation link is a target too (WCAG 2.2 2.5.8). */
@@ -120,7 +124,10 @@ pre{background:var(--code);padding:1rem;border-radius:6px;overflow-x:auto;font-s
 pre code{background:none;padding:0}
 blockquote{margin:1.2rem 0;padding:.1rem 1rem;border-left:3px solid var(--accent);color:var(--muted)}
 footer{border-top:1px solid var(--line);color:var(--muted);font-size:.9rem;padding:1.5rem 1.25rem 3rem;max-width:56rem;margin:0 auto}
-footer nav{padding:0 0 .8rem;max-width:none}
+footer nav{padding:0 0 1.4rem;max-width:none}
+.footnav{display:grid;grid-template-columns:repeat(auto-fit,minmax(9.5rem,1fr));gap:1.2rem;align-items:start}
+.footnav div{display:flex;flex-direction:column}
+.footnav strong{color:var(--fg);font-size:.84rem;margin-bottom:.2rem}
 .cards{display:grid;gap:1rem;grid-template-columns:repeat(auto-fit,minmax(15rem,1fr));margin:1.5rem 0}
 .card{border:1px solid var(--line);border-radius:8px;padding:1rem 1.1rem;background:var(--soft)}
 .card h3{margin:0 0 .35rem;font-size:1rem}
@@ -130,23 +137,21 @@ footer nav{padding:0 0 .8rem;max-width:none}
 .crumbs{font-size:.84rem;color:var(--muted);margin:0 0 1rem}
 .crumbs a{color:var(--muted)}
 .crumbs span[aria-hidden]{opacity:.5;padding:0 .15rem}
-.state{font-size:.7em;vertical-align:middle}
 .docnav{display:flex;flex-wrap:wrap;gap:.4rem;margin:0 0 1.8rem;font-size:.86rem}
 .docnav a{display:inline-block;padding:.28rem .7rem;border:1px solid var(--line);border-radius:999px;color:var(--muted);background:var(--soft);white-space:nowrap}
 .docnav a:hover{text-decoration:none;border-color:var(--accent);color:var(--accent)}
-.docnav a[aria-current=page]{border-color:var(--accent);background:var(--accent);color:#fff;font-weight:600}
+.docnav a[aria-current=page]{border-color:var(--accent);background:var(--accent);color:var(--on);font-weight:600}
 .toc{border:1px solid var(--line);border-radius:8px;padding:.9rem 1.1rem;margin:1.6rem 0;background:var(--soft);font-size:.94rem}
-.toc strong{display:block;font-size:.8rem;letter-spacing:.06em;text-transform:uppercase;color:var(--muted);margin-bottom:.5rem}
-.toc ul{margin:0;padding-left:1.1rem}
+.toc summary{cursor:pointer;font-weight:600}
+.toc ul{margin:.6rem 0 0;padding-left:1.1rem}
 .toc li{margin:.2rem 0}
 .hero{border-bottom:1px solid var(--line);background:linear-gradient(180deg,var(--soft),var(--bg))}
 .hero-inner{max-width:56rem;margin:0 auto;padding:4rem 1.25rem 3.2rem}
-.hero-eyebrow{margin:0 0 .9rem;font-size:.78rem;letter-spacing:.09em;text-transform:uppercase;color:var(--muted);font-weight:600}
 .hero-title{font-size:2.7rem;line-height:1.1;letter-spacing:-.025em;margin:0 0 .9rem;max-width:20ch}
 .hero-sub{font-size:1.15rem;line-height:1.6;color:var(--muted);margin:0 0 1.8rem;max-width:60ch}
 .hero-cta{display:flex;gap:.7rem;flex-wrap:wrap}
 .btn{display:inline-block;padding:.6rem 1.15rem;border-radius:6px;font-weight:600;font-size:.95rem;border:1px solid var(--accent)}
-.btn-primary{background:var(--accent);color:#fff}
+.btn-primary{background:var(--accent);color:var(--on)}
 .btn-ghost{background:transparent;color:var(--accent)}
 .btn:hover{text-decoration:none;filter:brightness(1.08)}
 .stats{border-bottom:1px solid var(--line);background:var(--bg)}
@@ -155,11 +160,6 @@ footer nav{padding:0 0 .8rem;max-width:none}
 .stats-inner strong{font-size:1.5rem;line-height:1;letter-spacing:-.02em;font-variant-numeric:tabular-nums}
 .stats-inner span{font-size:.82rem;color:var(--muted);line-height:1.35}
 @media(max-width:34rem){.hero-title{font-size:2.05rem}.hero-inner{padding:2.6rem 1.25rem 2.2rem}}
-.cta{margin:1.6rem 0 .5rem}
-.cta p{display:flex;gap:.7rem;flex-wrap:wrap;margin:0}
-.cta a{display:inline-block;padding:.55rem 1.1rem;border-radius:6px;background:var(--accent);color:#fff;font-weight:600;font-size:.95rem;border:1px solid var(--accent)}
-.cta a:hover{text-decoration:none;filter:brightness(1.08)}
-.cta a+a{background:transparent;color:var(--accent)}
 .pager{display:flex;gap:1rem;justify-content:space-between;margin-top:3rem;padding-top:1.2rem;border-top:1px solid var(--line);font-size:.94rem}
 .zola-anchor{color:inherit;text-decoration:none}
 .zola-anchor:hover{text-decoration:none}
@@ -187,19 +187,14 @@ main.wide{max-width:68rem}
 .band-inner{max-width:68rem;margin:0 auto;padding:2.6rem 1.25rem}
 .eyebrow-h{border:0;margin:0 0 1.2rem;padding:0;font-size:.8rem;letter-spacing:.09em;text-transform:uppercase;color:var(--muted)}
 .audiences{display:grid;gap:1rem;grid-template-columns:repeat(auto-fit,minmax(17rem,1fr))}
-.aud,.feature{display:block;border:1px solid var(--line);border-radius:12px;padding:1.2rem 1.25rem;background:var(--soft);color:var(--fg);transition:border-color .15s ease,transform .15s ease,box-shadow .15s ease}
-.aud:hover,.feature:hover{text-decoration:none;border-color:var(--accent);transform:translateY(-2px);box-shadow:0 10px 30px -20px var(--accent)}
-.aud h3,.feature h3{margin:.2rem 0 .4rem;font-size:1.05rem}
-.aud p,.feature p{margin:0;color:var(--muted);font-size:.94rem;line-height:1.55}
-.aud-icon{font-size:1.4rem}
+.aud{display:block;border:1px solid var(--line);border-radius:12px;padding:1.2rem 1.25rem;background:var(--soft);color:var(--fg);transition:border-color .15s ease,transform .15s ease,box-shadow .15s ease}
+.aud:hover{text-decoration:none;border-color:var(--accent);transform:translateY(-2px);box-shadow:0 10px 30px -20px var(--accent)}
+.aud h3{margin:.2rem 0 .4rem;font-size:1.05rem}
+.aud p{margin:0;color:var(--muted);font-size:.94rem;line-height:1.55}
 .aud .more{display:inline-block;margin-top:.8rem;color:var(--accent);font-weight:600;font-size:.9rem}
-.features{display:grid;gap:1rem;grid-template-columns:repeat(auto-fit,minmax(18rem,1fr));margin:1.5rem 0}
 .faq details{border-bottom:1px solid var(--line);padding:.8rem 0}
 .faq summary{cursor:pointer;font-weight:600;list-style-position:outside}
 .faq details p{margin:.6rem 0 0;color:var(--muted)}
-.closing{margin-top:3rem;padding:2rem;border:1px solid var(--line);border-radius:14px;background:var(--soft);text-align:center}
-.closing h2{border:0;margin-top:0;padding:0}
-.closing .hero-cta{justify-content:center}
 nav .gh{font-weight:600}
 @media(prefers-reduced-motion:reduce){*{transition:none!important;scroll-behavior:auto!important}}
 :focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-radius:4px}
@@ -214,6 +209,10 @@ figure.shot.phone{max-width:390px}
 .shot-pair{display:grid;gap:1rem;grid-template-columns:repeat(auto-fit,minmax(14rem,1fr));margin:1.5rem 0}
 .shot-pair figure.shot{margin:0}
 @media(max-width:44rem){.shots{grid-template-columns:1fr}}
+.hero-shot{margin:0;min-width:0}
+.hero-shot img{width:100%;height:auto;display:block;border:1px solid var(--line);border-radius:12px;box-shadow:0 12px 40px -18px rgba(0,0,0,.35)}
+.hero-shot figcaption{font-size:.84rem;color:var(--muted);margin-top:.5rem}
+.hero .run{margin:0 0 1.4rem;border:1px solid var(--line);max-width:34rem}
 /* The verifier. */
 .verifier textarea{width:100%;box-sizing:border-box;font:.86rem/1.45 ui-monospace,SFMono-Regular,Menlo,monospace;padding:.6rem;border:1px solid var(--line);border-radius:6px;background:var(--soft);color:var(--fg)}
 .verifier button{font:inherit;font-weight:600;padding:.55rem 1rem;min-height:2.6rem;border-radius:6px;border:1px solid var(--accent);background:var(--accent);color:var(--bg);cursor:pointer;margin:0 .4rem .4rem 0}
@@ -226,13 +225,13 @@ figure.shot.phone{max-width:390px}
 @media (prefers-color-scheme:dark){.verdict.tone-good{background:#12291a;color:#6fd08c}.verdict.tone-bad{background:#331714;color:#ff8b80}.verdict.tone-warn{background:#2d2410;color:#f3c25b}}
 .verifier .module{color:var(--muted);font-size:.84rem;overflow-wrap:anywhere}
 /* Experimental status line on the home page */
-.status-note { display: inline-block; margin: 0 0 .75rem; padding: .15rem .6rem; border: 1px solid currentColor; border-radius: 999px; font-size: .8rem; opacity: .8; }
+.status-note { display: inline-block; margin: 1.2rem 0 0; padding: .2rem .75rem; border: 1px solid currentColor; border-radius: 1rem; font-size: .8rem; color: var(--muted); }
 </style>
 </head>
 <body>
 <a class="skip" href="#content">Skip to content</a>
 <header><nav>
-  <a class="brand" href="{{ get_url(path='@/_index.md') }}">🔌 emob</a>
+  <a class="brand" href="{{ get_url(path='@/_index.md') }}"><img src="{{ get_url(path='favicon.svg') }}" width="20" height="20" alt=""> emob</a>
   <a href="{{ get_url(path='@/docs/_index.md') }}">Docs</a>
   <a href="{{ get_url(path='@/docs/getting-started.md') }}">Get started</a>
   <span class="spacer"></span>
@@ -241,13 +240,21 @@ figure.shot.phone{max-width:390px}
 {% block prelude %}{% endblock %}
 <main id="content" class="{% block main_class %}{% endblock %}">{% block content %}{% endblock %}</main>
 <footer>
-  <nav>
-    {%- set docs = get_section(path="docs/_index.md") %}
-    {%- for p in docs.pages %}
-    <a href="{{ p.permalink }}">{{ p.extra.nav | default(value=p.title) }}</a> ·
+  <nav class="footnav" aria-label="All pages">
+    {%- for group in config.extra.nav %}
+    <div><strong>{{ group.title }}</strong>
+      {%- for name in group.pages %}
+      {%- set path = "docs/" ~ name ~ ".md" %}
+      {%- set p = get_page(path=path) %}
+      <a href="{{ p.permalink }}">{{ p.extra.nav | default(value=p.title) }}</a>
+      {%- endfor %}
+    </div>
     {%- endfor %}
-    <a href="{{ config.extra.repository }}" rel="noopener">Source</a> ·
-    <a href="https://hupe1980.github.io/open-utility-stack/">Open Utility Stack</a>
+    <div><strong>More</strong>
+      <a href="{{ get_url(path='@/verify.md') }}">Verify a meter value</a>
+      <a href="{{ config.extra.repository }}">Source on GitHub</a>
+      <a href="https://hupe1980.github.io/open-utility-stack/">Open Utility Stack</a>
+    </div>
   </nav>
   MIT OR Apache-2.0 · Not affiliated with the Open Charge Alliance, the
   EVRoaming Foundation, Hubject, S.A.F.E. e.V., the PTB or the Bundesnetzagentur.

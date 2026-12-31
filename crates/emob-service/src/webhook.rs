@@ -14,7 +14,6 @@
 use standardwebhooks::{Webhook, WebhookError};
 use subtle::ConstantTimeEq as _;
 
-#[cfg(feature = "webhook-client")]
 pub mod transport;
 
 pub use standardwebhooks::{
@@ -82,12 +81,10 @@ impl core::fmt::Debug for Secret {
     }
 }
 
-/// What a delivery is signed over.
+/// What a delivery is signed over: the id, the instant and the payload.
 ///
-/// The three fields together, because the signature covers all three: a
-/// receiver that checked the payload and not the id would accept the same body
-/// under a second delivery id, and one that checked neither timestamp would
-/// accept a replay forever.
+/// The signature covers all three, so the same body under another id or another time does
+/// not verify.
 #[derive(Debug, Clone, Copy)]
 pub struct Delivery<'a> {
     /// The delivery's unique id — `webhook-id`.
@@ -99,10 +96,7 @@ pub struct Delivery<'a> {
 }
 
 impl<'a> Delivery<'a> {
-    /// A delivery at an instant.
-    ///
-    /// The instant is an argument. See the module documentation for why nothing
-    /// here reads a clock.
+    /// A delivery at an instant, which the caller supplies.
     #[must_use]
     pub const fn new(id: &'a str, at: time::OffsetDateTime, payload: &'a [u8]) -> Self {
         Self {
@@ -185,12 +179,10 @@ pub enum Refusal {
     Forged,
 }
 
-/// Check a delivery as it arrives: the three headers, the freshness, and the
-/// signature — and return its `webhook-id`.
+/// Check a delivery as it arrives (the three headers, the freshness and the signature)
+/// and return its `webhook-id`.
 ///
-/// The receiver half of [`sign`], with the tolerance [`verify`] leaves to its
-/// caller made an argument: a receiver that verified the signature and not the
-/// timestamp would accept a captured delivery for ever.
+/// `tolerance` bounds how long a captured delivery can be replayed.
 ///
 /// # Errors
 ///
@@ -239,11 +231,8 @@ pub fn receive(
     Ok(id.to_owned())
 }
 
-/// Whether a delivery target may be posted to.
-///
-/// `https://`, or `http://` on a loopback host only — a signed body over plain
-/// HTTP to another host is readable on the way, and its replay window is the
-/// tolerance.
+/// Whether a delivery target may be posted to: `https://`, or `http://` on a loopback
+/// host only, because plain HTTP to another host is readable on the way.
 #[must_use]
 pub fn secure_target(url: &str) -> bool {
     let Ok(target) = url::Url::parse(url) else {
@@ -361,8 +350,6 @@ mod tests {
 
     #[test]
     fn a_receiver_that_holds_no_secret_rejects_rather_than_accepts() {
-        // The deployment where somebody forgot the secret is exactly the one
-        // nobody would notice.
         let body = b"{}";
         let header = sign(&delivery(body), &Secret::standard("whsec_AAAA").unwrap()).unwrap();
         assert!(!verify(&delivery(body), &[], &header));
@@ -437,11 +424,9 @@ mod tests {
 
     #[test]
     fn the_two_spellings_are_two_constructors_because_one_string_is_two_keys() {
-        // `"mysecret"` is eight ASCII bytes *and* a valid base64 string, so a
-        // constructor that guessed would silently key on six arbitrary bytes —
-        // while `"hunter2"` is not base64 and would stay as it is. An operator
-        // cannot predict which they get, and the only symptom is that every
-        // delivery fails to verify.
+        // `"mysecret"` is eight ASCII bytes and a valid base64 string, so a constructor
+        // that guessed would key on six arbitrary bytes and every delivery would fail to
+        // verify.
         assert_eq!(Secret::standard("mysecret"), Err(SecretError::NotPrefixed));
 
         // The same string under the two readings is two different keys, and

@@ -3,7 +3,6 @@
 
 use std::sync::Arc;
 
-use axum::extract::State;
 use axum::routing::post;
 use axum::{Json, Router};
 use schemars::JsonSchema;
@@ -14,6 +13,7 @@ use crate::Page;
 use crate::api::{Answer, Body, Problem, Writer, at, valid_reference};
 use crate::fetch::Why;
 use crate::retail::valid_account;
+use crate::signin::Desk;
 
 pub(crate) fn routes() -> Router<Arc<Page>> {
     Router::new()
@@ -59,18 +59,13 @@ pub struct Invitation {
     pub expires_at: time::OffsetDateTime,
 }
 
-async fn invite(
-    State(desk): State<Arc<Page>>,
-    Writer(operator): Writer,
-    Body(asked): Body<Invite>,
-) -> Answer<Invitation> {
+async fn invite(desk: Desk, _: Writer, Body(asked): Body<Invite>) -> Answer<Invitation> {
     if !asked.kind.takes(&asked.reference) {
         return Err(Problem::invalid().at("reference"));
     }
     desk.reader
-        .operator_action(
+        .act(
             &at(&desk.empd, "/v1/empd/customer/invitations"),
-            &operator.token,
             &json!(asked),
         )
         .await
@@ -101,21 +96,13 @@ fn valid_subject(subject: &str) -> bool {
     !subject.is_empty() && subject.len() <= 64
 }
 
-async fn open(
-    State(desk): State<Arc<Page>>,
-    Writer(operator): Writer,
-    Body(asked): Body<Subject>,
-) -> Answer<CustomerAccess> {
+async fn open(desk: Desk, _: Writer, Body(asked): Body<Subject>) -> Answer<CustomerAccess> {
     if !valid_subject(&asked.subject) {
         return Err(Problem::invalid().at("subject"));
     }
     match desk
         .reader
-        .operator_action::<CustomerAccess>(
-            &at(&desk.empd, "/v1/empd/customer/access"),
-            &operator.token,
-            &json!(asked),
-        )
+        .act::<CustomerAccess>(&at(&desk.empd, "/v1/empd/customer/access"), &json!(asked))
         .await
     {
         Ok(access) if access.subject == asked.subject => Ok(Json(access)),
@@ -134,21 +121,13 @@ struct Revoke {
     reference: String,
 }
 
-async fn revoke(
-    State(desk): State<Arc<Page>>,
-    Writer(operator): Writer,
-    Body(asked): Body<Revoke>,
-) -> Answer<CustomerAccess> {
+async fn revoke(desk: Desk, _: Writer, Body(asked): Body<Revoke>) -> Answer<CustomerAccess> {
     if !asked.kind.takes(&asked.reference) || !valid_subject(&asked.subject) {
         return Err(Problem::invalid());
     }
     match desk
         .reader
-        .operator_action::<CustomerAccess>(
-            &at(&desk.empd, "/v1/empd/customer/grants"),
-            &operator.token,
-            &json!(asked),
-        )
+        .act::<CustomerAccess>(&at(&desk.empd, "/v1/empd/customer/grants"), &json!(asked))
         .await
     {
         Ok(access) if access.subject == asked.subject => Ok(Json(access)),

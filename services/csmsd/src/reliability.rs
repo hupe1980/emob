@@ -1,27 +1,24 @@
-//! The month report and its publication (spec 018).
+//! The month report and its publication.
 //!
 //! # For staff
 //!
-//! `GET /v1/csmsd/reliability/{month}` answers the month's
-//! [`Report`] folded to the journal's
-//! current head, the public projection a publication would show, and the
-//! digest of that projection. Behind the operators.
+//! `GET /v1/csmsd/reliability/{month}` answers the month's [`Report`] folded to the journal's
+//! current head, the public projection a publication would show, and the digest of that
+//! projection.
 //!
 //! # Published once
 //!
-//! `POST /v1/csmsd/reliability/{month}/publish` takes the digest the operator
-//! reviewed. It publishes only a closed month with a figure, and only when the
-//! projection is still the one reviewed: a late refusal makes the review stale
-//! and the answer says so. The JSON and both HTML pages are built then and
-//! journalled with the operator's name. A repeat, or a second operator a moment
-//! later, gets the recorded publication: one month has one public snapshot,
-//! whatever is folded afterwards.
+//! `POST /v1/csmsd/reliability/{month}/publish` takes the digest the operator reviewed. It
+//! publishes only a closed month with a figure, and only when the projection is still the one
+//! reviewed: a late refusal makes the review stale. The JSON and both HTML pages are built then
+//! and journalled with the operator's name. A repeat, or a second operator, gets the recorded
+//! publication: one month has one public snapshot.
 //!
 //! # For everyone
 //!
 //! `GET /reliability` lists the published months; `/reliability/{month}` and
-//! `/reliability/{month}.json` serve the recorded bytes. The page carries its
-//! own stylesheet and no script, so it opens offline.
+//! `/reliability/{month}.json` serve the recorded bytes. The page carries its own stylesheet
+//! and no script, so it opens offline.
 
 use std::fmt::Write as _;
 use std::sync::Arc;

@@ -1,15 +1,7 @@
-//! Every quantity door, driven with a figure a **partner** chose.
+//! Every quantity constructor, driven with a figure a partner chose.
 //!
-//! `Decimal` panics on overflow rather than saturating, and every figure here is
-//! multiplied afterwards — by a price, by a VAT factor, by a thousand to reach
-//! watt-hours — or summed, one partner record at a time. Both operands of most
-//! of those arrive from outside: the quantity on a charge detail record, the
-//! price on the tariff beside it, the stated totals an invoice reconciliation
-//! adds up.
-//!
-//! So the rule is the one this workspace already keeps about signs and about
-//! scale: **a figure is checked where it is built**, not where it is used,
-//! because the place it is used has nowhere to put the answer (D305).
+//! `Decimal` panics on overflow and the figures are multiplied and summed later, so each
+//! is checked where it is built.
 
 use emob_core::{Currency, Energy, Money, QuantityError};
 use rust_decimal::Decimal;
@@ -33,8 +25,7 @@ fn an_energy_past_what_a_meter_states_never_becomes_an_energy() {
         assert!(error.to_string().contains("1000000000000"), "{error}");
     }
 
-    // …and the wire is the door that was walked past once already (D264): a
-    // derived `Deserialize` is a constructor nobody wrote.
+    // The same through `Deserialize`.
     assert!(serde_json::from_str::<Energy>(&absurd.to_string()).is_err());
 
     // What a machine could actually deliver is still an energy. The bound is a
@@ -45,10 +36,8 @@ fn an_energy_past_what_a_meter_states_never_becomes_an_energy() {
     assert!(Energy::from_kwh(Energy::MAX_KWH).is_ok());
 }
 
-/// `checked_add` and `checked_sub` were named for a check they did not do: they
-/// compared the currencies and then ran a `Decimal` operator that panics. The
-/// name is the claim, and this is the caller that reaches it — an invoice
-/// reconciliation adds one partner-stated total per record it names.
+/// `checked_add` and `checked_sub` return an error on overflow; `Decimal`'s own operators
+/// would panic.
 #[test]
 fn a_money_total_that_no_decimal_holds_is_an_error_rather_than_a_panic() {
     let big = Money::new(a_number_a_partner_chose(), Currency::EUR);

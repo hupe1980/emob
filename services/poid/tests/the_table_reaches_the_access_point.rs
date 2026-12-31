@@ -1,4 +1,4 @@
-//! Spec 016: the table, priced with the tariff that rates, posted to the
+//! The table, priced with the tariff that rates, posted to the
 //! Mobilithek — and each of its documented answers named.
 
 use std::sync::{Arc, Mutex};
@@ -30,7 +30,10 @@ async fn mock(status: StatusCode) -> (String, Arc<Mutex<Vec<String>>>) {
 }
 
 fn estate() -> poid::http::Estate {
-    emob_service::estate::from_str(include_str!("../../../deploy/estate.example.toml")).unwrap()
+    emob_service::estate::from_str(
+        &emob_service::idp::shared().in_estate(include_str!("../../../deploy/estate.example.toml")),
+    )
+    .unwrap()
 }
 
 async fn push_to(status: StatusCode) -> (Result<(), Refused>, Vec<String>) {
@@ -507,4 +510,125 @@ async fn sr_207_sr_208_two_offers_keep_their_own_acknowledgements() {
         Some(transition)
     );
     check_subscriber_references(&seen.lock().unwrap());
+}
+
+/// The profile's `AmountOfMoney` holds whole cents. A tariff of 0.589 per kWh
+/// costs its own points their price in the feed and no other point anything,
+/// and the operator reads which tariff it is.
+// 068-audit-fixes/FR-035
+#[tokio::test]
+async fn a_price_below_a_cent_stops_one_points_rate_and_not_the_feed() {
+    use axum::routing::{get, post};
+    use emob_service::publication::{ConnectorObservation, PublicPoint, RegistryPage};
+    use poid::live::{Checkpoint, Worker};
+    use time::OffsetDateTime;
+
+    let mut estate = estate();
+    let mut fine = estate.tariffs[0].clone();
+    fine.id = "fine".to_owned();
+    fine.energy = rust_decimal::Decimal::new(589, 3);
+    estate.tariffs.push(fine);
+    let named = poid::unpublishable(&estate.tariffs, OffsetDateTime::now_utc()).unwrap();
+    assert_eq!(named.len(), 1, "{named:?}");
+    assert!(named["fine"].contains("0.589"), "{named:?}");
+
+    let station = &estate.stations[0];
+    let when = OffsetDateTime::now_utc();
+    let good = PublicPoint {
+        identity: station.identity.clone(),
+        evse: station.evse.clone(),
+        location: station.location.clone(),
+        connector: station.connector,
+        rated_power_kw: station.rated_power_kw,
+        tariff: estate.tariffs[0].id.clone(),
+        version: 1,
+        site_version: 1,
+        changed_at: when,
+        fully_renewable: Some(true),
+        status_changed_at: None,
+        observation: Some(ConnectorObservation {
+            status: "Available".into(),
+            at: when,
+        }),
+    };
+    let mut other = good.clone();
+    other.identity = "CP-FINE".to_owned();
+    other.evse = "DE*ABC*E00099".parse().unwrap();
+    other.tariff = "fine".to_owned();
+    let points = vec![good, other];
+
+    let seen = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let kept = Arc::clone(&seen);
+    let app = axum::Router::new()
+        .route(
+            "/v1/csmsd/public-points",
+            get(move || {
+                let points = points.clone();
+                async move {
+                    axum::Json(RegistryPage {
+                        revision: 1,
+                        points,
+                        next: None,
+                    })
+                }
+            }),
+        )
+        .route(
+            "/offers/{audience}",
+            post(
+                move |axum::extract::Path(audience): axum::extract::Path<String>, body: String| {
+                    let kept = Arc::clone(&kept);
+                    async move {
+                        kept.lock().unwrap().push((audience, body));
+                        StatusCode::NO_CONTENT
+                    }
+                },
+            ),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    estate.services.csmsd.clone_from(&base);
+    let config = emob_service::estate::Mobilithek {
+        status_max_age_secs: 86400,
+        url: format!("{base}/offers/static"),
+        dynamic_url: format!("{base}/offers/dynamic"),
+        client_cert: None,
+        client_key: None,
+    };
+    let receiver = poid::push::client(&config).unwrap();
+    estate.mobilithek = Some(config);
+    let view = Arc::new(std::sync::RwLock::new(poid::http::View::of(&[], None)));
+    let mut worker = Worker {
+        ledger: poid::Ledger::open(emob_service::journal::Memory::default()).unwrap(),
+        publisher: Publisher {
+            country: "DE".into(),
+            national_identifier: "TEST".into(),
+            language: "de".into(),
+        },
+        table: Facility::new("TABLE"),
+        estate,
+        receiver,
+        source: reqwest::Client::new(),
+        token: emob_service::Secret::new("read-registry"),
+        checkpoint: Checkpoint::default(),
+        held: None,
+    };
+    worker.round(&view).await.unwrap();
+
+    let seen = seen.lock().unwrap();
+    let (audience, table) = &seen[0];
+    assert_eq!(audience, "static");
+    assert!(table.contains("DE*ABC*E00001-ADHOC"), "{table}");
+    assert!(table.contains("DE*ABC*E00099"), "the point stays: {table}");
+    assert!(!table.contains("DE*ABC*E00099-ADHOC"), "{table}");
+    assert!(
+        !table.contains("0.589") && !table.contains("0.59"),
+        "{table}"
+    );
+    let problem = worker.checkpoint.delivery.problem.clone().unwrap();
+    assert!(
+        problem.contains("1 public points") && problem.contains("fine"),
+        "{problem}"
+    );
 }

@@ -124,6 +124,8 @@ struct SourceData {
     rates: BTreeMap<emob_core::EvseId, emob_poi::Rate>,
     effective: BTreeMap<emob_core::EvseId, OffsetDateTime>,
     positions: BTreeMap<String, Cursor>,
+    /// The tariffs whose price the profile cannot state, with the reason.
+    unpriced: BTreeMap<String, String>,
     incomplete: usize,
 }
 
@@ -144,26 +146,25 @@ impl SourceData {
         let mut rates = BTreeMap::new();
         let mut positions = BTreeMap::new();
         let mut effective = BTreeMap::new();
+        let mut unpriced = BTreeMap::new();
         let mut incomplete = 0;
         for p in points {
             let tariff = histories.get(&p.tariff).and_then(|h| h.in_force_at(now));
             let mut rate_id = None;
             if let Some(t) = tariff {
                 let id = format!("{}-ADHOC", p.evse);
-                let (rate, notes) = emob_poi::rate::publish(t, &id);
-                // An unsupported restriction would turn a conditional price into a false unconditional price.
-                if notes.iter().all(|n| {
-                    matches!(
-                        n,
-                        emob_poi::rate::RateNote::OccupancyFeeHasNoPriceType { .. }
-                    )
-                }) {
-                    rates.insert(p.evse.clone(), rate);
-                    effective.insert(
-                        p.evse.clone(),
-                        t.valid_from.unwrap_or(p.changed_at).max(p.changed_at),
-                    );
-                    rate_id = Some(t.fingerprint().to_string());
+                match crate::statable(t, id) {
+                    Ok(rate) => {
+                        rates.insert(p.evse.clone(), rate);
+                        effective.insert(
+                            p.evse.clone(),
+                            t.valid_from.unwrap_or(p.changed_at).max(p.changed_at),
+                        );
+                        rate_id = Some(t.fingerprint().to_string());
+                    }
+                    Err(reason) => {
+                        unpriced.insert(p.tariff.clone(), reason);
+                    }
                 }
             }
             let observation = p
@@ -188,6 +189,7 @@ impl SourceData {
             rates,
             effective,
             positions,
+            unpriced,
             incomplete,
         })
     }
@@ -454,9 +456,13 @@ impl<J: Journal> Worker<J> {
         let mut delivery = prev.delivery.clone();
         let incomplete = source.incomplete;
         delivery.problem = (incomplete > 0).then(|| {
-            format!(
+            let mut problems = vec![format!(
                 "{incomplete} public points lack a supported price, a timestamped connector state or a renewable-electricity declaration"
-            )
+            )];
+            problems.extend(source.unpriced.iter().map(|(tariff, reason)| {
+                format!("Tariff {tariff} is published without its price: {reason}")
+            }));
+            problems.join(". ")
         });
         if empty {
             delivery.problem = Some(

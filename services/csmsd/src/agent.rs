@@ -1,20 +1,30 @@
-//! The agent's gate (spec 064): what an agent may ask a station for, and under
-//! which manifest.
+//! The agents' gate: what an agent may ask a station for, what it may read here, and under
+//! which manifest. Whatever runs the agent, emob's `agentd` or a partner's runtime, comes
+//! through it under its own identity.
 //!
-//! An agent in `[[agents]]` holds a bearer token, a signing key and an
-//! agentplane manifest. The manifest grants tools out of [`TOOLS`]; everything
-//! else an agent could ask for is in [`UNGRANTED`], known to the gate so that
-//! the refusal names the manifest.
+//! An agent in `[[agents]]` holds its own client at the staff provider and an agentplane
+//! manifest. The manifest grants tools out of [`TOOLS`] and [`READS`]; everything else an agent
+//! could ask for is in [`UNGRANTED`], known to the gate so that the refusal names the manifest.
+//!
+//! The gate is a check and a record, not a runtime: each call is a fact in `csmsd`'s signed
+//! journal, before anything is sent, with what became of it and with the agent's own signature
+//! over it ([`emob_service::agent`]).
 
 pub mod guard;
 pub mod manifest;
+pub mod read;
 mod station;
+
+use emob_service::agent::{Call, Hour, Proof, Unsigned};
 
 /// The server name the tools are filed under: `tool://csmsd/<name>`.
 pub const SERVER: &str = "csmsd";
 
 /// The tools a manifest may grant.
 pub const TOOLS: [&str; 3] = ["reset", "unlock_connector", "trigger_message"];
+
+/// What a manifest may let an agent read here (`read`).
+pub const READS: [&str; 3] = ["stations", "refusals", "offers"];
 
 /// What an agent may ask for and no manifest may grant.
 pub const UNGRANTED: [&str; 7] = [
@@ -33,30 +43,20 @@ pub const BODY: usize = 4096;
 /// The most characters a case, a tool or a station is named with.
 pub const NAMED: usize = 64;
 
-/// The most calls one agent is answered in an hour, sent or refused: each is
-/// two facts and a signed run, so this bounds what a token can make `csmsd` keep.
-pub const CALLS_PER_HOUR: usize = 120;
-
 /// How long a call waits for the one before it; a silent station holds the
 /// gate for [`crate::display::TIMEOUT`].
 const WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// The source an agent's call is labelled with: `peer:agent:<name>`.
+/// The source a manifest names for an agent's own calls: `peer:agent:<name>`.
 #[must_use]
 pub fn source(agent: &str) -> String {
     format!("peer:agent:{agent}")
 }
 
-/// The capability an agent's manifest provides: `station.act.<name>`.
-#[must_use]
-pub fn capability(agent: &str) -> String {
-    format!("station.act.{agent}")
-}
-
 /// An agent the estate lists, resolved: its credential and its manifest.
 #[derive(Debug, Clone)]
 pub struct Configured {
-    /// Its name, party, token and key.
+    /// Its name, party and client.
     pub credential: emob_service::estate::AgentCredential,
     /// Its manifest, as read at start.
     pub manifest: manifest::Loaded,
@@ -67,37 +67,34 @@ pub struct Configured {
 ///
 /// # Errors
 ///
-/// What [`emob_service::estate::agents`] and [`manifest::load_all`] refuse, and
-/// agents without `[csms] agent_store`.
+/// What [`emob_service::estate::agents`] and [`manifest::load_all`] refuse, and an
+/// agent whose manifest grants a command and that names no `public_key`.
 pub fn configured(
     agents: &[emob_service::estate::Agent],
-    csms: Option<&emob_service::estate::Csms>,
     dir: &std::path::Path,
-    env: &emob_service::estate::Env,
-    operators: &emob_service::Operators,
-    service: Option<&emob_service::Secret>,
 ) -> Result<Vec<Configured>, emob_service::estate::EstateError> {
     use emob_service::estate::EstateError;
-    if agents.is_empty() {
-        return Ok(Vec::new());
-    }
-    if csms.and_then(|csms| csms.agent_store.as_ref()).is_none() {
-        return Err(EstateError::Invalid {
-            key: "csms.agent_store".to_owned(),
-            reason: "an estate with `[[agents]]` names the file their signed records are kept in"
-                .to_owned(),
-        });
-    }
-    let credentials = emob_service::estate::agents(agents, dir, env, operators, service)?;
+    let credentials = emob_service::estate::agents(agents, dir)?;
     let manifests = manifest::load_all(
         credentials
             .iter()
-            .map(|agent| (agent.name.as_str(), agent.manifest.as_path())),
+            .map(|agent| (agent.name.as_str(), agent.manifest.as_deref())),
     )
     .map_err(|reason| EstateError::Invalid {
         key: "agents".to_owned(),
         reason,
     })?;
+    for (index, (credential, manifest)) in credentials.iter().zip(&manifests).enumerate() {
+        if let (None, Some(command)) = (credential.public_key, manifest.command()) {
+            return Err(EstateError::Invalid {
+                key: format!("agents[{index}].public_key"),
+                reason: format!(
+                    "missing: {} is granted {command}, and signs each command with its own key",
+                    credential.name
+                ),
+            });
+        }
+    }
     Ok(credentials
         .into_iter()
         .zip(manifests)
@@ -106,6 +103,29 @@ pub fn configured(
             manifest,
         })
         .collect())
+}
+
+/// How the agents sign in: each under its own client, at the staff's provider.
+///
+/// # Errors
+///
+/// Agents without a `[staff]` section or its `agent_audience`.
+pub fn signed_in(
+    agents: &[Configured],
+    staff: Option<&emob_service::estate::Staff>,
+    clock: emob_service::Clock,
+) -> Result<emob_service::Agents, emob_service::estate::EstateError> {
+    let mut listed = Vec::with_capacity(agents.len());
+    for Configured { credential, .. } in agents {
+        let actor = emob_service::Actor::agent(&credential.name).map_err(|error| {
+            emob_service::estate::EstateError::Invalid {
+                key: "agents.name".to_owned(),
+                reason: error.to_string(),
+            }
+        })?;
+        listed.push((credential.client_id.clone(), actor));
+    }
+    emob_service::Agents::of(staff, listed, clock)
 }
 
 /// A call as the gate read it: what it names, and why it goes no further.
@@ -246,74 +266,30 @@ pub fn read(body: &[u8]) -> Read {
     if shaped { read } else { malformed(read) }
 }
 
-/// The skill every agent runs: ask for the tool the call names. The gate's
-/// reading of the call decides; a call it refused is not read a second time.
-/// Which tools answer is the manifest's to say, and agentplane's to enforce.
-#[derive(Debug)]
-struct Act {
-    agent: String,
-}
-
-#[agentplane::prelude::async_trait]
-impl agentplane::prelude::Skill for Act {
-    fn descriptor(&self) -> agentplane::prelude::SkillDescriptor {
-        agentplane::prelude::SkillDescriptor::new("act").provides(capability(&self.agent).as_str())
-    }
-
-    async fn invoke(
-        &self,
-        cx: &mut agentplane::prelude::StepCtx<'_>,
-        input: agentplane::prelude::Tainted<serde_json::Value>,
-    ) -> Result<agentplane::prelude::Outcome, agentplane::prelude::SkillError> {
-        use agentplane::prelude::{Outcome, SkillError, Tainted};
-        let text = |key: &str| input.peek().get(key).and_then(serde_json::Value::as_str);
-        if let Some(reason) = text("refusal") {
-            return Err(SkillError::Input(reason.to_owned()));
-        }
-        // Read without a refusal, the body is UTF-8 and `sent` is its bytes.
-        let read = read(text("sent").unwrap_or_default().as_bytes());
-        if let Some(reason) = read.refusal {
-            return Err(SkillError::Input(reason.to_owned()));
-        }
-        let mut arguments = read.arguments;
-        arguments.insert(
-            "station".to_owned(),
-            read.station.unwrap_or_default().into(),
-        );
-        let answer = cx
-            .call_tool(
-                agentplane::tools::ToolId::new(SERVER, read.tool.unwrap_or_default()),
-                // A station's name and a command are no secret, and the
-                // call stays in this process: public, from the agent.
-                Tainted::with_label(
-                    serde_json::Value::Object(arguments),
-                    agentplane::core::Label::untrusted(agentplane::core::SourceId::new(source(
-                        &self.agent,
-                    )))
-                    .with_sensitivity(agentplane::core::Sensitivity::Public),
-                ),
-            )
-            .await?;
-        Ok(Outcome::done(answer))
-    }
-}
-
 struct Runner {
-    key: String,
-    /// When this agent called in the last hour: [`CALLS_PER_HOUR`] counts these.
-    calls: std::sync::Mutex<std::collections::VecDeque<time::OffsetDateTime>>,
+    party: emob_core::PartyId,
+    /// The key its signatures are checked with.
+    public_key: Option<emob_service::agent::PublicKey>,
+    calls: Hour,
     manifest: manifest::Loaded,
-    runtime: std::sync::Arc<agentplane::prelude::Runtime>,
 }
 
-/// The gate: every agent's runtime over one signed store.
+/// How much the agents may send in an hour.
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    /// Commands to one station.
+    pub station: u32,
+    /// Resets and unlocks, all stations together.
+    pub interventions: u32,
+}
+
+/// The gate: every agent, and the stations it may reach.
 pub struct Gate<J: emob_service::journal::Journal> {
     csms: std::sync::Arc<crate::Csmsd<J>>,
     agents: std::collections::BTreeMap<String, Runner>,
     /// One call at a time: the guard and the send it allows are one step.
     serial: tokio::sync::Mutex<()>,
-    slot: std::sync::Arc<std::sync::Mutex<station::Slot>>,
-    store: std::sync::Arc<agentplane::prelude::RedbStore>,
+    limits: Limits,
 }
 
 impl<J: emob_service::journal::Journal> core::fmt::Debug for Gate<J> {
@@ -327,7 +303,7 @@ impl<J: emob_service::journal::Journal> core::fmt::Debug for Gate<J> {
 /// What the gate answers an authenticated agent.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Answered {
-    /// The call's id: the one its journal facts and its signed record carry.
+    /// The call's id: the one its journal facts carry.
     pub call: String,
     /// `accepted`, `rejected`, `scheduled`, `not_supported`, `unknown` or `refused`.
     pub outcome: &'static str,
@@ -336,108 +312,48 @@ pub struct Answered {
 }
 
 impl<J: emob_service::journal::Journal + Send + Sync + 'static> Gate<J> {
-    /// Open the signed store at `store` and build each agent's runtime.
+    /// The gate for `agents`.
+    #[must_use]
+    pub fn new(
+        csms: std::sync::Arc<crate::Csmsd<J>>,
+        agents: Vec<Configured>,
+        limits: Limits,
+    ) -> Self {
+        let agents = agents.into_iter().map(|agent| {
+            let runner = Runner {
+                party: agent.credential.party,
+                public_key: agent.credential.public_key,
+                calls: Hour::default(),
+                manifest: agent.manifest,
+            };
+            (agent.credential.name, runner)
+        });
+        Self {
+            csms,
+            agents: agents.collect(),
+            serial: tokio::sync::Mutex::new(()),
+            limits,
+        }
+    }
+
+    /// Check the signature on `agent`'s call, by the system clock.
     ///
     /// # Errors
     ///
-    /// The store cannot be opened, or agentplane refuses a manifest.
-    pub fn open(
-        csms: std::sync::Arc<crate::Csmsd<J>>,
-        agents: Vec<Configured>,
-        store: &std::path::Path,
-        limit: u32,
-    ) -> Result<Self, String> {
-        use agentplane::prelude::{RedbStore, Runtime};
-        use agentplane::tools::{ToolCatalog, ToolId, ToolSafety};
-        let mut keys: std::collections::BTreeMap<
-            agentplane::core::Digest,
-            std::sync::Arc<dyn agentplane::core::Signer>,
-        > = std::collections::BTreeMap::new();
-        for agent in &agents {
-            let digest = agent
-                .manifest
-                .manifest
-                .digest()
-                .map_err(|error| format!("{}: {error}", agent.manifest.path.display()))?;
-            keys.insert(
-                digest,
-                std::sync::Arc::new(agentplane::policy::Ed25519Signer::new(
-                    agent.credential.public_key.clone(),
-                    &agent.credential.seed,
-                )),
-            );
-        }
-        let opened = RedbStore::open(store)
-            .and_then(|opened| opened.signing_by_agent(keys))
-            .map_err(|error| format!("{}: {error}", store.display()))?;
-        let store = std::sync::Arc::new(opened);
-        let slot = std::sync::Arc::new(std::sync::Mutex::new(station::Slot::default()));
-        let mut runners = std::collections::BTreeMap::new();
-        for Configured {
-            credential,
-            manifest,
-        } in agents
-        {
-            let name = credential.name.clone();
-            let actor = emob_service::Actor::agent(&name).map_err(|error| error.to_string())?;
-            // Every tool an agent could name is in the catalogue under the
-            // same source rule, so one the manifest leaves out is refused by
-            // the manifest and not for being unheard of.
-            let mut catalog = ToolCatalog::from_manifest(&manifest.manifest);
-            for tool in TOOLS.into_iter().chain(UNGRANTED) {
-                let id = ToolId::new(SERVER, tool);
-                if catalog.safety(&id).is_none() {
-                    catalog = catalog.allow(
-                        id,
-                        ToolSafety::default().protect(
-                            agentplane::core::ProtectedField::from_sources(
-                                "",
-                                [agentplane::core::SourceId::new(source(&name))],
-                            ),
-                        ),
-                    );
-                }
-            }
-            let client = std::sync::Arc::new(station::Station {
-                csms: std::sync::Arc::clone(&csms),
-                agent: name.clone(),
-                actor,
-                party: credential.party.clone(),
-                limit,
-                slot: std::sync::Arc::clone(&slot),
-            });
-            let runtime = Runtime::builder_on(std::sync::Arc::clone(&store))
-                .tools(std::sync::Arc::new(catalog), client)
-                .agent(
-                    agentplane::runtime::Agent::new(&manifest.manifest).skill(Act {
-                        agent: name.clone(),
-                    }),
-                )
-                .try_build()
-                .map_err(|error| format!("{}: {error}", manifest.path.display()))?;
-            runners.insert(
-                name,
-                Runner {
-                    key: credential.public_key,
-                    calls: std::sync::Mutex::default(),
-                    manifest,
-                    runtime,
-                },
-            );
-        }
-        Ok(Self {
-            csms,
-            agents: runners,
-            serial: tokio::sync::Mutex::new(()),
-            slot,
-            store,
-        })
-    }
-
-    /// The signed store: each call is a run there, under its agent's key.
-    #[must_use]
-    pub fn store(&self) -> std::sync::Arc<agentplane::prelude::RedbStore> {
-        std::sync::Arc::clone(&self.store)
+    /// Why it does not count.
+    pub fn signed(
+        &self,
+        agent: &str,
+        headers: &axum::http::HeaderMap,
+        call: &Call<'_>,
+    ) -> Result<Proof, Unsigned> {
+        emob_service::agent::check(
+            agent,
+            self.agents.get(agent).and_then(|runner| runner.public_key),
+            headers,
+            call,
+            emob_service::system_clock()(),
+        )
     }
 
     /// Take `agent`'s call as sent and answer it.
@@ -447,9 +363,17 @@ impl<J: emob_service::journal::Journal + Send + Sync + 'static> Gate<J> {
     /// [`Unanswered`]: the agent is past its hour, the gate is busy, the body
     /// is too long, or a record could not be written. Then nothing is sent, or
     /// the answer of a command already sent is lost and the station stays held.
-    pub async fn call(&self, agent: &str, body: &[u8]) -> Result<Answered, Unanswered> {
+    ///
+    /// Under a key in `once` the agent already sent a command with, that
+    /// command's answer is given again: `unknown` while the station owes it.
+    pub async fn call(
+        &self,
+        agent: &str,
+        once: &str,
+        signed: Result<Proof, Unsigned>,
+        body: &[u8],
+    ) -> Result<Answered, Unanswered> {
         use crate::journal::Event;
-        use agentplane::prelude::Tainted;
         let unrecorded = |error: String| Unanswered::Unrecorded(error);
         let runner = self
             .agents
@@ -458,23 +382,32 @@ impl<J: emob_service::journal::Journal + Send + Sync + 'static> Gate<J> {
         let actor =
             emob_service::Actor::agent(agent).map_err(|error| unrecorded(error.to_string()))?;
         // Before anything is recorded: a call past the hour leaves nothing behind.
-        {
-            let now = self.csms.now();
-            let mut calls = crate::lock(&runner.calls);
-            while calls
-                .front()
-                .is_some_and(|earlier| now - *earlier >= time::Duration::HOUR)
-            {
-                calls.pop_front();
-            }
-            if calls.len() >= CALLS_PER_HOUR {
-                return Err(Unanswered::Busy);
-            }
-            calls.push_back(now);
+        if !runner.calls.takes(self.csms.now()) {
+            return Err(Unanswered::Busy);
         }
         let Ok(_one) = tokio::time::timeout(WAIT, self.serial.lock()).await else {
             return Err(Unanswered::Busy);
         };
+        // Inside the gate, so a command still under way has been concluded.
+        // Only a call the agent signed is told what came of the first one.
+        if let Some(first) = signed.is_ok().then_some(once).and_then(|once| {
+            self.csms
+                .with_state(|state| state.agents.under(agent, once).cloned())
+        }) {
+            return Ok(Answered {
+                call: first.call,
+                outcome: match first.outcome.as_deref() {
+                    Some("accepted") => "accepted",
+                    Some("rejected") => "rejected",
+                    Some("scheduled") => "scheduled",
+                    Some("not_supported") => "not_supported",
+                    // Handed over and never sent: the station was gone.
+                    Some("refused") => "refused",
+                    _ => guard::UNKNOWN,
+                },
+                reason: (first.outcome.as_deref() == Some("refused")).then_some("offline"),
+            });
+        }
         let now = self.csms.now();
         let call = format!("{agent}-{:x}", now.unix_timestamp_nanos());
         let record = |event| {
@@ -513,79 +446,58 @@ impl<J: emob_service::journal::Journal + Send + Sync + 'static> Gate<J> {
             tool: read.tool.clone(),
             station: read.station.clone(),
             sent: sent.clone(),
-            key: runner.key.clone(),
+            manifest: hex::encode(runner.manifest.digest),
+            signed: signed.as_ref().ok().cloned(),
             at: now,
         })?;
+        if let Err(unsigned) = signed {
+            return refused(unsigned.code());
+        }
         if long {
             refused("malformed")?;
             return Err(Unanswered::TooLarge);
         }
-        // These two are in the journal only: a run would be signed under the
-        // manifest as loaded, or under a key the case was not opened with.
-        if manifest::file_digest(&runner.manifest.path).ok() != Some(runner.manifest.file) {
+        if self
+            .csms
+            .with_state(|state| state.agents.paused.contains_key(agent))
+        {
+            return refused("paused");
+        }
+        // The limits are the ones csmsd started with, or none at all.
+        if !runner.manifest.unchanged() {
             return refused("manifest_changed");
         }
-        if let Some(case) = &read.case {
-            let first = self.csms.with_state(|state| {
-                state
-                    .agents
-                    .cases
-                    .get(&(agent.to_owned(), case.clone()))
-                    .cloned()
-            });
-            if first.is_some_and(|first| first != runner.key) {
-                return refused("key_changed");
-            }
+        if let Some(reason) = read.refusal {
+            return refused(reason);
         }
-        *crate::lock(&self.slot) = station::Slot {
-            call: call.clone(),
-            case: read.case.clone().unwrap_or_default(),
-            key: runner.key.clone(),
-            verdict: None,
+        let (Some(case), Some(tool), Some(station)) = (read.case, read.tool, read.station) else {
+            return refused("malformed");
         };
-        let label = agentplane::core::SourceId::new(source(agent));
-        let input = Tainted::from_source(
-            serde_json::json!({
-                "call": call,
-                "agent": agent,
-                "sent": sent,
-                "refusal": read.refusal,
-            }),
-            label,
-        );
-        let mut terms = agentplane::runtime::RunTerms::default().admitted_by(actor.to_string());
-        if let Some(case) = &read.case {
-            // One key: agentplane joins the first open case that matches any.
-            terms = terms.correlated("case", &[case_key(agent, case)]);
+        if !runner.manifest.grants(&format!("{SERVER}/{tool}")) {
+            return refused("not_granted");
         }
-        let ran = runner
-            .runtime
-            .start(capability(agent).as_str(), input)
-            .terms(terms)
-            .run()
-            .await;
-        let verdict = crate::lock(&self.slot).verdict.take();
-        if let Err(error) = &ran {
-            tracing::error!(%agent, %call, %error, "the signed record of an agent's call is incomplete");
-        }
-        let granted = read.tool.as_deref().is_some_and(|tool| {
-            let reference = format!("tool://{SERVER}/{tool}");
-            let grants = &runner.manifest.manifest.spec.tools;
-            grants.iter().any(|grant| grant.reference == reference)
-        });
-        match concluded(verdict, ran.is_ok(), &read, granted) {
-            Concluded::Outcome(outcome) => Ok(Answered {
-                call,
+        let command = station::Command {
+            agent,
+            actor: &actor,
+            party: &runner.party,
+            call: &call,
+            case,
+            tool,
+            station,
+            message: read
+                .arguments
+                .get("message")
+                .and_then(serde_json::Value::as_str),
+            once,
+        };
+        match self.command(command).await {
+            station::Verdict::Outcome(outcome) => Ok(Answered {
+                call: call.clone(),
                 outcome,
                 reason: None,
             }),
-            Concluded::Refused(reason) => {
-                if granted && reason == "not_granted" {
-                    tracing::error!(%agent, %call, "agentplane refused a granted call");
-                }
-                refused(reason)
-            }
-            Concluded::Unrecorded => {
+            station::Verdict::Refused(reason) => refused(reason),
+            station::Verdict::Unrecorded => {
                 // The journal says why nothing was sent; the caller gets no answer.
                 refused("unrecorded").ok();
                 Err(unrecorded(format!("{call}: a record could not be written")))
@@ -594,16 +506,10 @@ impl<J: emob_service::journal::Journal + Send + Sync + 'static> Gate<J> {
     }
 }
 
-/// The one key a run is bound to its case with: the agent's name is
-/// `[a-z0-9_]`, so two agents' cases never meet.
-fn case_key(agent: &str, case: &str) -> agentplane::core::CorrelationKey {
-    agentplane::core::CorrelationKey::new("case", format!("{agent}/{case}"))
-}
-
 /// Why a call got no answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Unanswered {
-    /// The agent is past [`CALLS_PER_HOUR`], or the call before it holds the
+    /// The agent is past [`emob_service::agent::CALLS_PER_HOUR`], or the call before it holds the
     /// gate: 429, and nothing is recorded.
     Busy,
     /// The body is past [`BODY`]: 413, journalled with what fits.
@@ -612,56 +518,44 @@ pub enum Unanswered {
     Unrecorded(String),
 }
 
-/// What a finished run comes to.
-#[derive(Debug, PartialEq, Eq)]
-enum Concluded {
-    /// The station's word, or `unknown`.
-    Outcome(&'static str),
-    /// Not sent, and why.
-    Refused(&'static str),
-    /// Not sent, and no record says so.
-    Unrecorded,
-}
-
-/// A sent command's word stands even when the run's record is incomplete; a
-/// run that left no verdict was stopped by the store (`recorded` is false),
-/// by the gate's reading, or by the manifest.
-fn concluded(
-    verdict: Option<station::Verdict>,
-    recorded: bool,
-    read: &Read,
-    granted: bool,
-) -> Concluded {
-    match (verdict, read.refusal) {
-        (Some(station::Verdict::Outcome(outcome)), _) => Concluded::Outcome(outcome),
-        (Some(station::Verdict::Refused(reason)), _) => Concluded::Refused(reason),
-        (Some(station::Verdict::Unrecorded), _) => Concluded::Unrecorded,
-        (None, _) if !recorded => Concluded::Unrecorded,
-        (None, Some(reason)) => Concluded::Refused(reason),
-        (None, None) if granted && read.tool.as_deref() == Some("trigger_message") => {
-            Concluded::Refused("message_not_allowed")
-        }
-        (None, None) => Concluded::Refused("not_granted"),
-    }
-}
-
-/// `POST /v1/csmsd/agent/calls`, behind the agents' tokens. Without a gate
-/// (an estate without `[[agents]]`) every bearer is answered 401.
+/// What the agents reach, behind their sign-in: `POST /v1/csmsd/agent/calls`
+/// and the reads of [`mod@read`]. Without a gate (an estate without `[[agents]]`)
+/// every bearer is answered 401.
 pub fn router<J: emob_service::journal::Journal + Send + Sync + 'static>(
     gate: Option<std::sync::Arc<Gate<J>>>,
-    tokens: Vec<(emob_service::Actor, emob_service::Token)>,
+    agents: emob_service::Agents,
 ) -> axum::Router {
     use axum::http::StatusCode;
     use axum::response::IntoResponse as _;
+    let calls = gate.clone();
     let routes = axum::Router::new().route(
         "/v1/csmsd/agent/calls",
         axum::routing::post(
             |axum::Extension(actor): axum::Extension<emob_service::Actor>,
+             uri: axum::http::Uri,
+             headers: axum::http::HeaderMap,
              body: axum::body::Bytes| async move {
-                let (Some(gate), emob_service::Actor::Agent(agent)) = (gate, actor) else {
+                let (Some(gate), emob_service::Actor::Agent(agent)) = (calls, actor) else {
                     return StatusCode::UNAUTHORIZED.into_response();
                 };
-                match gate.call(&agent, &body).await {
+                let Some(once) = emob_service::agent::once(&headers).map(str::to_owned) else {
+                    return StatusCode::BAD_REQUEST.into_response();
+                };
+                let asked = Call {
+                    path: uri.path(),
+                    once: &once,
+                    body: &body,
+                };
+                let signed = gate.signed(&agent, &headers, &asked);
+                // Its own task: the station's answer is recorded although the
+                // agent that asked is gone.
+                let caller = agent.clone();
+                let call =
+                    tokio::spawn(async move { gate.call(&caller, &once, signed, &body).await });
+                let Ok(answered) = call.await else {
+                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                };
+                match answered {
                     Ok(answered) => axum::Json(answered).into_response(),
                     Err(Unanswered::Busy) => StatusCode::TOO_MANY_REQUESTS.into_response(),
                     Err(Unanswered::TooLarge) => StatusCode::PAYLOAD_TOO_LARGE.into_response(),
@@ -673,7 +567,7 @@ pub fn router<J: emob_service::journal::Journal + Send + Sync + 'static>(
             },
         ),
     );
-    emob_service::serve::agent_only(routes, tokens)
+    emob_service::serve::agent_only(routes.merge(read::routes(gate)), agents)
 }
 
 #[cfg(test)]
@@ -711,54 +605,5 @@ mod tests {
             "c".repeat(NAMED)
         ));
         assert_eq!(kept.refusal, None);
-    }
-
-    // 064-the-estate-among-others/SR-459
-    #[test]
-    fn sr_459_a_case_is_bound_by_one_key_per_agent() {
-        assert_ne!(case_key("support", "T-1"), case_key("field", "T-1"));
-        assert_ne!(case_key("support", "T-1"), case_key("support", "T-2"));
-        assert_eq!(case_key("support", "T-1"), case_key("support", "T-1"));
-    }
-
-    // 064-the-estate-among-others/SR-460
-    #[test]
-    fn sr_460_a_record_that_cannot_be_written_refuses_the_call() {
-        use station::Verdict;
-        let granted = call(r#"{"case":"T-1","tool":"reset","station":"CP-1","arguments":{}}"#);
-        // The store failed before the tool was reached, or the journal at the intent.
-        assert_eq!(
-            concluded(None, false, &granted, true),
-            Concluded::Unrecorded
-        );
-        assert_eq!(
-            concluded(Some(Verdict::Unrecorded), true, &granted, true),
-            Concluded::Unrecorded
-        );
-        // A command that left keeps its word though the run's record is incomplete.
-        assert_eq!(
-            concluded(Some(Verdict::Outcome("unknown")), false, &granted, true),
-            Concluded::Outcome("unknown")
-        );
-        assert_eq!(
-            concluded(Some(Verdict::Refused("limit")), true, &granted, true),
-            Concluded::Refused("limit")
-        );
-        assert_eq!(
-            concluded(None, true, &granted, false),
-            Concluded::Refused("not_granted")
-        );
-        let firmware = call(
-            r#"{"case":"T-1","tool":"trigger_message","station":"CP-1","arguments":{"message":"FirmwareStatusNotification"}}"#,
-        );
-        assert_eq!(
-            concluded(None, true, &firmware, true),
-            Concluded::Refused("message_not_allowed")
-        );
-        let malformed = call("not json");
-        assert_eq!(
-            concluded(None, true, &malformed, false),
-            Concluded::Refused("malformed")
-        );
     }
 }

@@ -1,21 +1,23 @@
-//! Spec 045: another platform's `erasure@1` is answered at once, reviewed by a
+//! Another platform's `erasure@1` is answered at once, reviewed by a
 //! person, answered for good, and announced, over the real HTTP owner.
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use emob_service::cloudevent::Emitter;
-use emob_service::estate::{Deployment, EnvRef, Operator, Sender, Subscriber};
+use emob_service::estate::{Deployment, EnvRef, Sender, Subscriber};
 use emob_service::webhook::{self, Secret};
 use empd::roles;
 use serde_json::{Value, json};
 
 use super::customer_access::{
-    ACCOUNT, People, SUBJECT as DRIVER, WRITER, api, fixture, grant, scopes,
+    ACCOUNT, People, SUBJECT as DRIVER, api, fixture, grant, scopes, writer,
 };
 use super::{journal_path, start_with};
 
-const PRIVACY: &str = "privacy-token";
+fn privacy() -> &'static str {
+    emob_service::idp::bearer("datenschutz", &["read", "privacy"])
+}
 const KONTO_SEND: &str = "whsec_GvZKN+qcJ8DGI6w4AYhHNuBUAJyoxcXr";
 const ESALES_SEND: &str = "whsec_WG6FzUJcaV9z6Y+T+PxbTpKBPKd1oPsK";
 const KONTO_SUB: &str = "whsec_cfKbaU6uYLXt8zu93un87LYNtdNPECiT";
@@ -81,13 +83,6 @@ async fn subscribers() -> (String, Inbox) {
 async fn people(base: &str) -> People {
     let mut people = fixture().await;
     let estate = &mut people.estate;
-    estate.operators.push(Operator {
-        name: "privacy reviewer".into(),
-        token_env: EnvRef::new("PRIVACY_TEST"),
-        finance: false,
-        write: false,
-        privacy: true,
-    });
     estate.subscribers = vec![
         Subscriber {
             name: "konto".into(),
@@ -224,7 +219,7 @@ async fn a_peers_erasure_is_answered_reviewed_answered_again_and_announced() {
     // same document from an operator, with a bearer and no signature, is refused.
     let unsigned = reqwest::Client::new()
         .post(format!("http://{addr}/v1/empd/erasures"))
-        .bearer_auth(PRIVACY)
+        .bearer_auth(privacy())
         .header("content-type", emob_events::envelope::CONTENT_TYPE)
         .body(serde_json::to_vec(&named).unwrap())
         .send()
@@ -303,12 +298,12 @@ async fn a_peers_erasure_is_answered_reviewed_answered_again_and_announced() {
 
     // SR-114: the review list is the privacy operator's.
     assert_eq!(
-        api(addr, "erasure/requests", Some(WRITER), json!({}))
+        api(addr, "erasure/requests", Some(writer()), json!({}))
             .await
             .0,
         403
     );
-    let (status, open) = api(addr, "erasure/requests", Some(PRIVACY), json!({})).await;
+    let (status, open) = api(addr, "erasure/requests", Some(privacy()), json!({})).await;
     assert_eq!(status, 200);
     assert_eq!(open.as_array().unwrap().len(), 1, "{open}");
     assert_eq!(open[0]["sender"], "konto");
@@ -326,7 +321,7 @@ async fn a_peers_erasure_is_answered_reviewed_answered_again_and_announced() {
     let (status, review) = api(
         addr,
         "erasure/review",
-        Some(PRIVACY),
+        Some(privacy()),
         json!({"subject":hash}),
     )
     .await;
@@ -334,13 +329,13 @@ async fn a_peers_erasure_is_answered_reviewed_answered_again_and_announced() {
     let (status, erased) = api(
         addr,
         "erasure/confirm",
-        Some(PRIVACY),
+        Some(privacy()),
         json!({"subject":hash,"operation":review["operation"]}),
     )
     .await;
     assert_eq!((status, erased["state"].as_str()), (200, Some("erased")));
     assert_eq!(
-        api(addr, "erasure/requests", Some(PRIVACY), json!({}))
+        api(addr, "erasure/requests", Some(privacy()), json!({}))
             .await
             .1,
         json!([])
@@ -365,7 +360,12 @@ async fn a_peers_erasure_is_answered_reviewed_answered_again_and_announced() {
     assert_eq!(last["causationid"], "konto-erasure-1");
     assert_eq!(last["correlationid"], "konto-erasure-1");
     assert_eq!(last["authtype"], "user");
-    assert_eq!(last["authid"], "operator:privacy reviewer");
+    assert_eq!(
+        last["authid"],
+        emob_service::idp::shared()
+            .operator("datenschutz")
+            .to_string()
+    );
     let first_answer = konto
         .iter()
         .find(|e| e["data"]["outcome"] == "pending")
@@ -454,19 +454,19 @@ async fn a_peer_names_a_person_by_the_providers_sub_and_by_nothing_else() {
     );
     let (status, answer) = post(addr, ESALES_SEND, &named).await;
     assert_eq!((status, &answer["outcome"]), (202, &json!("pending")));
-    let (_, open) = api(addr, "erasure/requests", Some(PRIVACY), json!({})).await;
+    let (_, open) = api(addr, "erasure/requests", Some(privacy()), json!({})).await;
     assert_eq!(open.as_array().unwrap().len(), 1, "{open}");
     assert_eq!(open[0]["subjects"], json!([hash]));
 
     let (_, review) = api(
         addr,
         "erasure/review",
-        Some(PRIVACY),
+        Some(privacy()),
         json!({"subject":hash}),
     )
     .await;
     let confirmation = json!({"subject":hash,"operation":review["operation"]});
-    let (status, _) = api(addr, "erasure/confirm", Some(PRIVACY), confirmation).await;
+    let (status, _) = api(addr, "erasure/confirm", Some(privacy()), confirmation).await;
     assert_eq!(status, 200);
     let answers = opened(
         &inbox.wait_for("esales", 7).await,

@@ -1,17 +1,5 @@
-//! Structured logging, and the one field every line in this workspace carries.
-//!
-//! # Why a daemon's logs are a compliance artefact here
-//!
-//! `[MessEG §33]` gives a customer years to ask how a kilowatt-hour was billed,
-//! and the answer is a replay — but the *question* usually arrives as "which
-//! session was this", and finding it starts in a log. A log line that cannot be
-//! joined to a session id, a charge point and a party is a line that answers
-//! nothing.
-//!
-//! So the format is JSON by default in a deployment and human-readable on a
-//! terminal, and the daemon's own name and version are on every line — because
-//! a fleet runs several daemons into one collector and "which one said this" is
-//! the first thing anybody asks.
+//! Structured logging: JSON lines, or text for a terminal, with the daemon's name and
+//! version on every line.
 
 use crate::health::Identity;
 
@@ -24,22 +12,14 @@ pub const OTLP_VARIABLE: &str = "OTEL_EXPORTER_OTLP_ENDPOINT";
 
 /// Start logging.
 ///
-/// The filter comes from `RUST_LOG` when it is set and from `default` when it is
-/// not — the usual convention, stated because a daemon that logged nothing until
-/// somebody found the variable would be a daemon nobody could debug.
+/// The filter comes from `RUST_LOG`, else from `default`. Lines are JSON unless
+/// `LOG_FORMAT=text`; the request id and the actor are fields (`span.id`, `span.actor`).
 ///
-/// JSON lines unless `LOG_FORMAT=text`: a deployment feeds a collector,
-/// and a log line an incident report has to cite carries its request id and
-/// actor as fields (`span.id`, `span.actor`), not as words in a sentence. The
-/// human format is one variable away for a terminal. It is not a probe of
-/// whether stdout is a tty, because a container's stdout is not one.
+/// Calling this twice does nothing the second time.
 ///
-/// Calling this twice is a no-op rather than a panic: a test binary that starts
-/// two daemons must not fall over on the second.
-///
-/// With [`OTLP_VARIABLE`] set, spans also go to that collector over OTLP/HTTP
-/// (the SDK reads the standard `OTEL_*` variables), and W3C trace context is
-/// the propagator, so a `traceparent` read from one hop continues in the next.
+/// With [`OTLP_VARIABLE`] set, spans also go to that collector over OTLP/HTTP (the SDK
+/// reads the standard `OTEL_*` variables), and W3C trace context is the propagator, so a
+/// `traceparent` read from one hop continues in the next.
 pub fn init(identity: Identity, default: &str) {
     let json = std::env::var(FORMAT_VARIABLE).map_or(true, |format| format != "text");
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
@@ -119,8 +99,8 @@ where
     }
 }
 
-/// Every log line of this process, as JSON, kept in memory — what
-/// `cargo xtask demo --check` searches for a secret, a token or a card UID (SR-102).
+/// Every log line of this process, as JSON, kept in memory: what
+/// `cargo xtask demo --check` searches for a secret, a token or a card UID.
 #[derive(Clone, Default)]
 pub struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
 

@@ -1,19 +1,20 @@
-//! `[portal.sign_in]`: the identity provider customers sign in at.
+//! A `sign_in` section: the identity provider somebody signs in at.
 
 use super::{Env, EnvRef, EstateError};
 use crate::{Secret, webhook};
 
-/// `[portal.sign_in]`: the `OpenID` Connect provider customers sign in at.
+/// An `OpenID` Connect provider and this estate's client there:
+/// `[portal.sign_in]` for customers, `[staff.sign_in]` for the operator's staff.
 ///
-/// `portald` is its confidential client and keeps the tokens; `empd` checks
-/// the access token against `issuer` and `audience`.
+/// `portald` and `deskd` are the confidential clients and keep the tokens; the
+/// daemons check the access token against `issuer` and `audience`.
 #[derive(Debug, Clone, serde::Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct SignIn {
     /// The provider's issuer, as its discovery document names it. `https`, or `http` on loopback.
     pub issuer: String,
-    /// The portal's client at the provider.
+    /// The client at the provider.
     pub client_id: String,
     /// The variable holding the client's secret.
     pub client_secret_env: EnvRef,
@@ -42,21 +43,18 @@ const fn absolute_hours() -> u32 {
     8
 }
 
-fn invalid(field: &str, reason: &str) -> EstateError {
-    EstateError::Invalid {
-        key: format!("portal.sign_in.{field}"),
-        reason: reason.to_owned(),
-    }
-}
-
 impl SignIn {
-    /// Check the section without reading the secret.
+    /// Check the section, named `section` in a refusal, without reading the secret.
     ///
     /// # Errors
     /// An issuer over plain http outside loopback, a secret written in place of
     /// its variable's name, an audience that is the client id or no absolute URI
     /// without fragment, scopes without `openid`, a session that never lasts.
-    pub fn validate(&self) -> Result<(), EstateError> {
+    pub fn validate(&self, section: &str) -> Result<(), EstateError> {
+        let invalid = |field: &str, reason: &str| EstateError::Invalid {
+            key: format!("{section}.{field}"),
+            reason: reason.to_owned(),
+        };
         if !webhook::secure_target(&self.issuer) || self.issuer.contains('?') {
             return Err(invalid(
                 "issuer",
@@ -64,7 +62,10 @@ impl SignIn {
             ));
         }
         if self.client_id.is_empty() {
-            return Err(invalid("client_id", "expected the portal's client id"));
+            return Err(invalid(
+                "client_id",
+                "expected the client id at the provider",
+            ));
         }
         if !super::names_a_variable(&self.client_secret_env) {
             return Err(invalid(
@@ -75,7 +76,7 @@ impl SignIn {
         if self.audience == self.client_id {
             return Err(invalid(
                 "audience",
-                "names the client: an access token for the portal itself proves nothing to empd",
+                "names the client: a token for the client itself proves nothing to a daemon",
             ));
         }
         if !url::Url::parse(&self.audience).is_ok_and(|uri| uri.fragment().is_none()) {
@@ -108,10 +109,10 @@ impl SignIn {
     ///
     /// # Errors
     /// What [`Self::validate`] refuses, and an unset variable.
-    pub fn client_secret(&self, env: &Env) -> Result<Secret, EstateError> {
-        self.validate()?;
+    pub fn client_secret(&self, section: &str, env: &Env) -> Result<Secret, EstateError> {
+        self.validate(section)?;
         self.client_secret_env
-            .resolve_in("portal.sign_in.client_secret_env", env)
+            .resolve_in(&format!("{section}.client_secret_env"), env)
     }
 }
 
@@ -132,7 +133,10 @@ audience          = "https://emob.example/customer"
     fn section(change: impl FnOnce(&mut SignIn)) -> Result<(), String> {
         let mut portal: Portal = toml::from_str(SECTION).unwrap();
         change(&mut portal.sign_in);
-        portal.sign_in.validate().map_err(|e| e.to_string())
+        portal
+            .sign_in
+            .validate("portal.sign_in")
+            .map_err(|e| e.to_string())
     }
 
     #[test]
@@ -212,10 +216,19 @@ audience          = "https://emob.example/customer"
             (name == "EMOB_PORTAL_CLIENT_SECRET").then(|| "the-secret".to_owned())
         });
         assert_eq!(
-            portal.sign_in.client_secret(&env).unwrap().expose(),
+            portal
+                .sign_in
+                .client_secret("portal.sign_in", &env)
+                .unwrap()
+                .expose(),
             "the-secret"
         );
         let unset: Env = std::sync::Arc::new(|_| None);
-        assert!(portal.sign_in.client_secret(&unset).is_err());
+        assert!(
+            portal
+                .sign_in
+                .client_secret("portal.sign_in", &unset)
+                .is_err()
+        );
     }
 }

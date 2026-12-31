@@ -1,6 +1,6 @@
 [package]
 name        = "emob-ocpp"
-description = "OCPP 1.6/2.x seam: signed meter values from transaction events into the Eichrecht billing chain; tariffs and § 14a limits via OCPP 2.1"
+description = "OCPP 1.6/2.x seam: signed meter values from transaction events into the Eichrecht billing chain; driver tariffs and § 14a limits out to the station"
 keywords    = ["ocpp", "ev-charging", "eichrecht", "ocmf", "csms"]
 categories  = ["encoding", "data-structures"]
 readme      = "README.md"
@@ -43,5 +43,4 @@ serde = [
 
 [dev-dependencies]
 emob-cdr     = { workspace = true }
-rust_decimal = { workspace = true }
 serde_json   = { workspace = true }

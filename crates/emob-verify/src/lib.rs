@@ -9,27 +9,19 @@
 //! assert!(result.readings.is_empty());
 //! ```
 //!
-//! `[MessEG §33]` asks that the affected party can **check** a measured value.
-//! The receipt page hands the driver the records and the key; this crate is
-//! what checks them, on the driver's own device, with nothing trusted on the
-//! server's side. It is [`ocmf::verify()`] and nothing more — the same function
-//! `emob-eichrecht` runs before a session may bill — plus the words a person
-//! reads.
+//! `[MessEG §33]` asks that the affected party can check a measured value. The receipt
+//! page hands the driver the records and the key, and this crate checks them on the
+//! driver's own device, with [`ocmf::verify()`], the function `emob-eichrecht` runs
+//! before a session may bill.
 //!
-//! # One function, two shells
+//! The `emob verify` CLI calls [`check`] directly. Built for `wasm32-unknown-unknown` the
+//! crate also exports a C ABI (`buffer`, `verify`, `output`, `output_len`) for the script
+//! of the receipt page, without imports.
 //!
-//! [`check`] is the whole of it and is tested natively against the S.A.F.E.
-//! reference corpus. Built for `wasm32-unknown-unknown` the crate also exports a
-//! C ABI (`buffer`, `verify`, `output`, `output_len`) that the receipt page's
-//! forty lines of script call — no `wasm-bindgen`, no npm, no imports. The
-//! `emob verify` CLI calls [`check`] directly. Neither shell decides anything.
-//!
-//! # What a check cannot say
-//!
-//! Three of the seven algorithms of `[OCMF Tab. 22]` (brainpoolP256r1,
-//! brainpoolP384r1, secp192k1) have no audited pure-Rust arithmetic (R18). A
-//! record signed with one is [`Verdict::Unavailable`]: neither verified nor
-//! failed, and the driver is sent to the Transparenzsoftware.
+//! Three of the seven algorithms of `[OCMF Tab. 22]` (brainpoolP256r1, brainpoolP384r1,
+//! secp192k1) have no audited pure-Rust arithmetic. A record signed with one is
+//! [`Verdict::Unavailable`], neither verified nor failed, and the driver is sent to the
+//! Transparenzsoftware.
 
 #![deny(unsafe_code)] // `deny`, not `forbid`: the wasm `cdylib` export needs `no_mangle`, allowed in one module.
 use ocmf::payload::TransactionMarker;

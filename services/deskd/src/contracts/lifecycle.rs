@@ -1,19 +1,16 @@
 //! One change to an existing agreement: its card replaced, or its end.
 
-use std::sync::Arc;
-
 use axum::Json;
-use axum::extract::State;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use time::OffsetDateTime;
 
 use super::{endpoint, masked, valid_stock};
-use crate::Page;
 use crate::api::{Answer, Body, Problem, Writer, valid_reference};
 use crate::fetch::Why;
 use crate::retail::valid_account;
+use crate::signin::Desk;
 
 /// What is changed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
@@ -99,8 +96,8 @@ pub(super) struct Confirm {
 }
 
 pub(super) async fn preview(
-    State(desk): State<Arc<Page>>,
-    Writer(operator): Writer,
+    desk: Desk,
+    _: Writer,
     Body(asked): Body<Request>,
 ) -> Answer<ChangeReview> {
     if !valid_reference(&asked.agreement)
@@ -113,11 +110,7 @@ pub(super) async fn preview(
     }
     let review = desk
         .reader
-        .operator_action::<ChangeReview>(
-            &endpoint(&desk, "change/preview"),
-            &operator.token,
-            &json!(asked),
-        )
+        .act::<ChangeReview>(&endpoint(&desk, "change/preview"), &json!(asked))
         .await
         .map_err(|why| Problem::asked("empd", why))?;
     let answers = review.agreement == asked.agreement
@@ -136,19 +129,15 @@ pub(super) async fn preview(
 }
 
 pub(super) async fn confirm(
-    State(desk): State<Arc<Page>>,
-    Writer(operator): Writer,
+    desk: Desk,
+    _: Writer,
     Body(asked): Body<Confirm>,
 ) -> Answer<AgreementChange> {
     if !valid_reference(&asked.agreement) || !valid_reference(&asked.operation) {
         return Err(Problem::invalid());
     }
     desk.reader
-        .operator_action::<AgreementChange>(
-            &endpoint(&desk, "change/confirm"),
-            &operator.token,
-            &json!(asked),
-        )
+        .act::<AgreementChange>(&endpoint(&desk, "change/confirm"), &json!(asked))
         .await
         .and_then(|change| {
             if change.matches(&asked.agreement) && change.operation == asked.operation {

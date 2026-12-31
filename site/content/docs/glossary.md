@@ -1,15 +1,13 @@
 +++
-title = "Glossary"
-weight = 14
-description = "EV charging terms explained: CPO, eMSP, OCPP, OCPI, OCMF, Eichrecht, AFIR, CDR, eMAID, THG-Quote, MiSpeL, Rumpfmonat, signed journal head, witness and more."
+title = "EV charging glossary: CPO, eMSP, OCMF, Eichrecht"
+weight = 24
+description = "EV charging terms in one or two sentences each: CPO, eMSP, OCPP, OCPI, CDR, OCMF, Eichrecht, AFIR, THG-Quote, § 14a, MiSpeL, Durchleitung and more."
 
 [extra]
 nav = "Glossary"
 +++
 
-The words this documentation uses, each in one or two sentences. Terms from
-German law keep their German name, because that is the name in the text that
-binds.
+The terms of EV charging in Germany and Europe, each in one or two sentences. Terms from German law keep their German name.
 
 ## Market roles
 
@@ -82,16 +80,19 @@ EN 16931 is the European standard for electronic invoices, with two syntaxes:
 UBL and CII. XRechnung is the German profile of it; ZUGFeRD wraps a CII invoice
 inside a PDF.
 
-### SEPA direct debit (pain.008)
-The ISO 20022 message a bank accepts to collect money from a customer's account
-under a signed mandate.
+### SEPA direct debit
+Collecting money from a customer's account under a signed mandate. emob names the
+mandate on the invoice; the account system debits.
+
+### Stornorechnung
+The document that takes an issued invoice back in full. It has its own number and
+names the invoice `[UStDV §31(5)]`; a new invoice takes its place.
 
 ## Law and regulation
 
 ### AFIR
 The EU Alternative Fuels Infrastructure Regulation (EU) 2023/1804: ad-hoc
-payment, price transparency, card payment at fast chargers, and the data
-operators must publish `[AFIR Art. 5(1)]` `[AFIR Art. 20(2)]`.
+payment, price transparency, card payment, and the data operators must publish `[AFIR Art. 5(1)]` `[AFIR Art. 20(2)]`.
 
 ### Eichrecht
 German calibration law (MessEG and MessEV). For charging it means a measured
@@ -133,15 +134,12 @@ drawn per calendar month on quarter-hour meter values, under a Formelsatz — A2
 with a meter behind the points, or A11 with the grid meter alone.
 
 ### Pauschaloption
-MiSpeL's flat option (Anlage 2): a yearly allowance from the installed solar
-power and a factor of 0,2 for a charge point. It applies only from the month
-after the European Commission's state-aid approval; emob refuses it without an
-approval date `[MiSpeL Tenor 9]`.
+MiSpeL's flat option (Anlage 2). It applies only after a state-aid approval by
+the European Commission, so emob does not offer it `[MiSpeL Tenor 9]`.
 
 ### Rumpfmonat
 A part month: when an installation is first assigned mid-month, the rest of
-that month takes the calendar month's place `[MiSpeL A1 11]`. The yearly
-counterpart is a Rumpfjahr.
+that month takes the calendar month's place `[MiSpeL A1 11]`.
 
 ### NIS2 and the Cyber Resilience Act
 NIS2 sets cybersecurity duties for undertakings in the energy sector, including
@@ -149,97 +147,59 @@ charge point operators `[NIS2 Art. 21(2)]`. The Cyber Resilience Act sets duties
 for software and devices placed on the EU market, including vulnerability
 reporting `[CRA Art. 14]`.
 
-## Running the estate
+## emob's own terms
 
 ### Estate (`estate.toml`)
-The one file every emob daemon reads its own sections of: stations, meter keys,
-tariffs, partners, contracts, operators and addresses. Secrets are not in it —
-a field ending in `_env` names the environment variable that holds one.
+The one file every emob service reads: stations, meter keys, tariffs, partners,
+staff and addresses. It holds no secret; a field ending in `_env` names the
+variable that does. [Run the estate](@/docs/run-the-estate.md)
 
-### Handover
-One closed customer month, credit or bill recipient on its way to the account
-system: `waiting`, `accepted` or `refused`.
+### Journal
+A service's memory: signed facts in order, from which it rebuilds its state at
+every start. [Architecture](@/docs/architecture.md#the-journal)
 
-### Outbox
-`csmsd`'s journalled list of deliveries: each settled session is sent to
-`billd`, `roamd` and every subscriber that takes it as a signed CloudEvent and
-retried until acknowledged, so a restart loses none.
-
-### Subscriber
-A system outside the estate that receives emob's CloudEvents, named in
-`[[subscribers]]` with its URL, its own signing secret and the types it takes.
-
-### Read model
-A daemon's operator view of its state, readable only with an operator token.
-`csmsd`, `billd` and `roamd` serve a bounded view at `GET /v1/<daemon>/today`
-— counts and the newest items that need a person — so its size does not grow
-with history. The operator page is built from them.
+### Signed head and witness
+The signed end of a journal, and a second party that remembers it. Together they
+show when a journal was cut or replaced. [The witness](@/docs/operate.md#the-witness)
 
 ### Actor
-Who caused a journal fact or a logged request: `station:<identity>`,
-`partner:<party>`, `operator:<name>`, `service:<daemon>`, `timer` or `estate`.
-Taken from what the daemon authenticated, and part of each record's digest.
-
-### Signed head
-Where a journal ends — its position and the hash there — signed with the
-daemon's Ed25519 key after every append, kept in `head.note` beside the journal
-and served at `GET /v1/<daemon>/head`. A daemon refuses to start from a journal shorter than
-its signed head.
-
-### Signed note
-The [C2SP](https://c2sp.org/signed-note) text format a signed head is written
-in: an origin line, the size, the base64 hash, and a signature line any
-signed-note verifier can check.
-
-### Witness
-A copy of the signed heads that no daemon's volume holds — kept by `deskd` and
-`cargo xtask witness`. It alarms when a head goes backwards, forks or comes under
-another key, and the alarm stays until its file is moved aside.
-
-### Security profile
-How an OCPP station proves who it is: 1 — HTTP Basic, 2 — Basic over TLS,
-3 — a TLS client certificate. Set per station in the estate.
+Who caused a fact: a station, a partner, an operator, an agent, a service or the
+timer. [Who did it](@/docs/operate.md#who-did-it)
 
 ### Data key and crypto-erasure
-Each daemon's 32-byte key that seals what it writes to its journal, so no card
-UID or credential is on disk in clear. Destroying a key makes what it sealed
-unreadable — for `empd`'s card UIDs that is deliberate erasure
-(*crypto-erasure*), because an append-only journal cannot be edited.
+The key that encrypts what a service writes. Destroying a customer's key makes
+that customer's data unreadable for good.
+
+### Subscriber
+A system that receives emob's CloudEvents.
+[Subscribe](@/docs/interfaces.md#subscribe-to-events)
+
+### Handover
+One closed month, credit, bill recipient or partner invoice on its way to the
+account system: waiting, accepted or refused.
+
+### Security profile
+How a station proves who it is: password, password over TLS, or a client
+certificate. [Security profiles](@/docs/ocpp.md#security-profiles)
 
 ### Heute
-"Today" — the operator's page (`deskd`): what needs a person today, in order,
-headed by the charging success rate.
+"Today": the desk's first page, with what needs a person now.
 
 ### Ladeerfolg — charging success rate
-Records settled ÷ sessions attempted, counted from the ledger that bills, per
-calendar day in the estate's time zone (each attempt dated when the platform
-decided it, not by the station's clock), with failures by cause: authorisation,
-evidence, station fault, cancelled. Unlike uptime, it counts sessions rather
-than stations answering. An attempt that never reached the backend is not in
-it. Published per month as the *observed settlement share*
-([Run the estate](@/docs/run-the-estate.md#publish-a-month-s-success-rate)).
-
-### Warum?
-"Why?" — on Heute, a refused session's evidence findings, worded, each citing
-the paragraph that refused it and saying what would have made it billable.
+Settled records divided by attempted sessions, per calendar day. It counts
+sessions, not stations that answer. An attempt that never reached emob is not in
+it. [Publish it](@/docs/desk.md#publish-a-month-s-success-rate)
 
 ### Ladebeleg — the driver receipt
-The page at `/r/<token>` for every session: the verdict, energy, price lines,
-the meter key, the transparency file and an in-browser check of every signed
-value.
+The page of a session with its verdict, energy, price, meter key and an
+in-browser check. [The receipt](@/docs/eichrecht.md#the-driver-receipt)
 
 ### Transparenzdatei — transparency file
-The S.A.F.E. XML file holding a session's signed OCMF records and the meter's
-public key, which the independent Transparenzsoftware (or `emob verify`)
-checks.
+The XML file with a session's signed values and the meter's key, for the S.A.F.E.
+Transparenzsoftware or `emob verify`.
 
-### Zähler-Schlüssel — meter key
-The calibrated meter's public key. The receipt prints it in groups of four so
-the driver can compare it with the label on the charge point.
+### Preisstand
+Four characters that name a tariff version, on the price page, the display and
+the receipt. [Tariffs](@/docs/pricing.md#set-a-price)
 
-## Related
-
-[Getting started](@/docs/getting-started.md) ·
-[Run the estate](@/docs/run-the-estate.md) ·
-[Eichrecht](@/docs/eichrecht.md) ·
-[Compliance](@/docs/compliance.md)
+**Related:** [Getting started](@/docs/getting-started.md) · [Eichrecht](@/docs/eichrecht.md) · [Compliance](@/docs/compliance.md)

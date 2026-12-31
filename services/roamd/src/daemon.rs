@@ -1,25 +1,26 @@
 //! `roamd`, started: the node folded, the estate's partners offered their
 //! `Token A`, the inbound OCPI router mounted behind the reach-back guard, the
-//! receiver of `csmsd`'s deliveries, and the drain loop that pushes.
+//! receiver of `csmsd`'s deliveries, and the tasks that push.
 
-use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context as _, Result};
+use emob_core::PartyId;
 use emob_poi::site::{Address, ChargingPoint, Connector, Coordinates, Facility, Site};
 use emob_roam::{Partner as RoamPartner, PartnerRegistry, Wire};
 use emob_service::estate::{
-    Env, EstateError, Operator, Parties, Partner, PartnerRole, Roaming, Services, Station,
+    Env, EstateError, Parties, Partner, PartnerRole, Roaming, Services, Staff, Station,
 };
 use emob_service::head::{self, SigningKey};
 use emob_service::journal::{Journal as _, Store};
 use emob_service::vault::DataKey;
 use emob_service::{Actor, Identity, Readiness, Server, Shutdown};
-use ocpi_kit::client::ClientConfig;
-use ocpi_kit::types::{CiString, OcpiString, Url as KitUrl, UrlPolicy};
+use ocpi_kit::types::{CiString, OcpiString, Url as KitUrl};
 use ocpi_kit::v2_3_0::credentials::{Credentials, CredentialsRole};
 use serde::Deserialize;
 
@@ -29,19 +30,17 @@ use crate::{Answer, Dispatcher, Handshake, Node, Roamd};
 /// The probe `/readyz` names while it waits.
 pub const PARTNERS: &str = "partners";
 
-/// The variable holding the key credentials tokens are digested and sealed
-/// under (SR-044): 32 random bytes, base64.
+/// The variable holding the key credentials tokens are digested and sealed under: 32
+/// random bytes, base64.
 pub const DATA_KEY: &str = "ROAMD_DATA_KEY";
 
-/// The node, folded from its sealed journal under `ROAMD_DATA_KEY`, its head
-/// signed under `ROAMD_SIGNING_KEY` — a journal shorter than, diverged from or
-/// written past its signed head does not start (SR-096) — and each estate
-/// partner offered its `Token A`.
+/// The node, folded from its sealed journal under `ROAMD_DATA_KEY`, its head signed under
+/// `ROAMD_SIGNING_KEY`, and each estate partner offered its `Token A`.
 ///
 /// # Errors
 ///
-/// An unset key or `Token A`, a journal that cannot be read, one that disagrees with its
-/// signed head, one that does not fold.
+/// An unset key or `Token A`, a journal that cannot be read or does not fold, one that is
+/// shorter than its signed head, diverges from it or was written past it.
 pub async fn open(estate: &Estate, journal: &std::path::Path, env: &Env) -> Result<Node<Journal>> {
     let mut offers = Vec::new();
     for (index, partner) in estate.partners.iter().enumerate() {
@@ -72,9 +71,9 @@ pub async fn open(estate: &Estate, journal: &std::path::Path, env: &Env) -> Resu
     Ok(node)
 }
 
-/// roamd's journal: every record body sealed under [`DATA_KEY`] — its
-/// consignments carry the card's UID a partner's CDR needs (SR-048), and its
-/// registrations the partners' tokens (SR-044) — and its head signed beside it.
+/// roamd's journal, its head signed beside it. Every record body is sealed under
+/// [`DATA_KEY`], because consignments carry the card's UID and registrations the
+/// partners' tokens.
 pub type Journal = Store;
 
 /// What `roamd` reads of the estate.
@@ -89,17 +88,17 @@ pub struct Estate {
     /// Whom records go to.
     #[serde(default)]
     pub partners: Vec<Partner>,
-    /// Who may read the read model.
+    /// Where the staff sign in, and what each role lets them do.
     #[serde(default)]
-    pub operators: Vec<Operator>,
+    pub staff: Option<Staff>,
     /// The webhook secret and the retry interval.
     pub services: Services,
     /// This node's face to its partners.
     pub roaming: Roaming,
-    /// The tariffs, published to partners as OCPI Tariffs (spec 051).
+    /// The tariffs, published to partners as OCPI Tariffs.
     #[serde(default)]
     pub tariffs: Vec<emob_service::estate::TariffSpec>,
-    /// Partner CPOs' points a provider plan is offered at (spec 043).
+    /// Partner CPOs' points a provider plan is offered at.
     #[serde(default)]
     pub external_points: Vec<emob_service::estate::ExternalPoint>,
     /// The meter keys a partner's signed values are verified against.
@@ -119,8 +118,8 @@ pub fn location(
     point_location(&format!("stations[{index}]"), &Point::of(station))
 }
 
-/// What a CDR's location is built from: the point and its place — what the
-/// estate holds for a station, and what `de.emob.cdr.issued` carries (spec 021).
+/// What a CDR's location is built from: the point and its place, as the estate holds them
+/// for a station and `de.emob.cdr.issued` carries them.
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 pub struct Point {
     /// The EVSE id.
@@ -264,18 +263,6 @@ fn mint() -> crate::inbound::MintToken {
     })
 }
 
-/// The kit's own URL policy, opened only as far as the estate's allowlist.
-fn client_config(roaming: &Roaming) -> ClientConfig {
-    if roaming.reach_back_allow.is_empty() {
-        return ClientConfig::default();
-    }
-    ClientConfig::default().with_url_policy(UrlPolicy {
-        allowed_schemes: vec!["https".to_owned(), "http".to_owned()],
-        allow_private_networks: true,
-        ..UrlPolicy::default()
-    })
-}
-
 /// What a `roamd` is started with.
 pub struct Options {
     /// The HTTP address (shell, receiver, read model and `/ocpi`).
@@ -348,7 +335,8 @@ pub async fn run(options: Options) -> Result<Running> {
         identity,
     } = options;
     let secret = emob_service::estate::webhook_secret(&estate.services, &env)?;
-    let operators = emob_service::estate::operator_tokens(&estate.operators, &env)?;
+    let operators =
+        emob_service::Operators::of(estate.staff.as_ref(), emob_service::system_clock())?;
     let mut locations = BTreeMap::new();
     for (index, station) in estate.stations.iter().enumerate() {
         locations.insert(station.identity.clone(), location(index, station)?);
@@ -369,14 +357,13 @@ pub async fn run(options: Options) -> Result<Running> {
     readiness.up(PARTNERS);
     let node = Arc::new(Mutex::new(node));
 
-    let reach = ReachBack::allowing(estate.roaming.reach_back_allow.clone());
-    let config = client_config(&estate.roaming);
-    let service = emob_service::estate::service_credential(&estate.services, &env, &operators)?;
-    let cpo = crate::cpo::Cpo::new(&node, &estate, &service, &config, &reach)?;
-    let ocpi = ocpi_router(&estate, &env, &operators, &node, &config, &reach, &cpo)?;
+    let reach =
+        ReachBack::allowing(estate.roaming.reach_back_allow.clone()).map_err(anyhow::Error::msg)?;
+    let service = emob_service::estate::service_credential(&estate.services, &env)?;
+    let cpo = crate::cpo::Cpo::new(&node, &estate, &service, &reach)?;
+    let ocpi = ocpi_router(&estate, &env, &node, &reach, &cpo)?;
     let attempts: Attempts = Arc::default();
-    let mut tasks =
-        registrations_with(&estate, &env, &node, &config, &reach, &attempts, &shutdown)?;
+    let mut tasks = registrations_with(&estate, &env, &node, &reach, &attempts, &shutdown)?;
     let routes = crate::receive::router(
         crate::receive::Shared {
             node: Arc::clone(&node),
@@ -389,36 +376,21 @@ pub async fn run(options: Options) -> Result<Running> {
         operators.clone(),
     )
     .merge(emob_service::serve::operator_only(
-        head::router("roamd", latest)
-            .merge(registrations(Arc::clone(&attempts), &node, &cpo))
+        registrations(Arc::clone(&attempts), &node, &cpo)
             .merge(sessions(Arc::clone(&node)))
             .merge(published(&cpo)),
+        operators.clone(),
+    ))
+    .merge(emob_service::serve::head_only(
+        head::router("roamd", latest),
+        emob_service::Token::new(service.expose()),
         operators.clone(),
     ))
     .merge(cpo_routes(&estate, &env, &node, &cpo, &service, operators)?)
     .merge(ocpi);
     tasks.push(cpo_ticks(&estate, &cpo, &shutdown)?);
 
-    let dispatcher =
-        Dispatcher::new(&estate.parties.operator, config).context("building the OCPI client")?;
-    let queue = Arc::clone(&node);
-    let pushing = cpo.clone();
-    let billing = Billing::of(&estate, secret)?;
-    let stopping = shutdown.clone();
-    let every = std::time::Duration::from_secs(estate.services.retry_secs.max(1));
-    tasks.push(tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(every);
-        loop {
-            tokio::select! {
-                _ = ticker.tick() => {
-                    drain(&queue, &dispatcher, &reach, |id| pushing.place(id)).await;
-                    hand_over(&queue, &billing).await;
-                    pushing.drain().await;
-                }
-                () = stopping.wait() => return,
-            }
-        }
-    }));
+    tasks.extend(pushes(&estate, &node, &cpo, reach, secret, &shutdown)?);
 
     let bound = emob_service::serve::Listeners::bind(http, ops).await?;
     let (addr, ops) = (bound.public_addr, bound.ops_addr);
@@ -440,8 +412,8 @@ pub async fn run(options: Options) -> Result<Running> {
     })
 }
 
-/// The CPO side's operator and service routes (spec 051): re-open a
-/// registration, and answer `csmsd` about a partner's card.
+/// The CPO side's operator and service routes: re-open a registration, and answer `csmsd`
+/// about a partner's card.
 fn cpo_routes(
     estate: &Estate,
     env: &Env,
@@ -460,8 +432,114 @@ fn cpo_routes(
     )
 }
 
+/// What leaves this node for its partners and for billing, each on a task of its
+/// own, and in it each partner on one: a partner that hangs delays its own
+/// objects and nobody else's.
+fn pushes(
+    estate: &Estate,
+    node: &Arc<Mutex<Node<Journal>>>,
+    cpo: &crate::cpo::Cpo<Journal>,
+    reach: ReachBack,
+    secret: emob_service::webhook::Secret,
+    shutdown: &Shutdown,
+) -> Result<[tokio::task::JoinHandle<()>; 4]> {
+    let every = std::time::Duration::from_secs(estate.services.retry_secs.max(1));
+    let dispatcher = Arc::new(
+        Dispatcher::new(&estate.parties.operator, reach)
+            .context("naming this node to its partners")?,
+    );
+    let records = {
+        let (owing, node, cpo) = (Arc::clone(node), Arc::clone(node), cpo.clone());
+        for_each_partner(
+            every,
+            shutdown.clone(),
+            move || owing_records(&owing),
+            move |to| {
+                let (node, cpo) = (Arc::clone(&node), cpo.clone());
+                let dispatcher = Arc::clone(&dispatcher);
+                async move { drain_to(&node, &dispatcher, &to, |id| cpo.place(id)).await }
+            },
+        )
+    };
+    let objects = {
+        let (owing, cpo) = (cpo.clone(), cpo.clone());
+        for_each_partner(
+            every,
+            shutdown.clone(),
+            move || owing.owing(),
+            move |to| {
+                let cpo = cpo.clone();
+                async move { cpo.drain_to(&to).await }
+            },
+        )
+    };
+    let cards = {
+        let (due, cpo) = (cpo.clone(), cpo.clone());
+        for_each_partner(
+            std::time::Duration::from_secs(5),
+            shutdown.clone(),
+            move || due.cards_due(),
+            move |of| {
+                let cpo = cpo.clone();
+                async move { cpo.pull_cards_of(&of).await }
+            },
+        )
+    };
+    let billing = {
+        let billing = Billing::of(estate, secret)?;
+        let (node, stopping) = (Arc::clone(node), shutdown.clone());
+        async move {
+            let mut ticker = tokio::time::interval(every);
+            loop {
+                tokio::select! {
+                    _ = ticker.tick() => hand_over(&node, &billing).await,
+                    () = stopping.wait() => return,
+                }
+            }
+        }
+    };
+    Ok([
+        tokio::spawn(records),
+        tokio::spawn(objects),
+        tokio::spawn(cards),
+        tokio::spawn(billing),
+    ])
+}
+
+/// Every `every`, start `work` for each partner `due` names, unless its last
+/// one still runs. At the stop signal, what runs is waited for.
+async fn for_each_partner<P, W>(
+    every: std::time::Duration,
+    stopping: Shutdown,
+    due: impl Fn() -> Vec<P>,
+    work: impl Fn(P) -> W,
+) where
+    P: Clone + Ord,
+    W: Future<Output = ()> + Send + 'static,
+{
+    let mut ticker = tokio::time::interval(every);
+    let mut running = tokio::task::JoinSet::new();
+    let mut at_work: BTreeMap<P, tokio::task::AbortHandle> = BTreeMap::new();
+    loop {
+        tokio::select! {
+            _ = ticker.tick() => {
+                while running.try_join_next().is_some() {}
+                at_work.retain(|_, task| !task.is_finished());
+                for partner in due() {
+                    if let Entry::Vacant(idle) = at_work.entry(partner) {
+                        let task = running.spawn(work(idle.key().clone()));
+                        idle.insert(task);
+                    }
+                }
+            }
+            () = stopping.wait() => break,
+        }
+    }
+    while running.join_next().await.is_some() {}
+}
+
 /// The CPO side's minute: `csmsd`'s points read again, a new partner
-/// welcomed, cards read where due.
+/// welcomed.
 fn cpo_ticks(
     estate: &Estate,
     cpo: &crate::cpo::Cpo<Journal>,
@@ -492,7 +570,7 @@ fn cpo_ticks(
 /// The last registration attempt with each partner emob registers with.
 type Attempts = Arc<Mutex<BTreeMap<String, Attempt>>>;
 
-/// One registration attempt, as the desk shows it: never a token (SR-151).
+/// One registration attempt, as the desk shows it: never a token.
 #[derive(Debug, Clone, serde::Serialize)]
 struct Attempt {
     #[serde(with = "time::serde::rfc3339")]
@@ -503,10 +581,9 @@ struct Attempt {
     failed: Option<String>,
 }
 
-/// One estate partner as the desk shows it (spec 051): whether it is
-/// registered and in which roles, the last attempt to register with it, how
-/// many of its cards are held and when they were read, and the last push to
-/// it. Never a token, never a card (SR-151, SR-396).
+/// One estate partner as the desk shows it: whether it is registered and in which roles,
+/// the last attempt to register with it, how many of its cards are held and when they
+/// were read, and the last push to it. Never a token, never a card.
 #[derive(Debug, serde::Serialize)]
 struct PartnerState {
     registered: bool,
@@ -585,8 +662,8 @@ fn registrations(
     )
 }
 
-/// `GET /v1/roamd/published` (operators): what partners read, counted, and
-/// what was left out with the reason (spec 051).
+/// `GET /v1/roamd/published` (operators): what partners read, counted, and what was left
+/// out with the reason.
 fn published(cpo: &crate::cpo::Cpo<Journal>) -> axum::Router {
     let cpo = cpo.clone();
     axum::Router::new().route(
@@ -609,9 +686,9 @@ fn published(cpo: &crate::cpo::Cpo<Journal>) -> axum::Router {
     )
 }
 
-/// `POST /v1/roamd/partners/{party}/reopen` (writing operators): hand an
-/// estate partner its Token A again, without a restart, once it is no longer
-/// registered and its last one was spent (FR-009, SR-398).
+/// `POST /v1/roamd/partners/{party}/reopen` (writing operators): hand an estate partner
+/// its Token A again, without a restart, once it is unregistered and its last one was
+/// spent.
 fn reopen(estate: &Estate, env: &Env, node: &Arc<Mutex<Node<Journal>>>) -> Result<axum::Router> {
     let mut tokens = BTreeMap::new();
     for (index, partner) in estate.partners.iter().enumerate() {
@@ -675,7 +752,7 @@ fn reopen(estate: &Estate, env: &Env, node: &Arc<Mutex<Node<Journal>>>) -> Resul
 }
 
 /// `POST /v1/roamd/authorize` (the service token): `csmsd` asks about a card
-/// `empd` never issued (FR-005).
+/// `empd` never issued.
 fn authorize(cpo: &crate::cpo::Cpo<Journal>) -> axum::Router {
     let cpo = cpo.clone();
     axum::Router::new().route(
@@ -687,8 +764,8 @@ fn authorize(cpo: &crate::cpo::Cpo<Journal>) -> axum::Router {
     )
 }
 
-/// `GET /v1/roamd/sessions` (operators): every partner session, its card's
-/// UID masked to the last four characters (SR-155).
+/// `GET /v1/roamd/sessions` (operators): every partner session, its card's UID masked to
+/// the last four characters.
 fn sessions(node: Arc<Mutex<Node<Journal>>>) -> axum::Router {
     axum::Router::new().route(
         "/v1/roamd/sessions",
@@ -728,9 +805,7 @@ fn sessions(node: Arc<Mutex<Node<Journal>>>) -> axum::Router {
 fn ocpi_router(
     estate: &Estate,
     env: &Env,
-    operators: &emob_service::Operators,
     node: &Arc<Mutex<Node<Journal>>>,
-    config: &ClientConfig,
     reach: &ReachBack,
     cpo: &crate::cpo::Cpo<Journal>,
 ) -> Result<axum::Router> {
@@ -739,10 +814,8 @@ fn ocpi_router(
         credentials(&estate.parties, &estate.roaming.public_url)?,
         Arc::clone(node),
         mint(),
-        config.clone(),
         reach.clone(),
-    )
-    .map_err(anyhow::Error::msg)?;
+    );
     Ok(crate::inbound::router(
         base,
         "/ocpi",
@@ -751,7 +824,7 @@ fn ocpi_router(
         crate::emsp::Tokens::new(
             Arc::clone(node),
             &estate.services.empd,
-            emob_service::estate::service_credential(&estate.services, env, operators)?
+            emob_service::estate::service_credential(&estate.services, env)?
                 .expose()
                 .to_owned(),
             estate.parties.provider.clone(),
@@ -771,7 +844,6 @@ fn registrations_with(
     estate: &Estate,
     env: &Env,
     node: &Arc<Mutex<Node<Journal>>>,
-    config: &ClientConfig,
     reach: &ReachBack,
     attempts: &Attempts,
     shutdown: &Shutdown,
@@ -788,10 +860,8 @@ fn registrations_with(
             credentials(&estate.parties, &estate.roaming.public_url)?,
             Arc::clone(node),
             mint(),
-            config.clone(),
             reach.clone(),
-        )
-        .map_err(anyhow::Error::msg)?;
+        );
         tasks.push(tokio::spawn(register_with(
             initiator,
             Arc::clone(node),
@@ -848,8 +918,8 @@ async fn register_with(
     }
 }
 
-/// Where partner records for this provider's drivers go: `billd`, signed with
-/// the estate's secret (spec 043).
+/// Where partner records for this provider's drivers go: `billd`, signed with the
+/// estate's secret.
 struct Billing {
     client: emob_service::webhook::transport::Client,
     url: String,
@@ -904,10 +974,25 @@ async fn hand_over(service: &Mutex<Node<Journal>>, billing: &Billing) {
     }
 }
 
-/// Send each pending consignment once, recording what came back.
+/// The partners records are owed to, counted for the metrics; a record past its
+/// partner's own window is reported.
+fn owing_records<J: emob_service::journal::Journal>(service: &Mutex<Node<J>>) -> Vec<PartyId> {
+    let node = lock(service);
+    for late in node.state().unsettled(time::OffsetDateTime::now_utc()) {
+        tracing::error!(unsettled = %late, "a record is past its partner's own window");
+    }
+    let owed: Vec<_> = node.state().pending().collect();
+    emob_service::metrics::owed("roamd", owed.len());
+    let owing: BTreeSet<PartyId> = owed.iter().map(|c| c.recipient().clone()).collect();
+    owing.into_iter().collect()
+}
+
+/// Send each record pending for `recipient` once, recording what came back.
 ///
-/// Only an answer is recorded: a push nobody answered leaves the record owed,
-/// and [`Roamd::unsettled`] reports it against that partner's window.
+/// Only an answer about the record settles it: any other leaves it owed, and
+/// [`Roamd::unsettled`] reports it against the partner's window. When the
+/// partner takes nothing at all the pass ends, and the next one begins behind
+/// the record it went silent on.
 ///
 /// A registration can change while a name resolves or a partner answers. The
 /// record is then left for the next drain: an answer to a withdrawn token is no
@@ -915,17 +1000,43 @@ async fn hand_over(service: &Mutex<Node<Journal>>, billing: &Billing) {
 ///
 /// `place` answers with the published Location of an id, which an older version
 /// embeds.
-pub async fn drain<J: emob_service::journal::Journal>(
+pub async fn drain_to<J: emob_service::journal::Journal>(
     service: &Mutex<Node<J>>,
     dispatcher: &Dispatcher,
-    reach: &ReachBack,
+    recipient: &PartyId,
     place: impl Fn(&str) -> Option<ocpi_kit::v2_3_0::locations::Location>,
 ) {
-    let now = time::OffsetDateTime::now_utc();
-    let pending: Vec<_> = lock(service).state().pending().cloned().collect();
-    emob_service::metrics::owed("roamd", pending.len());
-
-    for consignment in pending {
+    let registered = || {
+        lock(service)
+            .state()
+            .peers()
+            .registered()
+            .find(|peer| {
+                peer.roles
+                    .contains(&(recipient.clone(), emob_core::Role::Emsp))
+            })
+            .cloned()
+    };
+    let Some(to) = registered() else {
+        tracing::debug!(%recipient, "no platform has registered for this party yet, so its records stay owed");
+        return;
+    };
+    let changed = || registered().is_none_or(|held| held.incoming != to.incoming);
+    let key = lock(service).key();
+    let route = match dispatcher.route(&to, &key).await {
+        Ok(route) => route,
+        Err(why) => {
+            tracing::error!(%recipient, %why, "its records cannot be sent, so they stay owed");
+            return;
+        }
+    };
+    let pending: Vec<_> = lock(service)
+        .state()
+        .pending()
+        .filter(|consignment| consignment.recipient() == recipient)
+        .cloned()
+        .collect();
+    for consignment in dispatcher.resuming(recipient, pending) {
         if consignment.wire != Wire::Ocpi {
             tracing::warn!(key = %consignment.key, wire = %consignment.wire, "no client for this wire yet, so the record stays queued");
             continue;
@@ -934,47 +1045,17 @@ pub async fn drain<J: emob_service::journal::Journal>(
             tracing::warn!(key = %consignment.key, "this record was routed without a document, so there is nothing to send");
             continue;
         };
-        let registered = || {
-            lock(service)
-                .state()
-                .peers()
-                .registered()
-                .find(|peer| {
-                    peer.roles
-                        .contains(&(consignment.recipient().clone(), emob_core::Role::Emsp))
-                })
-                .cloned()
-        };
-        let Some(to) = registered() else {
-            tracing::debug!(key = %consignment.key, recipient = %consignment.recipient(), "no platform has registered for this party yet, so the record stays owed");
-            continue;
-        };
-        let changed = || registered().is_none_or(|held| held.incoming != to.incoming);
-        let key = lock(service).key();
-        let route = match dispatcher.route(&to, &key) {
-            Ok(route) => route,
-            Err(why) => {
-                tracing::warn!(key = %consignment.key, %why, "this record cannot be sent, so it stays owed");
-                continue;
-            }
-        };
-        // The endpoint is one the peer advertised, so it passes the same guard
-        // its versions URL did.
-        if let Err(why) = reach.admit(route.endpoint()).await {
-            tracing::error!(key = %consignment.key, %why, "the partner's endpoint is refused");
-            continue;
-        }
         let place = place(document.value.cdr_location.id.as_str());
         let record = match dispatcher.render(&document, &to, place.as_ref()) {
             Ok(record) => record,
             Err(why) => {
-                tracing::error!(key = %consignment.key, recipient = %consignment.recipient(), %why, "the record stays queued");
+                tracing::error!(key = %consignment.key, %recipient, %why, "the record stays queued");
                 continue;
             }
         };
         if changed() {
-            tracing::info!(key = %consignment.key, "the partner registered anew, so the record goes with the next drain");
-            continue;
+            tracing::info!(%recipient, "the partner registered anew, so its records go with the next drain");
+            return;
         }
         // Before the bytes leave: a body the journal did not take is not sent.
         if let Err(error) =
@@ -993,28 +1074,29 @@ pub async fn drain<J: emob_service::journal::Journal>(
         }
         match &answer {
             Answer::Accepted { .. } => {
-                tracing::info!(key = %consignment.key, recipient = %consignment.recipient(), "the partner took it");
+                tracing::info!(key = %consignment.key, %recipient, "the partner took it");
             }
             Answer::Refused { reason } => {
                 tracing::error!(key = %consignment.key, reason = reason.as_str(), "the partner refused it — a person has to read this, not a retry");
             }
+            Answer::Deferred { why } => {
+                tracing::warn!(key = %consignment.key, why = why.as_str(), "the partner did not take it yet, so the record stays owed");
+            }
             Answer::Unreached { why } => {
-                tracing::warn!(key = %consignment.key, why = why.as_str(), "nobody answered, so the record stays owed");
+                tracing::warn!(key = %consignment.key, why = why.as_str(), "the partner takes nothing now, so its records stay owed");
+                dispatcher.went_silent(recipient, &consignment.key);
+                return;
             }
         }
         if let Err(error) = lock(service).answered(
             &Actor::Timer,
             &consignment.key,
             &answer,
-            now,
+            time::OffsetDateTime::now_utc(),
             &record.sent.digest,
         ) {
             tracing::error!(key = %consignment.key, %error, "the answer could not be recorded");
         }
-    }
-
-    for late in lock(service).state().unsettled(now) {
-        tracing::error!(unsettled = %late, "a record is past its partner's own window");
     }
 }
 
@@ -1033,10 +1115,6 @@ mod tests {
                 "billing": { "name": "EMT", "street": "Ring 2", "post_code": "80331",
                              "city": "München", "country": "DE", "vat_id": "DE123456789" },
             }],
-            "operators": [
-                { "name": "writer", "token_env": "WRITER", "write": true },
-                { "name": "reader", "token_env": "READER" },
-            ],
             "services": {
                 "billd": "http://billd", "roamd": "http://roamd", "empd": "http://empd",
                 "csmsd": "http://csmsd", "webhook_secret_env": "WEBHOOK",
@@ -1051,8 +1129,6 @@ mod tests {
         Arc::new(|name: &str| {
             Some(match name {
                 "TOKEN_A" => "token-a-handed-over".to_owned(),
-                "WRITER" => "writer-token".to_owned(),
-                "READER" => "reader-token".to_owned(),
                 _ => return None,
             })
         })
@@ -1065,7 +1141,9 @@ mod tests {
         let key = Arc::new(emob_service::vault::DataKey::from_bytes(&[9; 32]));
         let node = Node::open(Roamd::new(registry(&estate)), Memory::new(), key).unwrap();
         let node = Arc::new(Mutex::new(node));
-        let operators = emob_service::estate::operator_tokens(&estate.operators, &env()).unwrap();
+        let staff = emob_service::idp::shared().staff();
+        let operators =
+            emob_service::Operators::of(Some(&staff), emob_service::system_clock()).unwrap();
         let app =
             emob_service::serve::operator_write(reopen(&estate, &env(), &node).unwrap(), operators);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1086,20 +1164,35 @@ mod tests {
             }
         };
         assert_eq!(
-            ask("DE*EMT", "reader-token").await,
+            ask("DE*EMT", emob_service::idp::bearer("leser", &["read"])).await,
             403,
             "a reader re-opens nothing"
         );
         assert!(!lock(&node).state().peers().has_offer_for("DE*EMT"));
         assert_eq!(
-            ask("NL*XYZ", "writer-token").await,
+            ask(
+                "NL*XYZ",
+                emob_service::idp::bearer("leitstelle", &["write"])
+            )
+            .await,
             404,
             "not an estate partner"
         );
-        assert_eq!(ask("DE*EMT", "writer-token").await, 200);
+        assert_eq!(
+            ask(
+                "DE*EMT",
+                emob_service::idp::bearer("leitstelle", &["write"])
+            )
+            .await,
+            200
+        );
         assert!(lock(&node).state().peers().has_offer_for("DE*EMT"));
         assert_eq!(
-            ask("DE*EMT", "writer-token").await,
+            ask(
+                "DE*EMT",
+                emob_service::idp::bearer("leitstelle", &["write"])
+            )
+            .await,
             409,
             "its Token A is already open"
         );
@@ -1117,7 +1210,11 @@ mod tests {
         };
         lock(&node).register(&Actor::Estate, registration).unwrap();
         assert_eq!(
-            ask("DE*EMT", "writer-token").await,
+            ask(
+                "DE*EMT",
+                emob_service::idp::bearer("leitstelle", &["write"])
+            )
+            .await,
             409,
             "never while registered"
         );
@@ -1130,6 +1227,7 @@ mod tests {
             .filter(|record| record.kind == "offered")
             .map(|record| record.actor.to_string())
             .collect();
-        assert_eq!(offers, ["operator:writer"]);
+        let writer = emob_service::idp::shared().operator("leitstelle");
+        assert_eq!(offers, [writer.to_string()]);
     }
 }

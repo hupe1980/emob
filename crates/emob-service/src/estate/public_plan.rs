@@ -223,8 +223,8 @@ pub fn check_public_plans(whole: &super::Estate) -> Result<(), EstateError> {
         }
         for point in &plan.points {
             let context = format!("{}/{}, {point}", plan.provider, plan.code);
-            // An own public station, or a partner's point the estate names
-            // (spec 043) — whose base is the partner's published tariff.
+            // An own public station, or a partner's point the estate names, whose base is
+            // the partner's published tariff.
             let tariff = match (
                 whole.stations.iter().find(|s| s.evse == *point),
                 whole.external_points.iter().find(|x| x.evse == *point),

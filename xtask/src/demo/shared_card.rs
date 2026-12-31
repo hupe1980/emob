@@ -1,6 +1,5 @@
-//! The card uid two partners hold (spec 064): `DE*MSP` and `NL*FLX` both
-//! pushed it, the first has blocked its card since. A tap asks both, and it
-//! is the card of the one that allowed it.
+//! The card uid two partners hold: `DE*MSP` and `NL*FLX` both pushed it, and the first
+//! has blocked its card. A tap asks both, and it is the card of the one that allowed it.
 
 use std::net::{IpAddr, SocketAddr};
 

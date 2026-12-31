@@ -1,23 +1,12 @@
 //! One session, out over Hubject, and the same energy on the far side.
 //!
-//! The property M4b exists to prove, and the shape of it is **not** the OCPI
-//! one. `the_same_session.rs` asserts that a session settles at the same
-//! *money* over three OCPI paths, because an OCPI CDR carries `total_cost`.
-//! An OICP charge detail record carries no cost field at all: the provider
-//! re-derives what it owes from a pricing product the two parties agreed on
-//! beforehand `[OICP 2.3 §PricingProductData]`.
+//! An OICP charge detail record carries no cost field: the provider computes what it owes from
+//! a pricing product `[OICP 2.3 §PricingProductData]`. So this checks the energy, the evidence
+//! and the identity, that the price is noted as not carried, and that the pricing product can
+//! be produced.
 //!
-//! So what has to hold here is what the wire actually carries — the **energy**,
-//! the **evidence** and the **identity** — plus the two things that follow from
-//! it: that the price this side computed is reported as not having crossed, and
-//! that the product it must be re-derived from is a document this crate can
-//! produce.
-//!
-//! Everything is signed for real: the OCMF records are produced with a private
-//! key at test time and verified through the same code path a station would go
-//! through. And the broker is real enough to refuse: `MockHubject` is
-//! `oicp-kit`'s in-process Hubject, which validates a CDR the way the live one
-//! does and rejects a record for a session it never opened.
+//! The OCMF records are signed with a private key at test time. `MockHubject` is `oicp-kit`'s
+//! in-process Hubject: it validates a CDR and rejects one for a session it never opened.
 
 use emob_cdr::{CdrBuilder, EvidenceRef};
 use emob_core::{Currency, Direction, Energy, PartyId};
@@ -72,7 +61,7 @@ fn signed_record(pagination: u64, marker: &str, register: &str, minute: i64) -> 
     )
 }
 
-/// The **receiver's** registry: the key arrives out of band, never beside the
+/// The receiver's registry: the key arrives out of band, never beside the
 /// record it signs.
 fn registry() -> KeyRegistry {
     let mut registry = KeyRegistry::new();
@@ -106,9 +95,8 @@ fn raw_records() -> Vec<String> {
     ]
 }
 
-/// A 30-minute session on a contract, 18.000 kWh, ending at 10:30 — and the
-/// vehicle sits connected for five minutes before the charge begins, which is
-/// the span OICP can state and OCPI cannot.
+/// A 30-minute session on a contract, 18.000 kWh, ending at 10:30. The vehicle is connected for
+/// five minutes before the charge begins, which OICP can state and OCPI cannot.
 fn session() -> Session {
     let mut session = Session::open(
         "s-1".parse().unwrap(),
@@ -274,23 +262,21 @@ fn one_signed_session_crosses_hubject_and_arrives_with_its_energy_and_its_eviden
         .expect("a genuine record crosses");
     let record = &crossing.value;
 
-    // ── The broker accepts it, which is the half a schema check cannot prove ─
+    // The broker accepts it, which a schema check cannot show.
     let ack = hubject
         .submit_cdr(record)
         .expect("Hubject accepts a conformant record for a session it opened");
     assert!(ack.result);
 
-    // …and the same record a second time is refused, because Hubject accepts
-    // one CDR per session. A retry is not a second sale.
+    // The same record a second time is refused: Hubject accepts one CDR per session.
     assert!(hubject.submit_cdr(record).is_err());
 
-    // ── What the provider pulls back ────────────────────────────────────────
+    // What the provider pulls back
     let settled = hubject.cdrs();
     assert_eq!(settled.len(), 1);
     let arrived = &settled[0];
 
-    // The energy survived, and OICP's own defining equation holds on it:
-    // `ConsumedEnergy` is `MeterValueEnd - MeterValueStart`, exactly.
+    // The energy survived, and `ConsumedEnergy` is `MeterValueEnd - MeterValueStart`.
     assert_eq!(
         check_conserves(arrived).expect("the register and the total agree"),
         kwh("18.000")
@@ -300,10 +286,10 @@ fn one_signed_session_crosses_hubject_and_arrives_with_its_energy_and_its_eviden
         Some(dec("18.000"))
     );
 
-    // ── And the evidence re-verifies at the far end ─────────────────────────
+    // And the evidence re-verifies at the far end
     //
-    // Against the **receiver's** registry, from the bytes that arrived, which is
-    // the whole point of carrying them verbatim.
+    // Against the receiver's registry, from the bytes that arrived, which is
+    // why they are carried verbatim.
     let texts: Vec<String> = inbound_payloads(arrived)
         .into_iter()
         .map(|payload| payload.signed_data)
@@ -324,11 +310,8 @@ fn one_signed_session_crosses_hubject_and_arrives_with_its_energy_and_its_eviden
 
 #[test]
 fn the_money_does_not_cross_and_the_record_says_so() {
-    // The headline difference from OCPI, and the reason this test file exists
-    // rather than a fourth case in `the_same_session.rs`. An OICP CDR has no
-    // cost field of any kind: the provider re-derives what it owes from the
-    // pricing product. A crossing that said nothing about that would leave two
-    // companies to discover it from a reconciliation report.
+    // An OICP CDR has no cost field, so the provider computes the price from the pricing product.
+    // The crossing has to say so.
     let evidence = evidence();
     let cdr = cdr(&evidence);
     let token = token();
@@ -344,7 +327,7 @@ fn the_money_does_not_cross_and_the_record_says_so() {
         "{account:#?}"
     );
 
-    // …and the record really does carry no amount anywhere.
+    // The record really does carry no amount anywhere.
     let json = serde_json::to_string(&crossing.value).unwrap();
     assert!(!json.contains("8.82"), "{json}");
     assert!(json.contains("\"PartnerProductID\":\"AC1\""), "{json}");
@@ -352,10 +335,8 @@ fn the_money_does_not_cross_and_the_record_says_so() {
 
 #[test]
 fn the_span_ocpi_has_to_guess_at_is_stated_here() {
-    // A translation is not only a loss. OICP has four timestamps where OCPI has
-    // two, so the five minutes the vehicle sat connected before its charge
-    // began — which an OCPI reader attributes to whichever measured period
-    // precedes it — is a fact on this document rather than an inference.
+    // OICP has four timestamps where OCPI has two, so the five minutes the vehicle was connected
+    // before its charge began are stated on this document.
     let evidence = evidence();
     let cdr = cdr(&evidence);
     let token = token();
@@ -382,11 +363,9 @@ fn the_span_ocpi_has_to_guess_at_is_stated_here() {
 
 #[test]
 fn a_mac_address_session_does_not_become_a_plug_and_charge_contract() {
-    // OCPI collapses Plug & Charge and AutoCharge into one `AUTH_REQUEST` that
-    // names neither, and the crossing there reports the lost distinction. OICP's
-    // `PlugAndChargeIdentification` **names** ISO 15118 — so putting a MAC
-    // address in it asserts a contract certificate that was never presented,
-    // which is a lie rather than a loss (D233).
+    // `PlugAndChargeIdentification` names ISO 15118. A MAC address there would claim a contract
+    // certificate that was never presented. OCPI's `AUTH_REQUEST` names neither, so there it is
+    // only a note.
     let evidence = evidence();
     let mut cdr = cdr(&evidence);
     cdr.auth_path = emob_session::AuthPath::AutoCharge;
@@ -400,8 +379,7 @@ fn a_mac_address_session_does_not_become_a_plug_and_charge_contract() {
 
 #[test]
 fn a_discharge_does_not_cross_here_either() {
-    // `ConsumedEnergy` has no sign, exactly as OCPI's `total_energy` has none,
-    // so a V2G discharge would settle backwards on this wire too.
+    // `ConsumedEnergy` has no sign, so energy the car fed back is refused on this wire too.
     let evidence = evidence();
     let mut cdr = cdr(&evidence);
     cdr.direction = Direction::Export;
@@ -416,10 +394,8 @@ fn a_discharge_does_not_cross_here_either() {
 
 #[test]
 fn a_register_that_disagrees_with_the_record_is_caught_before_the_broker_does() {
-    // OICP *defines* `ConsumedEnergy` as `MeterValueEnd - MeterValueStart`, and
-    // Hubject validates it. Finding the disagreement here is the difference
-    // between a note to an operator and a rejected record after the driver has
-    // gone.
+    // OICP defines `ConsumedEnergy` as `MeterValueEnd - MeterValueStart`, and Hubject rejects a
+    // record where that does not hold.
     let evidence = evidence();
     let cdr = cdr(&evidence);
     let token = token();
@@ -437,9 +413,8 @@ fn a_register_that_disagrees_with_the_record_is_caught_before_the_broker_does() 
 
 #[test]
 fn a_record_for_a_session_the_broker_never_opened_is_refused() {
-    // The most common integration failure, and the one a schema check cannot
-    // find: a CPO that invents its own session ids has every CDR rejected. The
-    // id is the broker's, from the authorisation that started the session.
+    // The session id is the broker's, from the authorisation that started the session. Hubject
+    // rejects any other.
     let evidence = evidence();
     let cdr = cdr(&evidence);
     let token = token();
@@ -460,10 +435,8 @@ fn a_record_for_a_session_the_broker_never_opened_is_refused() {
 
 #[test]
 fn the_price_crosses_as_a_product_and_a_tier_does_not_cross_at_all() {
-    // The other half of "settles identically": the amount is re-derived from a
-    // pricing product, so the product has to be a document this crate can
-    // produce — and where the tariff is a shape OICP cannot state, the crossing
-    // refuses rather than flattening it onto its first band.
+    // The amount is computed from a pricing product, so this crate has to produce that document. A
+    // tariff OICP cannot state is refused.
     let crossing = to_oicp_product(&tariff(), "AC1", dec("150")).expect("a flat tariff crosses");
     let product = &crossing.value;
 
@@ -472,8 +445,7 @@ fn the_price_crosses_as_a_product_and_a_tier_does_not_cross_at_all() {
     assert_eq!(product.product_price_currency.as_str(), "EUR");
     assert!(product.is_valid_24hours);
 
-    // The tax does not cross, and a provider reading a gross price as net is
-    // out by the whole VAT rate.
+    // The tax does not cross, so a provider has to be told that the price is gross.
     assert!(
         crossing
             .reasons()
@@ -482,7 +454,7 @@ fn the_price_crosses_as_a_product_and_a_tier_does_not_cross_at_all() {
         crossing.reasons().collect::<Vec<_>>()
     );
 
-    // …and a tiered tariff has no spelling here. A product has one base price.
+    // A product has one base price, so a tiered tariff is refused.
     let tiered = Tariff {
         elements: vec![
             TariffElement {
@@ -512,14 +484,9 @@ fn the_price_crosses_as_a_product_and_a_tier_does_not_cross_at_all() {
     );
 }
 
-/// What is *inside* the energy that settles, and what the record actually cost.
-///
-/// Two facts the account owed a partner and did not give. `[REA 6-A §3.2]` makes
-/// telling the affected party what a measured value contains a duty, and a
-/// settlement partner is one — the OCPI crossing had said it since D198 and this
-/// wire had not. And the headline note read `cost.rated.total()`, which is the
-/// session alone: a record carrying a reservation was reported to the partner at
-/// a price the record itself contradicts (D250, D253).
+/// The notes name what is inside the energy that settles, and what the record cost: the
+/// affected party has to be told what a measured value contains `[REA 6-A §3.2]`, and the price
+/// includes the reservation.
 #[test]
 fn the_account_names_what_is_inside_the_energy_and_what_the_record_cost() {
     let evidence = evidence();

@@ -1,18 +1,9 @@
-//! A deterministic pseudo-random source.
+//! A deterministic pseudo-random source: `SplitMix64`.
 //!
-//! # Why not a random-number crate
-//!
-//! A simulation that cannot be replayed exactly is a simulation whose failures
-//! cannot be reproduced, and a fleet run that fails once a month for reasons
-//! nobody can recreate is worse than no fleet run at all. So the sequence is a
-//! pure function of a seed, with no entropy source, no thread-local state and
-//! no dependency whose next release might reorder its output.
-//!
-//! `SplitMix64` is the whole of it: a counter, one multiply-xor mixing step, and
-//! a period long enough that nothing here can exhaust it. It is not
-//! cryptographic and does not need to be — the only keys in this crate are
-//! derived through it, and they exist to sign fixtures rather than to protect
-//! anything.
+//! A failing run has to be replayable from its seed, so there is no entropy
+//! source, no thread-local state and no dependency whose next release might
+//! change the sequence. Not cryptographic: the keys derived from it sign
+//! fixtures only.
 
 /// A deterministic stream of values from a seed.
 #[derive(Debug, Clone)]
@@ -27,12 +18,8 @@ impl Rng {
         Self { state: seed }
     }
 
-    /// A stream from a seed and a label, so two independent parts of a run do
-    /// not have to share a cursor.
-    ///
-    /// The point is reproducibility under change: adding a draw in the station
-    /// generator must not shift every session's shape, or a regression looks
-    /// like a change everywhere.
+    /// A stream from a seed and a label, so that another draw in one part of a
+    /// run does not change the values of the others.
     #[must_use]
     pub fn stream(seed: u64, label: &str) -> Self {
         let mut mixed = seed;
@@ -51,22 +38,15 @@ impl Rng {
         z ^ (z >> 31)
     }
 
-    /// A value in `0..bound`, without the modulo bias a bare `%` leaves.
-    ///
-    /// # Panics
-    ///
-    /// Never. A bound of zero yields zero, because a simulation that panics on
-    /// an empty range is a simulation that fails on the day somebody asks for
-    /// no sessions.
+    /// A value in `0..bound`, without the bias of a bare `%`. A bound of zero
+    /// yields zero.
     pub fn below(&mut self, bound: u64) -> u64 {
         if bound == 0 {
             return 0;
         }
         // Lemire's method: reject the values that would make the mapping
-        // uneven, so a `1 in 3` fault really is one in three. The two halves of
-        // the 128-bit product are taken by mask and shift rather than by cast,
-        // because a cast that truncates is exactly what the workspace's guards
-        // exist to make visible — even where the truncation is the point.
+        // uneven. The halves of the 128-bit product are taken by mask and
+        // shift, because the lints refuse a truncating cast.
         let threshold = bound.wrapping_neg() % bound;
         loop {
             let product = u128::from(self.next_u64()) * u128::from(bound);
@@ -113,8 +93,6 @@ mod tests {
 
     #[test]
     fn one_seed_is_one_sequence() {
-        // The property the whole crate rests on: a failing fleet run is
-        // reproducible from its seed alone.
         let a: Vec<u64> = (0..8).map(|_| Rng::new(42).next_u64()).collect();
         let mut one = Rng::new(42);
         let mut two = Rng::new(42);
@@ -133,8 +111,7 @@ mod tests {
 
     #[test]
     fn labelled_streams_do_not_share_a_cursor() {
-        // Adding a draw to the station generator must not reshape every
-        // session, or a regression looks like a change everywhere.
+        // Another draw in the station generator must not change the sessions.
         let mut stations = Rng::stream(7, "stations");
         let mut sessions = Rng::stream(7, "sessions");
         assert_ne!(stations.next_u64(), sessions.next_u64());
@@ -157,9 +134,7 @@ mod tests {
             assert!(v < 3);
             buckets[usize::try_from(v).expect("a value below three")] += 1;
         }
-        // A biased modulo would skew this by whole percentage points; the
-        // tolerance is wide enough that the test cannot flake and narrow
-        // enough to catch a bare `%`.
+        // Wide enough not to flake, narrow enough to catch a bare `%`.
         for count in buckets {
             assert!(
                 (9_000..=11_000).contains(&count),
@@ -170,8 +145,6 @@ mod tests {
 
     #[test]
     fn degenerate_bounds_do_not_panic() {
-        // A simulation that panics on an empty range fails on the day somebody
-        // asks for no sessions.
         let mut rng = Rng::new(1);
         assert_eq!(rng.below(0), 0);
         assert_eq!(rng.between(5, 5), 5);

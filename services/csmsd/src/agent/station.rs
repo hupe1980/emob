@@ -12,12 +12,9 @@
 //! The intent is recorded when a frame is about to be handed over and not
 //! before; an intent that cannot be recorded sends nothing.
 
-use std::sync::{Arc, Mutex};
-
-use agentplane::prelude::async_trait;
-use agentplane::tools::{Destination, ToolClient, ToolError, ToolId};
 use emob_core::PartyId;
 use emob_ocpp::command::{self, Answer, Trigger};
+use emob_ocpp::fault::Remedy;
 use emob_service::Actor;
 use emob_service::estate::Ocpp;
 use emob_service::journal::Journal;
@@ -25,14 +22,13 @@ use ocpp_kit::engine::CallFailure;
 use ocpp_kit::rpc::ErrorCode;
 use ocpp_kit::transport::CsmsHandle;
 use ocpp_kit::types::Identity;
-use serde_json::{Value, json};
 
+use super::Gate;
 use super::guard::{self, Evidence, UNKNOWN};
-use crate::Csmsd;
 use crate::display::{TIMEOUT, wire};
 use crate::journal::Event;
 
-/// What the station end made of the call in hand.
+/// What the station end made of a call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Verdict {
     /// Not sent, and why.
@@ -43,32 +39,19 @@ pub(super) enum Verdict {
     Outcome(&'static str),
 }
 
-/// The call in hand. The gate takes one call at a time, so one slot is enough.
-#[derive(Debug, Default)]
-pub(super) struct Slot {
-    pub(super) call: String,
-    /// The case the call names, and the key its agent signs with.
+/// A call the manifest grants.
+pub(super) struct Command<'a> {
+    pub(super) agent: &'a str,
+    pub(super) actor: &'a Actor,
+    pub(super) party: &'a PartyId,
+    pub(super) call: &'a str,
     pub(super) case: String,
-    pub(super) key: String,
-    pub(super) verdict: Option<Verdict>,
-}
-
-/// One agent's reach into the stations.
-pub(super) struct Station<J: Journal> {
-    pub(super) csms: Arc<Csmsd<J>>,
-    pub(super) agent: String,
-    pub(super) actor: Actor,
-    pub(super) party: PartyId,
-    pub(super) limit: u32,
-    pub(super) slot: Arc<Mutex<Slot>>,
-}
-
-impl<J: Journal> core::fmt::Debug for Station<J> {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("Station")
-            .field("agent", &self.agent)
-            .finish_non_exhaustive()
-    }
+    pub(super) tool: String,
+    pub(super) station: String,
+    /// The report a trigger asks for.
+    pub(super) message: Option<&'a str>,
+    /// The key the agent asked under.
+    pub(super) once: &'a str,
 }
 
 /// What a command handed to the kit came to.
@@ -109,139 +92,115 @@ macro_rules! ask {
     };
 }
 
-impl<J: Journal> Station<J> {
-    fn refuse(&self, tool: &ToolId, reason: &'static str) -> ToolError {
-        crate::lock(&self.slot).verdict = Some(Verdict::Refused(reason));
-        ToolError::Refused {
-            tool: tool.clone(),
-            detail: reason.to_owned(),
+async fn send(
+    handle: &CsmsHandle,
+    target: &Identity,
+    ocpp: Ocpp,
+    tool: &str,
+    trigger: Option<Trigger>,
+) -> Sent {
+    match (tool, ocpp, trigger) {
+        ("reset", Ocpp::V1_6, _) => ask!(handle, target, command::reset_v1_6()),
+        ("reset", Ocpp::V2_0_1, _) => ask!(handle, target, command::reset_v2_0_1()),
+        ("reset", Ocpp::V2_1, _) => ask!(handle, target, command::reset_v2_1()),
+        ("unlock_connector", Ocpp::V1_6, _) => {
+            ask!(
+                handle,
+                target,
+                command::unlock_connector_v1_6(command::CONNECTOR)
+            )
         }
-    }
-
-    async fn send(
-        handle: &CsmsHandle,
-        target: &Identity,
-        ocpp: Ocpp,
-        tool: &str,
-        trigger: Option<Trigger>,
-    ) -> Sent {
-        match (tool, ocpp, trigger) {
-            ("reset", Ocpp::V1_6, _) => ask!(handle, target, command::reset_v1_6()),
-            ("reset", Ocpp::V2_0_1, _) => ask!(handle, target, command::reset_v2_0_1()),
-            ("reset", Ocpp::V2_1, _) => ask!(handle, target, command::reset_v2_1()),
-            ("unlock_connector", Ocpp::V1_6, _) => {
-                ask!(
-                    handle,
-                    target,
-                    command::unlock_connector_v1_6(command::CONNECTOR)
-                )
-            }
-            ("unlock_connector", Ocpp::V2_0_1, _) => {
-                ask!(
-                    handle,
-                    target,
-                    command::unlock_connector_v2_0_1(command::CONNECTOR)
-                )
-            }
-            ("unlock_connector", Ocpp::V2_1, _) => {
-                ask!(
-                    handle,
-                    target,
-                    command::unlock_connector_v2_1(command::CONNECTOR)
-                )
-            }
-            ("trigger_message", Ocpp::V1_6, Some(trigger)) => {
-                ask!(handle, target, command::trigger_message_v1_6(trigger))
-            }
-            ("trigger_message", Ocpp::V2_0_1, Some(trigger)) => {
-                ask!(handle, target, command::trigger_message_v2_0_1(trigger))
-            }
-            ("trigger_message", Ocpp::V2_1, Some(trigger)) => {
-                ask!(handle, target, command::trigger_message_v2_1(trigger))
-            }
-            _ => Sent::Kept,
+        ("unlock_connector", Ocpp::V2_0_1, _) => {
+            ask!(
+                handle,
+                target,
+                command::unlock_connector_v2_0_1(command::CONNECTOR)
+            )
         }
+        ("unlock_connector", Ocpp::V2_1, _) => {
+            ask!(
+                handle,
+                target,
+                command::unlock_connector_v2_1(command::CONNECTOR)
+            )
+        }
+        ("trigger_message", Ocpp::V1_6, Some(trigger)) => {
+            ask!(handle, target, command::trigger_message_v1_6(trigger))
+        }
+        ("trigger_message", Ocpp::V2_0_1, Some(trigger)) => {
+            ask!(handle, target, command::trigger_message_v2_0_1(trigger))
+        }
+        ("trigger_message", Ocpp::V2_1, Some(trigger)) => {
+            ask!(handle, target, command::trigger_message_v2_1(trigger))
+        }
+        _ => Sent::Kept,
     }
 }
 
-#[async_trait]
-impl<J: Journal + Send + Sync + 'static> ToolClient for Station<J> {
-    async fn call(
-        &self,
-        tool: &ToolId,
-        arguments: &Value,
-        _provenance: Option<&agentplane::core::Provenance>,
-    ) -> Result<Value, ToolError> {
+impl<J: Journal + Send + Sync + 'static> Gate<J> {
+    /// Judge `command` on `csmsd`'s own state and send it. The caller holds the
+    /// gate, so what is judged here is still so when the frame leaves.
+    pub(super) async fn command(&self, command: Command<'_>) -> Verdict {
         let csms = &self.csms;
-        let identity = arguments
-            .get("station")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let name = tool.tool.as_str();
+        let (identity, name) = (command.station.as_str(), command.tool.as_str());
         let now = csms.now();
         let registered = csms.registered(identity).is_some();
         let evidence = csms.with_state(|state| Evidence {
-            own_party: self.party == csms.party,
+            own_party: *command.party == csms.party,
             registered,
             online: state.stations.get(identity).is_some_and(|known| {
                 matches!(known.presence, Some(crate::journal::Presence::Online(_)))
             }),
             held: state.agents.holds.contains_key(identity),
-            charging: state.inflight.keys().any(|(at, _)| at == identity),
+            charging: state.charging(identity),
             sent_in_the_hour: state.agents.sent_in_the_hour(identity, now),
-            limit: self.limit,
+            limit: self.limits.station,
+            fault_for_a_person: state
+                .stations
+                .get(identity)
+                .and_then(|known| known.fault_named.as_deref())
+                .is_some_and(|code| Remedy::of(code) == Remedy::Person),
+            interventions_in_the_hour: state.agents.interventions_in_the_hour(now),
+            interventions: self.limits.interventions,
         });
-        if let Some(reason) = guard::refusal(name, evidence) {
-            return Err(self.refuse(tool, reason));
-        }
         // Everything that keeps a frame from leaving is known before the
         // intent is recorded: the hour counts commands handed over.
-        let trigger = arguments
-            .get("message")
-            .and_then(Value::as_str)
-            .and_then(Trigger::parse);
+        let trigger = command.message.and_then(Trigger::parse);
         if name == "trigger_message" && trigger.is_none() {
-            return Err(self.refuse(tool, "message_not_allowed"));
+            return Verdict::Refused("message_not_allowed");
+        }
+        if let Some(reason) = guard::refusal(name, evidence) {
+            return Verdict::Refused(reason);
         }
         let Ok((station, target, handle)) = csms.connected(identity) else {
-            return Err(self.refuse(tool, "offline"));
+            return Verdict::Refused("offline");
         };
-        let (call, case, key) = {
-            let slot = crate::lock(&self.slot);
-            (slot.call.clone(), slot.case.clone(), slot.key.clone())
-        };
-        let fact = |event| csms.record(&self.actor, event);
+        let fact = |event| csms.record(command.actor, event);
         // The intent first: a command nothing recorded is not sent.
         if fact(Event::AgentSent {
-            agent: self.agent.clone(),
-            call: call.clone(),
-            case,
-            key,
+            agent: command.agent.to_owned(),
+            call: command.call.to_owned(),
+            case: command.case.clone(),
             station: identity.to_owned(),
             tool: name.to_owned(),
+            once: command.once.to_owned(),
             at: now,
         })
         .is_err()
         {
-            crate::lock(&self.slot).verdict = Some(Verdict::Unrecorded);
-            return Err(ToolError::Refused {
-                tool: tool.clone(),
-                detail: "unrecorded".to_owned(),
-            });
+            return Verdict::Unrecorded;
         }
-        let sent = Self::send(handle, &target, station.ocpp, name, trigger).await;
-        let (verdict, outcome) = match sent {
+        let (verdict, outcome) = match send(handle, &target, station.ocpp, name, trigger).await {
             Sent::Answered(answer) | Sent::CallError(answer) => {
                 (Verdict::Outcome(answer.as_str()), answer.as_str())
             }
             Sent::Unknown => (Verdict::Outcome(UNKNOWN), UNKNOWN),
             Sent::Kept => (Verdict::Refused("offline"), "refused"),
         };
-        crate::lock(&self.slot).verdict = Some(verdict);
         // An answer that cannot be recorded leaves the hold in place.
         if fact(Event::AgentAnswered {
-            agent: self.agent.clone(),
-            call,
+            agent: command.agent.to_owned(),
+            call: command.call.to_owned(),
             station: identity.to_owned(),
             tool: name.to_owned(),
             outcome: outcome.to_owned(),
@@ -249,26 +208,9 @@ impl<J: Journal + Send + Sync + 'static> ToolClient for Station<J> {
         })
         .is_err()
         {
-            tracing::error!(station = %identity, agent = %self.agent, "an agent's answer could not be recorded; the station stays held");
+            tracing::error!(station = %identity, agent = %command.agent, "an agent's answer could not be recorded; the station stays held");
         }
-        let detail = || outcome.to_owned();
-        match sent {
-            // Only the closed word: nothing the station wrote goes back.
-            Sent::Answered(_) | Sent::CallError(_) => Ok(json!({ "outcome": outcome })),
-            Sent::Unknown => Err(ToolError::TimedOut {
-                tool: tool.clone(),
-                detail: detail(),
-            }),
-            Sent::Kept => Err(ToolError::Unreachable {
-                tool: tool.clone(),
-                detail: "offline".to_owned(),
-            }),
-        }
-    }
-
-    /// In-process: the command leaves on the station's own OCPP socket.
-    fn destination(&self, _tool: &ToolId) -> Destination {
-        Destination::Local
+        verdict
     }
 }
 

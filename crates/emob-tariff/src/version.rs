@@ -1,45 +1,17 @@
-//! A tariff's identity over time: which version was in force, and which one
-//! priced a record.
+//! Which version of a tariff was in force, and which one priced a record.
 //!
-//! # The hole this closes
+//! A tariff id is a name and can be reused after an edit. [`Tariff::fingerprint`] names a
+//! version by its content: a SHA-256 over everything that can change a price. A CDR carries it
+//! beside the id, so two parties can tell whether they hold the same tariff.
 //!
-//! A tariff id is a name, and names get reused. A CPO that edits a tariff in
-//! place keeps the id, so a CDR saying "priced under `ad-hoc`" names something
-//! that no longer exists — and a partner re-rating that record six weeks later
-//! against the tariff it can fetch gets a different number and cannot tell an
-//! honest price change from a restated one.
+//! The version in force when the session *started* governs it, because the price must be "known
+//! to end users before they initiate a recharging session" `[AFIR Art. 5(4)]`. See
+//! [`TariffHistory::in_force_at`]. Windows are half-open, `[from, until)`.
 //!
-//! That is the same failure the Eichrecht chain solved one layer down, and it
-//! gets the same answer: **name it by content**. [`Tariff::fingerprint`] is a
-//! SHA-256 over a canonical encoding of everything that can change a price, and
-//! a CDR carries it beside the id. Two parties holding the same fingerprint are
-//! holding the same tariff; two holding different ones know it immediately,
-//! rather than arguing about a total.
-//!
-//! # And which version governs a session
-//!
-//! `[AFIR Art. 5(4)]` requires the ad-hoc price to be "known to end users
-//! **before they initiate** a recharging session". That settles the question a
-//! tariff change mid-session otherwise leaves open: the governing tariff is the
-//! one in force when the session started, because that is the one the driver
-//! was shown. [`TariffHistory::in_force_at`] is that rule, and
-//! [`crate::rating::rate`]'s element restrictions still handle variation
-//! *within* a version.
-//!
-//! Validity windows are **half-open**, `[from, until)`, for the reason the key
-//! registry's are: with two inclusive bounds a tariff replaced at midnight has
-//! two versions covering that instant, and the answer depends on insertion
-//! order.
-//!
-//! # …and a price may only move on the settlement grid
-//!
-//! `[PTB-A 50.7 §3.1.7.2]`: "Ein Tarifwechsel ist erst mit dem Beginn der
-//! nächsten Messperiode durchzuführen." A change that lands mid-quarter-hour
-//! puts one settlement slot under two tariffs — a slot nobody can allocate
-//! `[A6 §IV.1]` and a price nobody can reproduce — so [`TariffHistory::new`]
-//! refuses one rather than letting it surface in a settlement file. The error
-//! names the next boundary, and it is the *next* one rather than the nearest,
-//! because a price may not start applying earlier than it was published.
+//! A price may change only at a quarter-hour boundary: "Ein Tarifwechsel ist erst mit dem
+//! Beginn der nächsten Messperiode durchzuführen" `[PTB-A 50.7 §3.1.7.2]`. Otherwise one
+//! settlement slot falls under two tariffs `[A6 §IV.1]`. [`TariffHistory::new`] refuses such a
+//! change and names the next boundary.
 
 use core::fmt;
 
@@ -48,11 +20,8 @@ use sha2::{Digest, Sha256};
 
 use crate::tariff::{Restrictions, Tariff, TariffElement};
 
-/// A content address for a tariff: SHA-256 over everything that can change a
-/// price.
-///
-/// Rendered and parsed as lower-case hex, because it travels on a record
-/// between two companies and has to survive a spreadsheet.
+/// A content address for a tariff: SHA-256 over everything that can change a price, written as
+/// lower-case hex.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TariffFingerprint([u8; 32]);
 
@@ -70,14 +39,11 @@ impl TariffFingerprint {
         self.to_string()[..8].to_owned()
     }
 
-    /// The **Preisstand**: the first four hex characters, upper case — the
-    /// code a driver compares on the price page, the station's display and
-    /// the receipt (spec 015).
+    /// The Preisstand: the first four hex characters, upper case. A driver compares it on the price
+    /// page, the station's display and the receipt.
     ///
-    /// Four, because a person reads it off a screen in a car park and checks
-    /// it twice more. It tells the versions of *one* tariff apart, where a
-    /// collision is one in 65 536; it is not an identifier between companies,
-    /// which is what the full fingerprint is for.
+    /// It tells the versions of *one* tariff apart, with a collision chance of one in 65 536.
+    /// Between companies use the full fingerprint.
     #[must_use]
     pub fn code(&self) -> String {
         self.to_string()[..4].to_ascii_uppercase()
@@ -118,17 +84,12 @@ impl<'de> serde::Deserialize<'de> for TariffFingerprint {
     }
 }
 
-/// A canonical writer: every value goes in with an explicit format and a
-/// terminator, so no two different tariffs can encode to the same bytes.
+/// A canonical writer: every value goes in with an explicit format and a terminator, so two
+/// different tariffs never encode to the same bytes.
 ///
-/// Nothing here uses a `Display` impl from another crate, and nothing here uses
-/// a **derived `Debug`** either. A fingerprint that changed because `time`
-/// reformatted a date would silently split one tariff into two across a
-/// dependency bump; one that changed because a variant was renamed would do the
-/// same across a refactor of this crate, which is the easier mistake to make and
-/// the harder one to notice. Every enum that goes in has a declared token —
-/// [`Dimension::as_str`](crate::Dimension::as_str) and its siblings — and the
-/// whole point of the value is that it does not move unless the tariff does.
+/// It uses no derived `Debug` and no `Display` from another crate: a dependency update or a
+/// renamed variant must not change a fingerprint. Enums have fixed tokens, such as
+/// [`Dimension::as_str`](crate::Dimension::as_str).
 struct Canonical(Vec<u8>);
 
 impl Canonical {
@@ -183,27 +144,19 @@ fn instant(at: time::OffsetDateTime) -> String {
 impl Tariff {
     /// A content address for this tariff.
     ///
-    /// Covers every field that can change a price or a display: the id, the
-    /// currency, the kind, **the zone the wall clock is read in**, the tax
-    /// basis, the bounds, the validity window, and every element with its
-    /// restrictions and components **in order**, because element order decides
-    /// which one applies.
+    /// It covers every field that can change a price or a display: id, currency, kind, zone, tax
+    /// basis, bounds, validity window, and every element in order, because order decides which one
+    /// applies.
     ///
-    /// Scale is part of it. `0.49` and `0.490` are numerically equal and are
-    /// two different prices to show a driver, so they fingerprint differently —
-    /// the same reasoning that keeps a meter's trailing zeros through the
-    /// evidence chain.
+    /// Scale is part of it: `0.49` and `0.490` are two different prices to show a driver.
     #[must_use]
     pub fn fingerprint(&self) -> TariffFingerprint {
         let mut c = Canonical::new();
         c.field(self.id.as_str())
             .field(self.currency.as_str())
             .field(self.kind.as_str())
-            // The zone the wall-clock restrictions are read in. Two tariffs
-            // with identical `22:00` elements in `Europe/Berlin` and
-            // `Europe/Lisbon` price the same session differently, so they are
-            // two tariffs and a record has to be able to say which one priced
-            // it.
+            // The same `22:00` element prices a session differently in `Europe/Berlin` and in
+            // `Europe/Lisbon`.
             .field(self.time_zone.name())
             .field(self.tax_included.as_str())
             .optional(self.min_price.map(|p| p.to_string()))
@@ -213,6 +166,11 @@ impl Tariff {
             .count(self.elements.len());
         for element in &self.elements {
             fingerprint_element(&mut c, element);
+        }
+        // Only where one is stated, so a tariff that pays nothing back keeps the
+        // fingerprint its records already carry.
+        if let Some(price) = self.feed_back {
+            c.field("FEED_BACK").field(&price.to_string());
         }
         c.finish()
     }
@@ -230,10 +188,7 @@ fn fingerprint_element(c: &mut Canonical, element: &TariffElement) {
 }
 
 fn fingerprint_restrictions(c: &mut Canonical, r: &Restrictions) {
-    // Canonical, because a set of weekdays is a set: `[Mon, Tue]` and
-    // `[Tue, Mon]` restrict identically and price identically, and a
-    // fingerprint that moved between them would report one tariff as two —
-    // which is the failure this value exists to prevent, pointed the other way.
+    // Sorted, because `[Mon, Tue]` and `[Tue, Mon]` are the same restriction.
     let mut days: Vec<u8> = r
         .days_of_week
         .iter()
@@ -252,7 +207,7 @@ fn fingerprint_restrictions(c: &mut Canonical, r: &Restrictions) {
         .optional(r.max_power_kw.map(|v| v.to_string()))
         .optional(r.min_duration_s.map(|v| v.to_string()))
         .optional(r.max_duration_s.map(|v| v.to_string()))
-        // A **declared** token, as every field here is: an element that prices
+        // A declared token, as every field here is: an element that prices
         // a reservation and one that prices a session are two elements, and a
         // tariff that gains or loses the restriction is a different tariff.
         .optional(r.reservation.map(|kind| kind.as_str().to_owned()))
@@ -260,20 +215,16 @@ fn fingerprint_restrictions(c: &mut Canonical, r: &Restrictions) {
     for day in &days {
         c.field(&day.to_string());
     }
-    // An unevaluable restriction is part of the tariff's identity even though
-    // this build cannot judge it: two tariffs differing only in one are two
-    // tariffs, and the one carrying it prices nothing under that element.
+    // An unevaluable restriction is part of the tariff's identity: two tariffs that differ only in
+    // one are two tariffs.
     c.count(r.unevaluable.len());
     for unknown in &r.unevaluable {
         c.field(unknown);
     }
 }
 
-/// Every version of one tariff, in force over disjoint windows.
-///
-/// Built rather than assembled: [`TariffHistory::new`] refuses a set whose
-/// windows overlap, because an instant covered by two versions is an instant
-/// with two prices and no rule for choosing.
+/// Every version of one tariff, in force over disjoint windows. [`TariffHistory::new`] refuses
+/// windows that overlap: an instant would have two prices.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TariffHistory {
     id: TariffId,
@@ -285,8 +236,8 @@ impl TariffHistory {
     ///
     /// # Errors
     ///
-    /// [`TariffHistoryError`] when there are no versions, when they do not all
-    /// carry the same id, or when two windows overlap.
+    /// [`TariffHistoryError`] when there are no versions, their ids differ, a window is empty, a
+    /// change is off a quarter-hour boundary, or two windows overlap.
     pub fn new(mut versions: Vec<Tariff>) -> Result<Self, TariffHistoryError> {
         let Some(first) = versions.first() else {
             return Err(TariffHistoryError::Empty);
@@ -299,12 +250,8 @@ impl TariffHistory {
             });
         }
 
-        // A version whose window is inside out covers no instant at all —
-        // `covers` is `from <= at < until` — so it can never price anything,
-        // and a history holding one has a silent hole where somebody believes
-        // there is a price. The overlap sweep below cannot see it: it sorts by
-        // `valid_from` and compares neighbours, and an empty window overlaps
-        // nothing by construction.
+        // A window that ends before it starts covers no instant. The overlap check below cannot see
+        // it, because an empty window overlaps nothing.
         for version in &versions {
             if let (Some(from), Some(until)) = (version.valid_from, version.valid_until)
                 && until <= from
@@ -317,12 +264,7 @@ impl TariffHistory {
             }
         }
 
-        // A price may only start applying at a settlement-period boundary
-        // `[PTB-A 50.7 §3.1.7.2]`: "Ein Tarifwechsel ist erst mit dem Beginn
-        // der nächsten Messperiode durchzuführen." A change that lands
-        // mid-period puts one quarter hour under two tariffs — a slot nobody
-        // can allocate `[A6 §IV.1]` and a price nobody can reproduce — so it
-        // is refused here rather than discovered in a settlement file.
+        // A price may start only at a settlement-period boundary `[PTB-A 50.7 §3.1.7.2]`.
         for version in &versions {
             for instant in [version.valid_from, version.valid_until] {
                 if let Some(at) = instant
@@ -341,9 +283,8 @@ impl TariffHistory {
 
         for pair in versions.windows(2) {
             let (earlier, later) = (&pair[0], &pair[1]);
-            // `None` is an unbounded end: an earlier version that never closes
-            // runs into whatever follows, and a later one that never opens runs
-            // back into whatever precedes. Either way the two share an instant.
+            // `None` is an unbounded end, so an earlier version that never closes, or a later one
+            // that never opens, overlaps its neighbour.
             let overlaps = match (earlier.valid_until, later.valid_from) {
                 (Some(until), Some(from)) => until > from,
                 _ => true,
@@ -359,13 +300,12 @@ impl TariffHistory {
         Ok(Self { id, versions })
     }
 
-    /// The tariff, when there is only ever one version of it.
+    /// The history of a tariff that has one version.
     ///
     /// # Errors
     ///
-    /// [`TariffHistoryError`] never, for a single version — the signature is
-    /// uniform so a caller can move between the two shapes without changing
-    /// its error handling.
+    /// [`TariffHistoryError`] when the version's window is empty or starts or ends off a
+    /// quarter-hour boundary.
     pub fn single(tariff: Tariff) -> Result<Self, TariffHistoryError> {
         Self::new(vec![tariff])
     }
@@ -382,21 +322,15 @@ impl TariffHistory {
         &self.versions
     }
 
-    /// The version in force at an instant, if any.
-    ///
-    /// The rule `[AFIR Art. 5(4)]` implies for a session: the price has to be
-    /// known "before they initiate a recharging session", so the version that
-    /// governs is the one in force when the session started.
+    /// The version in force at an instant, if any. For a session, ask with its start: the price
+    /// must be known "before they initiate a recharging session" `[AFIR Art. 5(4)]`.
     #[must_use]
     pub fn in_force_at(&self, at: time::OffsetDateTime) -> Option<&Tariff> {
         self.versions.iter().find(|t| t.covers(at))
     }
 
-    /// The windows no version covers.
-    ///
-    /// A gap is not an error — a tariff may genuinely have been withdrawn and
-    /// reinstated — but it is an interval in which nothing can be priced, and
-    /// finding that out when a session lands in one is finding out late.
+    /// The windows no version covers. A gap is lawful, because a tariff can be withdrawn and
+    /// reinstated, but nothing can be priced in it.
     #[must_use]
     pub fn gaps(&self) -> Vec<(time::OffsetDateTime, time::OffsetDateTime)> {
         self.versions
@@ -449,8 +383,8 @@ pub enum TariffHistoryError {
     UnalignedChange {
         /// The instant the version starts or stops at.
         at: time::OffsetDateTime,
-        /// The first boundary at or after it — forward, never back, because a
-        /// price may not start applying earlier than it was published.
+        /// The first boundary at or after it. Never an earlier one: a price may not start before it
+        /// was published.
         nearest: time::OffsetDateTime,
     },
 
@@ -469,6 +403,17 @@ pub enum TariffHistoryError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_price_for_feed_back_is_part_of_the_fingerprint() {
+        let plain = tariff("0.49");
+        let paying = plain.clone().paying_feed_back(Decimal::new(18, 2));
+        assert_ne!(plain.fingerprint(), paying.fingerprint());
+        assert_ne!(
+            paying.fingerprint(),
+            plain.paying_feed_back(Decimal::new(19, 2)).fingerprint()
+        );
+    }
     use crate::tariff::PriceLimit;
     use crate::tariff::{Dimension, PriceComponent, TariffKind};
     use emob_core::Currency;
@@ -639,8 +584,7 @@ mod tests {
                 .price,
             dec("0.49")
         );
-        // Half-open: the swap instant belongs to exactly one version, so the
-        // answer does not depend on insertion order.
+        // Half-open: the instant of the change belongs to exactly one version.
         assert_eq!(
             history
                 .in_force_at(datetime!(2026-06-01 0:00 UTC))
@@ -675,12 +619,8 @@ mod tests {
 
     #[test]
     fn a_version_whose_window_is_inside_out_is_refused() {
-        // `covers` is `from <= at < until`, so a window that ends before it
-        // begins covers no instant at all — and the overlap sweep cannot see
-        // it, because an empty window overlaps nothing by construction. Left
-        // alone it is a version somebody believes prices sessions and that
-        // never prices one, which surfaces as `NoTariffInForce` on a CDR weeks
-        // later.
+        // A window that ends before it begins covers no instant, and the overlap check cannot see
+        // it.
         let err = TariffHistory::new(vec![window(
             "0.49",
             Some(datetime!(2026-07-01 0:00 UTC)),
@@ -703,10 +643,8 @@ mod tests {
 
     #[test]
     fn a_price_may_only_move_on_the_settlement_grid() {
-        // `[PTB-A 50.7 §3.1.7.2]`: "Ein Tarifwechsel ist erst mit dem Beginn
-        // der nächsten Messperiode durchzuführen." A change at 10:07 would put
-        // the quarter hour beginning 10:00 under two tariffs — a slot nobody
-        // can allocate `[A6 §IV.1]` and a price nobody can reproduce.
+        // A change at 10:07 would put the quarter hour from 10:00 under two tariffs
+        // `[PTB-A 50.7 §3.1.7.2]` `[A6 §IV.1]`.
         let err = TariffHistory::new(vec![
             window("0.49", None, Some(datetime!(2026-06-01 10:07 UTC))),
             window("0.59", Some(datetime!(2026-06-01 10:07 UTC)), None),
@@ -723,11 +661,10 @@ mod tests {
             ),
             "{err:?}"
         );
-        // Forward, never back: a price may not start applying earlier than it
-        // was published.
+        // Forward, never back.
         assert!(err.to_string().contains("10:15"));
 
-        // …and on the grid it builds.
+        // On the grid it builds.
         assert!(
             TariffHistory::new(vec![
                 window("0.49", None, Some(datetime!(2026-06-01 10:15 UTC))),
@@ -767,9 +704,7 @@ mod tests {
 
     #[test]
     fn a_gap_is_reported_rather_than_papered_over() {
-        // Lawful — a tariff can be withdrawn and reinstated — and an interval
-        // in which nothing can be priced. Finding that out when a session
-        // lands in one is finding out late.
+        // Lawful: a tariff can be withdrawn and reinstated. Nothing can be priced in between.
         let history = TariffHistory::new(vec![
             window("0.49", None, Some(datetime!(2026-06-01 0:00 UTC))),
             window("0.59", Some(datetime!(2026-07-01 0:00 UTC)), None),

@@ -21,8 +21,6 @@ async fn main() -> Result<()> {
     tokio::spawn(async move { signal.on_signal().await });
 
     let running = run(Options {
-        // Loopback unless told otherwise: Basic sends the operator token with
-        // every request (SR-050).
         http: emob_service::serve::bind_address("deskd", "127.0.0.1:9587")?,
         ops: emob_service::serve::ops_address(
             "deskd",

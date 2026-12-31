@@ -1,65 +1,31 @@
-//! The price, carried from the tariff that rates the session into the feed.
+//! The price, carried from the tariff that rates the session into the feed, in exact
+//! decimals.
 //!
-//! # Why this is not a formatting problem
-//!
-//! `[AFIR Art. 20(2)(f)]` makes the ad-hoc price dynamic data an operator must
-//! publish through the national access point, and `[AFIR Art. 5(4)]` makes the
-//! price a driver is shown before the session the price they may be charged.
-//! Those are two duties about **one number**, and almost every stack in this
-//! market computes it twice: once in the billing system that rates the CDR, and
-//! once in the export job that fills the DATEX II feed.
-//!
-//! Two computations of one number is two chances to be wrong, and the failure
-//! is asymmetric — the feed is read by route planners and comparison sites, and
-//! nobody reconciles it against an invoice. So the price here is the
-//! [`emob_tariff::Tariff`] itself, the same value the same crate charges with,
-//! in exact decimal from end to end.
+//! The price a driver is shown is the price they may be charged `[AFIR Art. 5(4)]`, and
+//! the feed publishes the same one `[AFIR Art. 20(2)(f)]`, so [`publish`] reads the
+//! [`emob_tariff::Tariff`] itself.
 //!
 //! # What the profile cannot say
 //!
-//! `[DATEX-II-Profil Tab. A.116]` offers six price types: `basePrice`,
-//! `flatRate`, `free`, `other`, `pricePerKWh` and `pricePerMinute`. Two
-//! consequences fall out, and both are reported rather than papered over:
+//! `[DATEX-II-Profil Tab. A.116]` offers six price types: `basePrice`, `flatRate`,
+//! `free`, `other`, `pricePerKWh` and `pricePerMinute`. A [`RateNote`] reports each gap:
 //!
-//! - **There is no per-hour price type.** `emob-tariff` prices time by the
-//!   hour, because that is how a tariff is written and displayed. The
-//!   conversion is a division by sixty, and an hourly price that does not
-//!   divide into a terminating decimal cannot be stated exactly per minute.
-//! - **There is no occupancy price type.** `[AFIR Art. 5(4)]` explicitly
-//!   permits a fee per minute for time connected and *not* charging, at points
-//!   of 50 kW and above. The profile's only hook for it is
-//!   `EnergyRate.combinationWithParkingFee`, a **boolean** saying whether
-//!   charging and parking are one fee — not what the parking costs. So the one
-//!   surcharge the Regulation names cannot be published as a number under the
-//!   profile the same Regulation requires.
+//! - **No price per hour.** An hourly price that does not divide into whole cents per
+//!   minute is published as `other`, at the hourly figure.
+//! - **No occupancy price.** `[AFIR Art. 5(4)]` permits a fee per minute for time
+//!   connected and not charging from 50 kW. The profile has only the boolean
+//!   `EnergyRate.combinationWithParkingFee`, so the fee is published as `other`.
+//! - **No tax basis on a delivery fee.** `EnergyPrice` carries `taxIncluded` and
+//!   `taxRate`; `minimumDeliveryFee` and `maximumDeliveryFee` do not.
 //!
-//! - **A delivery fee cannot say whether tax is in it.** Every `EnergyPrice`
-//!   carries `taxIncluded` and `taxRate`; `EnergyRate`'s `minimumDeliveryFee`
-//!   and `maximumDeliveryFee` are a bare `AmountOfMoney` with neither. The one
-//!   figure on the rate that is a session **total** rather than a unit price is
-//!   therefore the one a consumer cannot qualify — and reading a net minimum as
-//!   gross is out by the whole VAT rate, on the number a driver most wants to
-//!   compare.
+//! # Tiers in whole units
 //!
-//! None of these is a reason to refuse to publish. All of them are reasons to
-//! say so, which is what [`RateNote`] is for.
-//!
-//! # What the profile *can* say, in whole units
-//!
-//! A tiered tariff — "the first 10 kWh at 0.39, the rest at 0.59" — publishes
-//! two prices, and a price published without the condition it applies under
-//! reads as unconditional. The profile has the two fields for it:
-//! `EnergyPrice.energyBasedApplicability` (`fromKWh`, `toKWh`) and
-//! `EnergyPrice.timeBasedApplicability` (`fromMinute`, `toMinute`), and its own
-//! note that "all prices belonging to one rate are applied within their
-//! applicability".
-//!
-//! Both are **non-negative integers** and a tariff's thresholds are not, and
-//! the two roundings are not equally wrong: `fromKWh: 10` for a tier beginning
-//! at 10.5 claims the price applies over `[10, 10.5)`, where it does not. A
-//! lower bound rounds **up** and an upper bound rounds **down**, so the
-//! published band is a subset of the real one and every statement in the
-//! document is true. [`RateNote`] carries the figure that had to move.
+//! A tier ("the first 10 kWh at 0.39, the rest at 0.59") is published with
+//! `EnergyPrice.energyBasedApplicability` (`fromKWh`, `toKWh`) or
+//! `EnergyPrice.timeBasedApplicability` (`fromMinute`, `toMinute`). These are
+//! non-negative integers, so a lower bound rounds up and an upper bound rounds down: the
+//! published band is always inside the real one, and a [`RateNote`] carries the exact
+//! figure.
 
 use core::cmp::Ordering;
 
@@ -105,13 +71,9 @@ pub struct Price {
     pub tax_rate: Option<Decimal>,
     /// Whether the amount is gross. `None` where no tax regime applies.
     pub tax_included: Option<bool>,
-    /// Free text the profile carries beside the number.
-    ///
-    /// Used only where the enumeration cannot state the whole truth — see
-    /// [`RateNote`]. Written in English and published with an `en` language
-    /// tag, because a `MultilingualString` labelled `de` carrying an English
-    /// sentence is a worse document than an honestly labelled one; an operator
-    /// that wants its own prose replaces the string.
+    /// Free text the profile carries beside the number, used where the enumeration cannot
+    /// state the whole truth; see [`RateNote`]. English, published with an `en` language
+    /// tag. An operator can replace it.
     pub additional_information: Option<String>,
     /// The window this price applies in, when the tariff bounds one.
     pub period: Option<Period>,
@@ -122,11 +84,8 @@ pub struct Price {
 }
 
 /// A price's delivered-energy band, in the whole kWh the profile carries
-/// `[DATEX-II-Profil]` (`EnergyPrice.energyBasedApplicability`).
-///
-/// The bounds are narrowed to integers rather than rounded to the nearest, so
-/// the published band is always a subset of the real one and the document never
-/// states a price where it does not apply. See the module documentation.
+/// `[DATEX-II-Profil]` (`EnergyPrice.energyBasedApplicability`). Always inside the real
+/// band; see the module documentation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct EnergyApplicability {
     /// `fromKWh` — the price is valid from this much delivered.
@@ -187,15 +146,12 @@ pub struct Rate {
     pub id: String,
     /// Ad hoc or contract.
     pub policy: RatePolicy,
-    /// The zone every [`Period::daily`] window on this rate is read in — the
-    /// IANA name of [`emob_tariff::Tariff::time_zone`].
+    /// The zone every [`Period::daily`] window on this rate is read in: the IANA name of
+    /// [`emob_tariff::Tariff::time_zone`].
     ///
-    /// Carried because the document cannot carry it: the profile's own field is
-    /// an ISO 8601 offset on the site, which cannot express summer time. Keeping
-    /// the real name here is what lets [`crate::feed::Feed::check`] refuse a
-    /// rate offered at a site on a different clock — a `22:00` night rate
-    /// published under a site an hour away is a price the driver at that site is
-    /// never charged.
+    /// The document can carry only an ISO 8601 offset, on the site.
+    /// [`crate::feed::Feed::check`] uses this name to refuse a rate at a site with a
+    /// different clock.
     pub time_zone: String,
     /// The currency the prices are quoted in.
     pub currency: Currency,
@@ -207,55 +163,30 @@ pub struct Rate {
     pub minimum_delivery_fee: Option<Decimal>,
     /// A session under this rate costs at most this much.
     pub maximum_delivery_fee: Option<Decimal>,
-    /// Whether charging and parking are one combined fee.
-    ///
-    /// The profile's only acknowledgement that parking might be priced
-    /// `[DATEX-II-Profil Tab. 8]`. Set when the tariff prices occupancy,
-    /// because the alternative — leaving it unset — tells a consumer the
-    /// parking is free.
+    /// Whether charging and parking are one combined fee `[DATEX-II-Profil Tab. 8]`. Set
+    /// when the tariff prices occupancy, because unset would say that parking is free.
     pub combination_with_parking_fee: Option<bool>,
 }
 
-/// Something true about the tariff that the published rate does not say.
-///
-/// Not warnings about bad input: every one of these is a correct tariff that
-/// `[DATEX-II-Profil]` has no vocabulary for. They are surfaced so an operator
-/// can decide what to do about a feed that under-describes its own prices —
-/// and so nobody has to rediscover the gaps by reading the enumeration.
+/// Something true about the tariff that the published rate does not say, because
+/// `[DATEX-II-Profil]` has no vocabulary for it. The tariff itself is correct.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum RateNote {
-    /// An occupancy fee was published as `other`, because there is no literal.
-    ///
-    /// `[AFIR Art. 5(4)]` permits it by name; `[DATEX-II-Profil Tab. A.116]`
-    /// cannot express it. A consumer reading `other` learns that there is a
-    /// further charge and not what it is for, which is why the sentence beside
-    /// it names both the unit and the figure.
+    /// An occupancy fee was published as `other`: `[AFIR Art. 5(4)]` permits it, and
+    /// `[DATEX-II-Profil Tab. A.116]` has no literal for it. The text beside it names the
+    /// unit and the figure.
     OccupancyFeeHasNoPriceType {
         /// What the tariff charges per hour.
         hourly: Decimal,
     },
-    /// An hourly price does not divide exactly into a per-minute one, so the
-    /// **hourly** figure is what the feed states.
+    /// An hourly price does not divide into whole cents per minute, so the feed states
+    /// the **hourly** figure, as `other`, with the unit in `additionalInformation`.
     ///
-    /// `[AFIR Art. 5(4)]` asks for a price per minute and the profile's only
-    /// time literal is `pricePerMinute`, so an hourly rate is divided by sixty
-    /// — where sixty divides it into whole cents, the only amounts the
-    /// profile's `AmountOfMoney` holds. Where it does not, the quotient is not
-    /// a price:
-    /// `2.50` an hour is `0.041666…`, `Decimal` states twenty-eight places of
-    /// it, and that is the figure a route planner would render as the cost of a
-    /// minute. Rounding it to the currency's own two places is worse, because
-    /// then the feed states a price the operator does not charge — which is the
-    /// `[PAngV]` failure the whole of this workspace's price path is built to
-    /// make unrepresentable.
-    ///
-    /// So the price is published as `other`, at the figure the tariff actually
-    /// states, with the unit in `additionalInformation`. It is the same answer
-    /// [`emob_ocpp::to_ocpp`] gives by refusing and
-    /// [`emob_tariff::check_afir`] gives by calling such a tariff unlawful
-    /// ad-hoc: a wire that cannot refuse says what the price *is* instead of
-    /// approximating it (D263).
+    /// `2.50` an hour is `0.041666…` a minute, which the profile's `AmountOfMoney` cannot
+    /// hold, and rounding would publish a price the operator does not charge `[PAngV]`.
+    /// [`emob_ocpp::to_ocpp`] refuses such a tariff, and [`emob_tariff::check_afir`]
+    /// calls it unlawful ad-hoc.
     ///
     /// [`emob_ocpp::to_ocpp`]: https://docs.rs/emob-ocpp
     /// [`emob_tariff::check_afir`]: emob_tariff::check_afir
@@ -267,12 +198,8 @@ pub enum RateNote {
     },
     /// A tier boundary had to be narrowed to reach a whole unit.
     ///
-    /// `fromKWh`, `toKWh`, `fromMinute` and `toMinute` are non-negative
-    /// integers and a tariff's thresholds are not. A lower bound rounds up and
-    /// an upper bound rounds down, so the published band is a subset of the real
-    /// one — every statement in the document stays true, and the band it states
-    /// is narrower than the one that was charged. The exact figure is here so an
-    /// operator can see which tariff produced a feed it cannot state exactly.
+    /// A lower bound rounds up and an upper bound rounds down, so the published band is
+    /// inside the real one. This note carries the exact figure.
     BoundNarrowedToWholeUnits {
         /// Which field — `fromKWh`, `toKWh`, `fromMinute` or `toMinute`.
         field: &'static str,
@@ -282,35 +209,22 @@ pub enum RateNote {
         /// What the feed states.
         published: u32,
     },
-    /// A tier's whole band falls inside one unit, so the profile cannot state
-    /// it at all.
-    ///
-    /// Narrowing both ends of a band narrower than a kilowatt-hour — or than a
-    /// minute — leaves an empty one, and an empty band published as a bound is
-    /// a price that applies nowhere. It is omitted instead, which makes the
-    /// price read as unconditional; that is the honest failure and it is
-    /// reported here.
+    /// A tier's whole band falls inside one unit, so the profile cannot state it. The
+    /// band is left out, and the price reads as unconditional.
     BandTooNarrowToPublish {
         /// Which applicability — `energyBasedApplicability` or
         /// `timeBasedApplicability`.
         applicability: &'static str,
-        /// The lower bound, in the unit the **field** is stated in — kWh, or
-        /// minutes for a duration the tariff itself holds in seconds. The same
-        /// unit [`Self::BoundNarrowedToWholeUnits`] reports, because two scales
-        /// for one restriction in one report is a report nobody can act on.
+        /// The lower bound, in the unit of the field: kWh, or minutes for a duration the
+        /// tariff holds in seconds.
         from: Decimal,
         /// The upper bound, in the same unit.
         to: Decimal,
     },
     /// An element that prices a **reservation** was left out of the feed.
     ///
-    /// `[DATEX-II-Profil]`'s `EnergyRate` states what recharging costs. It has
-    /// no reservation in it — the profile is about the delivery of energy, and a
-    /// reservation runs before any is delivered — so publishing the element's
-    /// price would put a reservation's rate per hour into the national access
-    /// point as the price of charging. It is omitted, and named here, because a
-    /// price the public reads as one thing and the invoice charges for another
-    /// is the drift this whole crate exists to prevent (D243).
+    /// `EnergyRate` states what recharging costs `[DATEX-II-Profil]`, so a reservation's
+    /// rate per hour would read as the price of charging.
     ReservationPriceNotPublished {
         /// Which outcome the element priced, in `[OCPI 2.3.0]`'s own token.
         outcome: &'static str,
@@ -319,25 +233,16 @@ pub enum RateNote {
     },
     /// A price applies only under conditions the published rate omits.
     ///
-    /// A tariff tier restricted by *power* or by *weekday* has no equivalent in
-    /// the profile — its `EnergyBasedApplicability` and `TimeBasedApplicability`
-    /// cover delivered energy and elapsed time and nothing else — and a price
-    /// published without its condition reads as unconditional.
+    /// The profile has no field for a tier restricted by *power* or by *weekday*, so the
+    /// price reads as unconditional.
     RestrictionNotPublished {
         /// Which condition was dropped.
         restriction: &'static str,
     },
-    /// A minimum or maximum delivery fee is published with no tax basis.
+    /// A minimum or maximum delivery fee is published with no tax basis, because
+    /// `minimumDeliveryFee` and `maximumDeliveryFee` are a bare `AmountOfMoney`.
     ///
-    /// `EnergyPrice` carries `taxIncluded` and `taxRate`; `EnergyRate`'s
-    /// `minimumDeliveryFee` and `maximumDeliveryFee` are a bare `AmountOfMoney`
-    /// with neither. So the one figure on the rate that is a **total** rather
-    /// than a unit price is the one the profile cannot say whether tax is inside
-    /// — and a consumer reading a net minimum as gross is out by the whole VAT
-    /// rate on the number a driver most wants to compare.
-    ///
-    /// Raised only where the tariff actually states a basis. A party outside a
-    /// tax regime has nothing to say and nothing is lost.
+    /// Raised only where the tariff states a basis.
     DeliveryFeeHasNoTaxBasis {
         /// Which bound — `minimumDeliveryFee` or `maximumDeliveryFee`.
         field: &'static str,
@@ -346,25 +251,13 @@ pub enum RateNote {
         /// Whether that figure includes tax, which the document cannot state.
         tax_included: bool,
     },
-    /// A price applies in a daily window, and the profile can only say which
-    /// zone that window is read in as a **fixed offset**.
+    /// A price applies in a daily window, and the profile states the zone of that window
+    /// only as a fixed offset.
     ///
-    /// The window itself publishes fine: `overallPeriod` carries a
-    /// `TimePeriodOfDay`, and `22:00` is `22:00`. What it does not carry is the
-    /// zone — that lives one object away, on `FacilityLocation.timeZone`, and
-    /// the profile types it as a string that "identifies a time zone by
-    /// specifying the difference to UTC in hours and minutes, as defined in
-    /// ISO 8601" `[DATEX-II-Profil]`. Its own reference instance publishes
-    /// `"+01:00"` for a German site.
-    ///
-    /// An offset is not a zone. `+01:00` is wrong for that site from the last
-    /// Sunday in March to the last Sunday in October, so a consumer reading a
-    /// `22:00` night rate against the published offset prices an hour of every
-    /// summer evening at the wrong rate — the same failure the rating engine
-    /// carries a [`emob_core::TimeZone`] to avoid, met from the publishing
-    /// side. The table publishes the offset in force when it is issued, which
-    /// is the only reading that is true of the document, and this says that the
-    /// document has no way to state the rest.
+    /// `FacilityLocation.timeZone` "identifies a time zone by specifying the difference
+    /// to UTC in hours and minutes, as defined in ISO 8601" `[DATEX-II-Profil]`. The
+    /// table publishes the offset in force when it is issued; after a clock change it is
+    /// an hour wrong until the table is published again.
     DailyWindowHasOnlyAnOffset {
         /// The zone the tariff's wall clock is actually read in.
         zone: String,
@@ -446,11 +339,8 @@ const SECONDS_PER_MINUTE: Decimal = Decimal::from_parts(60, 0, 0, false, 0);
 
 /// The rate a tariff publishes, and everything the profile could not carry.
 ///
-/// `id` becomes the rate's `idG`, which the **status** publication uses to send
-/// a price update without republishing the table — so it has to be stable
-/// across exports for the same tariff. Deriving it from
-/// [`emob_tariff::TariffFingerprint`] gives an id that changes exactly when the
-/// prices do, which is the behaviour a consumer's cache wants.
+/// `id` becomes the rate's `idG`, which a status publication uses to send a price update,
+/// so keep it stable across exports of the same tariff.
 #[must_use]
 pub fn publish(tariff: &Tariff, id: impl Into<String>) -> (Rate, Vec<RateNote>) {
     let mut notes = Vec::new();
@@ -530,11 +420,9 @@ pub fn publish(tariff: &Tariff, id: impl Into<String>) -> (Rate, Vec<RateNote>) 
         currency: tariff.currency,
         name: None,
         prices,
-        // The feed has one field per bound and `[OCPI 2.3.0
-        // §mod_tariffs_pricelimit_class]` has two figures, so what the public
-        // reads is the bound in the tariff's own basis — the figure a driver
-        // compares the price they were shown against. The other limb still
-        // binds; it is the rating that enforces it.
+        // The feed has one field per bound and
+        // `[OCPI 2.3.0 §mod_tariffs_pricelimit_class]` has two figures. Publish the one
+        // in the tariff's own basis; the rating enforces both.
         minimum_delivery_fee: tariff
             .min_price
             .and_then(|p| p.in_basis(tariff.tax_included)),
@@ -546,23 +434,11 @@ pub fn publish(tariff: &Tariff, id: impl Into<String>) -> (Rate, Vec<RateNote>) 
     (rate, notes)
 }
 
-/// An hourly price as a price per minute, when sixty divides it into whole
-/// cents.
+/// An hourly price as a price per minute, when sixty divides it into whole cents.
 ///
-/// `None` is an answer rather than a failure: it says the profile's only time
-/// literal cannot state this price, and the caller publishes the hourly figure
-/// instead. Neither of the two alternatives is publishable — `Decimal`'s
-/// twenty-eight places of `0.041666…` is not an amount of money, and rounding to
-/// the currency's own two is a price the operator does not charge `[PAngV]`.
-///
-/// Exact is not enough: `0.30` an hour is exactly `0.005` a minute, and the
-/// profile's `AmountOfMoney` has two places after the point. A quotient with a
-/// tenth of a cent in it is as unpublishable as a recurring one, so it takes
-/// the same way out.
-///
-/// The same factor of three that makes `[AFIR Art. 5(4)]`'s per-minute display
-/// duty bite, met once more: `60 = 2² · 3 · 5`, so a price divides exactly
-/// exactly when three divides it in the currency's minor unit.
+/// `None` otherwise, and the caller publishes the hourly figure: the profile's
+/// `AmountOfMoney` has two places after the point, so `0.30` an hour (`0.005` a minute)
+/// does not fit either, and a rounded price is not the operator's `[PAngV]`.
 fn exact_per_minute(hourly: Decimal) -> Option<Decimal> {
     let per_minute = hourly / MINUTES_PER_HOUR;
     (per_minute * MINUTES_PER_HOUR == hourly && crate::datex::wire::in_cents(per_minute))
@@ -571,13 +447,9 @@ fn exact_per_minute(hourly: Decimal) -> Option<Decimal> {
 
 /// A time price, in the terms `[DATEX-II-Profil Tab. A.116]` has for one.
 ///
-/// Two facts decide it, and they are independent. **Which literal** applies is a
-/// property of the dimension: charging time has `pricePerMinute` and occupancy
-/// has nothing, so an occupancy fee is `other` however the arithmetic comes out.
-/// **Which figure** goes under it is a property of the price: where sixty
-/// divides the hour there is an exact price per minute and it is published, and
-/// where it does not there is none — so the hourly figure is published instead,
-/// with the unit in the sentence, rather than a quotient nobody quoted (D263).
+/// Charging time is `pricePerMinute` where sixty divides the hour into whole cents;
+/// otherwise, and always for occupancy, the literal is `other`. The hourly figure is
+/// published where there is no exact price per minute.
 fn time_price(
     dimension: Dimension,
     hourly: Decimal,
@@ -635,10 +507,8 @@ fn price_of(
     let (price_type, value, additional_information) = match component.dimension {
         Dimension::Energy => (PriceType::PricePerKwh, hourly, None),
         Dimension::Flat => (PriceType::FlatRate, hourly, None),
-        // Both time dimensions ask the same question of the same arithmetic, so
-        // they ask it once. What differs is the literal the profile has for the
-        // answer — `pricePerMinute` for charging time, nothing at all for
-        // occupancy.
+        // The arithmetic is the same for both; only charging time has a literal,
+        // `pricePerMinute`.
         Dimension::Time | Dimension::ParkingTime => {
             time_price(component.dimension, hourly, currency, notes)
         }
@@ -656,11 +526,9 @@ fn price_of(
     }
 }
 
-/// The delivered-energy band an element applies in, narrowed to whole kWh.
-///
-/// `fromKWh` rounds **up** and `toKWh` rounds **down**, so the published band is
-/// a subset of the tariff's: a document that states a narrower band than the one
-/// charged is imprecise, and one that states a wider band is wrong.
+/// The delivered-energy band an element applies in, narrowed to whole kWh: `fromKWh`
+/// rounds up and `toKWh` rounds down, so the document never states a price where it does
+/// not apply.
 fn energy_applicability_of(
     restrictions: &emob_tariff::Restrictions,
     notes: &mut Vec<RateNote>,
@@ -718,11 +586,8 @@ fn time_applicability_of(
         && from >= to
     {
         notes.push(RateNote::BandTooNarrowToPublish {
-            // In **minutes**, the unit the field is stated in and the unit
-            // `BoundNarrowedToWholeUnits` reports beside it. The tariff holds a
-            // duration in seconds, and a note that said "the band 600–630 is
-            // narrower than one whole unit" would put two scales on one
-            // restriction in one report.
+            // In minutes, the unit of the field and of `BoundNarrowedToWholeUnits`; the
+            // tariff holds seconds.
             applicability: "timeBasedApplicability",
             from: minutes(restrictions.min_duration_s.unwrap_or_default()),
             to: minutes(restrictions.max_duration_s.unwrap_or_default()),
@@ -826,6 +691,7 @@ mod tests {
             max_price: None,
             valid_from: None,
             valid_until: None,
+            feed_back: None,
         }
     }
 
@@ -860,12 +726,9 @@ mod tests {
 
     #[test]
     fn an_hourly_price_that_does_not_divide_publishes_the_hour_rather_than_the_minute() {
-        // The national access point gets a number a route planner renders. The
-        // quotient is `0.0041666666666666666666666667` — twenty-eight places of
-        // a euro, which is not an amount of money — and rounding it to the
-        // currency's own two states a price the operator does not charge
-        // `[PAngV]`. So the feed states what the tariff states, under `other`,
-        // with the unit beside it (D263).
+        // The quotient `0.00416…` is no amount of money, and a rounded one is not the
+        // operator's price `[PAngV]`. So the feed states the hourly figure under `other`,
+        // with the unit beside it.
         let (rate, notes) = publish(
             &tariff_of(vec![PriceComponent::new(Dimension::Time, dec("0.25"))]),
             "r",
@@ -947,10 +810,8 @@ mod tests {
 
     #[test]
     fn a_band_narrower_than_a_whole_unit_reports_it_in_the_unit_the_field_uses() {
-        // `fromMinute`/`toMinute` are whole minutes and the tariff holds a
-        // duration in seconds. A note saying "the band 600–630 is narrower than
-        // one whole unit" beside a `BoundNarrowedToWholeUnits` reported in
-        // minutes puts two scales on one restriction in one report.
+        // The note reports minutes, like `BoundNarrowedToWholeUnits`; the tariff holds
+        // seconds.
         let mut element =
             TariffElement::unrestricted(vec![PriceComponent::new(Dimension::Energy, dec("0.30"))]);
         element.restrictions.min_duration_s = Some(600); // 10 min
@@ -1003,10 +864,8 @@ mod tests {
 
     #[test]
     fn a_delivery_fee_is_published_with_a_tax_basis_the_profile_cannot_state() {
-        // Every `EnergyPrice` carries `taxIncluded`; `EnergyRate`'s two bounds
-        // carry nothing. So the one figure on the rate that is a session total
-        // is the one a consumer cannot qualify, and reading a net minimum as
-        // gross is out by the whole VAT rate.
+        // Every `EnergyPrice` carries `taxIncluded`; `EnergyRate`'s two bounds do not, so
+        // a consumer cannot tell whether tax is in them.
         let mut tariff = tariff_of(vec![PriceComponent::new(Dimension::Energy, dec("0.49"))]);
         tariff.tax_included = TaxIncluded::No;
         tariff.min_price = Some(PriceLimit::net(dec("5.00")));

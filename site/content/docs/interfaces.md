@@ -1,47 +1,69 @@
 +++
-title = "Interfaces: replace an integration"
-description = "emob's HTTP, CloudEvents and MCP contracts for authorization, tariffs, CDRs, invoices and erasure: who serves each, and how to test a replacement."
-weight = 13
+title = "Interfaces: HTTP API, CloudEvents and MCP"
+description = "Connect emob to your ERP, data warehouse, sales or account platform: the OpenAPI document, signed CloudEvents over webhooks, orders, erasure and MCP."
+weight = 21
+
+[extra]
+nav = "Interfaces"
 +++
 
-Each contract below is published as OpenAPI, a CloudEvents schema or an MCP tool list, and emob's own service is one implementation of it: another that passes the same checks can take its place.
+Other systems talk to emob over HTTP, signed CloudEvents and MCP. Every contract is published as a schema, so you can also replace one of emob's services with your own.
 
-Download the [OpenAPI document](../../schemas/openapi.json) to inspect the endpoints, request bodies, authentication and responses. Keep its sibling schema files beside it when resolving references offline. Each tagged release bundles the complete directory in `emob-interfaces.tar.gz`. Read `interface-checks.txt` for results from the running estate and `image-checks.txt` for results from the packaged CLI and tariff service.
+Download the [OpenAPI document](../../schemas/openapi.json). Each release also carries all schemas as `emob-interfaces.tar.gz`.
 
-| I need to… | Contract | Reference implementation |
+| I need to… | Contract | Served by |
 |---|---|---|
-| Answer a charging authorization | `POST /v1/authorize` with the CSMS service bearer | `empd` |
-| Supply a public driver tariff | `GET /v1/driver-tariffs/{id}`, optionally followed by its version fingerprint | `tariffd` |
-| Receive a settled charge detail record | Signed `de.emob.cdr.issued` at the configured callback URL | `csmsd` sends to subscribers, `billd` and `roamd` |
-| Receive an issued invoice | Signed `de.emob.invoice.issued`, with the XML document in `data` | `billd` sends to subscribers |
-| Bill emob's customers | `account-holder@1` at `POST /accounts/{account}/holder`; signed `bill-section@1` and `rated-charge@1` batches at `POST /events`; your `GET /feed` with delivery changes and payment outcomes ([handover](@/docs/settlement.md#the-handover-to-the-account-system)) | `billd` sends; [konto](https://github.com/hupe1980/konto) receives |
-| Sign customers in | OpenID Connect with JWT access tokens ([sign-in](@/docs/sign-in.md)) | your provider |
-| Let a software agent act on a station | `POST /v1/csmsd/agent/calls` with the agent's own token ([agents](@/docs/agents.md)) | `csmsd` |
-| Erase a person you sent emob | Signed `erasure@1` to `POST /v1/empd/erasures`; the answer is `de.emob.erasure.answered` at your own subscription | `empd` |
-| Learn that emob erased a customer | Signed `de.emob.customer.erased` (`erasure@1`) | `empd` sends to subscribers |
-| Recover one missed delivery | Signed `POST /v1/subscriber-events/recover` with its original event ID | `csmsd` for charge records, `billd` for invoices |
-| Verify a meter signature offline | MCP tool `verify_meter_record` (`read`), over local stdio | `emob mcp` |
-| Let an operator's assistant read sessions, faults and disputes | MCP over Streamable HTTP at `/mcp`, operator bearer, every tool `read` | `deskd` |
+| answer a charging authorisation | `POST /v1/authorize` with the service bearer | `empd` |
+| supply a driver tariff | `GET /v1/driver-tariffs/{id}`, optionally with its version | `tariffd` |
+| receive charge records and invoices | [events](#subscribe-to-events) | `csmsd`, `billd` |
+| hand over an order | [`order@1`](#take-orders) to `POST /v1/empd/orders` | `empd` |
+| have a person erased | [`erasure@1`](#answer-an-erasure) to `POST /v1/empd/erasures` | `empd` |
+| bill emob's customers in my account system | [the handover](@/docs/settlement.md#the-handover-to-the-account-system); [konto](https://github.com/hupe1980/konto) receives it | `billd` |
+| let an agent act on a station | `POST /v1/csmsd/agent/calls` ([agents](@/docs/agents.md)) | `csmsd` |
+| ask about sessions, faults and disputes | [MCP](#connect-an-mcp-client) at `/mcp` | `deskd` |
+| verify a meter signature offline | MCP tool `verify_meter_record` | `emob mcp` |
 
-The authorization, tariff and delivery contracts allow another implementation to serve the same clients. Browser pages use their own staff or customer credentials. Stations and roaming partners use their respective OCPP and OCPI protocol interfaces.
+## Subscribe to events
 
-## How do I check a replacement?
+Name each receiver in the estate, with its own secret and the types it takes:
 
-Install `emobtest` and point the appropriate probe at your service. Use dedicated fixture credentials and known test cards. Each check reports the observed behavior and exits nonzero if the contract fails.
-
-```sh
-emobtest conformance authorize "$PROVIDER_URL" --token-env SERVICE_TOKEN --known "$ACTIVE_CARD" --blocked "$BLOCKED_CARD"
-emobtest conformance tariff "$TARIFF_URL" --tariff-id ad-hoc
-emobtest conformance receiver "$CDR_CALLBACK" --secret-env CDR_SECRET
-emobtest conformance receiver "$INVOICE_CALLBACK" --secret-env INVOICE_SECRET --event-type de.emob.invoice.issued
-emobtest conformance mcp emob mcp
+```toml
+[[subscribers]]
+name = "warehouse"
+url = "https://dwh.example.com/emob/events"  # https, or http on loopback only
+secret_env = "WAREHOUSE_WEBHOOK_SECRET"      # whsec_…
+types = ["de.emob.cdr.issued", "de.emob.invoice.*"]
 ```
 
-Check the signature and timestamp over the exact request bytes before processing an event. Use the CloudEvent source and ID for deduplication, and route by `dataschema`. Refuse an event without `dataclassification`; every emob event is `confidential` under GDPR. Book a genuine delivery once. A signed sample carries the `emobtest` extension and should be acknowledged without booking. [Envelope](../../schemas/events/v1/envelope.json) · [Charge detail record](../../schemas/events/v1/de.emob.cdr.issued.json) · [Issued invoice](../../schemas/events/v1/de.emob.invoice.issued.json) · [`erasure@1`](../../schemas/contracts/erasure@1.schema.json), copied unchanged from the Open Utility Stack
+| Type | From | Says | Schema |
+|---|---|---|---|
+| `de.emob.cdr.issued` | `csmsd` | a session was billed: record, card, signed values, station, receipt link | [JSON](https://hupe1980.github.io/emob/schemas/events/v1/de.emob.cdr.issued.json) |
+| `de.emob.cdr.received` | `roamd` | a partner's record of your driver's charge | [JSON](https://hupe1980.github.io/emob/schemas/events/v1/de.emob.cdr.received.json) |
+| `de.emob.invoice.issued` | `billd` | a partner invoice or cancellation, as XML | [JSON](https://hupe1980.github.io/emob/schemas/events/v1/de.emob.invoice.issued.json) |
+| `de.emob.session.changed` | `csmsd` | a partner's card started, charged or ended a session here | [JSON](https://hupe1980.github.io/emob/schemas/events/v1/de.emob.session.changed.json) |
+| `de.emob.session.refused` | `csmsd` | a session cannot be billed | [JSON](https://hupe1980.github.io/emob/schemas/events/v1/de.emob.session.refused.json) |
+| `de.emob.point.changed` | `csmsd` | a point's status changed | [JSON](https://hupe1980.github.io/emob/schemas/events/v1/de.emob.point.changed.json) |
+| `de.emob.card.changed` | `empd` | a card was activated, blocked, unblocked or ended | [JSON](https://hupe1980.github.io/emob/schemas/events/v1/de.emob.card.changed.json) |
+| `de.emob.agreement.changed` | `empd` | a charging agreement became active, was suspended, resumed or ended | `urn:open-utility-stack:product-lifecycle:1` |
+| `de.emob.order.changed` | `empd` | the state of an order you handed over | `urn:open-utility-stack:order:1` |
+| `de.emob.customer.erased` | `empd` | a customer was erased, and what emob keeps | [`urn:open-utility-stack:erasure:1`](https://hupe1980.github.io/emob/schemas/contracts/erasure@1.schema.json) |
+| `de.emob.erasure.answered` | `empd` | the answer to an erasure you sent | `urn:open-utility-stack:erasure:1:confirmation` |
 
-## How do I recover a missed event?
+`de.emob.cdr.issued` holds a card UID and a place: whoever subscribes receives personal data. A type emob does not send refuses the start.
 
-Point the recovery client at the issuer and name the environment variable holding your subscriber’s signing secret. On success, stdout contains the verified CloudEvent. A failure exits nonzero and sends the reason to stderr.
+Each event is a CloudEvent 1.0 in structured mode, signed per [Standard Webhooks](https://github.com/standard-webhooks/standard-webhooks/blob/main/spec/standard-webhooks.md). A receiver should:
+
+1. check the signature and its timestamp over the exact bytes;
+2. route by `dataschema`, and refuse an event without `dataclassification`;
+3. deduplicate on `source` and `id`, and keep the order within one `partitionkey`;
+4. acknowledge an event with `emobtest: true` without booking it;
+5. answer `2xx` once it is stored.
+
+`401`, `408`, `429`, a `5xx`, a redirect or no answer leaves the event pending until the next `retry_secs`. Any other `4xx` is a final refusal and is journalled. The [envelope](https://hupe1980.github.io/emob/schemas/events/v1/envelope.json) has its own schema; the crate [`emob-events`](https://crates.io/crates/emob-events) holds the catalogue.
+
+`cargo xtask subscribers test warehouse` sends one signed sample per type.
+
+### Fetch a missed event
 
 ```sh
 emobtest recover "$BILLING_URL" --subscriber warehouse \
@@ -49,37 +71,88 @@ emobtest recover "$BILLING_URL" --subscriber warehouse \
   --secret-env WAREHOUSE_SIGNING_SECRET > recovered.json
 ```
 
-The request uses a fresh signature. The response carries its own signature, original event ID and business document. Receipt and invoice-page links reflect the configured public origin. Reading an event leaves delivery acknowledgements and the books untouched.
+`csmsd` returns charge records and `billd` invoices, signed, with the original event id. `404` means that this subscriber was not a recipient at issue, or no longer takes the type. The signed timestamp may be five minutes old. When another organisation takes over a receiver, give it a new name: the recipient is recorded by name.
 
-| Response | What to check |
+## Take orders
+
+A sales or account platform hands contracts over as `order@1`. Give it a sender entry with its own key, and a subscriber entry **of the same name** for the outcomes:
+
+```toml
+[[senders]]
+name = "esales"
+secret_env = "ESALES_ORDER_SECRET"
+dataschemas = ["urn:open-utility-stack:order:1:request"]
+
+[[subscribers]]
+name = "esales"
+url = "https://esales.example.com/events"
+secret_env = "ESALES_EVENTS_SECRET"
+types = ["de.emob.order.changed", "de.emob.agreement.changed", "de.emob.card.changed"]
+```
+
+It posts to `POST /v1/empd/orders`, with `webhook-id` and `Idempotency-Key` set to the order's `client_reference`.
+
+| Item | emob does |
 |---|---|
-| 400 | Send the four fields described by OpenAPI, including the `recover` purpose. |
-| 401 | Check the subscriber name, key, signature and clock. The freshness window is five minutes. |
-| 404 | Check the issuer, event type and original ID. The subscriber must have been a recipient at issue and still subscribe to this type. |
-| 413 | The recovery request exceeds 4096 bytes. Send the ID in the request and read the document from the response. |
+| `add` | checks the account and the plan in `extensions["de.emob"]` (`point`, `plan`); the order waits under **Driver contracts** until an operator issues the card |
+| `suspend` | refuses every card of the agreement at once |
+| `resume` | lifts the suspension |
+| `delete` | ends the agreement and its card |
+| `modify`, `noChange` | nothing; the item fails with `order.invalid` |
 
-Give each subscriber a distinct secret and stable name. Rotate its key when credentials change. Assign a new name when the recipient organization changes, because the historical recipient is recorded by name.
+The same reference and body get the same answer; another body under the reference gets `409`. `extensions["de.emob"].probe = true` checks an order and leaves nothing behind.
+
+## Answer an erasure
+
+A platform that gave emob personal data can ask for its erasure with `erasure@1`. Add `urn:open-utility-stack:erasure:1` to its `[[senders]]` entry, and `de.emob.erasure.answered` to its subscriber entry; the answer goes there and nowhere else. `empd` also answers in the request:
+
+| emob holds | Answer |
+|---|---|
+| nothing | `none-held` |
+| agreements or accounts, no portal access | `retained`: invoices and charge records, eight years |
+| portal access | `pending`, due in a month (Art. 12(3) GDPR); a person confirms it on the desk's [Customer erasure](@/docs/desk.md#erase-customer-portal-access) page |
+
+## Send invoices to the ERP
+
+`billd` neither mails invoices nor speaks Peppol. It posts each partner invoice as `de.emob.invoice.issued` to your ERP or access point, with the invoice number as `webhook-id`:
+
+```toml
+[billing.delivery]
+url = "https://erp.example.com/inbound/invoices"
+secret_env = "BILLD_DELIVERY_SECRET"
+syntax = "ubl"    # or "cii"
+```
+
+`2xx` marks the invoice delivered. A final `4xx` marks it rejected with the reason; the number stays used.
 
 ## Connect an MCP client
 
-emob serves two MCP servers. Every tool declares its level in `_meta["x-mcp"]`, and every tool is `read`: no tool moves money, changes a contract or card, or switches a station. An agent that acts on stations goes through [its own gate](@/docs/agents.md), not through MCP. emob runs no language model itself. Whoever puts an assistant in front of a person owes them the AI notice.
+emob serves two MCP servers. Every tool is `read`; agents that act go through [their own gates](@/docs/agents.md). emob runs no language model.
 
-**The desk**, for an operator's assistant: Streamable HTTP at `https://<desk>/mcp`, with `Authorization: Bearer <operator token>`, the operator's own credential. The assistant sees what that operator sees on the desk, and nothing that identifies a card. Set `[desk] public_url` to the address operators use; requests for any other host are refused (DNS rebinding).
+**The desk**, for an operator's assistant: Streamable HTTP at `https://<desk>/mcp`, under the operator's own sign-in `[RFC 9728]`. The assistant sees what the operator sees, without card numbers. Set `[desk] public_url`: requests for another host are refused.
 
 | Tool | Level | Answers |
 |---|---|---|
-| `find_sessions` | `read` | sessions with a station transaction id, newest first, with the position for `session` |
-| `session` | `read` | one session's evidence: times, meter frames seen and missing, billed or not, and why it failed in plain words with the paragraph it breaks |
-| `faults` | `read` | stations that stopped reporting, with their note and reservation, and sessions refused today with why |
-| `disputes` | `read` | charge records a roaming partner has not accepted, with the partner's reason |
+| `find_sessions` | `read` | sessions with a station transaction id |
+| `session` | `read` | one session's evidence, and why it was not billed |
+| `faults` | `read` | silent stations and sessions refused today |
+| `disputes` | `read` | charge records a roaming partner has not accepted |
 
 ```json
-{ "mcpServers": { "emob-desk": { "type": "http", "url": "https://desk.example.com/mcp",
-  "headers": { "Authorization": "Bearer ${EMOB_OPERATOR_TOKEN}" } } } }
+{ "mcpServers": { "emob-desk": { "type": "http", "url": "https://desk.example.com/mcp" } } }
 ```
 
-**The CLI**, offline: set the server command to `emob` and its arguments to `["mcp"]`. Its one tool, `verify_meter_record` (`read`), checks a signed OCMF record against an independently trusted meter public key. It reads its arguments over stdio and needs no estate credentials. [CLI configuration](https://github.com/hupe1980/emob/tree/main/crates/emob)
+**The CLI**, offline: command `emob`, arguments `["mcp"]`. Its tool `verify_meter_record` checks a signed OCMF record against a meter key you trust.
 
-## Verify the source checkout
+## Replace a service
 
-Run `just interfaces` with Rust, Python, uv, OpenSSL and just installed. It builds the current kit, validates the contracts, starts a throwaway estate, exercises the replacement ports and checks MCP. The release workflow also builds every Bake target and runs the MCP probe against the packaged CLI with networking disabled and checks current and versioned tariff responses from the tariff service image.
+[`emobtest`](@/docs/emobtest.md) checks your implementation against the contract and exits nonzero when it fails. Use test cards and test credentials.
+
+```sh
+emobtest conformance authorize "$PROVIDER_URL" --token-env SERVICE_TOKEN --known "$ACTIVE_CARD" --blocked "$BLOCKED_CARD"
+emobtest conformance tariff "$TARIFF_URL" --tariff-id ad-hoc
+emobtest conformance receiver "$CDR_CALLBACK" --secret-env CDR_SECRET
+emobtest conformance mcp emob mcp
+```
+
+**Related:** [Settlement and the handover](@/docs/settlement.md) · [Agents](@/docs/agents.md) · [Architecture](@/docs/architecture.md)

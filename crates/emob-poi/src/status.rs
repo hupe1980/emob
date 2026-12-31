@@ -1,40 +1,23 @@
-//! What a point is doing now, and what the register says it is allowed to say.
+//! What a point is doing now, and what the register allows it to publish.
 //!
-//! `[AFIR Art. 20(2)(f)]` makes operational status and availability **dynamic**
-//! data: an operator publishes it, free of charge, through the national access
-//! point, and route planners act on it within seconds. It is the half of the
-//! feed that is wrong most often, because it is the half that changes.
+//! Operational status and availability are dynamic data an operator publishes through the
+//! national access point `[AFIR Art. 20(2)(f)]`.
 //!
-//! # The register is upstream of the feed
-//!
-//! `[LSV26 §4(1)]` makes three things notifiable — commissioning,
-//! decommissioning and a change of operator — so an operator that meets its
-//! notification duty necessarily *knows*, for every point, which of three
-//! states it is in. `[DATEX-II-Profil Tab. B.45]` has a literal for two of
-//! them: `planned` for a point that is not operating yet, `removed` for one
-//! that has been discontinued.
-//!
-//! Those two facts are usually held in different systems, and the feed is
-//! usually generated from the one that does not know. The result is the
-//! commonest defect in European charging data: a point that was decommissioned
-//! months ago, still published as `available`, still routed to. [`Lifecycle`]
-//! and [`PointStatus`] are joined here so that document cannot be built.
+//! `[LSV26 §4(1)]` makes commissioning and decommissioning notifiable, so the register
+//! knows each point's [`Lifecycle`]. `[DATEX-II-Profil Tab. B.45]` has `planned` for a
+//! point before commissioning and `removed` for a discontinued one, and a point in one of
+//! these states can publish nothing else.
 
 use crate::error::{PoiError, Result};
 
 /// Where a point is in the `[LSV26 §4]` register.
 ///
-/// Three states, because the Verordnung names three notifiable events. A change
-/// of operator is not a state — the point keeps operating throughout — which is
-/// why it is a notice in [`emob_core::Registration`] and not a variant here.
+/// A change of operator is not a state, since the point keeps operating; it is a notice
+/// in [`emob_core::Registration`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Lifecycle {
-    /// Built, or being built, and not yet commissioned.
-    ///
-    /// Nothing has been notified yet, because `[LSV26 §4(1) Nr. 1]` runs its
-    /// deadline from commissioning and not from construction — the 2016
-    /// Verordnung ran it four weeks *before* Errichtung, and the 2026 one does
-    /// not.
+    /// Built, or being built, before commissioning. No notice is due:
+    /// `[LSV26 §4(1) Nr. 1]` runs its deadline from commissioning.
     Planned,
     /// Commissioned and in service.
     #[default]
@@ -54,11 +37,8 @@ impl Lifecycle {
         }
     }
 
-    /// The only status a point in this state may publish, when there is one.
-    ///
-    /// `Operating` returns `None`: an operating point's status is a live fact
-    /// that the register has nothing to say about. The other two are entirely
-    /// determined, which is the point.
+    /// The only status a point in this state may publish, when there is one. `None` for
+    /// `Operating`, whose status is a live fact.
     #[must_use]
     pub const fn forced_status(self) -> Option<PointStatus> {
         match self {
@@ -69,11 +49,10 @@ impl Lifecycle {
     }
 }
 
-/// What a point is doing, in the profile's own vocabulary.
+/// What a point is doing: the operational literals of `[DATEX-II-Profil Tab. B.45]`.
 ///
-/// The operational literals of `[DATEX-II-Profil Tab. B.45]`, because dropping the
-/// ones that seem redundant is how a feed ends up reporting `outOfOrder` for a
-/// blocked bay and sending a service technician to a working charger.
+/// Keep all of them: a blocked bay reported as `outOfOrder` sends a technician to a
+/// working charger.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum PointStatus {
@@ -87,7 +66,7 @@ pub enum PointStatus {
     Charging,
     /// Faulty.
     Faulted,
-    /// Not yet active, or no longer available.
+    /// Inactive or unavailable.
     Inoperative,
     /// In use; may or may not be charging.
     Occupied,
@@ -126,10 +105,9 @@ impl PointStatus {
         }
     }
 
-    /// The status a station's OCPP connector word reports, in 1.6 and 2.x
-    /// (`Available`, `Charging`, `Preparing`, `SuspendedEV`, `Faulted`, …);
-    /// `None` for a word that names no status here, which a caller reads as
-    /// [`PointStatus::Unknown`] rather than a guess.
+    /// The status a station's OCPP connector word reports, in 1.6 and 2.x (`Available`,
+    /// `Charging`, `Preparing`, `SuspendedEV`, `Faulted`, …). `None` for an unknown word,
+    /// which a caller reads as [`PointStatus::Unknown`].
     #[must_use]
     pub fn from_ocpp(word: &str) -> Option<Self> {
         Some(match word {
@@ -167,24 +145,17 @@ impl PointStatus {
         .find(|status| status.as_profile_str() == word)
     }
 
-    /// Whether this status would send a driver here.
-    ///
-    /// The question a route planner asks, and the reason a wrong status costs
-    /// somebody a detour rather than a log line.
+    /// Whether a route planner may send a driver here for a free socket.
     #[must_use]
     pub const fn invites_a_driver(self) -> bool {
         matches!(self, Self::Available)
     }
 }
 
-/// A [`PointStatus`] the register permits — nothing more, and no [`Lifecycle`]
-/// beside it.
+/// A [`PointStatus`] the register permits.
 ///
-/// The only constructor is [`ChargingPoint::report`], which reads the lifecycle
-/// off the point. One taking it beside the status is one a caller satisfies by
-/// handing over the lifecycle that makes the status legal, and an infallible
-/// convenience form is worse: it is the one every test reaches for, which leaves
-/// the check exercised nowhere on the path to a published feed (D217).
+/// Only [`ChargingPoint::report`] builds one. It reads the lifecycle off the point, so a
+/// caller cannot state one that fits the status.
 ///
 /// [`ChargingPoint::report`]: crate::site::ChargingPoint::report
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -193,16 +164,13 @@ pub struct Report {
 }
 
 impl Report {
-    /// A status a point in this lifecycle state may publish. Crate-private: see
-    /// the type.
+    /// A status a point in this lifecycle state may publish. Crate-private: see the type.
     ///
     /// # Errors
     ///
-    /// [`PoiError::StatusContradictsRegister`] when the register says the point
-    /// is not operating and the status says otherwise. The failure this
-    /// prevents is not a malformed document — the profile would accept
-    /// `available` for a point removed last spring — it is a driver arriving at
-    /// a concrete pad.
+    /// [`PoiError::StatusContradictsRegister`] when the register says the point is not
+    /// operating and the status says otherwise. The profile's schema would accept the
+    /// document.
     pub(crate) fn checked(point: &str, lifecycle: Lifecycle, status: PointStatus) -> Result<Self> {
         match lifecycle.forced_status() {
             Some(required) if required != status => Err(PoiError::StatusContradictsRegister {
@@ -228,12 +196,8 @@ mod tests {
     use emob_core::EvseId;
     use rust_decimal::Decimal;
 
-    /// A point in the register, in one lifecycle state.
-    ///
-    /// Every test goes through `ChargingPoint::report`, because that is the
-    /// only path a published feed takes. Testing `Report::checked` directly
-    /// would test the half that was never the problem: the check was correct
-    /// and the publishing path did not run it (D217).
+    /// A point in the register, in one lifecycle state. The tests go through
+    /// `ChargingPoint::report`, the path a published feed takes.
     fn point(lifecycle: Lifecycle) -> ChargingPoint {
         let mut point = ChargingPoint::new(
             Facility::new("DE*ABC*E00001"),
@@ -260,8 +224,7 @@ mod tests {
 
     #[test]
     fn a_decommissioned_point_cannot_be_published_as_available() {
-        // The commonest defect in European charging data, and the one a schema
-        // validator has nothing to say about.
+        // A schema validator would accept this.
         let removed = point(Lifecycle::Decommissioned);
         assert!(matches!(
             removed.report(PointStatus::Available),
@@ -301,15 +264,8 @@ mod tests {
 
     #[test]
     fn there_is_no_way_to_state_a_status_without_a_point_to_check_it_against() {
-        // The property the deleted `Report::operating` broke. It took a status
-        // and no register, so it could not fail — and being the easy one, it
-        // was what the feed tests and the publishing service both used, which
-        // left the check exercised nowhere on the path to a published document.
-        //
-        // A compile-time property, so what holds it is the absence of a public
-        // constructor rather than an assertion. What is assertable is that the
-        // one that exists reads the point's own answer: change the register and
-        // the same status stops being publishable.
+        // `Report` has no public constructor: the same status stops being publishable
+        // when the point's register entry changes.
         let mut p = point(Lifecycle::Operating);
         assert!(p.report(PointStatus::Available).is_ok());
         p.lifecycle = Lifecycle::Decommissioned;
@@ -321,9 +277,8 @@ mod tests {
 
     #[test]
     fn only_available_invites_a_driver() {
-        // `occupied` and `charging` mean the point works and is busy; a planner
-        // may still route there and wait. `available` is the only one that
-        // promises a free socket now.
+        // `occupied` and `charging` mean the point works and is busy; only `available`
+        // promises a free socket.
         assert!(PointStatus::Available.invites_a_driver());
         for busy in [
             PointStatus::Charging,

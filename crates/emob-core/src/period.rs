@@ -1,45 +1,29 @@
 //! The settlement period: fifteen minutes, and which instant names it.
 //!
-//! # Why this is vocabulary rather than a detail of the session crate
+//! The quarter hour is the grid the German market settles on `[A6 §IV.1]`, a meter stores
+//! its load profile in `[PTB-A 50.7]`, and a tariff change takes effect on.
 //!
-//! The quarter hour is not something a session has. It is the grid the German
-//! market settles on `[A6 §IV.1]`, the grid a meter stores its load profile in
-//! `[PTB-A 50.7]`, and — since a tariff change may only take effect at a period
-//! boundary — the grid a price may move on. Three crates need to say something
-//! about it, so it lives in the one they all depend on.
+//! # The market labels a period by its end
 //!
-//! # The timestamp that names a period is not the one this type stores
-//!
-//! `[PTB-A 50.7 §3.1.7.2]` is explicit, in a footnote that is easy to read past:
+//! `[PTB-A 50.7 §3.1.7.2]`:
 //!
 //! > Der Zeitstempel, der zu einer Messperiode gehört, ist immer der Zeitpunkt
 //! > des **Endes** einer Messperiode (z.B. gehört bei einer Messperiode von
 //! > 15 min. der Zeitstempel 00:15:00 zur ersten Messperiode eines Tages).
 //!
-//! A German meter, an MSCONS load profile and a market partner all label the
-//! period 00:00–00:15 as **00:15**. This type labels it **00:00**, because a
-//! half-open interval named by its start is the only spelling in which
-//! `containing()` is a truncation and consecutive periods tile without
-//! arithmetic.
-//!
-//! Both conventions are internally consistent, and mixing them shifts every
-//! slot in a settlement file by fifteen minutes — an error that reconciles to
-//! zero in total and is wrong for every individual balance group. So the
-//! conversion has a name, [`QuarterHour::metering_timestamp`], and an adapter
-//! writing to the market side calls it rather than reaching for `start()`.
+//! A German meter, an MSCONS load profile and a market partner label the period
+//! 00:00–00:15 as 00:15. [`QuarterHour`] labels it 00:00, its start. An adapter writing
+//! to the market side has to call [`QuarterHour::metering_timestamp`]; using `start()`
+//! there shifts every slot by fifteen minutes.
 
 use core::fmt;
 
-/// Fifteen minutes of real time, starting at an instant on a quarter-hour
-/// boundary.
+/// Fifteen minutes of real time, starting at an instant on a quarter-hour boundary and
+/// named by its **start**; see the module documentation.
 ///
-/// Named by its **start**. See the module documentation for why, and for the
-/// conversion a market-facing adapter needs.
+/// On the wire it is the RFC 3339 spelling of its start, through [`crate::wire`].
 ///
-/// Written on the wire as the RFC 3339 spelling of its **start**, through
 /// [`crate::wire`]: `time`'s own serialisation is a nine-element array of its
-/// internal fields, which no partner can read and no version of `time`
-/// promises to keep.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct QuarterHour(time::OffsetDateTime);
 
@@ -71,39 +55,20 @@ impl QuarterHour {
     /// Fifteen minutes, in seconds.
     pub const SECONDS: i64 = 900;
 
-    /// How many periods a day has when nothing moves the clock — the number
-    /// `[PTB-A 50.7 §3.1.7.2]` requires a meter to preserve across a
-    /// synchronisation.
+    /// How many periods a day has when nothing moves the clock: the number
+    /// `[PTB-A 50.7 §3.1.7.2]` requires a meter to preserve across a synchronisation.
     ///
-    /// Nothing in the settlement grid counts *to* it: a grid built by adding
-    /// fifteen minutes of real time needs no branch for a clock change, which is
-    /// why `emob_session::split` has none. What the number is for is the
-    /// question one layer out — how many Messperioden a given day actually has —
-    /// and [`Self::periods_in_local_day`] answers that by walking the same grid
-    /// rather than by returning this (D218).
+    /// [`Self::periods_in_local_day`] gives the number for one day.
     pub const PERIODS_PER_ORDINARY_DAY: u32 = 96;
 
     /// How many settlement periods one local calendar day holds in a zone.
     ///
-    /// A quarter hour is fifteen minutes of *real* time and a local day is the
-    /// span between two local midnights, so an ordinary day has
-    /// [`Self::PERIODS_PER_ORDINARY_DAY`], a spring-forward day **92** and an
-    /// autumn-fold day **100**. That is the number a balance-group submission is
-    /// validated against `[A6 §IV.1]`: a series with 96 entries for 25 October
-    /// is missing an hour of somebody's balance group, and one with 96 for
-    /// 29 March carries four periods that did not happen.
+    /// [`Self::PERIODS_PER_ORDINARY_DAY`] on an ordinary day, 92 in spring and 100 in
+    /// autumn when the clock changes. A balance-group submission is validated against it
+    /// `[A6 §IV.1]`.
     ///
-    /// Measured between the two midnights rather than read from a table of
-    /// transition dates, so a zone that shifts by half an hour, at an hour other
-    /// than 02:00, or not at all needs no case.
-    ///
-    /// `None` is an answer rather than an absence: the day is **not** a whole
-    /// number of settlement periods, because a midnight does not land on the
-    /// grid. Every civil offset in use today is a whole number of quarter hours
-    /// — the fact `emob_session::split` relies on to have no daylight-saving
-    /// branch — so it takes an offset like Liberia's `-00:44:30` before 1972 to
-    /// reach, and returning 96 there would state a period count for a day that
-    /// has none.
+    /// Measured between the two local midnights, so any zone rule works. `None` when a
+    /// midnight is not on the quarter-hour grid; no offset in use today does that.
     #[must_use]
     pub fn periods_in_local_day(zone: &crate::TimeZone, date: time::Date) -> Option<u32> {
         let start = zone.instant_at(date, time::Time::MIDNIGHT)?;
@@ -132,11 +97,8 @@ impl QuarterHour {
 
     /// Whether an instant falls exactly on a period boundary.
     ///
-    /// The question `[PTB-A 50.7 §3.1.7.2]` makes load-bearing for prices: "Ein
-    /// Tarifwechsel ist erst mit dem Beginn der nächsten Messperiode
-    /// durchzuführen." A change that lands mid-period would put one settlement
-    /// slot under two tariffs, which is a slot nobody can allocate and a price
-    /// nobody can reproduce.
+    /// `[PTB-A 50.7 §3.1.7.2]`: "Ein Tarifwechsel ist erst mit dem Beginn der nächsten
+    /// Messperiode durchzuführen."
     #[must_use]
     pub fn is_boundary(at: time::OffsetDateTime) -> bool {
         at.unix_timestamp().rem_euclid(Self::SECONDS) == 0 && at.nanosecond() == 0
@@ -144,9 +106,8 @@ impl QuarterHour {
 
     /// The first period boundary at or after an instant.
     ///
-    /// What a tariff change that has to be aligned should be moved to: forward,
-    /// never back, because a price may not start applying earlier than it was
-    /// published.
+    /// Move a tariff change here to align it: forward, so that a price never applies
+    /// earlier than it was published.
     #[must_use]
     pub fn boundary_at_or_after(at: time::OffsetDateTime) -> time::OffsetDateTime {
         if Self::is_boundary(at) {
@@ -168,15 +129,11 @@ impl QuarterHour {
         self.0 + time::Duration::seconds(Self::SECONDS)
     }
 
-    /// The timestamp German metrology and the market side label this period
-    /// with — its **end** `[PTB-A 50.7 §3.1.7.2]`.
+    /// The timestamp German metrology and the market side label this period with: its
+    /// **end** `[PTB-A 50.7 §3.1.7.2]`.
     ///
-    /// The same instant as [`Self::end`], under the name that says which
-    /// convention is being spoken. An adapter writing an MSCONS load profile or
-    /// handing a series to `mako-emob` calls this; everything inside this
-    /// workspace uses [`Self::start`]. Reaching for the wrong one shifts every
-    /// slot by fifteen minutes, which sums to zero and is wrong for every
-    /// individual balance group.
+    /// For an adapter writing an MSCONS load profile or handing a series to `mako-emob`.
+    /// Everything inside this workspace uses [`Self::start`].
     #[must_use]
     pub fn metering_timestamp(self) -> time::OffsetDateTime {
         self.end()
@@ -206,9 +163,7 @@ impl fmt::Display for QuarterHour {
 
 /// The shortest time span a station's clock may be billed for.
 ///
-/// # The rule
-///
-/// `[REA 6-A §3.1]` sets an error limit and then a floor:
+/// `[REA 6-A §3.1]`:
 ///
 /// > Verwendete Uhren haben im Anwendungsbereich der E-Mobilität die
 /// > Fehlergrenze von 1 % bezogen auf die gemessene Zeitspanne zu erfüllen. Die
@@ -216,22 +171,10 @@ impl fmt::Display for QuarterHour {
 /// > nicht mehr als 60 Sekunden betragen … **Messwerte unterhalb der kürzest
 /// > möglichen Zeitspanne werden nicht für Abrechnungszwecke verwendet.**
 ///
-/// So a duration shorter than the device's own shortest measurable span is not
-/// a number an invoice may use — the same shape as an unsynchronised clock
-/// (`[OCMF Tab. 19]`), arriving from the other end: there the clock cannot be
-/// *placed*, here the span cannot be *resolved*.
+/// The manufacturer states the device's figure. Without it the default is the
+/// regulation's cap of 60 seconds.
 ///
-/// # Why the default is the regulation's cap rather than a device's figure
-///
-/// The manufacturer states the real figure in the instructions, and it may be
-/// far below sixty seconds. A platform that does not have it has not been told
-/// the device is better than the worst case the regulation permits, and
-/// assuming otherwise is assuming a fact nobody stated — the same reasoning
-/// that makes an unevaluable tariff restriction never match.
-///
-/// Written on the wire as a whole number of seconds — the unit
-/// `[REA 6-A §3.1]` states the rule in — rather than `time::Duration`'s
-/// `[seconds, nanoseconds]` pair.
+/// On the wire a whole number of seconds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ClockResolution(time::Duration);
 
@@ -255,10 +198,7 @@ impl<'de> serde::Deserialize<'de> for ClockResolution {
 
 impl ClockResolution {
     /// The longest shortest-span `[REA 6-A §3.1]` permits: sixty seconds.
-    ///
-    /// "Die kürzest mögliche Zeitspanne … darf nicht mehr als 60 Sekunden
-    /// betragen." A device claiming worse is not one that may be used for
-    /// billing in e-mobility at all, which is why [`Self::stated`] refuses it.
+    /// [`Self::stated`] refuses more, because such a clock may not bill time.
     pub const REGULATORY_CAP: time::Duration = time::Duration::seconds(60);
 
     /// What any conforming device guarantees, and nothing more.
@@ -349,8 +289,7 @@ mod tests {
             Some(92)
         );
 
-        // Autumn fold: 03:00 becomes 02:00, so the day is 25 hours. A series
-        // with 96 entries here is missing an hour of somebody's balance group.
+        // Autumn fold: 03:00 becomes 02:00, so the day is 25 hours.
         assert_eq!(
             QuarterHour::periods_in_local_day(&berlin, time::macros::date!(2026 - 10 - 25)),
             Some(100)
@@ -379,15 +318,8 @@ mod tests {
     #[test]
     fn a_day_that_is_not_a_whole_number_of_periods_says_so_rather_than_rounding() {
         use crate::TimeZone;
-        // Liberia ran at -00:44:30 until January 1972 — the last civil offset in
-        // the world that was not a whole number of quarter hours. Local midnight
-        // there is 00:44:30 UTC, which is not on the settlement grid, so the day
-        // is not a whole number of Messperioden and `None` says exactly that.
-        //
-        // It is the one fixture that proves the branch is reachable, and it is
-        // the mirror of the fact `emob_session::split` relies on: every offset
-        // in use *today* is a whole number of quarter hours, which is why that
-        // module has no daylight-saving branch at all.
+        // Liberia ran at -00:44:30 until January 1972, so its local midnight was not on
+        // the quarter-hour grid.
         let monrovia = TimeZone::new("Africa/Monrovia").unwrap();
         assert_eq!(
             QuarterHour::periods_in_local_day(&monrovia, time::macros::date!(1970 - 01 - 15)),

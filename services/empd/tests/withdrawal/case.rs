@@ -1,23 +1,28 @@
 //! Operator intake, reviewed disposition and the real station decision across an owner restart.
 use super::{authorize_card, demo, enrol_action, journal_path, retail_fixture, start_with_clock};
 use axum::{Json, Router};
-use emob_service::estate::{EnvRef, Operator};
 use serde_json::{Value, json};
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-const WRITER: Option<&str> = Some("operator-token");
+fn reader() -> &'static str {
+    emob_service::idp::bearer("leser", &["read"])
+}
+
+fn writer() -> Option<&'static str> {
+    Some(emob_service::idp::bearer("leitstelle", &["read", "write"]))
+}
 
 async fn issued(addr: SocketAddr, payer: &str, stock: &str) -> Value {
     let offer = retail_fixture();
     let input =
         json!({"account":payer,"stock":stock,"point":offer.terms.point,"plan":offer.terms.code});
-    let (status, review) = enrol_action(addr, "preview", WRITER, &input).await;
+    let (status, review) = enrol_action(addr, "preview", writer(), &input).await;
     assert_eq!(status, 200);
     let (status, sale) = enrol_action(
         addr,
         "confirm",
-        WRITER,
+        writer(),
         &json!({"operation":review["operation"]}),
     )
     .await;
@@ -41,13 +46,6 @@ async fn estate_with_prices() -> (empd::daemon::Estate, tokio::task::JoinHandle<
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut estate = demo();
     estate.services.csmsd = format!("http://{}", listener.local_addr().unwrap());
-    estate.operators.push(Operator {
-        name: "second-writer".into(),
-        token_env: EnvRef::new("SECOND_WRITER"),
-        write: true,
-        finance: false,
-        privacy: false,
-    });
     let offer = retail_fixture();
     let routes = Router::new().route(
         "/v1/csmsd/retail-offers/{point}/{provider}/{plan}",
@@ -64,8 +62,7 @@ async fn estate_with_prices() -> (empd::daemon::Estate, tokio::task::JoinHandle<
 #[allow(clippy::too_many_lines)]
 async fn a_reviewed_withdrawal_retires_only_the_active_card_and_replays_its_receipt() {
     let (estate, prices) = estate_with_prices().await;
-    let second_token = "b3".repeat(32);
-    let other = Some(second_token.as_str());
+    let other = Some(emob_service::idp::bearer("kollege", &["write"]));
     let path = journal_path("withdrawal");
     let frozen = time::macros::datetime!(2020-02-01 12:00 UTC);
     let clock: emob_service::Clock = Arc::new(move || frozen);
@@ -78,50 +75,50 @@ async fn a_reviewed_withdrawal_retires_only_the_active_card_and_replays_its_rece
     let proposal = json!({"agreement":sale["agreement"],"outcome":"approve","evidence_ref":"TERMS-AND-PERFORMANCE-04","billing":"review_required"});
     for route in ["lookup", "intake", "review", "confirm"] {
         for (token, expected) in [
-            (Some("reader-token"), 403),
+            (Some(reader()), 403),
             (Some("service-token"), 401),
             (None, 401),
         ] {
             case_api(addr, route, token, &scope, expected).await;
         }
     }
-    case_api(addr, "lookup", WRITER, &scope, 404).await;
+    case_api(addr, "lookup", writer(), &scope, 404).await;
     let mut fleet_intake = intake.clone();
     fleet_intake["agreement"] = fleet["agreement"].clone();
-    case_api(addr, "intake", WRITER, &fleet_intake, 422).await;
+    case_api(addr, "intake", writer(), &fleet_intake, 422).await;
     let mut future = intake.clone();
     future["received_at"] = json!("2020-02-02T00:00:00Z");
-    case_api(addr, "intake", WRITER, &future, 400).await;
-    let case = case_api(addr, "intake", WRITER, &intake, 200).await;
+    case_api(addr, "intake", writer(), &future, 400).await;
+    let case = case_api(addr, "intake", writer(), &intake, 200).await;
     assert_eq!(case["stage"], "received");
     assert_eq!(case["offer_reference"], sale["offer"]["reference"]);
     assert_eq!(case_api(addr, "intake", other, &intake, 200).await, case);
     let mut changed = intake.clone();
     changed["channel"] = json!("phone");
-    case_api(addr, "intake", WRITER, &changed, 409).await;
+    case_api(addr, "intake", writer(), &changed, 409).await;
 
     let mut hold = proposal.clone();
     hold["outcome"] = json!("hold");
-    let review = case_api(addr, "review", WRITER, &hold, 200).await;
+    let review = case_api(addr, "review", writer(), &hold, 200).await;
     assert_eq!(review["blocks_online"], false);
     let hold_op = json!({"agreement":sale["agreement"],"operation":review["operation"]});
     case_api(addr, "confirm", other, &hold_op, 409).await;
-    let held = case_api(addr, "confirm", WRITER, &hold_op, 200).await;
+    let held = case_api(addr, "confirm", writer(), &hold_op, 200).await;
     assert_eq!(held["stage"], "held");
     assert_eq!(
         authorize_card(addr, "04AB0000000004").await["status"],
         "Accepted"
     );
 
-    let stale = case_api(addr, "review", WRITER, &proposal, 200).await;
+    let stale = case_api(addr, "review", writer(), &proposal, 200).await;
     let replace = json!({"agreement":sale["agreement"],"action":"replace","stock":"STOCK-1006"});
-    let (status, replace_review) = enrol_action(addr, "change/preview", WRITER, &replace).await;
+    let (status, replace_review) = enrol_action(addr, "change/preview", writer(), &replace).await;
     assert_eq!(status, 200);
     assert_eq!(
         enrol_action(
             addr,
             "change/confirm",
-            WRITER,
+            writer(),
             &json!({"agreement":sale["agreement"],"operation":replace_review["operation"]})
         )
         .await
@@ -131,19 +128,19 @@ async fn a_reviewed_withdrawal_retires_only_the_active_card_and_replays_its_rece
     case_api(
         addr,
         "confirm",
-        WRITER,
+        writer(),
         &json!({"agreement":sale["agreement"],"operation":stale["operation"]}),
         409,
     )
     .await;
 
-    let approve = case_api(addr, "review", WRITER, &proposal, 200).await;
+    let approve = case_api(addr, "review", writer(), &proposal, 200).await;
     assert_eq!(approve["blocks_online"], true);
     let competing = case_api(addr, "review", other, &proposal, 200).await;
     let confirmation = json!({"agreement":sale["agreement"],"operation":approve["operation"]});
     let (one, two) = tokio::join!(
-        case_api(addr, "confirm", WRITER, &confirmation, 200),
-        case_api(addr, "confirm", WRITER, &confirmation, 200)
+        case_api(addr, "confirm", writer(), &confirmation, 200),
+        case_api(addr, "confirm", writer(), &confirmation, 200)
     );
     assert_eq!(one, two);
     assert_eq!(one["stage"], "approved");
@@ -165,12 +162,12 @@ async fn a_reviewed_withdrawal_retires_only_the_active_card_and_replays_its_rece
         "Accepted"
     );
     assert_eq!(
-        enrol_action(addr, "lookup", WRITER, &scope).await.1["withdrawal_status"],
+        enrol_action(addr, "lookup", writer(), &scope).await.1["withdrawal_status"],
         "approved"
     );
-    case_api(addr, "review", WRITER, &hold, 409).await;
+    case_api(addr, "review", writer(), &hold, 409).await;
     assert_eq!(
-        enrol_action(addr, "change/preview", WRITER, &replace)
+        enrol_action(addr, "change/preview", writer(), &replace)
             .await
             .0,
         409
@@ -178,7 +175,7 @@ async fn a_reviewed_withdrawal_retires_only_the_active_card_and_replays_its_rece
     let roster = enrol_action(
         addr,
         "billing-agreements",
-        WRITER,
+        writer(),
         &json!({"account":"PAYER-PRIVATE"}),
     )
     .await
@@ -204,15 +201,15 @@ async fn a_reviewed_withdrawal_retires_only_the_active_card_and_replays_its_rece
     assert!(empd::Book::open(wrong_key, cut).is_err());
     let restored = start_with_clock(&path, estate, clock).await;
     assert_eq!(
-        case_api(restored.http, "lookup", WRITER, &scope, 200).await,
+        case_api(restored.http, "lookup", writer(), &scope, 200).await,
         one
     );
     assert_eq!(
-        case_api(restored.http, "confirm", WRITER, &confirmation, 200).await,
+        case_api(restored.http, "confirm", writer(), &confirmation, 200).await,
         one
     );
     assert_eq!(
-        case_api(restored.http, "confirm", WRITER, &hold_op, 200).await,
+        case_api(restored.http, "confirm", writer(), &hold_op, 200).await,
         held
     );
     case_api(restored.http, "confirm", other, &confirmation, 409).await;
@@ -247,18 +244,32 @@ async fn a_decline_preserves_standing_and_withdrawal_keeps_an_earlier_term_end()
     case_api(
         addr,
         "intake",
-        WRITER,
+        writer(),
         &received(&continuing, "SUPPORT-01"),
         200,
     )
     .await;
-    case_api(addr, "intake", WRITER, &received(&ended, "SUPPORT-01"), 409).await;
-    case_api(addr, "intake", WRITER, &received(&ended, "SUPPORT-02"), 200).await;
+    case_api(
+        addr,
+        "intake",
+        writer(),
+        &received(&ended, "SUPPORT-01"),
+        409,
+    )
+    .await;
+    case_api(
+        addr,
+        "intake",
+        writer(),
+        &received(&ended, "SUPPORT-02"),
+        200,
+    )
+    .await;
     let propose = |sale: &Value, outcome: &str| json!({"agreement":sale["agreement"],"outcome":outcome,"evidence_ref":"DOSSIER-02","billing":"unaffected"});
     let (status, end) = enrol_action(
         addr,
         "change/preview",
-        WRITER,
+        writer(),
         &json!({"agreement":ended["agreement"],"action":"end"}),
     )
     .await;
@@ -266,7 +277,7 @@ async fn a_decline_preserves_standing_and_withdrawal_keeps_an_earlier_term_end()
     let (status, end) = enrol_action(
         addr,
         "change/confirm",
-        WRITER,
+        writer(),
         &json!({"agreement":ended["agreement"],"operation":end["operation"]}),
     )
     .await;
@@ -276,7 +287,7 @@ async fn a_decline_preserves_standing_and_withdrawal_keeps_an_earlier_term_end()
     let expired = case_api(
         addr,
         "review",
-        WRITER,
+        writer(),
         &propose(&continuing, "decline"),
         200,
     )
@@ -285,7 +296,7 @@ async fn a_decline_preserves_standing_and_withdrawal_keeps_an_earlier_term_end()
     case_api(
         addr,
         "confirm",
-        WRITER,
+        writer(),
         &operation(&continuing, &expired),
         409,
     )
@@ -293,7 +304,7 @@ async fn a_decline_preserves_standing_and_withdrawal_keeps_an_earlier_term_end()
     let decline = case_api(
         addr,
         "review",
-        WRITER,
+        writer(),
         &propose(&continuing, "decline"),
         200,
     )
@@ -301,7 +312,7 @@ async fn a_decline_preserves_standing_and_withdrawal_keeps_an_earlier_term_end()
     let result = case_api(
         addr,
         "confirm",
-        WRITER,
+        writer(),
         &operation(&continuing, &decline),
         200,
     )
@@ -310,7 +321,7 @@ async fn a_decline_preserves_standing_and_withdrawal_keeps_an_earlier_term_end()
     case_api(
         addr,
         "review",
-        WRITER,
+        writer(),
         &propose(&continuing, "approve"),
         409,
     )
@@ -319,14 +330,14 @@ async fn a_decline_preserves_standing_and_withdrawal_keeps_an_earlier_term_end()
         authorize_card(addr, "04AB0000000004").await["status"],
         "Accepted"
     );
-    let approve = case_api(addr, "review", WRITER, &propose(&ended, "approve"), 200).await;
-    let result = case_api(addr, "confirm", WRITER, &operation(&ended, &approve), 200).await;
+    let approve = case_api(addr, "review", writer(), &propose(&ended, "approve"), 200).await;
+    let result = case_api(addr, "confirm", writer(), &operation(&ended, &approve), 200).await;
     assert_eq!(result["stage"], "approved");
     assert_ne!(end["at"], result["decision"]["at"]);
     let (status, roster) = enrol_action(
         addr,
         "billing-agreements",
-        WRITER,
+        writer(),
         &json!({"account":"PAYER-PRIVATE"}),
     )
     .await;
@@ -347,7 +358,7 @@ async fn a_decline_preserves_standing_and_withdrawal_keeps_an_earlier_term_end()
     let case = case_api(
         reopened.http,
         "intake",
-        WRITER,
+        writer(),
         &received(&later, "SUPPORT-03"),
         200,
     )
@@ -361,11 +372,11 @@ async fn a_decline_preserves_standing_and_withdrawal_keeps_an_earlier_term_end()
 // SR-363: the current agreement grant controls visibility at the data owner.
 #[tokio::test]
 async fn only_the_agreement_grantee_sees_the_case_stage_and_it_contains_no_case_evidence() {
-    use super::customer_access::{api, fixture_on, grant};
+    use super::customer_access::{api, fixture, grant};
 
     let (source, prices) = estate_with_prices().await;
     let clock: emob_service::Clock = Arc::new(|| time::macros::datetime!(2020-02-01 12:00 UTC));
-    let people = fixture_on(clock.clone()).await;
+    let people = fixture().await;
     let mut estate = people.estate.clone();
     estate.services.csmsd = source.services.csmsd;
     let path = journal_path("withdrawal-customer");
@@ -373,13 +384,13 @@ async fn only_the_agreement_grantee_sees_the_case_stage_and_it_contains_no_case_
     let addr = owner.http;
     let sale = issued(addr, "PAYER-PRIVATE", "STOCK-1004").await;
     let intake = json!({"agreement":sale["agreement"],"request_ref":"CUSTOMER-DECLARATION-01","received_at":sale["at"],"channel":"letter"});
-    case_api(addr, "intake", WRITER, &intake, 200).await;
+    case_api(addr, "intake", writer(), &intake, 200).await;
     let proposal = json!({"agreement":sale["agreement"],"outcome":"hold","evidence_ref":"CONFIDENTIAL-STAFF-ARCHIVE","billing":"review_required"});
-    let review = case_api(addr, "review", WRITER, &proposal, 200).await;
+    let review = case_api(addr, "review", writer(), &proposal, 200).await;
     case_api(
         addr,
         "confirm",
-        WRITER,
+        writer(),
         &json!({"agreement":sale["agreement"],"operation":review["operation"]}),
         200,
     )
@@ -432,7 +443,7 @@ async fn only_the_agreement_grantee_sees_the_case_stage_and_it_contains_no_case_
         api(
             addr,
             "grants",
-            WRITER,
+            writer(),
             json!({"subject":people.subject(driver),"kind":"agreement","reference":sale["agreement"],"revision":1})
         )
         .await

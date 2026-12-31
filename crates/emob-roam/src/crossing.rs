@@ -1,37 +1,22 @@
-//! What an OCPI crossing cost, said out loud.
+//! What an OCPI crossing cost.
 //!
-//! The type is [`emob_core::Crossing`] — the same account three seams in this
-//! workspace return, because a partner asking why their total differs and an
-//! operator asking why a charge point's screen cannot show a fee are asking one
-//! question. This module adds the one thing that is OCPI's alone.
+//! The type is [`emob_core::Crossing`], shared with the other wires. This module adds the
+//! losses `ocpi-kit` reports when it downgrades a 2.3.0 object to 2.2.1: [`Lossy`] names each
+//! one by JSON Pointer, and [`AbsorbLossy::absorb`] adds them to the same account.
 //!
-//! # It composes with the kit's own account
-//!
-//! `ocpi-kit` already reports what a **version** crossing costs — a 2.3.0
-//! object downgraded to 2.2.1 loses the fields 2.2.1 has no room for, and
-//! [`Lossy`] names each one by JSON Pointer. That is the same shape as a
-//! [`Crossing`]'s account, for the layer below, so [`AbsorbLossy::absorb`]
-//! folds one into the other and a partner on 2.2.1 gets one report rather than
-//! two half-reports that have to be read together to mean anything.
-//!
-//! `ocpi-kit`'s pointers are into its **source** object, which is right for a
-//! downgrade — the field that vanished has no target to point at — and is why
-//! the fold prefixes them with the object they came from rather than pretending
-//! they address the document the partner holds.
+//! `ocpi-kit`'s pointers address its source object, because a lost field has no place in the
+//! target. They are therefore prefixed with the object they came from.
 
 pub use emob_core::crossing::{Crossing, Note};
 use ocpi_kit::convert::Lossy;
 
-/// Folding `ocpi-kit`'s version-downgrade account into a [`Crossing`]'s.
-///
-/// An extension trait rather than an inherent method, because [`Crossing`] is
-/// workspace vocabulary and [`Lossy`] is one wire's.
+/// Folding `ocpi-kit`'s version-downgrade account into a [`Crossing`]'s. An extension trait,
+/// because [`Crossing`] is shared by all wires and [`Lossy`] belongs to one.
 pub trait AbsorbLossy {
-    /// Fold in what a **version** crossing cost, as `ocpi-kit` reported it.
+    /// Fold in what a version crossing cost, as `ocpi-kit` reported it.
     ///
-    /// `prefix` is prepended to each pointer so the merged report says which
-    /// object the loss was in — a page of CDRs downgraded together otherwise
-    /// produces twenty notes all pointing at `/total_cost`.
+    /// `prefix` is prepended to each pointer and says which object the loss was in. Without it, a
+    /// page of twenty CDRs would give twenty notes on `/total_cost`.
     fn absorb(&mut self, prefix: &str, lossy: &Lossy);
 }
 

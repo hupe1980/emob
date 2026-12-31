@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
@@ -17,6 +18,7 @@ import urllib.request
 from contextlib import ExitStack
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from emobtest import Inbox, recover_event
 
@@ -35,10 +37,40 @@ PORTS = {
     "account_system": 9591,
     "idp": 9592,
     "ocpp": 9000,
+    "eebus": 4712,
 }
-# Not daemons of the estate: csmsd's OCPP listener, the account system's receiver
-# and the identity provider the customers sign in at.
-BESIDE = ("ocpp", "account_system", "idp")
+# Not daemons of the estate: csmsd's OCPP and sited's EEBUS listener, the account system's receiver
+# and the identity provider everybody signs in at.
+BESIDE = ("ocpp", "eebus", "account_system", "idp")
+
+# Who works at the desk: each one's roles, and the variable their token is in.
+STAFF = {
+    "clerk": ("read,write", "EMOB_OPERATOR_TOKEN"),
+    "reader": ("read", "EMOB_READER_TOKEN"),
+    "finance": ("read,finance", "EMOB_FINANCE_TOKEN"),
+    "cases": ("read,write,finance", "EMOB_CASE_FINANCE_TOKEN"),
+    "privacy": ("read,privacy", "EMOB_PRIVACY_TOKEN"),
+}
+AGENTS = {"support": "EMOB_AGENT_SUPPORT_TOKEN"}
+# The agents agentd runs: each a client of its own at the provider.
+OWN_AGENTS = (
+    "station_recovery",
+    "evidence_triage",
+    "tariff_review",
+    "compliance_sweep",
+    "invoice_correction",
+)
+# Those whose manifest grants a command.
+SIGNING_AGENTS = ("support", "station_recovery", "invoice_correction")
+
+
+def signing_key(path: Path) -> tuple[str, str]:
+    """A new Ed25519 key at `path`; its seed and its public half, base64."""
+    subprocess.run(["openssl", "genpkey", "-algorithm", "ed25519", "-out", path], check=True)
+    read = ["openssl", "pkey", "-in", path, "-outform", "DER"]
+    halves = (subprocess.check_output([*read, *more])[-32:] for more in ([], ["-pubout"]))
+    seed, public = (base64.b64encode(half).decode() for half in halves)
+    return seed, public
 
 
 # Each daemon's operations listener, reserved beside its public one: the
@@ -73,6 +105,14 @@ def _log_tail(work, name, lines=30):
     if not log.exists():
         return ""
     return f"\n--- {name}.log ---\n" + "\n".join(log.read_text().splitlines()[-lines:])
+
+
+def _turned_away(work):
+    """Why csmsd turned cards away, which a station only hears as a status."""
+    log = work / "csmsd.log"
+    lines = log.read_text().splitlines() if log.exists() else []
+    said = [line for line in lines if "turned away" in line or '"ERROR"' in line]
+    return "\n--- csmsd.log: cards turned away ---\n" + "\n".join(said[-15:])
 
 
 def _probe(host):
@@ -143,23 +183,6 @@ def run() -> int:
         # Exercise a nonzero recurring charge without changing the walkthrough's tariff.
         config = config.replace('monthly = "0"', 'monthly = "5.95"')
         config += '\n[[card_stock]]\ncode = "STOCK-PRIVATE"\nuid = "04AB0000000007"\n'
-        config += """
-[[operators]]
-name = "privacy officer"
-token_env = "EMOB_PRIVACY_TOKEN"
-privacy = true
-
-[[operators]]
-name = "finance clerk"
-token_env = "EMOB_FINANCE_TOKEN"
-finance = true
-
-[[operators]]
-name = "case finance reviewer"
-token_env = "EMOB_CASE_FINANCE_TOKEN"
-finance = true
-write = true
-"""
         # A CPO partner for `emobtest ocpi cpo`: it may register as NL*TNM.
         config += """
 [[partners]]
@@ -174,9 +197,9 @@ city = "Amsterdam"
 country = "NL"
 vat_id = "NL123456789B01"
 
-# A CPO partner whose point emob's drivers charge at under an emob offer (spec 043):
-# `ocpi.Cpo` authorises the card there and pushes the CDR, signed by the
-# estate's SIM-METER-00002, which the partner's prices pass through.
+# A CPO partner whose point emob's drivers charge at under an emob offer: `ocpi.Cpo`
+# authorises the card there and pushes the CDR, signed by the estate's SIM-METER-00002,
+# which the partner's prices pass through.
 [[partners]]
 party = "DE*PRT"
 roles = ["cpo"]
@@ -214,8 +237,8 @@ time_zone = "Europe/Berlin"
 energy = "0.357"
 vat = "19"
 
-# The worked fixture of spec 043: 10 kWh at the partner's 0.357 is its 3.57
-# claim; with this plan's 0.119 the driver pays 4.76.
+# 10 kWh at the partner's 0.357 is its 3.57 claim; with this plan's 0.119 the driver pays
+# 4.76.
 [[public_plans]]
 provider = "DE*MSP"
 code = "partner"
@@ -258,7 +281,7 @@ city = "München"
 country = "DE"
 vat_id = "DE123456789"
 
-# Two more eMSP partners, which hold one card uid between them (spec 064).
+# Two more eMSP partners, which hold one card uid between them.
 [[partners]]
 party = "NL*FLX"
 token_a_env = "EMOB_PARTNER_NL_FLX_TOKEN_A"
@@ -281,25 +304,25 @@ city = "Antwerpen"
 country = "BE"
 vat_id = "BE0123456749"
 """
-        # An agent at csmsd's gate, with the example manifest. The key is RFC 8032's
-        # first test vector: public, and good for nothing but this run.
-        (work / "support.key").write_text(
-            "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
-        )
+        # An outside agent at csmsd's gate, with the example manifest.
         shutil.copy(ROOT / "deploy/agents/support.yaml", work / "support.yaml")
-        config = config.replace("[csms]\n", '[csms]\nagent_store = "agents.redb"\n', 1)
         config += """
 [[agents]]
 name = "support"
 party = "DE*ABC"
-token_env = "EMOB_AGENT_SUPPORT_TOKEN"
-key_file = "support.key"
-public_key = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+client_id = "support"
 manifest = "support.yaml"
+public_key = ""
 """
-        # The customers sign in at `cargo xtask idp`, the portal's local provider.
+        # Every agent that acts signs with a key of its own.
+        agent_keys = {name: signing_key(work / f"{name}.pem") for name in SIGNING_AGENTS}
+        for name, (_, public) in agent_keys.items():
+            block = rf'(name = "{name}"\n(?:(?!\[).*\n)*?public_key = )"[^"]*"'
+            config, found = re.subn(block, rf'\g<1>"{public}"', config)
+            assert found == 1, name
+        # Customers, staff and the agent sign in at `cargo xtask idp`.
         issuer = f"http://{hosts['idp']}"
-        config = config.replace('"https://id.example/realms/kunden"', f'"{issuer}"', 1)
+        config = re.sub(r'"https://id\.example/realms/\w+"', f'"{issuer}"', config)
         inbox = sockets.enter_context(Inbox())
         cdr_type = "de.emob.cdr.issued"
         subscriber = "recovery-probe"
@@ -310,6 +333,8 @@ url = "{inbox.url}"
 secret_env = "EMOB_TEST_SUBSCRIBER_SECRET"
 types = ["{cdr_type}"]
 '''
+        # The site's own certificate is made for this run, beside the estate.
+        config = config.replace("../target/dev-tls/sited", "sited")
         estate.write_text(config.replace("../target/dev-tls/", str(ROOT / "target/dev-tls") + "/"))
         env = dict(
             os.environ,
@@ -321,12 +346,8 @@ types = ["{cdr_type}"]
             EMOB_TEST_ROAMED=str(work / "roamed.json"),
             EMOB_JOURNAL_DIR=str(journals),
             EMPD_CUSTODY_DIR=str(work / "custody"),
-            EMOB_PRIVACY_TOKEN=secrets.token_hex(32),
-            EMOB_AGENT_SUPPORT_TOKEN=secrets.token_hex(32),
-            SITED_FAILSAFE_KW="11",
+            SITED_BETRIEBSHOF_TOKEN=secrets.token_urlsafe(24),
             EMOB_CSMSD=f"http://{hosts['csmsd']}",
-            EMOB_FINANCE_TOKEN=secrets.token_hex(32),
-            EMOB_CASE_FINANCE_TOKEN=secrets.token_hex(32),
             EMOB_ACCOUNT_SYSTEM=f"http://{hosts['account_system']}",
             EMOB_PORTALD=f"http://{hosts['portald']}",
             EMOB_EMPD=f"http://{hosts['empd']}",
@@ -353,8 +374,6 @@ types = ["{cdr_type}"]
         use_at = closed_at.replace(day=15, hour=10)
         case_at = (use_at + timedelta(days=32)).replace(day=2)
         try:
-            # The provider dates its tokens from the latest instant an owner is started at:
-            # empd checks their expiry on its fixture clock, the portal on the real one.
             reserved["idp"].close()
             provider = subprocess.Popen(
                 [
@@ -362,20 +381,37 @@ types = ["{cdr_type}"]
                     "idp",
                     "--listen",
                     hosts["idp"],
-                    "--clock",
-                    case_at.isoformat(),
+                    "--desk",
+                    f"http://{hosts['deskd']}",
+                    "--tokens",
+                    *(
+                        part
+                        for sub, (roles, _) in STAFF.items()
+                        for part in ("--person", f"{sub}:{sub.title()}:{roles}")
+                    ),
+                    *(part for agent in (*AGENTS, *OWN_AGENTS) for part in ("--agent", agent)),
                 ],
                 env=env,
                 stdout=subprocess.PIPE,
                 text=True,
             )
+            # Its client secrets and tokens, the last outside agent's last of all.
+            tokens = {sub: name for sub, (_, name) in STAFF.items()} | AGENTS
             for line in provider.stdout:
-                # Its last line, once it listens.
-                if line.startswith("EMOB_PORTAL_CLIENT_SECRET="):
-                    env["EMOB_PORTAL_CLIENT_SECRET"] = line.strip().split("=", 1)[1]
-                    break
+                name, _, value = line.strip().partition("=")
+                if name.endswith("_CLIENT_SECRET"):
+                    env[name] = value
+                elif name.startswith("token:"):
+                    env[tokens.pop(name.removeprefix("token:"))] = value
+                    if not tokens:
+                        break
             else:
                 raise RuntimeError("cargo xtask idp did not start: build xtask with local-idp")
+            for agent in OWN_AGENTS:
+                env[f"{agent.upper()}_CLIENT_SECRET"] = env["EMOB_DESK_CLIENT_SECRET"]
+                if agent in agent_keys:
+                    env[f"{agent.upper()}_SIGNING_KEY"] = agent_keys[agent][0]
+            env["EMOB_AGENT_SUPPORT_KEY"] = str(work / "support.pem")
             # What billd hands its closed months to: `cargo xtask account-system`,
             # which refuses what konto refuses and lists what it took.
             reserved["account_system"].close()
@@ -398,6 +434,14 @@ types = ["{cdr_type}"]
                 reserved[f"{name}-ops"].close()
                 if name == "csmsd":
                     reserved["ocpp"].close()
+                if name == "sited":
+                    reserved["eebus"].close()
+                    subprocess.run(
+                        [ROOT / "target/debug/sited", "identity"],
+                        env=env,
+                        check=True,
+                        stdout=subprocess.DEVNULL,
+                    )
                 env[f"{name.upper()}_HTTP_BIND"] = hosts[name]
                 env[f"{name.upper()}_OPS_BIND"] = OPS[hosts[name]]
                 children[name] = start(name, work, env, enrolled_at if name == "empd" else None)
@@ -423,7 +467,7 @@ types = ["{cdr_type}"]
                 wait_ready({name: children[name]}, hosts, work)
 
             def run_tests(phase, *targets):
-                return subprocess.call(
+                status = subprocess.call(
                     [
                         sys.executable,
                         "-m",
@@ -438,6 +482,9 @@ types = ["{cdr_type}"]
                     cwd=ROOT / "tools/emobtest",
                     env={**env, "EMOB_TEST_ESTATE": phase},
                 )
+                if status:
+                    print(_turned_away(work), file=sys.stderr)
+                return status
 
             only = os.environ.get("EMOB_E2E_ONLY")
             if only:
@@ -488,7 +535,9 @@ types = ["{cdr_type}"]
             if status == 0:
                 # End the first fleet agreement on a month boundary. The other
                 # agreement then has a complete next month for the offset exercise.
-                restart("empd", closed_at.replace(day=1))
+                # The month ends where the estate bills, not at midnight UTC.
+                berlin = closed_at.astimezone(ZoneInfo("Europe/Berlin"))
+                restart("empd", berlin.replace(day=1, hour=0).astimezone(UTC))
                 status = run_tests("lifecycle", lifecycle)
             if status == 0:
                 restart("empd", closed_at)
@@ -599,17 +648,17 @@ types = ["{cdr_type}"]
                     beside.terminate()
                     stop(beside)
         # Check flushed service logs for private identifiers and credentials used by the clients.
-        for name in ("deskd", "empd", "csmsd", "billd", "portald", "account_system"):
+        for name in ("deskd", "empd", "csmsd", "billd", "portald", "agentd", "account_system"):
             log = (work / f"{name}.log").read_bytes()
             sensitive = [b"MOB-1001", b"MOB-1003", b"04AB0000000004", b"STOCK-1004"]
-            sensitive.append(env["EMOB_PORTAL_CLIENT_SECRET"].encode())
             sensitive.append(inbox.secret.encode())
             sensitive.extend(
                 env[key].encode()
                 for key in (
-                    "EMOB_FINANCE_TOKEN",
-                    "EMOB_CASE_FINANCE_TOKEN",
-                    "EMOB_PRIVACY_TOKEN",
+                    *(name for _, name in STAFF.values()),
+                    *AGENTS.values(),
+                    "EMOB_PORTAL_CLIENT_SECRET",
+                    "EMOB_DESK_CLIENT_SECRET",
                     "EMOB_KONTO_SIGNING_SECRET",
                     "EMOB_KONTO_PRODUCER_TOKEN",
                 )

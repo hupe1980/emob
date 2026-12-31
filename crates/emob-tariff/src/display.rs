@@ -1,54 +1,21 @@
 //! What the driver is shown before the session starts.
 //!
-//! # The failure this module exists to make impossible
+//! `[AFIR Art. 5(4)]` requires the ad-hoc price to be known before the session, and `[PAngV]`
+//! requires it to be right. The description is derived from the tariff that rates, through the
+//! same selection ([`crate::rating::matching_component`]), once per dimension
+//! `[OCPI 2.3.0 §Tariff]`. More than one element can apply at once: `{FLAT 0.50}` and
+//! `{ENERGY 0.49}` are both shown.
 //!
-//! `[AFIR Art. 5(4)]` requires the ad-hoc price to be known to the driver
-//! before they start, and `[PAngV]` requires it to be indicated correctly. The
-//! way platforms breach that is almost never malice: the price on the screen
-//! comes from a CMS field somebody typed, and the price on the invoice comes
-//! from the tariff engine, and one of them was updated.
+//! # Order and unit
 //!
-//! Here the description is **derived from the tariff that rates**, through the
-//! same price-selection function — [`crate::rating::matching_component`] — that
-//! [`crate::rating::rate`] uses for a session's first period, asked once per
-//! dimension exactly as the rating asks it `[OCPI 2.3.0 §Tariff]`. There is no
-//! second source and no parallel rule, so there is nothing to drift from.
+//! Below 50 kW the article prescribes the order: price per kWh, per minute, per session, then
+//! any other component. [`Dimension`] is declared in that order. The article asks for a price
+//! per minute and OCPI carries one per hour; the conversion happens here only.
 //!
-//! # Why "the element that applies now" is the wrong question
+//! # Tiers
 //!
-//! More than one element can be in force at once — one per dimension. The
-//! tariff shape OCPI recommends puts a default price component for each
-//! dimension in its own unrestricted element, so `{FLAT 0.50}` followed by
-//! `{ENERGY 0.49}` has *both* elements live, and a display that picks one
-//! shows the driver a session fee and no price per kilowatt-hour. That is a
-//! `[PAngV]` breach produced by an off-by-one reading of a specification.
-//!
-//! # The order is the regulation's, not a designer's
-//!
-//! Below 50 kW the article prescribes the order in as many words:
-//!
-//! > The applicable price components shall be presented in the following order:
-//! > — price per kWh; — price per minute; — price per session; and — any other
-//! > price component that applies.
-//!
-//! [`Dimension`] is declared in exactly that order and derives [`Ord`], so
-//! sorting the components *is* complying. A display that lists them any other
-//! way is not a styling choice, it is a breach.
-//!
-//! # Per minute, not per hour
-//!
-//! Tariffs are quoted per hour internally, because that is what OCPI carries.
-//! The article says "price per minute". The conversion is exact and happens
-//! here, once, so nobody is tempted to store the same rate twice in two units.
-//!
-//! # A tariff with tiers cannot be described by one set of numbers
-//!
-//! The article asks for "all its price components", and a tariff that charges
-//! the first ten kilowatt-hours at one price has two. Showing only the one that
-//! applies at the moment of asking is the failure mode that leaves a driver
-//! arriving at 21:58 quoted the day rate for a session billed at the night one.
-//! So [`PriceDescription`] carries a [`Tier`] per element — each with the
-//! conditions in words — alongside the lines that apply right now.
+//! The article asks for "all its price components", so [`PriceDescription`] carries a [`Tier`]
+//! per element with its conditions in words, beside the lines that apply now.
 
 use emob_core::quantity::Currency;
 use rust_decimal::Decimal;
@@ -66,22 +33,14 @@ pub struct DisplayLine {
     pub price: Decimal,
     /// The VAT percentage the component states, when it states one.
     ///
-    /// Carried on the line rather than on the description because
-    /// `[PAngV §2 Nr. 1]`'s *Arbeitspreis* is a price *"einschließlich der
-    /// Umsatzsteuer"* per component — and a tariff whose energy sits at one
-    /// rate and whose service fee sits at another has no single rate to gross
-    /// the display with. With the rate on the line, [`describe_gross`] can
-    /// gross a mixed tariff correctly instead of refusing it.
+    /// It is on the line because a tariff can have energy at one rate and a service fee at another,
+    /// and [`describe_gross`] grosses each component with its own rate `[PAngV §2 Nr. 1]`.
     pub vat: Option<Decimal>,
 }
 
 impl DisplayLine {
-    /// The unit the price is quoted in — `kWh`, `min`, or `session`.
-    ///
-    /// Note `min`, not `h`: the article asks for a price per minute, while OCPI
-    /// carries a price per hour. Derived from the dimension rather than stored
-    /// beside it, because a unit field and a dimension field are two statements
-    /// about one thing and can be made to disagree.
+    /// The unit the price is quoted in: `kWh`, `min` or `session`. Minutes, because the article
+    /// asks for a price per minute.
     #[must_use]
     pub const fn unit(self) -> &'static str {
         display_unit(self.dimension)
@@ -133,15 +92,12 @@ pub struct PriceDescription {
     pub currency: Currency,
     /// Whether the prices include tax.
     pub tax_included: crate::tariff::TaxIncluded,
-    /// The minimum a session will cost, in the basis the prices are quoted in,
-    /// when the tariff sets one.
+    /// The minimum a session will cost, in the basis the prices are quoted in, when the tariff sets
+    /// one.
     ///
-    /// A driver reads one figure and compares it against the number they were
-    /// shown, so this is the bound **in the tariff's own basis** rather than the
-    /// pair `[OCPI 2.3.0 §mod_tariffs_pricelimit_class]` carries — see
-    /// `PriceLimit::in_basis`. The other limb still binds; it is the rating
-    /// that enforces it, and a display that quoted both would be showing a
-    /// driver two ceilings to compare one total against.
+    /// A limit can also have a figure in the other basis
+    /// `[OCPI 2.3.0 §mod_tariffs_pricelimit_class]`. The rating enforces it; the display shows one
+    /// figure to compare.
     pub min_price: Option<Decimal>,
     /// The maximum, in the same basis, when it sets one.
     pub max_price: Option<Decimal>,
@@ -154,11 +110,8 @@ impl PriceDescription {
         self.line(Dimension::Energy).map(|l| l.price)
     }
 
-    /// The occupancy fee per minute that applies now, when the tariff has one.
-    ///
-    /// `[AFIR Art. 5(4)]` calls this out separately at 50 kW and above: the fee
-    /// a fast charger may add "to discourage long occupancy of the recharging
-    /// point".
+    /// The occupancy fee per minute that applies now, when the tariff has one: the fee a fast
+    /// charger may add "to discourage long occupancy of the recharging point" `[AFIR Art. 5(4)]`.
     #[must_use]
     pub fn occupancy_per_minute(&self) -> Option<Decimal> {
         self.line(Dimension::ParkingTime).map(|l| l.price)
@@ -170,11 +123,8 @@ impl PriceDescription {
         self.lines.iter().find(|l| l.dimension == dimension)
     }
 
-    /// Whether the price depends on something other than the quantities — a
-    /// time of day, a tier, a power band.
-    ///
-    /// True whenever more than one tier can apply, so a display can say "the
-    /// price changes at 22:00" rather than quietly misleading.
+    /// Whether the price depends on something other than the quantities, such as the time of day, a
+    /// tier or the power. A display then has to say so.
     #[must_use]
     pub fn varies_by_condition(&self) -> bool {
         self.tiers.len() > 1
@@ -245,16 +195,12 @@ impl PriceDescription {
 /// ```
 #[must_use]
 pub fn describe(tariff: &Tariff, at: time::OffsetDateTime) -> PriceDescription {
-    // The state a session is in at its first period: nothing delivered, no time
-    // elapsed, no power yet. Exactly what `rate` asks the same predicate with,
-    // so the tier shown is the tier the first kilowatt-hour is billed at.
+    // The state at the first period: nothing delivered, no time elapsed, no power. `rate` asks
+    // with the same, so the tier shown is the one the first kilowatt-hour is billed at.
     let opening = SessionState::new(&tariff.time_zone, at);
 
-    // One question per dimension, through the rating engine's own selector:
-    // a tariff whose session fee and whose kilowatt-hour price sit in two
-    // unrestricted elements — the shape `[OCPI 2.3.0 §Tariff]` recommends —
-    // has both in force at once, and a display that stops at the first element
-    // shows the driver one of them.
+    // One question per dimension, through the rating's own selector: several elements can be in
+    // force at once `[OCPI 2.3.0 §Tariff]`.
     let mut lines: Vec<DisplayLine> = Vec::new();
     let mut applicable: Vec<usize> = Vec::new();
     for dimension in tariff.dimensions() {
@@ -314,13 +260,8 @@ impl core::fmt::Display for Bound {
     }
 }
 
-/// Why a net tariff cannot be shown to a consumer as a `Gesamtpreis`.
-///
-/// **Two absences, so two variants.** A description that could not be grossed
-/// because a component states no rate and one that could not be grossed because
-/// a *bound* states none are different faults with different remedies, and an
-/// `Option` collapsing them would be the shape this workspace keeps finding
-/// (rule 7).
+/// Why a net tariff cannot be shown to a consumer as a `Gesamtpreis`: a component or a bound
+/// states no rate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum NoGesamtpreis {
@@ -359,52 +300,32 @@ impl core::fmt::Display for NoGesamtpreis {
 impl core::error::Error for NoGesamtpreis {}
 
 impl PriceDescription {
-    /// Whether these figures are the **Gesamtpreis** a consumer must be shown.
+    /// Whether these figures are the Gesamtpreis a consumer must be shown.
     ///
-    /// `[PAngV §3(1)]` obliges an operator offering a service to consumers to
-    /// state *"die Gesamtpreise"*, and `[PAngV §2 Nr. 3]` defines one as the
-    /// price payable *"einschließlich der Umsatzsteuer und sonstiger
-    /// Preisbestandteile"*. A net figure with a flag beside it is not that: the
-    /// driver reads the number.
+    /// `[PAngV §3(1)]` requires "die Gesamtpreise", payable "einschließlich der Umsatzsteuer und
+    /// sonstiger Preisbestandteile" `[PAngV §2 Nr. 3]`.
     ///
-    /// [`TaxIncluded::NotApplicable`](crate::tariff::TaxIncluded::NotApplicable)
-    /// answers `true`, because outside a tax
-    /// regime the figure quoted *is* the figure payable.
+    /// [`TaxIncluded::NotApplicable`](crate::tariff::TaxIncluded::NotApplicable) answers `true`:
+    /// outside a tax regime the figure quoted is the figure payable.
     #[must_use]
     pub const fn is_gesamtpreis(&self) -> bool {
         !matches!(self.tax_included, crate::tariff::TaxIncluded::No)
     }
 }
 
-/// Describe a tariff as the **Gesamtpreis** a German consumer must be shown.
+/// Describe a tariff as the Gesamtpreis a German consumer must be shown.
 ///
-/// # The failure this closes
+/// [`describe`] returns the tariff's own figures, which may be net. The *Arbeitspreis* a post
+/// states `[PAngV §14(2)]` is the price per kilowatt-hour "einschließlich der Umsatzsteuer und
+/// aller besonderen Verbrauchssteuern" `[PAngV §2 Nr. 1]`.
 ///
-/// [`describe`] hands out the tariff's own figures with a
-/// [`TaxIncluded`](crate::tariff::TaxIncluded) beside them. That is right for
-/// a partner reconciling a settlement and wrong for the one audience whose law
-/// names the number: `[PAngV §14(2)]` wants the *Arbeitspreis*, and
-/// `[PAngV §2 Nr. 1]` defines it as the price per kilowatt-hour
-/// *"einschließlich der Umsatzsteuer und aller besonderen Verbrauchssteuern"*.
-/// A post that renders a net `0.49` breaches `[PAngV §3(1)]` — and every wire
-/// crossing in this workspace already refuses to let a net figure travel as a
-/// gross one, while the module that faces the driver could not produce the
-/// gross one at all.
-///
-/// # Exact, not rounded
-///
-/// `0.49` at 19 % is `0.5831` per kWh and this returns `0.5831`. Rounding it
-/// here would be a price the operator does not charge, which is the whole
-/// failure `[PAngV]` and `[AFIR Art. 5(4)]` are about — and this workspace's
-/// standing rule is that the exact figure is what a computation carries and the
-/// rounded one is what a document prints. A renderer that shows two decimals
-/// rounds at the point of rendering, where the choice is visible.
+/// The figure is exact: `0.49` at 19 % is `0.5831` per kWh. A renderer that shows two decimals
+/// rounds where it renders.
 ///
 /// # Errors
 ///
-/// [`NoGesamtpreis`] where a net tariff states no rate to gross a component or
-/// a bound with. Refused rather than defaulted to zero, because a rate nobody
-/// wrote down is not a rate of nothing.
+/// [`NoGesamtpreis`] where a net tariff states no rate for a component or a bound. A missing
+/// rate is not zero.
 ///
 /// ```
 /// use emob_tariff::{Dimension, PriceComponent, Tariff, TariffKind};
@@ -477,10 +398,9 @@ pub fn describe_gross(
         })
         .collect::<Result<Vec<_>, NoGesamtpreis>>()?;
 
-    // A bound is a fact about a **total**, so it is grossed with the rate the
-    // tariff as a whole states rather than with any one line's — and where the
-    // author wrote the gross limb down, that figure wins over any derivation of
-    // it `[OCPI 2.3.0 §mod_tariffs_pricelimit_class]`.
+    // A bound concerns the total, so it is grossed with the rate the whole tariff states. A gross
+    // figure the operator wrote down wins over the derived one
+    // `[OCPI 2.3.0 §mod_tariffs_pricelimit_class]`.
     let whole = tariff.vat_basis().stated();
     let gross_bound = |limit: Option<crate::tariff::PriceLimit>,
                        which: Bound|
@@ -506,14 +426,11 @@ pub fn describe_gross(
     })
 }
 
-/// What a session of `kwh` at `power_kw` would cost under `tariff` if it
-/// started at `at` — the worked example a price page shows beside the rates,
-/// because a driver compares totals (spec 015).
+/// What a session of `kwh` at `power_kw` would cost under `tariff` if it started at `at`: the
+/// worked example a price page shows beside the rates.
 ///
-/// Rated by [`crate::rating::rate`] itself over one charging period of
-/// `kwh / power_kw` hours, so the example is the bill the same session would
-/// get, rounded to the currency's minor unit as an invoice line is. `None`
-/// for a non-positive energy or power.
+/// It is rated by [`crate::rating::rate`] over one period of `kwh / power_kw` hours and rounded
+/// to the currency's minor unit. `None` for a non-positive energy or power.
 ///
 /// ```
 /// use emob_tariff::{Dimension, PriceComponent, Tariff, TariffKind, worked_total};
@@ -569,11 +486,7 @@ fn lines_of(element: &TariffElement) -> Vec<DisplayLine> {
     lines
 }
 
-/// The unit a dimension is *displayed* in.
-///
-/// Time is stored per hour and shown per minute, because the article asks for a
-/// price per minute and OCPI carries a price per hour. One conversion, in one
-/// place.
+/// The unit a dimension is *displayed* in: time is stored per hour and shown per minute.
 const fn display_unit(dimension: Dimension) -> &'static str {
     match dimension {
         Dimension::Energy => "kWh",
@@ -596,24 +509,11 @@ const MINUTES_PER_HOUR: Decimal = Decimal::from_parts(60, 0, 0, false, 0);
 /// The divisor a VAT percentage is a percentage of.
 const HUNDRED: Decimal = Decimal::from_parts(100, 0, 0, false, 0);
 
-/// An hourly price as the **exact** price per minute, or `None` when there is
-/// none.
+/// An hourly price as the exact price per minute, or `None` when there is none.
 ///
-/// # Why this is a `Option` rather than a division
-///
-/// `[AFIR Art. 5(4)]` asks for a price per minute; OCPI carries a price per
-/// hour; `[OCPP 2.1 Part 2, TariffTimePrice]` carries `priceMinute` and so
-/// makes the conversion a *wire* value rather than a display one. A decimal
-/// terminates only when its denominator's prime factors are two and five, and
-/// sixty carries a three — so an ordinary occupancy fee of €2.50 an hour is
-/// €0.041666… a minute and has no exact decimal spelling at all.
-///
-/// Rounding it states a price the tariff does not charge, which is the
-/// display-versus-bill drift this crate exists to make unrepresentable. So the
-/// question has one answer or none, and every caller that needs the figure —
-/// the display, the AFIR conformance check, and the OCPP 2.1 tariff crossing in
-/// `emob-ocpp` — asks it here rather than dividing and hoping. €6.00 an hour is
-/// €0.10 a minute; €2.50 an hour is not a price this market can quote.
+/// `[AFIR Art. 5(4)]` and `[OCPP 2.1 Part 2, TariffTimePrice]` ask for a price per minute, OCPI
+/// carries one per hour. €6.00 an hour is €0.10 a minute; €2.50 an hour is €0.041666… and has
+/// no exact decimal. Rounding it would show a price the tariff does not charge.
 ///
 /// ```
 /// use emob_tariff::price_per_minute;
@@ -628,8 +528,7 @@ const HUNDRED: Decimal = Decimal::from_parts(100, 0, 0, false, 0);
 /// ```
 #[must_use]
 pub fn price_per_minute(per_hour: Decimal) -> Option<Decimal> {
-    // The division is done and undone rather than reasoned about in factors: a
-    // quotient the arithmetic had to truncate does not multiply back.
+    // A quotient the arithmetic had to truncate does not multiply back.
     let per_minute = per_hour / MINUTES_PER_HOUR;
     (per_minute * MINUTES_PER_HOUR == per_hour).then_some(per_minute)
 }
@@ -744,14 +643,14 @@ mod tests {
             max_price: None,
             valid_from: None,
             valid_until: None,
+            feed_back: None,
         };
 
         let at_noon = describe(&t, datetime!(2026-01-02 12:00 +1));
         assert_eq!(at_noon.per_kwh(), Some(dec("0.49")));
         assert!(at_noon.varies_by_condition());
 
-        // A driver arriving at 21:58 can be shown *both* prices and when each
-        // applies, rather than only the one that expires in two minutes.
+        // A driver arriving at 21:58 is shown *both* prices and when each applies.
         assert_eq!(
             at_noon.full_disclosure(),
             vec![
@@ -791,6 +690,7 @@ mod tests {
             max_price: None,
             valid_from: None,
             valid_until: None,
+            feed_back: None,
         };
 
         let shown = describe(&t, at());
@@ -835,6 +735,7 @@ mod tests {
             max_price: None,
             valid_from: None,
             valid_until: None,
+            feed_back: None,
         };
 
         let session = Chargeable::new(vec![
@@ -930,6 +831,7 @@ mod tests {
             max_price: None,
             valid_from: None,
             valid_until: None,
+            feed_back: None,
         };
 
         let shown = describe(&t, at());
@@ -950,11 +852,8 @@ mod tests {
 
     #[test]
     fn a_mixed_tariff_still_has_a_gesamtpreis() {
-        // The reason the rate sits on the **line** and not on the description:
-        // electricity at one rate beside a service fee at another has no single
-        // rate to gross the display with, and it does have a Gesamtpreis —
-        // one per component, which is exactly what `[PAngV §14(3)]` and
-        // `[PAngV §3(3)]` ask for when a price is broken out.
+        // Electricity at one rate beside a service fee at another has a Gesamtpreis per component
+        // `[PAngV §14(3)]` `[PAngV §3(3)]`.
         let mut tariff = Tariff::simple(
             "mixed".parse().unwrap(),
             Currency::EUR,
@@ -974,18 +873,14 @@ mod tests {
 
         let shown = describe_gross(&tariff, datetime!(2026-01-02 10:00 +1)).unwrap();
         assert!(shown.is_gesamtpreis());
-        // Exact, and the scale is the product's own: 0.49 × 1.19 and
-        // 1.00 × 1.07. Trailing zeros are an artefact of the multiplication
-        // rather than a claim about precision, and trimming them here would be
-        // this function deciding how a post renders a price.
+        // Exact, in the scale of the product: 0.49 × 1.19 and 1.00 × 1.07. A renderer trims the
+        // zeros.
         assert_eq!(shown.one_line(), "0.5831 EUR / kWh · 1.0700 EUR / session");
     }
 
     #[test]
     fn a_component_with_no_rate_is_refused_rather_than_grossed_by_zero() {
-        // A rate nobody wrote down is not a rate of nothing. Grossing by zero
-        // would show the net figure under a gross label, which is the one
-        // outcome worse than refusing.
+        // A missing rate is refused: grossing by zero would show the net figure as gross.
         let mut tariff = Tariff::simple(
             "silent".parse().unwrap(),
             Currency::EUR,
@@ -1008,10 +903,8 @@ mod tests {
 
     #[test]
     fn a_gross_bound_the_author_wrote_wins_over_one_derived_from_it() {
-        // `[OCPI 2.3.0 §mod_tariffs_pricelimit_class]` gives a limit two limbs
-        // that bind separately, so where the operator published the gross one
-        // that is the figure a driver compares against — not the net one times
-        // a rate this function chose.
+        // Where the operator published the gross figure of a limit, the driver is shown that one
+        // `[OCPI 2.3.0 §mod_tariffs_pricelimit_class]`.
         let mut tariff = Tariff::simple(
             "capped".parse().unwrap(),
             Currency::EUR,

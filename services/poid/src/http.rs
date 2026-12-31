@@ -7,7 +7,7 @@ use axum::extract::State;
 use axum::routing::get;
 use emob_poi::site::Site;
 use emob_service::Operators;
-use emob_service::estate::{EstateError, Operator, Parties, Station};
+use emob_service::estate::{EstateError, Parties, Staff, Station};
 use serde::{Deserialize, Serialize};
 
 use crate::Accepted;
@@ -23,10 +23,10 @@ pub struct Estate {
     pub services: emob_service::estate::Services,
     /// The stations.
     pub stations: Vec<Station>,
-    /// Who may read the read model.
+    /// Where the staff sign in, and what each role lets them do.
     #[serde(default)]
-    pub operators: Vec<Operator>,
-    /// The tariffs the stations name — the feed's prices (spec 016).
+    pub staff: Option<Staff>,
+    /// The tariffs the stations name: the feed's prices.
     #[serde(default)]
     pub tariffs: Vec<emob_service::estate::TariffSpec>,
     /// Where the table is posted; absent, nothing is sent.

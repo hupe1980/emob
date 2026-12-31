@@ -5,7 +5,7 @@ import type { Erasure, ErasureRequest, ErasureRequests } from "../api/schema.ts"
 import { count, date } from "../format.ts";
 import { useHanded } from "../navigation";
 import { Page } from "../Shell";
-import { useSession } from "../session";
+import { useSession, useWho } from "../session";
 import {
   Button,
   Facts,
@@ -25,7 +25,15 @@ import {
 import { t } from "../words.ts";
 
 const SOON = 7;
-function Request({ item, review }: { item: ErasureRequest; review: (subject: string) => void }) {
+function Request({
+  item,
+  busy,
+  review,
+}: {
+  item: ErasureRequest;
+  busy: boolean;
+  review: (subject: string) => void;
+}) {
   const about = item.reference;
   return (
     <li className="grid gap-2 border-b border-separator py-3 last:border-0">
@@ -49,7 +57,12 @@ function Request({ item, review }: { item: ErasureRequest; review: (subject: str
       />
       <Row>
         {item.subjects.map((subject) => (
-          <Button key={subject} aria-label={t.erasure.reviewLabel(subject)} onClick={() => review(subject)}>
+          <Button
+            key={subject}
+            aria-label={t.erasure.reviewLabel(subject)}
+            disabled={busy}
+            onClick={() => review(subject)}
+          >
             {t.erasure.review}: {subject}
           </Button>
         ))}
@@ -70,6 +83,7 @@ const Retained = () => (
 );
 
 export function CustomerErasure() {
+  const who = useWho();
   const { privacy } = useSession();
   const requests = useRead<ErasureRequests>(privacy ? "/customer-erasure" : null);
   const status = useAct<{ subject: string }, Erasure>("/customer-erasure/status");
@@ -99,6 +113,7 @@ export function CustomerErasure() {
                       <Request
                         key={item.sender + item.erasure}
                         item={item}
+                        busy={confirm.busy}
                         review={(s) => only("review", s)}
                       />
                     ))}
@@ -118,7 +133,7 @@ export function CustomerErasure() {
                 required
                 maxLength={255}
               />
-              <Submit busy={busy} look="quiet" className="justify-self-start">
+              <Submit busy={busy || confirm.busy} look="quiet" className="justify-self-start">
                 {t.erasure.open}
               </Submit>
             </Form>
@@ -142,7 +157,7 @@ export function CustomerErasure() {
                   view.state !== "erased" && [t.erasure.agreementGrants, count(view.agreements)],
                   view.state !== "erased" && [t.erasure.accountGrants, count(view.accounts)],
                   view.erased_at !== null && [t.erasure.at, <Time key="at" at={view.erased_at} />],
-                  view.actor !== null && [t.erasure.by, view.actor],
+                  view.actor !== null && [t.erasure.by, who(view.actor)],
                   view.state === "erased" &&
                     view.operation !== null && [
                       t.erasure.receipt,

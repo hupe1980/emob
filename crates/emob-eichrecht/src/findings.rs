@@ -1,16 +1,8 @@
-//! What stood between a session and its invoice, as typed findings an operator
-//! page can word — each with the paragraph it rests on.
+//! What stood between a session and its invoice, as typed findings a page can word in any
+//! language, each with the paragraph it rests on.
 //!
-//! [`crate::Evidence::reasons`] is one English sentence per problem, written for
-//! a log and an operator queue. A page that answers *"warum?"* in two languages
-//! needs more than the sentence: **which kind** of fault it was — so it can say
-//! what would have made the session billable — and **which rule** decided it.
-//! Reading either back out of the sentence would be the string-matching this
-//! workspace refuses everywhere else, so the kind is decided here, once, beside
-//! the problem it classifies.
-//!
-//! The mapping is total over [`EvidenceProblem`], and a sequence finding this
-//! build does not name lands in [`FindingKind::Sequence`] — never in nothing.
+//! [`crate::Evidence::reasons`] gives one English sentence per problem for a log. A
+//! sequence finding this build does not name becomes [`FindingKind::Sequence`].
 
 use crate::chain::{ChainFinding, Disqualifies};
 use crate::error::{EichrechtError, KeyLookupError};
@@ -52,8 +44,8 @@ impl FindingKind {
     #[must_use]
     pub const fn citation(self) -> &'static str {
         match self {
-            // A value nobody can verify may not be billed — whether the key is
-            // missing, the signature fails, or there is nothing to subtract.
+            // No key, a failed signature or nothing to subtract: the customer cannot
+            // verify a value.
             Self::NoKey | Self::Signature | Self::NoEnergy => "[MessEG §33]",
             Self::Unreadable => "[OCMF Tab. 7]",
             Self::MeterState => "[OCMF Tab. 7, EF]",
@@ -118,10 +110,16 @@ fn chain_kind(found: &ChainFinding) -> FindingKind {
     use ocmf::session::Finding as Seq;
     match found {
         ChainFinding::Sequence(sequence) => match sequence {
-            Seq::MeterNotOk { .. } | Seq::ErrorFlagged { .. } | Seq::TransactionFaulted { .. } => {
-                FindingKind::MeterState
-            }
-            Seq::ClockNotSynchronised { .. } | Seq::TimeWentBackwards => FindingKind::Clock,
+            Seq::MeterNotOk { .. }
+            | Seq::MeterStateMissing { .. }
+            | Seq::ErrorFlagged { .. }
+            | Seq::TransactionFaulted { .. } => FindingKind::MeterState,
+            Seq::ClockNotSynchronised { .. }
+            | Seq::TimeMissing { .. }
+            | Seq::TimeWentBackwards { .. } => FindingKind::Clock,
+            Seq::RegisterMissing { .. } => FindingKind::Register,
+            Seq::UnitChanged { .. } => FindingKind::Unit,
+            Seq::FieldDoubtful { .. } | Seq::RepeatedKey { .. } => FindingKind::Unreadable,
             Seq::IdentificationError { .. } => FindingKind::Identification,
             _ => FindingKind::Sequence,
         },

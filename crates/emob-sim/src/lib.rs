@@ -32,8 +32,10 @@ pub mod fault;
 pub mod hostile;
 pub mod rng;
 pub mod station;
+pub mod two_way;
 
 pub use day::{DayOutcome, ReferenceDay, ReferenceDayBuilder, Refused};
 pub use fault::{Fault, FaultPlan, Rate};
 pub use rng::Rng;
 pub use station::{ChargedSession, Identification, SessionPlan, VirtualStation};
+pub use two_way::TwoWay;

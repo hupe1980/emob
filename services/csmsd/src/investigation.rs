@@ -49,6 +49,9 @@ struct Decision {
     has_receipt: bool,
     #[serde(skip)]
     evse: Option<emob_core::EvseId>,
+    /// What the station's readings say was drawn, billed or not.
+    #[serde(rename = "drawn_kwh")]
+    energy: Option<emob_core::Energy>,
 }
 
 impl Investigations {
@@ -98,6 +101,8 @@ impl Investigations {
                 card_reference: open.and_then(|s| s.transaction.authorization.token_ref.clone()),
                 has_receipt,
                 evse: open.map(|s| s.transaction.evse_id.clone()),
+                energy: open
+                    .and_then(|s| s.transaction.energy_so_far(emob_core::Direction::Import)),
             },
         );
     }
@@ -126,6 +131,15 @@ impl Investigations {
             positions.len() as u64,
             limit,
         )
+    }
+
+    /// When the decision at `position` was made, and the energy it was about.
+    pub(crate) fn decided(
+        &self,
+        position: u64,
+    ) -> Option<(OffsetDateTime, Option<emob_core::Energy>)> {
+        let decision = self.decisions.get(&position)?;
+        Some((decision.summary.decided_at, decision.energy))
     }
 
     pub(crate) fn receipt(&self, position: u64) -> Option<Key> {
@@ -171,6 +185,8 @@ struct Detail<'a> {
     decision: &'a Decision,
     station_registered: bool,
     receipt: Option<String>,
+    /// What the car fed back, when it did.
+    fed_back: Option<crate::feed_back::http::Discharge>,
     #[serde(flatten)]
     explanation: Explanation,
 }
@@ -253,6 +269,10 @@ pub(crate) async fn session<J: Journal>(
                 .investigations
                 .receipt(position)
                 .and_then(|key| csmsd.filed_receipt_path(s, &key)),
+            fed_back: s.feed_back.discharge(&(
+                decision.summary.identity.clone(),
+                decision.summary.transaction.clone(),
+            )),
             explanation: Explanation::of(reasons, findings),
         })
         .into_response()
@@ -310,6 +330,7 @@ mod tests {
                     authorization_reference: None,
                     contract: None,
                     paid_at_station: false,
+                    unanswered: false,
                 }),
             },
         );
@@ -320,7 +341,7 @@ mod tests {
                 transaction: key.1.clone(),
                 evse: point.clone(),
                 event: TransactionEvent::started(at, vec![]),
-                missing: vec![[1, 1]],
+                seq: Some(1),
             },
         );
         let receipt = |signature: &str| Event::Receipted {

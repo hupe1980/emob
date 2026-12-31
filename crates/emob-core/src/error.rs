@@ -1,11 +1,8 @@
 //! The errors the domain model can produce.
 //!
-//! Every variant names what was wrong and, where it is not obvious, what the
-//! right shape would have been. An identifier error names the section and the
-//! position, never the identifier: an eMAID names a person's contract, and the
-//! caller holds it already. A message that says only "invalid" is
-//! a support ticket; a message that says which section of which grammar failed
-//! is a fix.
+//! Every variant names what was wrong and, where it is not obvious, the right shape. An
+//! identifier error names the section and the position, never the identifier: an eMAID
+//! names a person's contract.
 
 use core::fmt;
 
@@ -40,13 +37,10 @@ pub enum IdError {
     #[error("the provider id must be three alphanumeric characters")]
     BadProvider,
 
-    /// A separator stands where the grammar has none. A contract id separates
-    /// only at its section boundaries: after the country, after the provider,
-    /// and before a check digit; `loyalty-9931` is a word with a hyphen, not an
-    /// eMAID. An EVSE id allows one `*` after the country and one after the
-    /// operator, and any inside the outlet [ISO 15118-2 Annex H]; `N*LTNM*E1` is
-    /// not one. The id itself is not carried: an eMAID names a person's
-    /// contract, and the caller holds the id already.
+    /// A separator stands where the grammar has none. A contract id separates only at its
+    /// section boundaries: after the country, after the provider, and before a check
+    /// digit. An EVSE id allows one `*` after the country, one after the operator, and
+    /// any inside the outlet [ISO 15118-2 Annex H]; `N*LTNM*E1` is not one.
     #[error("not an {kind}: the separator at position {position} stands where none may")]
     BadSeparator {
         /// Which identifier kind was being parsed.
@@ -87,11 +81,8 @@ pub enum IdError {
         len: usize,
     },
 
-    /// The check digit does not match the one the grammar computes.
-    ///
-    /// The digit exists to catch exactly this: a character read wrong, a digit
-    /// lost in a form, a column shifted in an export. An identifier that has
-    /// lost one still parses and still routes — to somebody else's contract.
+    /// The check digit does not match the one the grammar computes: a transcription
+    /// error, which would route the session to another contract.
     #[error(
         "the {grammar} check digit is {computed}, not {given}: this contract id has a transcription error and would bill the wrong contract"
     )]
@@ -142,14 +133,11 @@ pub enum QuantityError {
         right: String,
     },
 
-    /// A magnitude no meter states and no arithmetic here survives, or two
-    /// figures whose sum or difference no decimal holds.
+    /// A magnitude no meter states, or two figures whose sum or difference no decimal
+    /// holds.
     ///
-    /// `Decimal` **panics** on overflow rather than saturating, and every
-    /// quantity in this workspace is multiplied — by a price, by 1000 to reach
-    /// watt-hours, by a VAT factor. A value near `Decimal::MAX` therefore does
-    /// not produce a wrong invoice, it takes the process down, and it arrives
-    /// from a peer's charge detail record (D305).
+    /// `Decimal` panics on overflow, and every quantity here is multiplied later, so a
+    /// peer's value near `Decimal::MAX` is refused on arrival.
     #[error(
         "{what} is past what this workspace carries ({limit}), got {value}: a figure that cannot \
          be multiplied or added is not one anything here can bill"
@@ -184,11 +172,9 @@ pub enum CoreError {
 
     /// A vehicle-communication generation this side does not recognise.
     ///
-    /// A bare `iso15118` lands here, and deliberately.
-    /// `[DATEX-II-Profil Tab. A.130]` defines that literal as **-20** and has
-    /// no literal for -2 at all, so a reader takes it for whichever generation
-    /// they had in mind. Guessing is how a point ends up claiming a duty from
-    /// 01.01.2027 `[DA-656 Anh. 2.1.2]` that its firmware does not meet.
+    /// A bare `iso15118` is refused: `[DATEX-II-Profil Tab. A.130]` defines that literal
+    /// as -20 and has none for -2, and guessing could claim the duty of
+    /// `[DA-656 Anh. 2.1.2]` for firmware that does not meet it.
     #[error(
         "{given} is not a vehicle-communication generation this side names: din70121, \
          iso15118-2 or iso15118-20, each saying which generation it means"

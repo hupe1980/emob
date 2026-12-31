@@ -1,5 +1,5 @@
 // Search by an identifier of a session or a card. What is typed goes in the body of the call and is
-// kept on this page only (SR-137).
+// kept on this page only.
 import { useState } from "react";
 import { useAct } from "../api/client.ts";
 import type { Card as CardView, Matches } from "../api/schema.ts";

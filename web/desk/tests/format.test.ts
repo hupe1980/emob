@@ -35,6 +35,14 @@ test("a time is told in the estate's zone and the chosen language", () => {
   assert.equal(format.month("2026-06"), "June 2026");
 });
 
+test("a time typed in the estate's zone is the instant it names, across a clock change", () => {
+  assert.equal(format.instantOf("2026-06-01T10:00"), "2026-06-01T08:00:00.000Z");
+  assert.equal(format.instantOf("2027-01-05T17:00"), "2027-01-05T16:00:00.000Z");
+  assert.equal(format.instantOf("2026-10-25T04:00"), "2026-10-25T03:00:00.000Z");
+  assert.equal(format.instantOf("2026-03-29T01:30"), "2026-03-29T00:30:00.000Z");
+  assert.equal(format.localOf("2026-06-01T08:00:00Z"), "2026-06-01T10:00");
+});
+
 test("spans are short, and another clock's future is left alone", () => {
   const now = "2026-06-01T08:00:00Z";
   assert.equal(plain(format.ago("2026-06-01T07:33:00Z", now)), "vor 27 min");
@@ -45,4 +53,20 @@ test("spans are short, and another clock's future is left alone", () => {
   assert.equal(format.years("2020-06-02", now), 5);
   assert.equal(format.years("2020-06-01", now), 6);
   assert.equal(format.utc("2026-06-01T10:00"), "2026-06-01T10:00:00Z");
+});
+
+test("the last month is counted in the billing zone, not in the desk's", () => {
+  format.setZone("UTC");
+  format.setBillingZone("Europe/Berlin");
+  assert.equal(format.lastMonth(new Date("2026-06-30T21:59:59Z")), "2026-05");
+  assert.equal(format.lastMonth(new Date("2026-06-30T22:00:00Z")), "2026-06");
+  assert.equal(format.lastMonth(new Date("2026-12-31T23:30:00Z")), "2026-12");
+  format.setBillingZone("UTC");
+  assert.equal(format.lastMonth(new Date("2026-12-31T23:30:00Z")), "2026-11");
+});
+
+test("a day so many days ago is one of the desk's zone", () => {
+  format.setZone("Europe/Berlin");
+  assert.equal(format.daysAgo(1, new Date("2026-12-31T23:30:00Z")), "2026-12-31");
+  assert.equal(format.daysAgo(30, new Date("2026-03-01T12:00:00Z")), "2026-01-30");
 });

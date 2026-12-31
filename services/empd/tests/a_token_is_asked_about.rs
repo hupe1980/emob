@@ -1,8 +1,8 @@
-//! 0.2: `csmsd` asks before a transaction opens, and `empd` answers.
+//! `csmsd` asks before a transaction opens, and `empd` answers.
 //!
-//! The contracts come from the estate, once; the answer is the book's; the
-//! question is asked over a socket that takes the service token and nobody
-//! else's, and the operator's view of the store never shows a uid.
+//! The contracts come from the estate, once; the answer is the book's; the question is
+//! asked over a socket that takes the service token and nobody else's, and the operator's
+//! view of the store never shows a uid.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -14,10 +14,20 @@ use empd::daemon::{Estate, Options};
 use empd::http::{Status, decide};
 use empd::{Book, Empd};
 
-const DEMO: &str = include_str!("../../../deploy/estate.example.toml");
+fn operator() -> &'static str {
+    emob_service::idp::bearer("leitstelle", &["read", "write"])
+}
+
+fn reader() -> &'static str {
+    emob_service::idp::bearer("leser", &["read"])
+}
+
+static DEMO: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    emob_service::idp::shared().in_estate(include_str!("../../../deploy/estate.example.toml"))
+});
 
 fn demo() -> Estate {
-    estate::from_str(DEMO).expect("the demo estate")
+    estate::from_str(&DEMO).expect("the demo estate")
 }
 
 fn env() -> Env {
@@ -31,14 +41,6 @@ fn env() -> Env {
             "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=",
         ),
         ("EMOB_SERVICE_TOKEN", "service-token"),
-        ("EMOB_OPERATOR_TOKEN", "operator-token"),
-        ("EMOB_DESK_READ_TOKEN", "reader-token"),
-        ("PRIVACY_TEST", "privacy-token"),
-        ("PRIVACY_SECOND", "second-privacy"),
-        (
-            "SECOND_WRITER",
-            "b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3",
-        ),
         ("KONTO_SEND", "whsec_GvZKN+qcJ8DGI6w4AYhHNuBUAJyoxcXr"),
         ("ESALES_SEND", "whsec_WG6FzUJcaV9z6Y+T+PxbTpKBPKd1oPsK"),
         ("KONTO_SUB", "whsec_cfKbaU6uYLXt8zu93un87LYNtdNPECiT"),
@@ -121,8 +123,8 @@ fn a_token_in_force_is_accepted_with_whom_it_bills() {
 #[test]
 fn a_uid_nobody_issued_and_a_contract_not_yet_in_force_are_refusals_with_reasons() {
     let book = book();
-    // `Unknown`, not `Invalid`: the card is not this provider's, so csmsd may
-    // ask a roaming partner (spec 051); a station still hears `Invalid`.
+    // `Unknown`, not `Invalid`: the card is not this provider's, so csmsd may ask a
+    // roaming partner; a station still hears `Invalid`.
     let unknown = decide(&book, "nobody", today());
     assert_eq!(unknown.status, Status::Unknown);
     assert!(unknown.reason.contains("no token"), "{unknown:?}");
@@ -221,7 +223,7 @@ async fn sr_033_only_the_service_token_may_ask() {
     let body = r#"{"uid":"04A1B2C3D4E5F6"}"#;
     assert_eq!(call(empd.http, &post(empd.http, None, body)).await.0, 401);
     assert_eq!(
-        call(empd.http, &post(empd.http, Some("operator-token"), body))
+        call(empd.http, &post(empd.http, Some(operator()), body))
             .await
             .0,
         401,
@@ -240,11 +242,7 @@ async fn sr_034_the_operators_view_of_the_store_shows_no_uid() {
         call(empd.http, &get(empd.http, "/v1/empd", None)).await.0,
         401
     );
-    let (status, body) = call(
-        empd.http,
-        &get(empd.http, "/v1/empd", Some("operator-token")),
-    )
-    .await;
+    let (status, body) = call(empd.http, &get(empd.http, "/v1/empd", Some(operator()))).await;
     assert_eq!(status, 200);
     assert!(body.contains("DE-MSP-C00000001-W"), "{body}");
     for uid in ["04A1B2C3D4E5F6", "04DEADBEEF0001"] {
@@ -259,7 +257,7 @@ async fn sr_034_the_operators_view_of_the_store_shows_no_uid() {
     );
     let (status, note) = call(
         empd.http,
-        &get(empd.http, "/v1/empd/head", Some("operator-token")),
+        &get(empd.http, "/v1/empd/head", Some(operator())),
     )
     .await;
     assert_eq!(status, 200);
@@ -326,7 +324,7 @@ async fn card_search_requires_operator_authority_and_keeps_identifiers_private()
     let provider = started("card-search").await;
     let addr = provider.http;
     let path = "/v1/empd/cards/lookup";
-    let owner = Some("operator-token");
+    let owner = Some(operator());
     let request = |bearer, query: Value| post_to(addr, path, bearer, &query.to_string());
     let search = json!({"kind":"visual", "value":"MOB-1001"});
     for bearer in [None, Some("service-token")] {
@@ -348,7 +346,7 @@ async fn card_search_requires_operator_authority_and_keeps_identifiers_private()
         "MOB-1001",
         "04A1B2C3D4E5F6",
         "DE-MSP-C00000001-W",
-        "operator-token",
+        operator(),
     ] {
         assert!(!body.contains(private));
     }
@@ -401,12 +399,7 @@ async fn card_action(
     );
     let (headers, body) = raw.split_once("\r\n\r\n").unwrap();
     let status = headers[9..12].parse().unwrap();
-    for secret in [
-        "reader-token",
-        "operator-token",
-        "04DEADBEEF0001",
-        "DE-MSP-C00000001-W",
-    ] {
+    for secret in [reader(), operator(), "04DEADBEEF0001", "DE-MSP-C00000001-W"] {
         assert!(!body.contains(secret));
     }
     (
@@ -426,8 +419,8 @@ async fn a_writer_reverses_a_seed_block_once_and_the_decision_survives_restart()
     use serde_json::json;
     let path = journal_path("card-change");
     let reference = book().state().reference_for("04DEADBEEF0001");
-    let writer = Some("operator-token");
-    let reader = Some("reader-token");
+    let writer = Some(operator());
+    let reader = Some(reader());
     let service = Some("service-token");
     let request = json!({"reference":reference, "blocked":false, "reason":"recovered"});
     let lookup = json!({"kind":"reference", "value":reference});
@@ -492,7 +485,12 @@ async fn a_writer_reverses_a_seed_block_once_and_the_decision_survives_restart()
     };
     assert_eq!((applied.0, duplicate.0), (200, 409));
     assert_eq!(applied.1["reason"], "recovered");
-    assert_eq!(applied.1["actor"], "operator:demo operator");
+    assert_eq!(
+        applied.1["actor"],
+        emob_service::idp::shared()
+            .operator("leitstelle")
+            .to_string()
+    );
     assert_eq!(applied.1["operation"], op["operation"]);
     assert_eq!(applied.1["blocked"], false);
     assert!(applied.1["reviewed_at"].is_string() && applied.1["at"].is_string());
@@ -585,7 +583,7 @@ async fn enrol_action(
 
 fn retail_fixture() -> emob_service::estate::RetailOffer {
     use emob_service::estate::{RetailOffer, RetailTerms};
-    let fixture: estate::Estate = estate::from_str(DEMO).unwrap();
+    let fixture: estate::Estate = estate::from_str(&DEMO).unwrap();
     let plan = &fixture.public_plans[0];
     let terms = RetailTerms {
         point: plan.points[0].clone(),
@@ -651,8 +649,8 @@ async fn current_terms_and_one_physical_card_are_committed_once() {
         .head()
         .unwrap()
         .position;
-    let writer = Some("operator-token");
-    let reader = Some("reader-token");
+    let writer = Some(operator());
+    let reader = Some(reader());
     let service = Some("service-token");
     let input = json!({"account":"PAYER-FLEET","stock":"STOCK-1004","point":live.terms.point,"plan":live.terms.code});
     let unknown = json!({"account":"PAYER-FLEET","stock":"GUESS","point":live.terms.point,"plan":live.terms.code});
@@ -730,7 +728,12 @@ async fn current_terms_and_one_physical_card_are_committed_once() {
     assert_eq!(first.0, 200);
     assert_eq!(first, second);
     let receipt = first.1;
-    assert_eq!(receipt["actor"], "operator:demo operator");
+    assert_eq!(
+        receipt["actor"],
+        emob_service::idp::shared()
+            .operator("leitstelle")
+            .to_string()
+    );
     assert_eq!(receipt["agreement"], review["operation"]);
     assert_eq!(receipt["offer"], review["offer"]);
     assert!(
@@ -902,8 +905,8 @@ async fn replace_issued_card(
 ) -> serde_json::Value {
     use serde_json::json;
 
-    let writer = Some("operator-token");
-    let reader = Some("reader-token");
+    let writer = Some(operator());
+    let reader = Some(reader());
     let service = Some("service-token");
     let query = json!({"agreement":receipt["agreement"]});
     let replace = json!({"agreement":receipt["agreement"],"action":"replace","stock":"STOCK-1006"});

@@ -1,10 +1,9 @@
-//! Spec 005: only the station that knows its password — or holds its
-//! certificate — connects, over TLS, within its budget.
+//! Only the station that knows its password, or holds its certificate, connects, over TLS and
+//! within its budget.
 //!
-//! The real `csmsd` (`daemon::run`) with the demo estate, pointed at the
-//! throwaway PKI in `tests/fixtures/tls/` (minted by `mint.sh` with openssl, not
-//! by the code under test). The station is `ocpp-kit`'s own `Station` with its
-//! own TLS client: somebody else's implementation of the other end.
+//! The real `csmsd` (`daemon::run`) with the demo estate, pointed at the throwaway PKI in
+//! `tests/fixtures/tls/`, which `mint.sh` makes with openssl. The station is `ocpp-kit`'s own
+//! `Station` with its own TLS client.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -19,7 +18,9 @@ use emob_service::{Identity, Shutdown};
 use ocpp_kit::transport::{BasicAuthPassword, ClientTls, Handle, SecurityProfile as Wire, Station};
 use ocpp_kit::{RawValue, Version, v1_6};
 
-const DEMO: &str = include_str!("../../../deploy/estate.example.toml");
+static DEMO: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    emob_service::idp::shared().in_estate(include_str!("../../../deploy/estate.example.toml"))
+});
 /// The demo station's `AuthorizationKey`: hex of `mock-station-secret`.
 const DEMO_KEY: &str = "6d6f636b2d73746174696f6e2d736563726574";
 
@@ -36,8 +37,10 @@ fn env() -> Env {
             "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw".to_owned(),
         ),
         ("EMOB_SERVICE_TOKEN", "service-token".to_owned()),
-        ("EMOB_DESK_READ_TOKEN", "reader-token".to_owned()),
-        ("EMOB_OPERATOR_TOKEN", "operator-token".to_owned()),
+        (
+            "SITED_BETRIEBSHOF_TOKEN",
+            "the-betriebshof-token".to_owned(),
+        ),
         ("CSMSD_DATA_KEY", emob_service::vault::DataKey::generate()),
         (
             "CSMSD_SIGNING_KEY",
@@ -51,7 +54,7 @@ fn env() -> Env {
 
 /// The demo estate with `[csms]` pointed at the fixtures.
 fn demo() -> csmsd::estate::Estate {
-    let mut estate: csmsd::estate::Estate = estate::from_str(DEMO).expect("the demo estate");
+    let mut estate: csmsd::estate::Estate = estate::from_str(&DEMO).expect("the demo estate");
     estate.csms.tls_cert = Some(fixture("server.pem"));
     estate.csms.tls_key = Some(fixture("server.key"));
     estate.csms.client_ca = Some(fixture("ca.pem"));
@@ -148,10 +151,13 @@ fn station(running: &Running, tls: bool, identity: &str, presents: Presents<'_>)
 
 async fn boots(handle: &Handle) -> bool {
     let boot = v1_6::BootNotificationRequest::new("Model-1".to_owned(), "ACME".to_owned());
-    matches!(
-        tokio::time::timeout(Duration::from_secs(5), handle.call(boot)).await,
-        Ok(Ok(_))
-    )
+    let answer = async {
+        // A station that offers several versions boots once it knows which one it speaks.
+        handle.wait_connected().await.is_ok() && handle.call(boot).await.is_ok()
+    };
+    tokio::time::timeout(Duration::from_secs(5), answer)
+        .await
+        .unwrap_or(false)
 }
 
 async fn rises(counter: &AtomicU64) -> bool {
@@ -279,7 +285,20 @@ async fn sr_043_a_connection_past_the_cap_is_refused_and_counted() {
     let running = start(estate).await.unwrap();
     let first = station(&running, true, "CP-1", Presents::Password(DEMO_KEY));
     assert!(boots(&first).await);
-    let second = station(&running, true, "CP-1", Presents::Password(DEMO_KEY));
+    // Another station: CP-1 itself may always reconnect, in place of its old session.
+    let mut other = running.csmsd.registered("CP-1").expect("the demo station");
+    other.identity = "CP-2".to_owned();
+    other.evse = "DE*ABC*E00202".parse().unwrap();
+    other.password_hash = None;
+    let password = running
+        .csmsd
+        .register(
+            &emob_service::Actor::operator("test operator").unwrap(),
+            other,
+        )
+        .expect("registered")
+        .expect("a password is minted for profile 2");
+    let second = station(&running, true, "CP-2", Presents::Password(&password));
     assert!(!boots(&second).await, "the cap is one session");
     assert!(
         rises(&running.edge.counters.refused_capacity).await,
@@ -337,10 +356,9 @@ async fn icsa_26_062_08_an_identity_alone_is_never_a_credential() {
     running.kill().await;
 }
 
-/// CVE-2026-44383 (2026): a second connection under a live identity took the
-/// station's place and starved it. A newer connection supersedes only after it
-/// has proven the credential; an impostor without it is refused, and the
-/// station it impersonated keeps speaking.
+/// CVE-2026-44383: a second connection under a live identity took the station's place and
+/// starved it. Here a newer connection supersedes only after it has proven the credential. An
+/// impostor without it is refused, and the station keeps speaking.
 #[tokio::test]
 async fn cve_2026_44383_a_second_connection_without_the_credential_cannot_take_the_identity() {
     let running = start(demo()).await.expect("csmsd starts with TLS");

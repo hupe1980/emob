@@ -1,29 +1,15 @@
-//! Where this crate and a protocol kit describe the same thing, they have to
-//! describe it the same way — and that is a test, not a hope.
+//! This crate and the protocol kits spell the same things the same way.
 //!
-//! `emob-core` deliberately carries its own identifiers and its own vocabulary:
-//! a platform speaking several wires needs one type its handlers are written
-//! against, and every crate that decides money here builds with no protocol
-//! implementation anywhere in its tree. The cost of that decision is drift, and
-//! this is where it is paid.
-//!
-//! The kits are **dev-dependencies**. Nothing a downstream links carries them,
-//! so the purity argument holds; the agreement is still checked on every `cargo
-//! test`, which is the point.
+//! `emob-core` has its own vocabulary and depends on no protocol implementation; the kits
+//! are dev-dependencies of this test only.
 
 use emob_core::station::V2gCommunication;
 
-/// The naming hazard this test exists for.
+/// The generation names are the ones the `iso15118` crate uses.
 ///
-/// `[DATEX-II-Profil Tab. A.130]` spells its literal `iso15118`, with no
-/// generation, and defines it as ISO 15118-**20**. It has no literal for -2 at
-/// all. So a CPO whose points speak the 2016 generation and who maps "we do
-/// ISO 15118" onto that literal publishes, in the official record, a claim of
-/// compliance with a duty that phases in on 01.01.2027 and that its estate does
-/// not meet `[DA-656 Anh. 2.1.2–2.1.3]` — and no schema validator objects.
-///
-/// The `iso15118` crate owns the unambiguous spelling. Ours has to be the same
-/// spelling or the ambiguity comes back at the seam between us.
+/// `[DATEX-II-Profil Tab. A.130]` defines the bare literal `iso15118` as -20 and has none
+/// for -2, so a -2 point published under it claims a duty it does not meet
+/// `[DA-656 Anh. 2.1.2–2.1.3]`.
 #[test]
 fn the_generation_names_are_the_ones_the_protocol_crate_owns() {
     use iso15118::Protocol;
@@ -47,10 +33,6 @@ fn the_generation_names_are_the_ones_the_protocol_crate_owns() {
 }
 
 /// Every name this crate can emit is one that crate can read back.
-///
-/// A `Display` with no `FromStr` on the far side is a value that leaves and
-/// does not come home — and a protocol name written into a CDR six weeks ago
-/// has to become a `Protocol` again when the dispute arrives.
 #[test]
 fn every_name_round_trips_through_the_protocol_crate() {
     use iso15118::Protocol;
@@ -70,14 +52,8 @@ fn every_name_round_trips_through_the_protocol_crate() {
     }
 }
 
-/// The bare literal is refused, by them, with an error that says what is
-/// missing.
-///
-/// This is the check that makes the whole arrangement worth having. The
-/// dangerous string is not one either side emits — it is the one a *partner's*
-/// onboarding form, or the DATEX profile itself, hands us. Parsing it as -20
-/// because it happens to mean -20 in one vocabulary is exactly how a -2 fleet
-/// ends up claiming a 2027 duty.
+/// The bare literal is refused, by them, with an error that says what is missing. A
+/// partner's form or the DATEX profile may send it.
 #[test]
 fn a_generation_omitted_is_refused_rather_than_guessed() {
     use iso15118::Protocol;

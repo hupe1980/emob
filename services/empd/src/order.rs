@@ -6,7 +6,7 @@
 //! |---|---|---|
 //! | `add` | the account and the offer (`extensions["de.emob"]` `point`, `plan`) exist | `inProgress`, on the desk's enrolment queue; `completed` when an operator issues the card |
 //! | `suspend` | the sender ordered the agreement and it is active | `completed`: every card of it refused until `resume` |
-//! | `resume` | the sender ordered it | `completed`: what the suspension blocked authorises again |
+//! | `resume` | the sender ordered the agreement and it is suspended | `completed`: what the suspension blocked authorises again |
 //! | `delete` | the sender ordered it | `completed`: the agreement ends, its card is retired |
 //! | `modify`, `noChange` | — | `failed`, `order.invalid` |
 //!
@@ -15,7 +15,7 @@
 //! (`extensions["de.emob"].probe = true`) is assessed and answered, and leaves
 //! nothing behind.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 use crate::roles;
@@ -171,7 +171,6 @@ pub(crate) struct Orders {
     /// Agreement → the sender whose order created it.
     owners: BTreeMap<String, String>,
     suspended: BTreeMap<String, Suspension>,
-    first_used: BTreeSet<String>,
 }
 
 impl Orders {
@@ -216,14 +215,6 @@ impl Orders {
     /// Whether an agreement's cards are suspended.
     pub(crate) fn is_suspended(&self, agreement: &str) -> bool {
         self.suspended.contains_key(agreement)
-    }
-
-    pub(crate) fn mark_first_use(&mut self, agreement: &str) -> bool {
-        self.first_used.insert(agreement.to_owned())
-    }
-
-    pub(crate) fn has_first_use(&self, agreement: &str) -> bool {
-        self.first_used.contains(agreement)
     }
 
     /// The `add` items waiting for a card, oldest first.
@@ -519,13 +510,15 @@ impl<J: Journal> Book<J> {
         let Some(found) = state.agreements.receipt(agreement) else {
             return Err(unknown);
         };
-        let ended = state.changes.active(found).is_err();
-        if ended && action != "resume" {
+        if state.changes.active(found).is_err() {
             return Err(if action == "suspend" {
                 "suspension.not-active"
             } else {
                 "order.refused"
             });
+        }
+        if action == "resume" && !state.orders.is_suspended(agreement) {
+            return Err("order.refused");
         }
         // A resume that names the suspension it ends lifts that one and no
         // other (order@1): a stale or foreign reference changes nothing.

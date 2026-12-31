@@ -1,19 +1,14 @@
-//! SR-068: the driver's check says what the billing check says, on records
-//! somebody else wrote.
+//! SR-068: the driver's check agrees with the billing check on foreign records.
 //!
-//! `tests/corpus/records.json` is every OCMF record in the S.A.F.E.
-//! Transparenzsoftware's test data (Apache-2.0, see `corpus/NOTICE`), each with
-//! the key it ships with and **OpenSSL's verdict** on it — vendored from `ocmf`,
-//! which measures itself against the same file. A check that signed its own
-//! fixtures would only prove that it agrees with itself.
-//!
-//! Three verdicts are compared for every record that carries a key:
+//! `tests/corpus/records.json` is every OCMF record in the S.A.F.E. Transparenzsoftware's
+//! test data (Apache-2.0, see `corpus/NOTICE`), vendored from `ocmf`, each with its key
+//! and OpenSSL's verdict. For every record that carries a key, three verdicts are
+//! compared:
 //!
 //! 1. OpenSSL's (where the corpus states one);
-//! 2. `emob-eichrecht`'s — the record assembled into [`Evidence`] against a
-//!    registry holding that key for the component the record names, which is
-//!    the path a session takes before it may bill;
-//! 3. [`emob_verify::check`]'s — what the receipt page and `emob verify` say.
+//! 2. `emob-eichrecht`'s: the record assembled into [`Evidence`] against a registry
+//!    holding that key for the component the record names;
+//! 3. [`emob_verify::check`]'s: what the receipt page and `emob verify` say.
 
 use emob_eichrecht::registry::{ComponentRef, KeyRegistry, RegisteredKey};
 use emob_eichrecht::{EichrechtError, Evidence, EvidenceProblem, PublicKey, Record};

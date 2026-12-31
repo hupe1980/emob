@@ -1,10 +1,9 @@
 //! What a daemon counts, in `OpenMetrics` text at `/metrics` on its operations listener.
 //!
-//! Every label value comes from a closed set: the daemon's name, the HTTP method,
-//! the **route template** a request matched (`unmatched` for none, never the raw
-//! path) and the status class. A path can carry a card UID, a receipt token or a
-//! contract id; a template cannot. No label ever names a person, a card, a
-//! contract or a site (OPS-1, SR-130).
+//! Every label value comes from a closed set: the daemon's name, the HTTP method, the
+//! route template a request matched (`unmatched` for none) and the status class. The raw
+//! path is never a label, because it can carry a card UID, a receipt token or a contract
+//! id. No label names a person, a card, a contract or a site (OPS-1).
 
 use std::sync::LazyLock;
 use std::time::Duration;

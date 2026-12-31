@@ -1,14 +1,11 @@
-//! One feeder, every car on the same spot tariff: the herd, and the same night through
-//! `Feeder::admit`.
+//! One feeder and 100 cars on the same spot tariff, with and without `Feeder::admit`.
 //!
-//! 100 cars at 11 kW are plugged in by evening and leave at 07:00. The tariff's cheap
-//! window opens at 23:00 for all of them. A 400 kVA transformer at cos φ 0.95 carries
-//! 380 kW. Starting on the price signal alone puts 1,100 kW on it in one second
-//! (arXiv 2611.35944 measured the same effect across Swedish low-voltage grids).
+//! The cars charge at 11 kW, are plugged in by evening and leave at 07:00. The cheap
+//! window opens at 23:00. A 400 kVA transformer at cos φ 0.95 carries 380 kW; starting on
+//! the price signal alone puts 1,100 kW on it.
 //!
 //! Through `admit`, a car asks at 23:00 and, while the feeder is full, again each minute.
-//! The load is piecewise constant, so checking it at every change is checking it at every
-//! second of the night.
+//! The load is piecewise constant, so checking it at every change covers the whole night.
 
 use emob_smart::feeder::{Admission, Feeder, draw};
 use rust_decimal::Decimal;
@@ -192,7 +189,7 @@ fn every_kilowatt_hour_is_delivered_or_named_as_missing() {
     let needed: Decimal = (0..CARS).map(needed_kwh).sum();
     let missing: Decimal = night.shortfalls.iter().map(|(_, kwh)| *kwh).sum();
     assert_eq!(night.delivered + missing, needed);
-    // The night is long enough for this feeder: nobody is left short.
+    // The night is long enough: every car gets its energy.
     assert!(night.shortfalls.is_empty(), "{:?}", night.shortfalls);
 
     // Cut the feeder to 150 kW and the same cars cannot all be served by 07:00. Each one

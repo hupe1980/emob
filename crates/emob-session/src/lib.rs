@@ -1,34 +1,18 @@
 //! Charging sessions: how they were authorised, what the meter said, and how
-//! that divides across the quarter hours the market settles in.
+//! the energy divides across the quarter hours the market settles in.
 //!
-//! # What is here
+//! - [`auth`]: the paths a session can be authorised by.
+//! - [`meter`]: cumulative register readings and why each was taken.
+//! - [`session`]: the session as a state machine that keeps when each state was
+//!   entered.
+//! - [`split`]: the quarter-hour split, with the provenance of every slot.
+//! - [`mispel`]: a bidirectional site's month under the Bundesnetzagentur's
+//!   `MiSpeL` Festlegung.
+//! - [`success`] and [`reliability`]: the charging success rate per day, and
+//!   the month report.
 //!
-//! - [`auth`] — the five paths a session can be authorised by, and why they are
-//!   not interchangeable: AFIR requires a contract-free one at every public
-//!   point, and the signed record states how strongly the driver was
-//!   identified.
-//! - [`meter`] — cumulative register readings with the reason each was taken.
-//!   `Sample.Clock` is the one that can settle a quarter hour without guessing.
-//! - [`split`] — the quarter-hour split, which **conserves energy exactly by
-//!   construction** and records for every slot whether it was measured or
-//!   interpolated.
-//! - [`mispel`] — the first arithmetic larger than one session: a bidirectional
-//!   site's month (and Pauschal year) under the Bundesnetzagentur's `MiSpeL` Festlegung,
-//!   netting the points' quarter hours against the grid meter's.
-//! - [`success`] and [`reliability`] — the charging success rate per day, and
-//!   the month report a second reader can recompute and the public can read.
-//! - [`session`] — the session itself, as a state machine that refuses what the
-//!   protocol forbids and keeps **when** each state was entered, because
-//!   "suspended" is an interval a tariff prices rather than a status light.
-//!
-//! # The one idea worth reading about
-//!
-//! Splitting a session across quarter hours naively — computing each slot
-//! independently — leaves a sum that is a few milliwatt-hours off the total,
-//! and the usual fix shoves the difference into the last slot, misattributing
-//! energy to whoever held it. Instead [`split::into_quarter_hours`] computes
-//! the **cumulative** value at each boundary once and takes differences, so the
-//! sum telescopes and equals the total to the last digit, always:
+//! [`split::into_quarter_hours`] computes the cumulative value at each boundary
+//! once and takes differences, so the slots add up to the total exactly:
 //!
 //! ```
 //! use emob_session::{MeterReading, MeterSeries, ReadingContext, split};
@@ -51,11 +35,8 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
-//! # No I/O, no clock
-//!
-//! Nothing here reads a clock, a socket or a file. Every instant is an
-//! argument, so a session from two years ago splits today exactly as it split
-//! then.
+//! Nothing here reads a clock, a socket or a file; every instant is an
+//! argument.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs, clippy::pedantic)]
@@ -73,6 +54,5 @@ pub use auth::{AuthError, AuthPath, Authorization, Subject, TokenRef};
 pub use meter::{MeterError, MeterReading, MeterSeries, ReadingContext};
 pub use session::{EndReason, Session, SessionError, SessionState, StateChange};
 pub use split::{Idle, Provenance, SessionSplit, Slot, SplitError};
-// The settlement grid is market vocabulary and lives in `emob-core`; it is
-// re-exported because every consumer of a `Slot` needs it in the same breath.
+// Re-exported because every consumer of a `Slot` needs it.
 pub use emob_core::QuarterHour;

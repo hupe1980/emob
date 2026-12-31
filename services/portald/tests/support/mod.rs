@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex};
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::{Json, Router, routing::post};
+use emob_service::idp::{self, Idp};
 use emob_service::{Identity, Shutdown, estate};
-use portald::idp::{self, Idp};
 use reqwest::Url;
 use serde_json::{Value, json};
 
@@ -74,6 +74,7 @@ async fn history(
     let mut receipts = [RECEIPT, "https://foreign.example/r/AAAAAAAAAAAAAAAAAAAAAA"]
         .map(|r| json!({"agreement":"agreement","source":"CDR","receipt":r,"ended_at":"2026-10-12T10:05:00Z","point":"CP-1","kwh":"4.21"}))
         .to_vec();
+    receipts.push(json!({"agreement":"agreement","source":"BACK","ended_at":"2026-10-13T18:00:00Z","point":"CP-1","kwh":"6.5","earned":"1.95"}));
     receipts.push(json!({"agreement":"agreement","source":"DE*PRT/PRT-1","ended_at":"2026-10-14T18:00:00Z","point":"DE*PRT*E1","kwh":"10","cpo":"DE*PRT","signed_values":[{"nature":"End","signed_data":"OCMF|{\"RD\":[]}|<sig>"}]}));
     Ok(Json(json!({"receipts":receipts,"next_page":null})))
 }
@@ -146,7 +147,7 @@ impl Fixture {
             time::OffsetDateTime::from_unix_timestamp(now.load(Ordering::SeqCst)).unwrap()
         });
         let idp = idp::start(idp::Options {
-            people: vec![("mika".into(), "Mika".into())],
+            people: vec![idp::Person::new("mika", "Mika", &[])],
             ..idp::Options::local(time.clone())
         })
         .await

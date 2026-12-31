@@ -24,6 +24,8 @@ pub enum Product {
     Roaming,
     /// An agreement's monthly fee.
     Fee,
+    /// Energy the driver's car fed back: a credit, and no supply to them.
+    FeedBack,
 }
 
 impl Product {
@@ -34,6 +36,7 @@ impl Product {
             Self::Charging => "CHARGING",
             Self::Roaming => "ROAMING",
             Self::Fee => "FEE",
+            Self::FeedBack => "FEED_BACK",
         }
     }
 }
@@ -49,7 +52,7 @@ pub struct Item {
     pub agreement: String,
     /// The agreement's section key on the account.
     pub section: String,
-    /// The agreed gross, to the cent.
+    /// The agreed gross, to the cent; negative for energy fed back.
     pub gross: Decimal,
     /// What the customer reads.
     pub description: String,
@@ -91,7 +94,7 @@ pub struct Line {
     pub section: String,
     /// The days it covers, both inclusive.
     pub service: (Date, Date),
-    /// Signed gross; negative on a correction.
+    /// Signed gross; negative on a correction and on energy fed back.
     pub gross: Decimal,
     /// The VAT rate as a fraction.
     pub tax_rate: Decimal,
@@ -265,14 +268,14 @@ pub fn credit(
     Ok(correction(original, amount, reference))
 }
 
-/// What a re-close takes back: one negative line per line of the previous
-/// revision, for what stands on it after its credits. A line with nothing
-/// left is not named again.
+/// What a re-close takes back: one line per line of the previous revision, of
+/// the opposite sign, for what stands on it after its credits. A line with
+/// nothing left is not named again.
 #[must_use]
 pub fn reversal(standing: &[(Line, Decimal)]) -> Vec<Line> {
     standing
         .iter()
-        .filter(|(line, left)| line.corrects.is_none() && *left > Decimal::ZERO)
+        .filter(|(line, left)| line.corrects.is_none() && !left.is_zero())
         .map(|(line, left)| {
             let reference = format!(
                 "{}/{}/{}",
@@ -281,6 +284,26 @@ pub fn reversal(standing: &[(Line, Decimal)]) -> Vec<Line> {
                 tag(&["reversal", &line.reference])
             );
             correction(line, *left, reference)
+        })
+        .collect()
+}
+
+/// What a re-close keeps: the credits given on the close before.
+///
+/// Each is a negative line on the same item's new line. [`reversal`] took back
+/// only what stood after them, so without this the item is billed in full again.
+#[must_use]
+pub fn carried(credited: &[(Line, Decimal)]) -> Vec<Line> {
+    credited
+        .iter()
+        .map(|(line, amount)| {
+            let reference = format!(
+                "{}/{}/{}",
+                line.account,
+                line.period,
+                tag(&["carried", &line.reference])
+            );
+            correction(line, *amount, reference)
         })
         .collect()
 }

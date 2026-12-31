@@ -1,18 +1,12 @@
-//! Spec 007: the operator view on day 400 of a busy estate.
+//! The operator view on day 400 of a busy estate.
 //!
-//! A `csmsd` state holding 1 000 000 settled sessions and 50 000 refusals over
-//! 400 days, built in memory rather than through the network. The refusals go
-//! through `journal::apply`, which is what builds the index the view reads;
-//! the settled sessions are written into the same fields `apply` writes —
-//! their outcome, their day in the tally and their receipt's index entry —
-//! without a `Cdr` each, whose memory is the benchmark milestone's question
-//! and not one the read path asks.
+//! A `csmsd` state holding 1 000 000 settled sessions and 50 000 refusals over 400 days, built
+//! in memory. The refusals go through `journal::apply`, which builds the index the view reads.
+//! The settled sessions are written into the fields `apply` writes, without a `Cdr` each.
 //!
-//! The view is then read the way `deskd` reads it — serialised, parsed into
-//! its own model — and Heute is answered from it (FR-004). The size of the
-//! view, the receipt lookup and the SC-001 time budgets (50 ms for the view,
-//! 100 ms for the answer) are asserted on every run, debug or release. Run with
-//! `--release -- --nocapture` for the numbers.
+//! The view is read the way `deskd` reads it: serialised, then parsed into its own model. The
+//! size of the view, the receipt lookup and the time budgets (50 ms for the view, 100 ms for
+//! the answer) are asserted on every run. Run with `--release -- --nocapture` for the numbers.
 
 use std::time::Instant;
 
@@ -126,13 +120,13 @@ fn sc_001_the_bounded_view_is_small_and_fast_at_a_million_sessions() {
     assert_eq!(older.refused.items.len(), 200);
     assert!(serde_json::to_vec(&older).unwrap().len() < 256 * 1024);
 
-    // FR-003: a record's receipt is found by its key.
+    // A record's receipt is found by its key.
     let started = Instant::now();
     let found = state.receipt_for.get("DE*ABC/CP-1-1");
     let lookup = started.elapsed();
     assert_eq!(found, Some(&("CP-1".to_owned(), "1".to_owned())));
 
-    // FR-004: the answer, from exactly what deskd would have read.
+    // The answer, from exactly what deskd would have read.
     let read: deskd::model::Csmsd = serde_json::from_slice(&body).unwrap();
     let snapshot = deskd::heute::Snapshot {
         access: emob_service::authority::OperatorAccess::default(),
@@ -143,6 +137,8 @@ fn sc_001_the_bounded_view_is_small_and_fast_at_a_million_sessions() {
         zone: TimeZone::new("Europe/Berlin").unwrap(),
         journals: Vec::new(),
         publication: None,
+        agents: None,
+        sites: Vec::new(),
     };
     let started = Instant::now();
     let today = deskd::heute::today(snapshot);
@@ -169,9 +165,8 @@ fn sc_001_the_bounded_view_is_small_and_fast_at_a_million_sessions() {
         serde_json::to_vec(&older).unwrap().len(),
         page.len(),
     );
-    // SC-001: 50 ms. Measured at about 2 ms in a debug build. The fastest of
-    // five, so a stall on a shared runner does not fail it, while a read path
-    // that walked the million outcomes would be slow on every run.
+    // 50 ms; a debug build takes about 2 ms. The fastest of five, so that a slow shared runner
+    // does not fail it, while a read path that walks a million outcomes does.
     let budget = 50;
     assert!(
         fastest.as_millis() < budget,

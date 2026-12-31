@@ -17,7 +17,7 @@ emob-core    = { workspace = true }
 emob-poi     = { workspace = true }
 emob-roam    = { workspace = true }
 emob-events = { workspace = true, features = ["envelope"] }
-emob-service = { workspace = true, features = ["policy", "meter-keys", "webhook-client"] }
+emob-service = { workspace = true, features = ["meter-keys"] }
 emob-tariff  = { workspace = true }
 # A partner's signed values are verified against the meter keys emob provisioned.
 emob-eichrecht = { workspace = true }
@@ -25,7 +25,6 @@ ocmf         = { workspace = true }
 
 # `client` pushes records to peers; `server` hosts credentials and the CDRs receiver.
 ocpi-kit     = { workspace = true, features = ["client", "server"] }
-oicp-kit     = { workspace = true }
 
 anyhow       = { workspace = true }
 # Every holder of a shared uid is asked at once; already in the graph through `reqwest`.
@@ -46,17 +45,12 @@ tokio        = { workspace = true, features = ["rt-multi-thread", "macros", "sig
 tracing      = { workspace = true }
 
 [dev-dependencies]
+# The local identity provider signs people in in tests.
+emob-service = { workspace = true, features = ["local-idp"] }
 ocpi-kit      = { workspace = true, features = ["client", "server", "testkit"] }
-tokio         = { workspace = true, features = ["rt-multi-thread", "macros", "net", "time"] }
-serde_json    = { workspace = true }
-emob-eichrecht = { workspace = true }
-emob-poi       = { workspace = true }
 emob-session   = { workspace = true }
 # The field-aware mutator the hostile partners push with.
 emob-sim       = { workspace = true }
-hex            = { workspace = true }
-ocmf           = { workspace = true }
 p256           = { workspace = true }
-rust_decimal   = { workspace = true }
 time           = { workspace = true, features = ["macros"] }
 tracing-subscriber = { workspace = true }

@@ -1,4 +1,4 @@
-//! What the portal logs holds no token and no client secret (SR-430, SR-435).
+//! What the portal logs holds no token and no client secret.
 //! The one test of this file, so the log it reads is its own.
 mod support;
 
@@ -6,7 +6,7 @@ use std::io::Write;
 use std::sync::{Arc, Mutex};
 
 use axum::http::StatusCode;
-use portald::idp::Signer;
+use emob_service::idp::Signer;
 use support::{Browser, Fixture, ORIGIN};
 
 #[derive(Clone, Default)]

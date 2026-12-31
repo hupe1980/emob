@@ -1,32 +1,26 @@
 //! The socket the consignment ledger is for.
 //!
-//! # The bytes that go out are the bytes the account describes
+//! The outbox holds a record as OCPI 2.3.0. [`Dispatcher::render`] writes it in the
+//! version its partner is registered in when it is sent, and returns the bytes, their
+//! SHA-256 and what both crossings lost. The journal takes that before the bytes leave,
+//! and exactly those bytes are sent.
 //!
-//! The outbox holds a record as OCPI 2.3.0. [`Dispatcher::render`] writes it in
-//! the version its partner is registered in **when it is sent**, through the
-//! kit's conversions, and returns the bytes, their SHA-256 and what both crossings
-//! lost. The journal takes that before the bytes leave, and [`Dispatcher`]
-//! sends those bytes and no others, so a partner that registers again in
-//! another version gets its next record, and a queued one, in that version.
-//!
-//! # A failure to reach a partner is not a refusal
-//!
-//! [`Answer`] has three values, and the third is the one a two-value type gets
-//! wrong. A receiver that answers `2001 Invalid parameters` has **seen** the
-//! record: that is a conversation between two companies, the record is not
-//! coming back, and `Node::refused` records it. A connection that times out is
-//! not an answer — the partner may hold the record, may not — and the only safe
-//! reading is that this node still owes it.
-//!
-//! That is at-least-once delivery, which is why OCPI keys a CDR by
-//! `(country_code, party_id, id)`: a receiver that gets the same record twice
-//! is required to treat the second as the first.
+//! [`Answer::Refused`] is the partner's judgement on the record
+//! (`2001 Invalid parameters`): it is not sent again. An outage, a `502`, a `429`, an
+//! OCPI `3xxx` or a timeout judges nothing, and the record is still owed. Delivery is
+//! therefore at least once: OCPI keys a CDR by `(country_code, party_id, id)`, and a
+//! receiver treats a second copy as the first.
 
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+
+use emob_cdr::CdrKey;
 use emob_core::PartyId;
 use emob_roam::crossing::AbsorbLossy as _;
 
 use crate::peering::Registration;
-use ocpi_kit::client::{ClientConfig, OcpiClient, OcpiRequest};
+use crate::reach::ReachBack;
+use ocpi_kit::client::{OcpiClient, OcpiRequest};
 use ocpi_kit::convert::{legacy::Parties, wire::ObjectKind};
 use ocpi_kit::transport::{OcpiError, RoutingHeaders, header_str, headers};
 use ocpi_kit::types::{PartyRef, Url};
@@ -37,30 +31,35 @@ use ocpi_kit::{ModuleId, VersionNumber};
 pub enum Answer {
     /// The receiver took it, and said where it now lives.
     ///
-    /// `[OCPI 2.3.0 §mod_cdrs]` makes the `Location` header mandatory on the
-    /// response precisely so the sender can `GET` back what it sent. `None`
-    /// where a peer omits it, which is a quirk rather than a refusal.
+    /// `[OCPI 2.3.0 §mod_cdrs]` makes the `Location` header mandatory on the response, so
+    /// the sender can `GET` back what it sent. `None` where a peer omits it.
     Accepted {
         /// The URL the receiver returned.
         location: Option<String>,
     },
 
-    /// The receiver **saw** it and would not take it.
-    ///
-    /// A record the partner has judged. It is not coming back on a retry, and
-    /// what happens next is a person looking at the reason.
+    /// The receiver judged the record and would not take it. It is not retried; a person
+    /// looks at the reason.
     Refused {
         /// What the receiver said, as near to verbatim as the wire allows.
         reason: String,
     },
 
-    /// Nobody answered, so nothing is known.
+    /// The partner answered and judged nothing: a `5xx`, a `408`, an OCPI
+    /// `3xxx`. The record stays pending, and the next one is still tried — it
+    /// may be this record its platform fails on.
+    Deferred {
+        /// What the partner said.
+        why: String,
+    },
+
+    /// The partner takes nothing now: nobody answered, the token is refused, or it asked
+    /// for fewer requests.
     ///
-    /// Not a refusal: the partner may hold the record already. The consignment
-    /// stays pending and the next drain sends it again, which is why a CDR is
-    /// keyed and a receiver de-duplicates.
+    /// The partner may hold the record already. The consignment stays pending and a later
+    /// drain sends it again.
     Unreached {
-        /// What went wrong on this side of the wire.
+        /// What went wrong.
         why: String,
     },
 }
@@ -79,29 +78,13 @@ pub struct Rendered {
 pub struct Route {
     endpoint: String,
     peer: ocpi_kit::client::Peer,
-}
-
-impl Route {
-    /// The URL the partner published for its CDRs Receiver.
-    #[must_use]
-    pub fn endpoint(&self) -> &str {
-        &self.endpoint
-    }
+    client: OcpiClient,
 }
 
 /// Why a node could not even attempt a delivery.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum DispatchSetupError {
-    /// The HTTP client could not be built — no usable TLS backend.
-    ///
-    /// Carried as text rather than as `reqwest::Error`: the client is
-    /// `ocpi-kit`'s, its HTTP library is that crate's choice, and a daemon that
-    /// named the type would pin a second copy of it into this graph the day the
-    /// kit moved.
-    #[error("the OCPI client could not be built: {0}")]
-    Client(String),
-
     /// This node's own party could not be expressed as an OCPI party.
     #[error("{party} is not a party an OCPI routing header can carry: {source}")]
     Party {
@@ -112,53 +95,75 @@ pub enum DispatchSetupError {
     },
 }
 
-/// Which of the two failures an error is.
-///
-/// The question is not *what went wrong* but **did the receiver see the
-/// record**, because the answers are opposites: a record a partner judged is
-/// out of the queue and waiting for a person, and a record nobody received is
-/// still owed and goes again on the next tick.
-///
-/// `OcpiError::was_answered` is that question, and it is the kit's: it is
-/// `false` only for a failure on this side of the wire — a dead socket, a
-/// timeout, a URL the policy refused, a document this build could not encode.
-///
-/// A refused **token** is an answer about the connection: the receiver judged
-/// no record, so the record stays owed until the credentials are right again.
-fn classify(error: &OcpiError) -> Answer {
-    if error.was_answered() && !matches!(error, OcpiError::Unauthorized(_)) {
-        Answer::Refused {
-            reason: error.to_string(),
-        }
-    } else {
-        Answer::Unreached {
-            why: error.to_string(),
+/// What a failed request settles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Failure {
+    /// The partner read the object and will not have it.
+    Judged,
+    /// The partner judged nothing; another object may go through.
+    NotNow,
+    /// The partner takes nothing now, so a pass over what it is owed ends.
+    Closed,
+}
+
+impl Failure {
+    /// The question is not *what went wrong* but **was the object judged**: a
+    /// judged one waits for a person, every other is still owed.
+    pub(crate) fn of(error: &OcpiError) -> Self {
+        match error {
+            // About the connection. The receiver judged no object, so all of
+            // them are owed until it opens again.
+            OcpiError::Transport(_)
+            | OcpiError::Timeout(_)
+            | OcpiError::Unauthorized(_)
+            | OcpiError::TokenAOutOfScope
+            | OcpiError::TooManyRequests { .. } => Self::Closed,
+            // The kit counts every 4xx as a judgement; a 408 is none.
+            OcpiError::Status { code: 408, .. } => Self::NotNow,
+            error if error.is_transient() || !error.was_answered() => Self::NotNow,
+            _ => Self::Judged,
         }
     }
 }
 
+fn classify(error: &OcpiError) -> Answer {
+    let said = error.to_string();
+    match Failure::of(error) {
+        Failure::Judged => Answer::Refused { reason: said },
+        Failure::NotNow => Answer::Deferred { why: said },
+        Failure::Closed => Answer::Unreached { why: said },
+    }
+}
+
+/// `items`, sorted by key, beginning with the first `after` names. A pass ends
+/// at the first object nobody answers for, and the next one begins behind it,
+/// so an object a platform hangs on does not stand in front of the others.
+pub(crate) fn resuming<T>(mut items: Vec<T>, after: impl Fn(&T) -> bool) -> Vec<T> {
+    let first = items.partition_point(|item| !after(item));
+    items.rotate_left(first);
+    items
+}
+
 /// The node's outbound half: an HTTP client, and this node's own party.
 ///
-/// It holds **no peer list**. Who this node can reach is the set of platforms
-/// that have registered with it, which is the node's own journalled state — and
-/// a second map beside it would be a second answer to *where does a record go*,
-/// out of date the moment a partner rotates a token. One inventory, two
-/// audiences, which is the argument this workspace makes at every other seam
-/// (D330).
+/// It holds **no peer list**: whom this node can reach is the registrations in its
+/// journal.
 #[derive(Debug)]
 pub struct Dispatcher {
-    client: OcpiClient,
+    reach: ReachBack,
     me: PartyRef,
+    /// The record each partner last went silent on.
+    silent_on: Mutex<BTreeMap<PartyId, CdrKey>>,
 }
 
 impl Dispatcher {
-    /// A dispatcher speaking as this party.
+    /// A dispatcher speaking as this party, to where `reach` allows.
     ///
     /// # Errors
     ///
-    /// [`DispatchSetupError`] when the HTTP client cannot be built or this
-    /// node's own party is not one an OCPI routing header can carry.
-    pub fn new(me: &PartyId, config: ClientConfig) -> Result<Self, DispatchSetupError> {
+    /// [`DispatchSetupError`] when this node's own party is not one an OCPI
+    /// routing header can carry.
+    pub fn new(me: &PartyId, reach: ReachBack) -> Result<Self, DispatchSetupError> {
         let party = PartyRef::new(me.country_code(), me.party_id()).map_err(|source| {
             DispatchSetupError::Party {
                 party: me.to_string(),
@@ -166,10 +171,32 @@ impl Dispatcher {
             }
         })?;
         Ok(Self {
-            client: OcpiClient::with_config(config)
-                .map_err(|source| DispatchSetupError::Client(source.to_string()))?,
+            reach,
             me: party,
+            silent_on: Mutex::default(),
         })
+    }
+
+    /// What `to` is owed, beginning behind the record it last went silent on.
+    pub(crate) fn resuming(
+        &self,
+        to: &PartyId,
+        owed: Vec<crate::Consignment>,
+    ) -> Vec<crate::Consignment> {
+        let silent_on = self.silent_on().remove(to);
+        resuming(owed, |consignment| {
+            silent_on.as_ref().is_none_or(|key| consignment.key > *key)
+        })
+    }
+
+    pub(crate) fn went_silent(&self, to: &PartyId, on: &CdrKey) {
+        self.silent_on().insert(to.clone(), on.clone());
+    }
+
+    fn silent_on(&self) -> std::sync::MutexGuard<'_, BTreeMap<PartyId, CdrKey>> {
+        self.silent_on
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Write a record's 2.3.0 document in the version `to` is registered in.
@@ -225,13 +252,13 @@ impl Dispatcher {
         })
     }
 
-    /// Where a record for `to` goes and as whom, or why it cannot go: settled
-    /// before the journal says it left.
+    /// Where a record for `to` goes, as whom and by which client, or why it
+    /// cannot go: settled before the journal says it left.
     ///
     /// # Errors
     ///
     /// The sentence to log; the record stays queued.
-    pub fn route(
+    pub async fn route(
         &self,
         to: &Registration,
         key: &emob_service::vault::DataKey,
@@ -249,13 +276,13 @@ impl Dispatcher {
         Ok(Route {
             endpoint: endpoint.to_owned(),
             peer,
+            client: self.reach.to(endpoint).await?.clone(),
         })
     }
 
     /// `POST` one record to the platform that registered for it.
     ///
-    /// The body is the one [`Self::render`] hashed, and the answer is one of three
-    /// things, never two.
+    /// The body is the one [`Self::render`] hashed.
     pub async fn deliver(&self, route: &Route, record: &Rendered) -> Answer {
         let peer = &route.peer;
         let mut request = OcpiRequest::new(
@@ -269,31 +296,24 @@ impl Dispatcher {
         });
         request.body = Some(record.body.clone());
 
-        match self
+        let answered = route
             .client
             .transport()
             .send_with_headers::<serde_json::Value>(&request, peer.token(), peer.quirks())
-            .await
-        {
+            .await;
+        match answered {
             Err(error) => classify(&error),
-            Ok((response, headers_in)) => {
-                if response.is_success() {
-                    Answer::Accepted {
-                        location: header_str(&headers_in, &headers::LOCATION)
-                            .map(ToOwned::to_owned),
-                    }
-                } else {
-                    // The receiver answered. Whatever it said, it has seen the
-                    // record — which is the whole difference between this arm
-                    // and the one above.
-                    Answer::Refused {
-                        reason: response.into_result().err().map_or_else(
-                            || "the receiver refused it".to_owned(),
-                            |e| e.to_string(),
-                        ),
-                    }
-                }
-            }
+            Ok((response, headers_in)) if response.is_success() => Answer::Accepted {
+                location: header_str(&headers_in, &headers::LOCATION).map(ToOwned::to_owned),
+            },
+            // The envelope says no: whether to the record or only to now is in
+            // its status code.
+            Ok((response, _)) => response.into_result().err().map_or_else(
+                || Answer::Refused {
+                    reason: "the receiver refused it".to_owned(),
+                },
+                |error| classify(&error),
+            ),
         }
     }
 }

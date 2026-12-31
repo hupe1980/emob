@@ -1,4 +1,4 @@
-//! A charge started, stopped or held from a roaming partner's app (spec 051):
+//! A charge started, stopped or held from a roaming partner's app:
 //! `roamd` asks with the estate's service token, naming the partner, and this
 //! module asks the station in its own OCPP version.
 //!
@@ -183,7 +183,7 @@ impl<J: Journal> Csmsd<J> {
         let station = self
             .registered(identity)
             .ok_or_else(|| refuse("identity", format!("{identity} is not registered")))?;
-        let Some((_, handle)) = self.display.get() else {
+        let Some(handle) = self.handle.get() else {
             return Err(refuse(
                 "station",
                 "this CSMS is not listening for stations".to_owned(),
@@ -205,7 +205,7 @@ impl<J: Journal> Csmsd<J> {
     /// Ask `identity` to start a charge for `uid` on a partner's behalf; the
     /// station's word.
     ///
-    /// A station on a feeder is admitted first (spec 060): the start carries a
+    /// A station on a feeder is admitted first: the start carries a
     /// `TxProfile` with the power the feeder has free and a randomised delay, and
     /// the admission is a fact, so a restarted CSMS holds the same feeder. A full
     /// feeder refuses the start with the free power named; a station that refuses
@@ -223,7 +223,7 @@ impl<J: Journal> Csmsd<J> {
         uid: &str,
     ) -> Result<Answered, Refusal> {
         let (station, target, handle) = self.connected(identity)?;
-        let busy = self.with_state(|state| state.inflight.keys().any(|(at, _)| at == identity));
+        let busy = self.with_state(|state| state.charging(identity));
         if busy {
             return Err(Refusal {
                 field: "station".to_owned(),
@@ -307,7 +307,7 @@ impl<J: Journal> Csmsd<J> {
         let now = self.now();
         let mut folded = crate::lock(&self.folded);
         let state = folded.state();
-        let charging = |station: &str| state.inflight.keys().any(|(at, _)| at.as_str() == station);
+        let charging = |station: &str| state.charging(station);
         let holding: rust_decimal::Decimal = stations
             .iter()
             .filter(|station| station.as_str() != identity)
@@ -378,12 +378,21 @@ impl<J: Journal> Csmsd<J> {
         by: &Actor,
         identity: &str,
         transaction: &str,
+        partner: Option<&emob_core::PartyId>,
     ) -> Result<String, Refusal> {
         let (station, target, handle) = self.connected(identity)?;
+        let key = (identity.to_owned(), transaction.to_owned());
+        // A partner stops its own drivers' sessions; another's is not running
+        // as far as it can tell.
         let running = self.with_state(|state| {
-            state
-                .inflight
-                .contains_key(&(identity.to_owned(), transaction.to_owned()))
+            state.inflight.contains_key(&key)
+                && partner.is_none_or(|partner| {
+                    state
+                        .authorized
+                        .get(&key)
+                        .and_then(|answer| answer.token.as_ref())
+                        .is_some_and(|token| &token.issuer == partner)
+                })
         });
         if !running {
             return Err(Refusal {
@@ -452,13 +461,26 @@ fn refused(refusal: &Refusal) -> Response {
 
 type Shared<J> = Arc<Csmsd<J>>;
 
+/// Run a station command to its end, whatever becomes of the caller: a request
+/// dropped after the station answered would leave its answer unrecorded.
+pub(crate) async fn commanded<T: Send + 'static>(
+    command: impl Future<Output = Result<T, Refusal>> + Send + 'static,
+) -> Result<T, Refusal> {
+    tokio::spawn(command).await.unwrap_or_else(|error| {
+        Err(Refusal {
+            field: "station".to_owned(),
+            reason: format!("the command stopped: {error}"),
+        })
+    })
+}
+
 async fn start_route<J: Journal>(
     State(csmsd): State<Shared<J>>,
     Path(identity): Path<String>,
     Json(body): Json<Start>,
 ) -> Response {
     let by = Actor::partner(&body.partner);
-    match csmsd.remote_start(&by, &identity, &body.uid).await {
+    match commanded(async move { csmsd.remote_start(&by, &identity, &body.uid).await }).await {
         Ok(answered) => Json(answered).into_response(),
         Err(refusal) => refused(&refusal),
     }
@@ -470,7 +492,12 @@ async fn stop_route<J: Journal>(
     Json(body): Json<Stop>,
 ) -> Response {
     let by = Actor::partner(&body.partner);
-    match csmsd.remote_stop(&by, &identity, &body.transaction).await {
+    let stop = async move {
+        csmsd
+            .remote_stop(&by, &identity, &body.transaction, Some(&body.partner))
+            .await
+    };
+    match commanded(stop).await {
         Ok(status) => Json(Said { status }).into_response(),
         Err(refusal) => refused(&refusal),
     }
@@ -483,10 +510,12 @@ async fn hold_route<J: Journal>(
 ) -> Response {
     let by = Actor::partner(&body.partner);
     let reason = format!("roaming partner {}", body.partner);
-    match csmsd
-        .reserve(&by, &identity, &body.uid, body.minutes, &reason)
-        .await
-    {
+    let hold = async move {
+        csmsd
+            .reserve(&by, &identity, &body.uid, body.minutes, &reason)
+            .await
+    };
+    match commanded(hold).await {
         Ok((number, until)) => (StatusCode::CREATED, Json(Held { number, until })).into_response(),
         Err(refusal) => refused(&refusal),
     }
@@ -496,10 +525,12 @@ async fn release_route<J: Journal>(
     State(csmsd): State<Shared<J>>,
     Path((identity, number)): Path<(String, u64)>,
 ) -> Response {
-    match csmsd
-        .cancel_reservation(&Actor::Timer, &identity, number)
-        .await
-    {
+    let release = async move {
+        csmsd
+            .cancel_reservation(&Actor::Timer, &identity, number)
+            .await
+    };
+    match commanded(release).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(_) => StatusCode::NOT_FOUND.into_response(),
     }
@@ -513,11 +544,15 @@ async fn points_route<J: Journal>(
 }
 
 /// What `roamd` may ask on a partner's behalf, behind the estate's service
-/// token only (SR-397): the public points it publishes as Locations, and
+/// token only: the public points it publishes as Locations, and
 /// start, stop, hold and release.
 pub fn router<J: Journal>(csmsd: Shared<J>, service: emob_service::Token) -> axum::Router {
     let routes = axum::Router::new()
         .route("/v1/csmsd/points", axum::routing::get(points_route::<J>))
+        .route(
+            "/v1/csmsd/public-points",
+            axum::routing::get(crate::read::public_points::<J>),
+        )
         .route(
             "/v1/csmsd/stations/{identity}/start",
             axum::routing::post(start_route::<J>),

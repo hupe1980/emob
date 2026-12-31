@@ -1,33 +1,12 @@
-//! The pre-flight an eMSP owes itself before paying a partner's record.
+//! What an eMSP checks before it pays a partner's record.
 //!
-//! # Why this is not `emob_cdr::validate`
+//! It runs on the OCPI document as it arrived, before [`super::inbound::from_ocpi`] converts
+//! it. `emob_cdr::validate` checks a canonical CDR, and a conversion has already decided what a
+//! period's end or a missing dimension means.
 //!
-//! That function checks a **canonical** CDR: one this workspace's types have
-//! already accepted, whose energy is an [`emob_core::Energy`] and whose periods have both
-//! ends. The record that arrives from a partner is none of those things yet.
-//! It is JSON that decoded, and the questions worth asking of it are OCPI's
-//! own — whether the periods add up to the total, whether the durations agree
-//! with the timestamps, whether the parts of the cost add to the whole.
-//!
-//! Converting first and validating afterwards inverts the order. A conversion
-//! has to make decisions — what a period's end is, what a missing dimension
-//! means — and every one of those decisions *repairs* something, which is
-//! exactly what a pre-flight is for finding. So the questions are asked of the
-//! document that arrived.
-//!
-//! # Nothing here verifies a signature
-//!
-//! [`payloads`](super::cdr::inbound_payloads) hands back the signed records and
-//! [`claimed_key`](super::cdr::claimed_key) hands back the key the document
-//! carries. Verifying is `emob-eichrecht`'s job, against the key **this side's**
-//! registry holds — never the one in the file, which is the artefact under
-//! examination. A reader that verified against the document's own key would
-//! prove only that whoever wrote it owned a private key.
-//!
-//! What the key in the document *is* good for is the comparison: one that
-//! differs from the registered key is a dispute with an answer, and one that
-//! matches narrows the argument to the numbers. That is the same reading the
-//! transparency file's reader takes, one layer down.
+//! It verifies no signature. [`payloads`](super::cdr::inbound_payloads) returns the signed
+//! records, and `emob-eichrecht` verifies them against the key in this side's registry, never
+//! the key in the document.
 
 use emob_core::Emaid;
 use ocpi_kit::types::{Number, Validate};
@@ -49,12 +28,8 @@ pub enum Severity {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Finding {
-    /// The charging periods do not sum to `total_energy`.
-    ///
-    /// The first question to ask of a record somebody else built, and the one
-    /// a canonical [`Cdr`](emob_cdr::Cdr) answers by construction. A partner
-    /// whose periods do not sum to their own total is a partner whose
-    /// re-rating will not match theirs.
+    /// The charging periods do not sum to `total_energy`, so the partner's price cannot be
+    /// reproduced from its periods.
     DoesNotConserve {
         /// What the periods add up to.
         periods: Decimal,
@@ -72,20 +47,14 @@ pub enum Finding {
     },
     /// The periods are not in time order.
     ///
-    /// OCPI has no `end` on a period, so a reader derives every period's span
-    /// from the **next** one's start. Out of order, those spans are negative
-    /// and every duration computed from them is wrong — silently, because
-    /// nothing in the document is individually invalid.
+    /// OCPI has no `end` on a period, so a reader takes the next one's start. Out of order, those
+    /// spans are negative.
     PeriodsOutOfOrder {
         /// The first index that goes backwards.
         index: usize,
     },
-    /// `total_time` disagrees with the record's own timestamps.
-    ///
-    /// Both are in the document and they are supposed to be the same fact.
-    /// A duration in hours often has to be rounded — see [`preflight`] for the
-    /// tolerance and why it is a choice rather than a derivation — but past
-    /// that, one of the two is wrong and the receiver cannot say which.
+    /// `total_time` disagrees with the record's own timestamps by more than rounding explains. See
+    /// [`preflight`] for the tolerance.
     DurationDisagrees {
         /// What `total_time` says, in hours.
         stated: Decimal,
@@ -101,59 +70,42 @@ pub enum Finding {
     },
     /// The per-dimension costs do not add up to `total_cost`.
     ///
-    /// A warning rather than a block: each part is rounded to the currency's
-    /// minor unit and the whole is rounded once, so with several dimensions
-    /// they can legitimately differ by a minor unit. It is worth knowing
-    /// because it is also what a made-up breakdown looks like.
+    /// A warning: each part is rounded to the currency's minor unit and the whole is rounded once,
+    /// so they can lawfully differ by a minor unit.
     CostsDoNotAddUp {
         /// What the parts come to.
         parts: Decimal,
         /// What `total_cost` says.
         total: Decimal,
     },
-    /// The contract identifier fails its own check digit.
-    ///
-    /// The inbound half of the check the outbound crossing makes. An id that
-    /// lost a character in transcription still parses and still routes — to a
-    /// contract this provider does not hold, which is a payment about to be
-    /// applied to the wrong driver.
+    /// The contract identifier fails its own check digit. It still parses, and can name another
+    /// driver's contract.
     ContractCheckDigit {
         /// The identifier as it arrived.
         id: String,
     },
     /// The record carries no signed metering data.
     ///
-    /// Blocking for a German session and not for every session, which is why
-    /// [`preflight`] takes the question as an argument: under `[MessEG §33]` a
-    /// measured value may be billed only where the affected party can check
-    /// it, and the eMSP is the party that has to answer the driver.
+    /// This blocks a German session: a measured value may be billed only where the affected party
+    /// can check it `[MessEG §33]`. [`preflight`] takes the policy as an argument.
     NoSignedData,
     /// A signed value arrived with nothing in it.
     EmptySignedValue {
         /// Which one, by index.
         index: usize,
     },
-    /// `total_energy` is negative.
-    ///
-    /// OCPI has no direction on a CDR's total, so a negative one is either a
-    /// V2G discharge nobody agreed a sign convention for, or a fault. Either
-    /// way it is not a draw this provider should pay for.
+    /// `total_energy` is negative. OCPI defines no sign on a CDR's total, so this is not a draw a
+    /// provider should pay for.
     NegativeEnergy {
         /// The value that arrived.
         energy: Decimal,
     },
     /// A period reports energy fed back to the grid.
     ///
-    /// `ENERGY_EXPORT` is "Session Only" and [`Self::SchemaViolation`] reports
-    /// its presence. This is the half that moves money: `total_energy` is "Total
-    /// energy charged", so an export volume has nowhere in the record to go, and
-    /// neither answer is safe. Adding it nets a discharge against a draw —
-    /// what [`Direction`](emob_core::Direction) exists to prevent, leaving both
-    /// balance groups wrong `[A6 §IV.1]` — and dropping it settles a record
-    /// while ignoring energy the record reports.
-    ///
-    /// So it blocks, as the outbound crossing does with the same session going
-    /// the other way (`RoamError::ExportNotExpressible`).
+    /// `ENERGY_EXPORT` is "Session Only", and `total_energy` is "Total energy charged", so the
+    /// volume has no place in the record. Adding it would net a discharge against a draw
+    /// `[A6 §IV.1]`, and dropping it would settle a record that reports more than it bills. It
+    /// blocks, as `RoamError::ExportNotExpressible` does on the way out.
     ExportEnergyInCdr {
         /// Which period, by index.
         index: usize,
@@ -168,12 +120,8 @@ pub enum Finding {
         /// How long it is.
         len: usize,
     },
-    /// The record does not satisfy OCPI's own schema rules.
-    ///
-    /// Reported rather than fatal, and separately from everything above,
-    /// because `ocpi-kit` decodes permissively on purpose: a peer that
-    /// overruns a `string(45)` must not make a whole page of CDRs
-    /// undecodable. The violation still has to reach somebody.
+    /// The record does not satisfy OCPI's own schema rules. A warning, because `ocpi-kit` decodes
+    /// permissively: one string that is too long must not make a page of CDRs unreadable.
     SchemaViolation {
         /// RFC 6901 pointer to the value.
         pointer: String,
@@ -316,12 +264,8 @@ impl Report {
 
 /// Whether this record has to carry signed metering data to be payable.
 ///
-/// An argument rather than a constant, because the same node peers with
-/// parties in jurisdictions that do not ask. Under `[MessEG §33]` a German
-/// session's measured value may be billed only where the affected party can
-/// check it, and a record without the signed data is one the eMSP cannot put
-/// in front of a driver who disputes it — but a provider settling elsewhere is
-/// not in breach of anything by accepting one.
+/// A German session's measured value may be billed only where the affected party can check it
+/// `[MessEG §33]`. Partners in other countries may settle without it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SignedDataPolicy {
     /// A record without signed metering data is not payable.
@@ -331,27 +275,23 @@ pub enum SignedDataPolicy {
     Optional,
 }
 
-/// Every problem with a partner's CDR at once, separated into what blocks
-/// settlement and what is worth knowing.
+/// Every problem with a partner's CDR at once, separated into what blocks settlement and what
+/// is worth knowing. Nothing is repaired.
 ///
-/// Nothing is repaired. A pre-flight that quietly fixed what it found would
-/// make the record payable and leave the disagreement in place — which is the
-/// failure it exists to surface, wearing its own uniform.
+/// `total_time` may differ from the timestamps by half a second when the duration has no exact
+/// decimal in hours, and must match exactly when it has one.
 #[must_use]
 #[allow(clippy::too_many_lines)]
 pub fn preflight(cdr: &ocpi_kit::v2_3_0::Cdr, signed_data: SignedDataPolicy) -> Report {
     let mut findings = Vec::new();
 
-    // ── The arithmetic ──────────────────────────────────────────────────
+    // The arithmetic
     if cdr.charging_periods.is_empty() {
         findings.push(Finding::NoPeriods);
     }
 
-    // Both spellings of *energy drawn*. `ENERGY` is the only one OCPI permits
-    // in a CDR and `SchemaViolation` reports `ENERGY_IMPORT` where it appears —
-    // but that report is a warning, and a warning must not carry a quantity out
-    // of the check that exists to find it: reading one spelling would hide a
-    // partner's own kilowatt-hours from their own conservation sum.
+    // Both spellings of *energy drawn*. `ENERGY_IMPORT` is not permitted in a CDR, and
+    // `SchemaViolation` only warns about it, so its energy has to be in the sum.
     let summed: Decimal = cdr
         .charging_periods
         .iter()
@@ -369,10 +309,8 @@ pub fn preflight(cdr: &ocpi_kit::v2_3_0::Cdr, signed_data: SignedDataPolicy) -> 
         });
     }
 
-    // Energy in the other direction, which has nowhere in this record to go.
-    // Never added to the sum above: `total_energy` is "Total energy charged",
-    // and netting a discharge against a draw is the error `Direction` exists to
-    // prevent `[A6 §IV.1]`.
+    // Energy in the other direction is never added to the sum above: `total_energy` is "Total
+    // energy charged" `[A6 §IV.1]`.
     for (index, period) in cdr.charging_periods.iter().enumerate() {
         if let Some(exported) = period.volume(CdrDimensionType::EnergyExport)
             && !exported.get().is_zero()
@@ -390,7 +328,7 @@ pub fn preflight(cdr: &ocpi_kit::v2_3_0::Cdr, signed_data: SignedDataPolicy) -> 
         });
     }
 
-    // ── The window, and the order inside it ─────────────────────────────
+    // The window, and the order inside it
     if cdr.end_date_time < cdr.start_date_time {
         findings.push(Finding::EndsBeforeItStarts);
     }
@@ -408,23 +346,15 @@ pub fn preflight(cdr: &ocpi_kit::v2_3_0::Cdr, signed_data: SignedDataPolicy) -> 
         previous = Some(period.start_date_time);
     }
 
-    // ── The durations, which are in the document twice ──────────────────
+    // The durations, which are in the document twice
     if cdr.end_date_time >= cdr.start_date_time {
         let seconds = cdr.end_date_time.unix_timestamp() - cdr.start_date_time.unix_timestamp();
         let implied = Decimal::from(seconds) / Decimal::from(3600);
         let stated = cdr.total_time.get();
 
-        // An exact duration has to match exactly: there was nothing to round,
-        // so a difference is a disagreement about the facts.
-        //
-        // One that is *not* exact was rounded by whoever sent it, and OCPI
-        // gives the field no scale — so there is no "largest rounding the
-        // field can hide" to use as a tolerance. Half a second is the line
-        // drawn here, and it is a choice rather than a derivation: it admits
-        // the four decimal places OCPI's own examples carry (which can be
-        // wrong by at most 0.18 s) and rejects a partner rounding to two
-        // (wrong by up to 18 s, which at an occupancy fee is real money and
-        // worth a warning rather than silence).
+        // A duration with an exact decimal has to match exactly. Any other was rounded by the
+        // sender, and OCPI gives the field no scale. Half a second is this crate's own choice: it
+        // admits four decimal places (wrong by at most 0.18 s) and rejects two (up to 18 s).
         let tolerance = if exact_hours(seconds).is_some() {
             Decimal::ZERO
         } else {
@@ -447,7 +377,7 @@ pub fn preflight(cdr: &ocpi_kit::v2_3_0::Cdr, signed_data: SignedDataPolicy) -> 
         });
     }
 
-    // ── The money ───────────────────────────────────────────────────────
+    // The money
     let parts: Decimal = [
         cdr.total_energy_cost.as_ref(),
         cdr.total_time_cost.as_ref(),
@@ -460,13 +390,12 @@ pub fn preflight(cdr: &ocpi_kit::v2_3_0::Cdr, signed_data: SignedDataPolicy) -> 
     .map(|price| price.after_taxes().get())
     .sum();
     let total = cdr.total_cost.after_taxes().get();
-    // Only where a breakdown was actually sent: a record carrying `total_cost`
-    // alone is uninformative rather than inconsistent.
+    // Only where a breakdown was sent: `total_cost` alone is allowed.
     if !parts.is_zero() && parts != total {
         findings.push(Finding::CostsDoNotAddUp { parts, total });
     }
 
-    // ── The identifier that decides which driver pays ───────────────────
+    // The identifier that decides which driver pays
     let contract = cdr.cdr_token.contract_id.as_str();
     if let Err(emob_core::IdError::BadCheckDigit { .. }) = Emaid::parse(contract) {
         findings.push(Finding::ContractCheckDigit {
@@ -474,7 +403,7 @@ pub fn preflight(cdr: &ocpi_kit::v2_3_0::Cdr, signed_data: SignedDataPolicy) -> 
         });
     }
 
-    // ── The evidence ────────────────────────────────────────────────────
+    // The evidence
     match &cdr.signed_data {
         None if signed_data == SignedDataPolicy::Required => findings.push(Finding::NoSignedData),
         Some(data) => {
@@ -490,7 +419,7 @@ pub fn preflight(cdr: &ocpi_kit::v2_3_0::Cdr, signed_data: SignedDataPolicy) -> 
         None => {}
     }
 
-    // ── The shape ───────────────────────────────────────────────────────
+    // The shape
     if !cdr.is_credit()
         && cdr.id.as_str().chars().count() > ocpi_kit::v2_3_0::cdrs::NON_CREDIT_ID_MAX_LEN
     {
@@ -598,14 +527,8 @@ mod tests {
 
     #[test]
     fn energy_in_the_import_dimension_still_reaches_the_conservation_check() {
-        // `ENERGY_IMPORT` is "Session Only" and may not appear in a CDR, which
-        // the schema check reports — as a *warning*, because a permissive
-        // decoder must not make a page of CDRs unpayable over a spec nit.
-        //
-        // A warning that hides a quantity is a different thing. Summing only
-        // `ENERGY` made these eighteen kilowatt-hours invisible to the one check
-        // whose job is to find them, so a partner could state `total_energy: 0`
-        // beside them and settle clean.
+        // `ENERGY_IMPORT` is "Session Only", which is a warning. Its energy still counts: otherwise
+        // a partner could state `total_energy: 0` beside eighteen kilowatt-hours.
         let mut lying = with_energy_dimension(CdrDimensionType::EnergyImport);
         lying.total_energy = Number::new(dec("0"));
 
@@ -620,9 +543,7 @@ mod tests {
             Finding::DoesNotConserve { .. }
         ));
 
-        // …and one whose arithmetic is coherent settles, with the deviation
-        // recorded rather than swallowed. The spelling is wrong; the money is
-        // not, and a note a partner can act on beats a refusal they cannot.
+        // A record whose arithmetic is coherent settles, and the wrong spelling is a warning.
         let coherent = with_energy_dimension(CdrDimensionType::EnergyImport);
         let report = preflight(&coherent, SignedDataPolicy::Optional);
         assert!(report.is_settleable());
@@ -637,11 +558,8 @@ mod tests {
 
     #[test]
     fn energy_fed_back_to_the_grid_blocks_rather_than_being_netted_or_dropped() {
-        // The mirror of `RoamError::ExportNotExpressible` on the way out. OCPI's
-        // `total_energy` is "Total energy charged", so an export volume has
-        // nowhere to go: netting it against the draw is what `Direction` exists
-        // to prevent `[A6 §IV.1]`, and dropping it settles a record while
-        // ignoring energy the record itself reports.
+        // `total_energy` is "Total energy charged", so an export volume has no place in it
+        // `[A6 §IV.1]`.
         let mut discharging = arriving();
         discharging.charging_periods[0]
             .dimensions
@@ -695,9 +613,8 @@ mod tests {
 
     #[test]
     fn periods_out_of_order_are_caught_although_nothing_in_them_is_invalid() {
-        // An OCPI period has no end, so a reader derives every span from the
-        // next period's start. Out of order, every duration in the record is
-        // wrong — and no individual member of the document is malformed.
+        // An OCPI period has no end, so a reader takes the next period's start. Out of order, every
+        // duration is wrong.
         let mut shuffled = arriving();
         shuffled.charging_periods.swap(0, 1);
 
@@ -729,9 +646,8 @@ mod tests {
 
     #[test]
     fn a_partner_rounding_a_duration_too_coarsely_is_worth_a_warning() {
-        // Two decimal places on a duration in hours loses up to 18 seconds,
-        // which at the occupancy fee [AFIR Art. 5(4)] permits is real money.
-        // 22 minutes is 0.36666… h; a partner sending `0.37` is 12 s out.
+        // Two decimal places on a duration in hours lose up to 18 seconds. 22 minutes are 0.36666…
+        // h; `0.37` is 12 s out.
         let mut coarse = arriving();
         coarse.end_date_time = at("2026-01-02T10:22:00Z");
         coarse.total_time = Number::new(dec("0.37"));
@@ -749,10 +665,7 @@ mod tests {
 
     #[test]
     fn a_duration_rounded_because_hours_cannot_hold_it_is_not_a_disagreement() {
-        // Twenty minutes is a third of an hour. A partner who sent `0.3333`
-        // did the only thing the field allows, and calling that a
-        // contradiction would flag every session that does not land on a
-        // multiple of nine seconds — which is most of them.
+        // Twenty minutes are a third of an hour, and `0.3333` is the best the field allows.
         let mut twenty = arriving();
         twenty.end_date_time = at("2026-01-02T10:20:00Z");
         twenty.total_time = Number::new(dec("0.3333"));
@@ -771,8 +684,7 @@ mod tests {
 
     #[test]
     fn a_transcribed_contract_id_does_not_get_paid() {
-        // The inbound half of the check the outbound crossing makes. This
-        // payment is about to be applied to a contract nobody holds.
+        // A wrong check digit would apply this payment to somebody else's contract.
         let mut wrong = arriving();
         wrong.cdr_token = token("NL-TNM-C00122045-X");
 
@@ -804,7 +716,7 @@ mod tests {
         assert!(!report.is_settleable());
         assert_eq!(report.blocking().next().unwrap(), &Finding::NoSignedData);
 
-        // …and elsewhere it is simply not this check's business.
+        // Elsewhere it is simply not this check's business.
         assert!(preflight(&arriving(), SignedDataPolicy::Optional).is_settleable());
     }
 
@@ -840,10 +752,7 @@ mod tests {
 
     #[test]
     fn every_problem_is_reported_at_once_and_nothing_is_repaired() {
-        // A pre-flight that stopped at the first fault makes fixing a
-        // partner's export an N-round-trip conversation, and one that quietly
-        // repaired what it found would make the record payable and leave the
-        // disagreement in place.
+        // All faults are reported at once, and none is repaired.
         let mut broken = arriving();
         broken.total_energy = Number::new(dec("-1.000"));
         broken.cdr_token = token("NL-TNM-C00122045-X");
@@ -869,16 +778,14 @@ mod tests {
             );
         }
 
-        // …and the record that arrived is untouched.
+        // The record that arrived is untouched.
         assert_eq!(broken.total_energy.get(), dec("-1.000"));
         assert!(broken.charging_periods.is_empty());
     }
 
     #[test]
     fn ocpis_own_schema_rules_are_reported_rather_than_swallowed() {
-        // `ocpi-kit` decodes permissively on purpose — a peer that overruns a
-        // `string(45)` must not make a whole page undecodable — so the
-        // violation has to reach somebody, and this is where.
+        // `ocpi-kit` decodes permissively, so schema violations are reported here.
         let mut empty = arriving();
         empty.charging_periods.clear();
 

@@ -1,25 +1,19 @@
 # Single-host estate. Keep one writer per journal volume and terminate TLS for remote clients.
 name: emob
 
-# Probes and metrics (/livez, /readyz, /metrics) are on each container's 8180, published on 818x.
-# Merge shared variables into each environment explicitly because YAML merges are shallow.
+# Probes and metrics (/livez, /readyz, /metrics) are on each container's port 8180, published on 818x.
+# YAML merges are shallow, so each service merges the shared variables itself.
 x-env: &env
   EMOB_JOURNAL_DIR: /var/lib/emob
-  # Containers listen on their internal interface. Host port mappings set public reachability.
+  # Inside a container a daemon listens on every interface. The port mappings below decide who reaches it.
   EMOB_HTTP_BIND: 0.0.0.0:8080
   EMOB_OPS_BIND: 0.0.0.0:8180
   RUST_LOG: ${RUST_LOG:-info}
-  # The estate: one file, mounted read-only, every daemon reading its sections.
+  # The estate file, mounted read-only.
   EMOB_ESTATE: /etc/emob/estate.toml
-  # The secrets the estate names by variable. No defaults: a default secret is
-  # one every reader of this repository holds, and `:?` refuses to start the
-  # estate with a message rather than leave a container crash-looping.
+  # The secrets the estate names. None has a default: Compose refuses to start without them.
   EMOB_WEBHOOK_SECRET: ${EMOB_WEBHOOK_SECRET:?set EMOB_WEBHOOK_SECRET (whsec_<base64>) — the daemons sign what they hand each other}
   EMOB_SERVICE_TOKEN: ${EMOB_SERVICE_TOKEN:?set EMOB_SERVICE_TOKEN — csmsd presents it to empd}
-  EMOB_DESK_READ_TOKEN: ${EMOB_DESK_READ_TOKEN:?set the desk background read credential}
-  EMOB_FINANCE_TOKEN: ${EMOB_FINANCE_TOKEN:-}
-  EMOB_PRIVACY_TOKEN: ${EMOB_PRIVACY_TOKEN:-}
-  EMOB_OPERATOR_TOKEN: ${EMOB_OPERATOR_TOKEN:?set the named operator write credential}
   EMOB_PARTNER_DE_MSP_TOKEN_A: ${EMOB_PARTNER_DE_MSP_TOKEN_A:?set EMOB_PARTNER_DE_MSP_TOKEN_A — the Token A the demo partner registers with}
 
 x-daemon: &daemon
@@ -34,21 +28,20 @@ services:
     build: { context: .., dockerfile: deploy/Dockerfile, args: { DAEMON: csmsd } }
     environment:
       <<: *env
-      # The second socket has its own variable: the estate-wide one names the
-      # shell's address, and applying it to both would bind them to one port.
+      # The OCPP listener has its own variable: EMOB_HTTP_BIND is the HTTP address.
       CSMSD_BIND: 0.0.0.0:9000
-      # The key csmsd's journal is sealed under: its answers, CDRs and
-      # deliveries carry card UIDs (SR-048). `just dev-keys` prints one.
+      # Seals the journal, which holds card numbers. Back it up: without it the journal cannot be read.
       CSMSD_DATA_KEY: ${CSMSD_DATA_KEY:?set CSMSD_DATA_KEY — 32 random bytes, base64; `just dev-keys` prints a set}
-      # The Ed25519 seed csmsd signs its journal head with after every append
-      # (spec 008); a journal shorter than its signed head does not start.
+      # Signs the journal's head: a journal cut short does not start.
       CSMSD_SIGNING_KEY: ${CSMSD_SIGNING_KEY:?set CSMSD_SIGNING_KEY — 32 random bytes, base64; `just dev-keys` prints a set}
+      # What a site's sited signs in with; needed with a [[sites]] entry.
+      SITED_TOKEN: ${SITED_TOKEN:-}
     ports:
       - "127.0.0.1:8080:8080"   # the shell
       - "127.0.0.1:8180:8180"   # probes and metrics
       - "9000:9000"   # the OCPP WebSocket a station dials — wss://, profile 2
-    # The listener's certificate: a public bind without TLS refuses to start
-    # (SR-042). `just up` mints a throwaway one with `just dev-ca`.
+    # The OCPP listener's certificate: a public bind without TLS refuses to start. `just up` mints
+    # a throwaway one with `just dev-ca`; mount your own in production.
     volumes: [csmsd:/var/lib/emob, ./estate.compose.toml:/etc/emob/estate.toml:ro, ../target/dev-tls:/tls:ro]
 
   roamd:
@@ -57,10 +50,9 @@ services:
     build: { context: .., dockerfile: deploy/Dockerfile, args: { DAEMON: roamd } }
     environment:
       <<: *env
-      # Partners' tokens are digested and sealed under it (SR-044).
+      # Seals the journal and the partners' tokens.
       ROAMD_DATA_KEY: ${ROAMD_DATA_KEY:?set ROAMD_DATA_KEY — 32 random bytes, base64; `just dev-keys` prints a set}
-      # The Ed25519 seed roamd signs its journal head with after every append
-      # (spec 008); a journal shorter than its signed head does not start.
+      # Signs the journal's head: a journal cut short does not start.
       ROAMD_SIGNING_KEY: ${ROAMD_SIGNING_KEY:?set ROAMD_SIGNING_KEY — 32 random bytes, base64; `just dev-keys` prints a set}
     ports: ["127.0.0.1:8081:8080", "127.0.0.1:8181:8180"]
     volumes: [roamd:/var/lib/emob, ./estate.compose.toml:/etc/emob/estate.toml:ro]
@@ -71,14 +63,12 @@ services:
     build: { context: .., dockerfile: deploy/Dockerfile, args: { DAEMON: billd } }
     environment:
       <<: *env
-      # The CDRs it receives carry card UIDs, its invoices the debtor's name and
-      # IBAN (SR-087); a journal under another key refuses to start.
+      # Seals the journal, which holds card numbers, names and IBANs.
       BILLD_DATA_KEY: ${BILLD_DATA_KEY:?set BILLD_DATA_KEY — 32 random bytes, base64; `just dev-keys` prints a set}
-      # The Ed25519 seed billd signs its journal head with after every append
-      # (spec 008); a journal shorter than its signed head does not start.
+      # Signs the journal's head: a journal cut short does not start.
       BILLD_SIGNING_KEY: ${BILLD_SIGNING_KEY:?set BILLD_SIGNING_KEY — 32 random bytes, base64; `just dev-keys` prints a set}
-      # What billd signs its handover to the account system with, and the
-      # bearer of the holder and the feed. Both are the account system's alone.
+      # What billd signs its hand-over to the account system with, and the bearer it reads with.
+      # Both are the account system's alone.
       EMOB_KONTO_SIGNING_SECRET: ${EMOB_KONTO_SIGNING_SECRET:?set EMOB_KONTO_SIGNING_SECRET (whsec_<base64>) — the key konto knows emob's events by}
       EMOB_KONTO_PRODUCER_TOKEN: ${EMOB_KONTO_PRODUCER_TOKEN:?set EMOB_KONTO_PRODUCER_TOKEN — konto's producer token for emob}
     ports: ["127.0.0.1:8082:8080", "127.0.0.1:8182:8180"]
@@ -90,14 +80,11 @@ services:
     build: { context: .., dockerfile: deploy/Dockerfile, args: { DAEMON: empd } }
     environment:
       <<: *env
-      # The key token references are derived and UIDs sealed under (SR-046,
-      # SR-047). No default: a default key is one every reader of this
-      # repository holds — and destroying this one erases every UID empd ever
-      # journalled, which is the point.
+      # The customers' keys: a volume of its own, never in the journal's backup.
       EMPD_CUSTODY_DIR: /var/lib/emob-custody
+      # Seals the card numbers. Lost, no journalled card can be read again.
       EMPD_DATA_KEY: ${EMPD_DATA_KEY:?set EMPD_DATA_KEY — 32 random bytes, base64; `just dev-keys` prints a set}
-      # The Ed25519 seed empd signs its journal head with after every append
-      # (spec 008); a journal shorter than its signed head does not start.
+      # Signs the journal's head: a journal cut short does not start.
       EMPD_SIGNING_KEY: ${EMPD_SIGNING_KEY:?set EMPD_SIGNING_KEY — 32 random bytes, base64; `just dev-keys` prints a set}
     ports: ["127.0.0.1:8083:8080", "127.0.0.1:8183:8180"]
     volumes: [empd:/var/lib/emob, empd-custody:/var/lib/emob-custody, ./estate.compose.toml:/etc/emob/estate.toml:ro]
@@ -108,11 +95,9 @@ services:
     build: { context: .., dockerfile: deploy/Dockerfile, args: { DAEMON: poid } }
     environment:
       <<: *env
-      # The Ed25519 seed poid signs its journal head with after every append
-      # (spec 008); a journal shorter than its signed head does not start.
+      # Signs the journal's head: a journal cut short does not start.
       POID_SIGNING_KEY: ${POID_SIGNING_KEY:?set POID_SIGNING_KEY — 32 random bytes, base64; `just dev-keys` prints a set}
-      # The identifier the Mobilithek issued this operator; poid refuses to
-      # start without one (spec 012).
+      # The identifier the Mobilithek issued to this operator.
       POID_NAP_IDENTIFIER: ${POID_NAP_IDENTIFIER:?set POID_NAP_IDENTIFIER — the national access point identifier; `just dev-keys` prints DE-NAP-DEV}
     ports: ["127.0.0.1:8084:8080", "127.0.0.1:8184:8180"]
     volumes: [poid:/var/lib/emob, ./estate.compose.toml:/etc/emob/estate.toml:ro]
@@ -128,19 +113,35 @@ services:
     <<: *daemon
     image: ${REGISTRY:-ghcr.io/hupe1980}/emob-agentd:${VERSION:-dev}
     build: { context: .., dockerfile: deploy/Dockerfile, args: { DAEMON: agentd } }
+    environment:
+      <<: *env
+      # Signs the journal's head: a journal cut short does not start.
+      AGENTD_SIGNING_KEY: ${AGENTD_SIGNING_KEY:?set AGENTD_SIGNING_KEY — 32 random bytes, base64; `just dev-keys` prints a set}
+      # The agents' client secrets at the provider `[staff.sign_in]` names. The
+      # placeholders open nothing: no provider knows them.
+      STATION_RECOVERY_CLIENT_SECRET: ${STATION_RECOVERY_CLIENT_SECRET:-not-yet-named}
+      EVIDENCE_TRIAGE_CLIENT_SECRET: ${EVIDENCE_TRIAGE_CLIENT_SECRET:-not-yet-named}
+      TARIFF_REVIEW_CLIENT_SECRET: ${TARIFF_REVIEW_CLIENT_SECRET:-not-yet-named}
+      COMPLIANCE_SWEEP_CLIENT_SECRET: ${COMPLIANCE_SWEEP_CLIENT_SECRET:-not-yet-named}
+      INVOICE_CORRECTION_CLIENT_SECRET: ${INVOICE_CORRECTION_CLIENT_SECRET:-not-yet-named}
+      # The keys the two agents that act sign their commands with, once the estate names them.
+      STATION_RECOVERY_SIGNING_KEY: ${STATION_RECOVERY_SIGNING_KEY:-}
+      INVOICE_CORRECTION_SIGNING_KEY: ${INVOICE_CORRECTION_SIGNING_KEY:-}
     ports: ["127.0.0.1:8086:8080", "127.0.0.1:8186:8180"]
     volumes: [agentd:/var/lib/emob, ./estate.compose.toml:/etc/emob/estate.toml:ro]
 
-  # The operator's page. It reads the others' read models and keeps one thing:
-  # the witness file — every journal head it read, so a journal cut short or
-  # restored from an older backup is an alarm on Heute (spec 008). On its own
-  # volume, which none of the daemons it watches can reach. Open
-  # http://localhost:8088/ with any user name and $EMOB_OPERATOR_TOKEN as the
-  # password.
+  # The operator desk, on http://localhost:8088/. Its volume holds the witness file, every journal
+  # head it read, out of reach of the daemons it watches.
   deskd:
     <<: *daemon
     image: ${REGISTRY:-ghcr.io/hupe1980}/emob-deskd:${VERSION:-dev}
     build: { context: .., dockerfile: deploy/Dockerfile, args: { DAEMON: deskd } }
+    environment:
+      <<: *env
+      # The desk's client secret at the identity provider `[staff.sign_in]`
+      # names. The placeholder opens nothing: no provider knows it.
+      EMOB_DESK_CLIENT_SECRET: ${EMOB_DESK_CLIENT_SECRET:-not-yet-named}
+      SITED_TOKEN: ${SITED_TOKEN:-}
     ports: ["127.0.0.1:8088:8080", "127.0.0.1:8188:8180"]
     volumes: [deskd:/var/lib/emob, ./estate.compose.toml:/etc/emob/estate.toml:ro]
 
@@ -157,20 +158,25 @@ services:
     ports: ["127.0.0.1:8089:8080", "127.0.0.1:8189:8180"]
     volumes: [./estate.compose.toml:/etc/emob/estate.toml:ro]
 
-  # The one that is not deployed with the others. `sited` runs **at a site**,
-  # beside the connection point, because `[LPC-912]` puts a site into its
-  # failsafe when the Energy Guard goes quiet and a controller behind a broken
-  # WAN link is a site held at 4.2 kW because this process could not be reached.
-  # It is here so the estate can be brought up whole for a demonstration, and
-  # that is the only reason.
+  # One per site, at the site, so it does not start with the others. With a [[sites]] entry in the
+  # estate (certificate and key under /var/lib/emob, token_env = "SITED_TOKEN"):
+  #   docker compose -f deploy/compose.yaml run --rm sited identity
+  #   docker compose -f deploy/compose.yaml --profile site up -d sited
   sited:
     <<: *daemon
     image: ${REGISTRY:-ghcr.io/hupe1980}/emob-sited:${VERSION:-dev}
     build: { context: .., dockerfile: deploy/Dockerfile, args: { DAEMON: sited } }
-    # No SHIP port: the session `[LPC §3.3]` prescribes is a socket a
-    # deployment supplies, and this daemon does not open one yet (M12). A
-    # mapping here would be a port with nothing behind it.
-    ports: ["127.0.0.1:8087:8080", "127.0.0.1:8187:8180"]
+    profiles: [site]
+    environment:
+      <<: *env
+      SITED_TOKEN: ${SITED_TOKEN:-}
+      SITED_SITE: ${SITED_SITE:-}
+      # Signs the journal's head: a journal cut short does not start.
+      SITED_SIGNING_KEY: ${SITED_SIGNING_KEY:-}
+    ports:
+      - "127.0.0.1:8087:8080"
+      - "127.0.0.1:8187:8180"
+      - "4712:4712"   # the EEBUS session the control box dials
     volumes: [sited:/var/lib/emob, ./estate.compose.toml:/etc/emob/estate.toml:ro]
 
 volumes:

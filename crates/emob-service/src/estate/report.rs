@@ -1,6 +1,5 @@
-//! A refused estate, reported the way `rustc` reports a refused program: what
-//! is wrong, where, the line itself with the place marked, and what would be
-//! valid (spec 012, design rule 9).
+//! A refused estate, reported the way `rustc` reports a refused program: what is wrong,
+//! where, the line itself with the place marked, and what would be valid.
 //!
 //! ```text
 //! error: unknown field `evse_id`

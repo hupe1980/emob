@@ -32,7 +32,6 @@
     "state": {
       "enum": [
         "activated",
-        "first-used",
         "blocked",
         "unblocked",
         "ended"

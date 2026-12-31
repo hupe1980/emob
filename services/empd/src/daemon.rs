@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context as _, Result};
-use emob_service::estate::{ContractSeed, Env, Operator, Parties, Services};
+use emob_service::estate::{ContractSeed, Env, Parties, Services, Staff};
 use emob_service::head::{self, SigningKey};
 use emob_service::journal::{Journal as _, Store};
 use emob_service::vault::DataKey;
@@ -18,9 +18,9 @@ use crate::{Book, Empd};
 /// The probe `/readyz` names while it waits.
 pub const CONTRACTS: &str = "contracts";
 
-/// The variable holding the data key token references are derived and UIDs
-/// sealed under (SR-046, SR-047): 32 random bytes, base64. Destroying it erases
-/// every UID the journal holds without breaking the chain.
+/// The variable holding the data key token references are derived and UIDs sealed under:
+/// 32 random bytes, base64. Destroying it erases every UID the journal holds without
+/// breaking the chain.
 pub const DATA_KEY: &str = "EMPD_DATA_KEY";
 
 /// How often owed erasure events and answers are sent, in seconds.
@@ -54,9 +54,9 @@ pub struct Estate {
     /// Public retail selections for signed agreements.
     #[serde(default)]
     pub public_plans: Vec<emob_service::estate::PublicPlan>,
-    /// Who may read the read model.
+    /// Where the staff sign in, and what each role lets them do.
     #[serde(default)]
-    pub operators: Vec<Operator>,
+    pub staff: Option<Staff>,
     /// The service token `csmsd` presents.
     pub services: Services,
     /// Systems outside the estate that receive events.
@@ -96,8 +96,8 @@ pub struct Options {
     pub identity: Identity,
 }
 
-/// The journal `empd` keeps: a file whose head is signed after every append, so
-/// a copy cut short by a restored backup or an edit refuses to start (SR-096).
+/// The journal `empd` keeps: a file whose head is signed after every append, so a copy
+/// cut short by a restored backup or an edit refuses to start.
 pub type Journal = Store;
 
 /// An `empd` that is running.
@@ -157,8 +157,9 @@ pub async fn run_with_clock(options: Options, clock: emob_service::Clock) -> Res
         identity,
     } = options;
     let key = emob_service::vault::DataKey::from_env(DATA_KEY, &env)?;
-    let operators = emob_service::estate::operator_tokens(&estate.operators, &env)?;
-    let service = emob_service::estate::service_credential(&estate.services, &env, &operators)?;
+    let operators =
+        emob_service::Operators::of(estate.staff.as_ref(), emob_service::system_clock())?;
+    let service = emob_service::estate::service_credential(&estate.services, &env)?;
 
     let catalog = Arc::new(crate::enrol::Catalog::from_estate(&estate)?);
     let Erasures {
@@ -176,7 +177,10 @@ pub async fn run_with_clock(options: Options, clock: emob_service::Clock) -> Res
     let provider = attach_custody(provider, &file, &custody_dir)?;
     let sign_in = estate.portal.as_ref().map(|portal| &portal.sign_in);
     if let Some(sign_in) = sign_in {
-        sign_in.validate()?;
+        sign_in.validate("portal.sign_in")?;
+        if let Some(staff) = &estate.staff {
+            staff.apart_from(sign_in)?;
+        }
     }
     let identity_provider = sign_in.map(|s| Arc::new(emob_service::oidc::Provider::new(s)));
     let mut book = Book::open(provider, file).context("folding empd's journal")?;
@@ -216,8 +220,9 @@ pub async fn run_with_clock(options: Options, clock: emob_service::Clock) -> Res
         },
         operators.clone(),
     )
-    .merge(emob_service::serve::operator_only(
+    .merge(emob_service::serve::head_only(
         head::router("empd", latest),
+        Token::new(service.expose()),
         operators,
     ));
     let bound = emob_service::serve::Listeners::bind(http, ops).await?;
@@ -241,7 +246,7 @@ pub async fn run_with_clock(options: Options, clock: emob_service::Clock) -> Res
     })
 }
 
-/// What the erasure seam needs from the estate (spec 045).
+/// What the erasure seam needs from the estate.
 struct Erasures {
     announcer: Option<Arc<crate::announce::Announcer>>,
     senders: Vec<crate::roles::Sending>,

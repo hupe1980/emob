@@ -1,12 +1,10 @@
 //! The role events `empd` sends and the role contracts it receives.
 //!
-//! Four facts `empd` states follow a contract of the Open Utility Stack rather
-//! than an emob schema. Their types are emob's (`de.emob.*`); their
-//! `dataschema` is the contract's URN. They are declared here, by their
-//! sender, and not in the published catalogue ([`emob_events::ALL`]), which
-//! holds only types whose schema emob publishes. The contracts are bundled from
-//! `schemas/contracts/`, vendored unchanged from the umbrella, so the tests
-//! measure against text emob did not write.
+//! Their types are emob's (`de.emob.*`); their `dataschema` is the URN of a contract of
+//! the Open Utility Stack. They are declared here, by their sender, and not in the
+//! published catalogue ([`emob_events::ALL`]), which holds only types whose schema emob
+//! publishes. The contracts are bundled from `schemas/contracts/`, vendored unchanged
+//! from the umbrella.
 //!
 //! `[[senders]]` is checked here too: only `empd` receives role contracts.
 
@@ -118,9 +116,9 @@ pub const CONTRACTS: &[(&str, &str)] = &[
     ),
 ];
 
-/// A validator for `dataschema`, a role contract or one of emob's own
-/// schemas, by its `$id` (`…erasure:1:confirmation` names a definition with
-/// its own `$id` inside its profile, D-025).
+/// A validator for `dataschema`, a role contract or one of emob's own schemas, by its
+/// `$id` (`…erasure:1:confirmation` names a definition with its own `$id` inside its
+/// profile).
 ///
 /// # Panics
 ///

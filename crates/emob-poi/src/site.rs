@@ -1,17 +1,13 @@
 //! The infrastructure a register holds: sites, stations, points, connectors.
 //!
-//! The shape is the DATEX II profile's, because that is the shape the duty is
-//! written in. `[DATEX-II-Profil]` nests an `EnergyInfrastructureSite` — a place
-//! a driver navigates to — around `EnergyInfrastructureStation`s, each of which
-//! holds `RefillPoint`s, each of which offers `Connector`s. Four levels for what
-//! a price list calls "a charger" is not over-modelling: the site is what a map
-//! pin is, the station is what a grid connection and an `totalMaximumPower` are,
-//! the point is what an EVSE id and a session are, and the connector is what a
-//! cable fits.
+//! The four levels are the DATEX II profile's `[DATEX-II-Profil]`: an
+//! `EnergyInfrastructureSite` is the place a driver navigates to, an
+//! `EnergyInfrastructureStation` has a grid connection and a `totalMaximumPower`, a
+//! `RefillPoint` has an EVSE id and serves a session, and a `Connector` is what the cable
+//! fits.
 //!
-//! Everything here is *static* data in the sense of `[AFIR Art. 20(2)(a)–(b)]` —
-//! facts that change when somebody sends an engineer, not when somebody plugs
-//! in. What changes on a minute's notice is [`crate::status`].
+//! This is the static data of `[AFIR Art. 20(2)(a)–(b)]`. The dynamic part is
+//! [`crate::status`].
 
 pub use emob_core::ConnectorType;
 
@@ -23,15 +19,12 @@ use crate::status::Lifecycle;
 
 /// The identity of a published object, as the profile addresses it.
 ///
-/// Every facility in a DATEX II publication carries an `idG` and a `versionG`,
-/// and the **status** publication addresses objects by both `[DATEX-II-Profil]`.
-/// So a version is not decoration: it is half of the address a dynamic update is
-/// delivered to, and bumping one without republishing the table is how a feed
-/// goes dark. [`crate::feed`] is where that is checked.
+/// A status publication addresses objects by both `idG` and `versionG`
+/// `[DATEX-II-Profil]`, so publish the table again after raising a version;
+/// [`crate::feed`] checks that.
 ///
-/// The profile types `versionG` as a string and every published example writes a
-/// decimal integer in it. It is a `u32` here because the one thing a version has
-/// to do is order, and `"10" < "9"` is true of strings.
+/// The profile types `versionG` as a string. It is a `u32` here because versions are
+/// ordered, and `"10" < "9"` as strings.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Facility {
     /// The stable identity. The profile's examples use UUIDs; anything stable
@@ -58,11 +51,10 @@ impl Facility {
     }
 }
 
-/// A point on the earth, in WGS 84.
+/// A point on the earth, in WGS 84, as exact decimals.
 ///
-/// Exact decimals, as OCPI carries them. The DATEX II profile types a
-/// coordinate as `Float`, which keeps about seven significant digits:
-/// `50.779599` leaves the feed as `50.7796`, 0.1 m away.
+/// The DATEX II profile types a coordinate as `Float` with about seven significant
+/// digits: `50.779599` leaves the feed as `50.7796`, 0.1 m away.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Coordinates {
     /// Degrees north.
@@ -91,11 +83,8 @@ pub struct Address {
 pub struct Connector {
     /// Which interface.
     pub kind: ConnectorType,
-    /// The most this socket can deliver, in kW.
-    ///
-    /// The profile carries `maxPowerAtSocket` in **watts**; kW is what a
-    /// datasheet, a tariff and `[AFIR Art. 5(4)]`'s 50 kW threshold are written
-    /// in, so the conversion happens once, at the wire.
+    /// The most this socket can deliver, in kW. The profile's `maxPowerAtSocket` is in
+    /// **watts** and converted on writing.
     pub max_power_kw: Decimal,
 }
 
@@ -107,11 +96,8 @@ impl Connector {
     }
 }
 
-/// One charging point: what has an EVSE id, and what a session happens at.
-///
-/// A point may offer several connectors and can serve **one** vehicle at a
-/// time — which is what makes it the unit AFIR counts, prices and reports
-/// availability for.
+/// One charging point: it has an EVSE id and serves one vehicle at a time, whatever the
+/// number of its connectors. AFIR counts, prices and reports availability per point.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChargingPoint {
     /// Operator declaration that the electricity supplied is 100% renewable.
@@ -135,12 +121,8 @@ pub struct ChargingPoint {
 }
 
 impl ChargingPoint {
-    /// A point with one connector, operating, taking cards.
-    ///
-    /// The defaults are the compliant ones on purpose: `[AFIR Art. 5(1)]`
-    /// requires ad-hoc payment at every publicly accessible point, and a
-    /// constructor whose easy path is the non-compliant one is a constructor
-    /// that produces non-compliant fleets.
+    /// A point with one connector, operating, taking cards: ad-hoc payment is required at
+    /// every publicly accessible point `[AFIR Art. 5(1)]`.
     #[must_use]
     pub fn new(facility: Facility, evse_id: EvseId, connector: Connector) -> Self {
         Self {
@@ -160,52 +142,27 @@ impl ChargingPoint {
         }
     }
 
-    /// The status this point may publish, checked against **its own** register
-    /// entry.
-    ///
-    /// The only way to build a [`Report`](crate::status::Report), and it lives
-    /// here rather than on that type because the lifecycle is a fact about a
-    /// point (D217).
+    /// The status this point may publish, checked against its own register entry. The
+    /// only way to build a [`Report`](crate::status::Report).
     ///
     /// # Errors
     ///
-    /// [`PoiError::StatusContradictsRegister`] for a status the register
-    /// forbids: a decommissioned point published as `available` is a driver
-    /// sent to a concrete pad.
+    /// [`PoiError::StatusContradictsRegister`] for a status the register forbids, such as
+    /// `available` for a decommissioned point.
     pub fn report(&self, status: crate::status::PointStatus) -> Result<crate::status::Report> {
         crate::status::Report::checked(&self.facility.id, self.lifecycle, status)
     }
 
-    /// The compliance profile of this point, as far as the **inventory** knows
-    /// it.
+    /// The compliance profile of this point, as far as the inventory knows it: the
+    /// identifier, the current, the power, the interfaces, how a driver without a
+    /// contract pays, which vehicle-communication generations the point speaks, and
+    /// whether the register says it is live.
     ///
-    /// # The seam this closes
-    ///
-    /// [`emob_core::ChargePointProfile`]'s own documentation has always said
-    /// that "`emob-poi` builds it from the OCPI model", and no such function
-    /// existed: every field of every profile the calendar judged was typed in
-    /// by a caller. That is the workspace's third rule — *a check fed by a
-    /// caller is not a check* — at the largest scale it occurs in. A point
-    /// whose connectors are `[AFIR Anh. II 1.1]`'s subject is published to the
-    /// national access point out of `self.connectors`, and was judged out of
-    /// whatever a compliance report happened to be handed.
-    ///
-    /// So the facts the inventory holds come from the inventory: the
-    /// identifier, the current, the power, **the interfaces**, how a driver
-    /// with no contract pays, which vehicle-communication generations the point
-    /// speaks, and whether the register says it is live.
-    ///
-    /// # What it cannot answer, and does not pretend to
-    ///
-    /// Everything else is left at [`ChargePointProfile::bare`](emob_core::ChargePointProfile::bare)'s value for the
-    /// caller to state — the notice dates, the metering posture, the price
-    /// indication, the ownership arrangement. Those live in a register export,
-    /// a type approval and a contract, and a bridge that guessed them would put
-    /// the fault this function exists to remove one layer further in.
-    ///
-    /// `commissioned_on` is an argument for the same reason: a location model
-    /// says a point is operating, not since when, and `[LSV26 §4(1) Nr. 1]`'s
-    /// deadline runs from a date.
+    /// Everything else keeps the value of
+    /// [`ChargePointProfile::bare`](emob_core::ChargePointProfile::bare) for the caller
+    /// to state: the notice dates, the metering, the price indication, the ownership
+    /// arrangement. `commissioned_on` is an argument because a location model does not
+    /// know it and `[LSV26 §4(1) Nr. 1]`'s deadline runs from it.
     ///
     /// ```
     /// use emob_poi::{ChargingPoint, Connector, ConnectorType, Facility};
@@ -243,10 +200,8 @@ impl ChargingPoint {
         profile.current_type = self.current_type;
         profile.rated_power_kw = self.max_power_kw;
         profile.connectors = self.connectors.iter().map(|c| c.kind).collect();
-        // IEC 61851-1 Mode 2 — an ordinary socket with an in-cable control box
-        // — is what a point offering *only* domestic sockets is, and it is the
-        // applicability limb of `[DA-656 Anh. 2.1.3]`. Read off the interfaces
-        // rather than taken as a flag, for the same reason as the rest.
+        // A point offering only domestic sockets is IEC 61851-1 Mode 2, which
+        // `[DA-656 Anh. 2.1.3]` treats separately.
         profile.domestic_socket = !self.connectors.is_empty()
             && self
                 .connectors
@@ -264,11 +219,9 @@ impl ChargingPoint {
         profile
     }
 
-    /// Whether `[AFIR Art. 5]` treats this point as a fast one.
-    ///
-    /// The threshold the article turns on twice: at 50 kW and above the ad-hoc
-    /// price must be based on a price per kWh, and a QR code stops satisfying
-    /// the payment duty.
+    /// Whether `[AFIR Art. 5]` treats this point as a fast one: from 50 kW the ad-hoc
+    /// price must be based on a price per kWh, and a QR code does not satisfy the payment
+    /// duty.
     #[must_use]
     pub fn is_at_least_50_kw(&self) -> bool {
         self.max_power_kw >= Decimal::from(50)
@@ -285,27 +238,19 @@ pub struct Station {
     pub operator: PartyId,
     /// The most the station can deliver across all its points at once, in kW.
     ///
-    /// Stored rather than derived, because load management makes it genuinely
-    /// independent: two 150 kW points behind a 200 kW connection is the normal
-    /// case, not a mistake. What it may *not* be is outside the interval the
-    /// points themselves define, which [`Station::check`] enforces.
+    /// Stated, not derived, because of load management: two 150 kW points may share a 200
+    /// kW connection. [`Station::check`] bounds it.
     pub total_max_power_kw: Decimal,
     /// The points, in the order they should be published.
     pub points: Vec<ChargingPoint>,
-    /// Whether somebody is on site to help.
-    ///
-    /// `serviceType` is required on every station `[DATEX-II-Profil]`, and the
-    /// profile has two answers: `unattended` and `physicalAttendance`. A public
-    /// charge point is the first unless the operator says otherwise — a
-    /// charging hub with a lounge, a fuel station's forecourt.
+    /// Whether staff are on site to help. The required `serviceType` `[DATEX-II-Profil]`
+    /// is `unattended` or `physicalAttendance`.
     pub staffed: bool,
 }
 
 impl Station {
-    /// A station holding points, rated at their sum.
-    ///
-    /// The sum is the answer for a station with no load management, which is
-    /// the case a caller who has not thought about it is in.
+    /// A station holding points, rated at their sum: right for a station with no load
+    /// management.
     #[must_use]
     pub fn new(facility: Facility, operator: PartyId, points: Vec<ChargingPoint>) -> Self {
         let total_max_power_kw = points.iter().map(|point| point.max_power_kw).sum();
@@ -322,11 +267,9 @@ impl Station {
     ///
     /// # Errors
     ///
-    /// [`PoiError::TotalPowerBelowPoint`] when the published total is less than
-    /// one of its own outlets can deliver, and
-    /// [`PoiError::TotalPowerAboveSum`] when it exceeds what they can deliver
-    /// together. Both are documents a schema validator accepts and a route
-    /// planner acts on.
+    /// [`PoiError::TotalPowerBelowPoint`] when the published total is less than one of
+    /// its own outlets can deliver, and [`PoiError::TotalPowerAboveSum`] when it exceeds
+    /// what they can deliver together.
     pub fn check(&self) -> Result<()> {
         let Some(largest) = self.points.iter().map(|point| point.max_power_kw).max() else {
             return Ok(());
@@ -361,17 +304,12 @@ pub struct Site {
     pub coordinates: Coordinates,
     /// The postal address.
     pub address: Address,
-    /// The zone the site's wall clock runs on.
+    /// The zone the site's wall clock runs on, mandatory in a Location
+    /// `[OCPI 2.3.0 §mod_locations_location_object]` and carried as
+    /// `FacilityLocation.timeZone` `[DATEX-II-Profil]`.
     ///
-    /// Where every local time about this site is read: the daily window a
-    /// time-restricted price applies in, the opening hours, and — the reason it
-    /// is not optional — the zone `[OCPI 2.3.0 §mod_locations_location_object]`
-    /// makes a mandatory field of a Location and
-    /// `[DATEX-II-Profil]` carries as `FacilityLocation.timeZone`.
-    ///
-    /// A tariff offered at this site states the same zone
-    /// (`emob_tariff::Tariff::time_zone`); a tariff that states a different one
-    /// prices a night rate at hours this site never sees.
+    /// A tariff offered here has to state the same zone
+    /// (`emob_tariff::Tariff::time_zone`).
     pub time_zone: TimeZone,
     /// The stations on it.
     pub stations: Vec<Station>,
@@ -498,11 +436,8 @@ mod tests {
 
     #[test]
     fn coordinates_keep_the_precision_they_arrived_with() {
-        // Six decimals is about 0.1 m — one bay of a car park. This exact
-        // latitude is the profile's own published example, and the binary
-        // double nearest to it is 50.779598999999997488430381035: a `f64` round
-        // trip moves the site, and moves it by a different amount at every
-        // latitude, which is why the whole model is exact decimal.
+        // Six decimals is about 0.1 m. This latitude is the profile's own example, and
+        // the nearest binary double is 50.779598999999997488430381035.
         let latitude = Decimal::from_str_exact("50.779599").unwrap();
         assert_eq!(latitude.to_string(), "50.779599");
         assert_eq!(latitude.scale(), 6);
@@ -512,10 +447,8 @@ mod tests {
     fn the_profile_the_calendar_judges_comes_off_the_inventory() {
         use emob_core::obligation::{ObligationId, Status, assess};
 
-        // One inventory, two audiences: the same connector list that reaches
-        // the national access point is the one `[AFIR Anh. II 1.2]` is judged
-        // against. Before this bridge existed the second one was whatever a
-        // report was handed.
+        // The connectors that reach the national access point are the ones
+        // `[AFIR Anh. II 1.2]` is judged against.
         let mut post = point("p1", "DE*ABC*E00001", 150);
         let on = time::macros::date!(2026 - 06 - 01);
         let commissioned = time::macros::date!(2025 - 01 - 01);

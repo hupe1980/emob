@@ -1,9 +1,5 @@
-//! What can be wrong at the seam.
-//!
-//! Every variant names the layer it failed at, because the layers are nested
-//! three deep and "the session will not bill" is the same sentence whether the
-//! base64 was truncated, the record was tampered with, or the station is
-//! configured for a format nobody here reads.
+//! What can be wrong at the seam. Every variant names the layer it failed at: transport
+//! encoding, signed record, or session.
 
 use emob_session::{MeterError, SessionError};
 
@@ -11,12 +7,8 @@ use emob_session::{MeterError, SessionError};
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum SeamError {
-    /// The station encodes its signed values in a format this crate does not
-    /// read.
-    ///
-    /// Named rather than swallowed: a fleet configured for EDL needs a
-    /// different verifier, and telling its operator that is a different message
-    /// from telling them a session did not verify.
+    /// The station encodes its signed values in a format this crate does not read, such as EDL. Its
+    /// operator needs a different verifier.
     #[error(
         "signed meter values encoded as {encoding_method} need a verifier this crate does not have; it reads OCMF"
     )]
@@ -41,14 +33,10 @@ pub enum SeamError {
 
     /// A transaction carried no signed meter value at all.
     ///
-    /// **The seam rule, as an error.** OCPP's own numeric fields — `meterStart`,
-    /// `meterStop`, `SampledValue.value` — are telemetry: they arrive as
-    /// floating point in every ledger that carries them, and the OCA's own
-    /// example message shows `meterStop` reporting the *lifetime* register
-    /// while the transaction's own signed difference is three orders of
-    /// magnitude smaller. There is no repair for a transaction without signed
-    /// values, only a different question: whether this jurisdiction lets an
-    /// unsigned value be billed at all `[MessEG §33]`.
+    /// OCPP's numeric fields (`meterStart`, `meterStop`, `SampledValue.value`) are telemetry and
+    /// are never billed: in the OCA's own example `meterStop` is the meter's *lifetime* register.
+    /// Whether a session without signed values can be billed at all depends on the jurisdiction
+    /// `[MessEG §33]`.
     #[error(
         "transaction {transaction_id} carries no signed meter value: OCPP's own numeric fields are telemetry, and a kilowatt-hour nothing signed is not one this chain will bill [MessEG §33]"
     )]
@@ -73,11 +61,8 @@ pub enum SeamError {
 
     /// The signed records do not form a coherent meter series.
     ///
-    /// Kept apart from [`Self::Session`] because the two fail for different
-    /// reasons and only one of them is the station's fault: a register that
-    /// ran backwards between two *signed* records is a metrology incident, and
-    /// an illegal state transition is a CSMS that lost track of its own
-    /// transaction.
+    /// Separate from [`Self::Session`]: a register that ran backwards between two *signed* records
+    /// is a fault of the meter, an illegal state transition one of the CSMS.
     #[error(transparent)]
     Meter(#[from] MeterError),
 
@@ -85,14 +70,9 @@ pub enum SeamError {
     #[error(transparent)]
     Session(#[from] SessionError),
 
-    /// A tariff states something OCPP 2.1's tariff object cannot, and dropping
-    /// it would widen the price at the station.
-    ///
-    /// A refusal rather than a note, and the rule is the roaming edge's: a note
-    /// attached to a number the receiver is entitled to read at face value is
-    /// not something the receiver can act on. Where the loss is merely visible —
-    /// a block size, a version's expiry — the crossing notes it and carries the
-    /// tariff.
+    /// A tariff states something OCPP 2.1's tariff object cannot, and dropping it would widen the
+    /// price at the station. A loss that changes no price, such as a block size or a version's
+    /// expiry, is a note instead.
     #[error("this tariff does not cross onto OCPP 2.1 at {pointer}: {reason}")]
     TariffNotCarriedByOcpp {
         /// JSON Pointer into the OCPP tariff the station would have read.
@@ -103,11 +83,8 @@ pub enum SeamError {
 
     /// A figure outside what OCPP-J's decimal can carry.
     ///
-    /// `ocpp-kit`'s `Decimal` is a 64-bit mantissa at a scale of at most
-    /// eighteen — the JSON number OCPP actually sends, kept exact rather than
-    /// rounded through an `f64`. A value wider than that is refused rather than
-    /// truncated, because a truncated price is a price the station charges and
-    /// the tariff does not.
+    /// `ocpp-kit`'s `Decimal` is a 64-bit mantissa at a scale of at most eighteen. A wider value is
+    /// refused, because a truncated price is not the tariff's price.
     #[error("{value} is outside what an OCPP decimal can carry (field {pointer})")]
     UnrepresentableDecimal {
         /// JSON Pointer to the field it would have gone in.

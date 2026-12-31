@@ -1,44 +1,16 @@
 //! Checked against the Mobilithek's own published reference instances.
 //!
-//! `[DATEX-II-Profil]` ships two example documents with the profile — one per
-//! publication — and they are the only artefact in this domain that says what a
-//! conformant message actually *looks* like. The release does carry JSON
-//! Schemas beside them, and they are the better authority on **which attributes
-//! exist**; what they cannot show is the nesting a real message uses, and a
-//! producer that guesses at that produces a document a consumer skips rather
-//! than rejects. So the instance anchors the shape and the schema attests the
-//! leaves it does not happen to exercise — see [`ATTESTED_BY_DICTIONARY`].
+//! `[DATEX-II-Profil]` ships one example document per publication. `TABLE_PATHS` and
+//! `STATUS_PATHS` are the complete set of JSON paths in
+//! `EnergyInfrastructureTablePublication_rev2.json` and
+//! `EnergyInfrastructureStatusPublication_rev2.json`, with array indices collapsed to
+//! `[]`. **Every path this crate emits has to be one of them**, which finds a misspelled
+//! key or a wrong nesting. The converse is not asserted: the examples carry more than
+//! AFIR requires.
 //!
-//! So the reference is what this crate is tested against, not a fixture written
-//! here. `TABLE_PATHS` and `STATUS_PATHS` below are the complete set of JSON
-//! paths in `EnergyInfrastructureTablePublication_rev2.json` and
-//! `EnergyInfrastructureStatusPublication_rev2.json` — derived mechanically,
-//! with array indices collapsed to `[]` so a path names a *shape* rather than
-//! an occurrence.
-//!
-//! The proposition: **every path this crate emits is a path the reference
-//! instance also contains.** A misspelled key, a level of nesting too few, an
-//! attribute hung on the wrong class — all of them fail here, at the one place
-//! where being wrong is otherwise silent.
-//!
-//! The converse is deliberately *not* asserted. The reference exercises far
-//! more of the profile than AFIR obliges — amenities, supplemental equipment,
-//! reservation windows, planned statuses. Publishing what is obliged and no
-//! more is a choice, and a test demanding the whole example would be a test
-//! demanding the choice be a different one.
-//!
-//! # Where the instance is not the profile
-//!
-//! The example instance is not exhaustive either: it exercises a *sample* of
-//! the attributes the dictionary defines. So a handful of the attributes this
-//! crate writes are attested by the **dictionary** rather than by the example —
-//! `Dictionary_DATEX_II_Profil_EnergyInfrastructureTable_01-00-00.pdf`, which
-//! lists every class, attribute and multiplicity in the profile.
-//!
-//! [`ATTESTED_BY_DICTIONARY`] is that list, and it is short on purpose: each
-//! entry is a place where the instance could not be the evidence, so each one
-//! names the class it belongs to. Anything not in the instance and not in this
-//! list is a mistake.
+//! The examples do not use every attribute. [`ATTESTED_BY_DICTIONARY`] lists those this
+//! crate writes and only
+//! `Dictionary_DATEX_II_Profil_EnergyInfrastructureTable_01-00-00.pdf` attests.
 //!
 //! Retrieval: <https://github.com/MobilithekDE/AFIR-DATEX-II-Recharging-Profil>,
 //! `Releases/Version 01-00-00/Schema und Beispiele`, revision 2 of 10.04.2026.
@@ -58,11 +30,8 @@ use rust_decimal::Decimal;
 
 include!("profile/reference_paths.rs");
 
-/// Attributes the dictionary defines and the example instance does not use.
-///
-/// Every one is `0..1` or `0..*` on a class the instance does populate, so the
-/// nesting is anchored by the example and only the leaf is anchored by the
-/// dictionary:
+/// Attributes the dictionary defines and the example instance does not use. Each is
+/// `0..1` or `0..*` on a class the instance does populate.
 ///
 /// | Attribute | Class | Multiplicity |
 /// |---|---|---|
@@ -73,10 +42,6 @@ include!("profile/reference_paths.rs");
 /// | `maximumDeliveryFee` | `EnergyRate` | `0..1` `AfirFacilities.AmountOfMoney` |
 /// | `combinationWithParkingFee` | `EnergyRate` | `0..1` `Common.Boolean` |
 /// | `timeZone` | `FacilityLocation` | `0..1` `AfirFacilities.TimeZone` |
-///
-/// The last one is the profile's only acknowledgement that parking might be
-/// priced at all — see `emob_poi::rate` for why that matters more than its
-/// multiplicity suggests.
 const ATTESTED_BY_DICTIONARY: &[&str] = &[
     "/name",
     "/name/values",
@@ -91,23 +56,18 @@ const ATTESTED_BY_DICTIONARY: &[&str] = &[
     "/energyRate[]/maximumDeliveryFee",
     "/energyRate[]/minimumDeliveryFee",
     "/energyRate[]/combinationWithParkingFee",
-    // A tiered tariff's bands. `timeBasedApplicability/fromMinute` is in the
-    // instance; the rest are attested by the release's own JSON Schema —
-    // `DATEXII_3_AfirEnergyInfrastructure.json`, where `EnergyPrice` declares
-    // both applicabilities and each declares its two `NonNegativeInteger`
-    // bounds. That file is a stronger contract than the example for *which
-    // attributes exist*, and the example exercises a sample of them.
+    // A tiered tariff's bands. The instance has `timeBasedApplicability/fromMinute`; the
+    // release's JSON Schema `DATEXII_3_AfirEnergyInfrastructure.json` declares the rest,
+    // both applicabilities with two `NonNegativeInteger` bounds each.
     "/energyPrice[]/energyBasedApplicability",
     "/energyPrice[]/energyBasedApplicability/fromKWh",
     "/energyPrice[]/energyBasedApplicability/toKWh",
     "/energyPrice[]/timeBasedApplicability",
     "/energyPrice[]/timeBasedApplicability/fromMinute",
     "/energyPrice[]/timeBasedApplicability/toMinute",
-    // The site's zone. The instance carries `timeZone` on the *station's*
-    // `FacilityLocation` and not on the site's — the same class either side of
-    // one `locLocationExtensionG`, so the attribute exists on both and the
-    // example simply exercises one. `DATEXII_3_LocationExtension.json` declares
-    // it on `FacilityLocation` itself.
+    // The site's zone. The instance carries `timeZone` on the station's
+    // `FacilityLocation`; `DATEXII_3_LocationExtension.json` declares it on the class, so
+    // the site's has it too.
     "/locAreaLocation/locLocationExtensionG/FacilityLocation/timeZone",
 ];
 
@@ -168,6 +128,7 @@ fn tariff() -> Tariff {
         max_price: Some(PriceLimit::gross(dec("100.00"))),
         valid_from: Some(time::macros::datetime!(2026-01-01 00:00 UTC)),
         valid_until: None,
+        feed_back: None,
     }
 }
 
@@ -263,10 +224,8 @@ fn every_path_the_table_publication_emits_is_one_the_reference_instance_contains
 
 #[test]
 fn a_tiered_tariff_publishes_the_band_each_price_applies_in() {
-    // A price published without its condition reads as unconditional, so a
-    // route planner shows the first tier's rate as *the* rate. The profile has
-    // the fields; the only question is whether the whole-unit bounds are
-    // narrowed the safe way.
+    // A price published without its condition reads as unconditional, so the bands are
+    // published, narrowed to whole units.
     let tiered = Tariff {
         elements: vec![
             emob_tariff::TariffElement {
@@ -426,10 +385,9 @@ fn every_path_the_status_publication_emits_is_one_the_reference_instance_contain
 
 #[test]
 fn the_price_in_the_feed_is_the_tariffs_own_decimal_and_not_a_second_computation() {
-    // `[AFIR Art. 5(4)]` and `[AFIR Art. 20(2)(f)]` are two duties about one
-    // number. This is the number: `0.49`, exact, from `emob_tariff::Tariff`
-    // straight into the JSON, with 19 % VAT beside it — the same rate the CDR's
-    // EN 16931 breakdown uses.
+    // The price a driver is charged `[AFIR Art. 5(4)]` and the one the feed publishes
+    // `[AFIR Art. 20(2)(f)]` are the same: `0.49`, exact, from `emob_tariff::Tariff`,
+    // with 19 % VAT beside it.
     let (published_rate, notes) = rate::publish(&tariff(), "74034E3E-RATE");
     let (feed, _) = feed_of(vec![site()], published_rate);
 
@@ -444,10 +402,8 @@ fn the_price_in_the_feed_is_the_tariffs_own_decimal_and_not_a_second_computation
     assert!(json.contains(r#""taxIncluded":true"#), "{json}");
     assert!(json.contains(r#""maximumDeliveryFee":100"#), "{json}");
 
-    // …and the two things the profile could not carry are said rather than
-    // swallowed: it has no price type for an occupancy fee, and no tax flag on
-    // a delivery fee — so the `100` above is published without the document
-    // being able to state that tax is inside it.
+    // Two things the profile cannot carry are reported: a price type for an occupancy
+    // fee, and a tax flag on a delivery fee.
     assert!(
         notes
             .iter()
@@ -484,10 +440,8 @@ fn kilowatts_reach_the_feed_as_the_watts_the_profile_asks_for() {
 
 #[test]
 fn the_evse_id_travels_as_the_extension_the_profile_reserves_for_it() {
-    // `typeOfIdentifier` has no `evseId` literal, so the identifier type is
-    // `extendedG` and the real answer sits beside it. A producer that writes
-    // `"typeOfIdentifier": {"value": "evseId"}` writes a document whose
-    // identifier type no consumer recognises.
+    // `typeOfIdentifier` has no `evseId` literal, so the identifier type is `extendedG`
+    // with the real answer beside it.
     let (published_rate, _) = rate::publish(&tariff(), "r");
     let (feed, _) = feed_of(vec![site()], published_rate);
 
@@ -519,16 +473,15 @@ fn a_feed_whose_station_total_contradicts_its_points_is_not_published_at_all() {
 
 #[test]
 fn both_publications_read_back_as_the_profile_without_a_warning() {
-    // The writer refuses what the Mobilithek's schemas would reject. Reading
-    // the documents back is the other half: a member written where the profile
-    // has none is not an error to a tolerant reader, only a warning — and a
-    // consumer that skips it is a consumer that never sees it.
+    // The writer refuses what the schemas would reject. A tolerant reader only warns
+    // about a member the profile does not have, so read the documents back and expect no
+    // warning.
     let (published_rate, _) = rate::publish(&tariff(), "74034E3E-RATE");
     let (feed, _) = feed_of(vec![site()], published_rate);
     let at = time::macros::datetime!(2026-04-14 12:00 UTC);
 
     let table = feed.table(at).expect("a consistent feed");
-    let read = datex2::v3::json::read(table.to_json().expect("written").as_bytes())
+    let read = datex2::v3::read(table.to_json().expect("written").as_bytes())
         .expect("the table reads back");
     assert!(read.warnings.is_empty(), "{:#?}", read.warnings);
     assert_eq!(read.publications.len(), 1);
@@ -550,7 +503,7 @@ fn both_publications_read_back_as_the_profile_without_a_warning() {
             at,
         )
         .expect("references that resolve");
-    let read = datex2::v3::json::read(status.to_json().expect("written").as_bytes())
+    let read = datex2::v3::read(status.to_json().expect("written").as_bytes())
         .expect("the status reads back");
     assert!(read.warnings.is_empty(), "{:#?}", read.warnings);
     assert!(read.exchange_information.is_some(), "a message container");

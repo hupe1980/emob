@@ -1,21 +1,15 @@
-//! The table, delivered (spec 016).
+//! The table, delivered.
 //!
-//! The Mobilithek takes a publication as one `POST` of the DATEX II JSON to the
-//! push address it issued, over mutual TLS — the operator authenticates by
-//! certificate (Technische Schnittstellenbeschreibung v1.3.2). The document is
-//! written by `datex2`'s Mobilithek writer, which refuses what the profile's
-//! schemas reject, so a document that would be refused there is refused here,
-//! naming the member, and never sent.
+//! The Mobilithek takes a publication as one `POST` of the DATEX II JSON to the push
+//! address it issued, over mutual TLS: the operator authenticates by certificate
+//! (Technische Schnittstellenbeschreibung v1.3.2). The document is written by `datex2`'s
+//! Mobilithek writer, which refuses what the profile's schemas reject, naming the member.
 //!
-//! Its answers are few and documented, and each gets a name an operator can
-//! act on, because "HTTP 403" tells nobody that a certificate expired: a
-//! `400` is a document the access point refused, a `401`/`403` a certificate it
-//! does not accept, a `404` a publication it does not know, and anything else
-//! is the access point not answering — the one cause a retry can fix.
+//! A refusal is named by its cause: `400`, a document the access point refused;
+//! `401`/`403`, a certificate it does not accept; `404`, a publication it does not know.
+//! Anything else is the access point not answering, the one cause a retry can fix.
 //!
-//! Only an answer of `2xx` is recorded, by [`crate::Ledger::accepted`], after
-//! it came back: a push that failed leaves the feed unconfirmed, and
-//! [`crate::Poid::stale`] says so.
+//! Only a `2xx` is recorded, by [`crate::Ledger::accepted`], after it came back.
 
 use emob_poi::datex::TablePublication;
 use emob_service::estate::{EstateError, Mobilithek};

@@ -1,9 +1,5 @@
-# cargo-deny — licences and advisories.
-#
-# Run with `just deny` or `cargo deny check`. CI runs it on every push and pull
-# request, and the release re-runs it on the tagged commit. There is no
-# scheduled run: an advisory filed against an unchanged `main` surfaces on the
-# next change or the next release, whichever comes first.
+# cargo-deny: licences, duplicates and advisories. Run it with `just deny`. CI runs it
+# on every push and release, not on a schedule.
 
 [graph]
 all-features = true
@@ -16,9 +12,7 @@ targets = [
 ]
 
 [licenses]
-# Permissive only. A copyleft dependency in a crate an operator links into their
-# own charging platform is a decision for them to take deliberately, not one to
-# inherit from us.
+# Permissive only: operators link these crates into their own platforms.
 allow = [
     "MIT",
     "Apache-2.0",
@@ -34,41 +28,29 @@ allow = [
 ]
 confidence-threshold = 0.9
 
-# The Mozilla root store as data, under the Community Data License Agreement
-# (permissive, no copyleft). Pulled by ocpp-kit's `rustls` feature, which csmsd
-# enables for security profiles 2 and 3 (spec 005); csmsd itself never trusts
-# these roots — stations are verified against the estate's own `client_ca`.
-# Scoped to the one crate rather than allowed workspace-wide.
+# The Mozilla root store as data, under a permissive licence for data, through ocpp-kit's
+# `rustls` feature. csmsd trusts the estate's `client_ca` for stations, not these roots.
 [[licenses.exceptions]]
 name = "webpki-roots"
 allow = ["CDLA-Permissive-2.0"]
 
 [bans]
-# A second major version of a numeric or serialisation crate is how two halves
-# of the workspace come to disagree about what a number is — and in this
-# workspace a number is money. Any new duplicate needs an entry here with a
-# reason.
+# Two versions of a numeric or serialisation crate can disagree about an amount.
 multiple-versions = "warn"
 wildcards = "deny"
-# A path dependency of a crate that is never published (a daemon's in-process
-# end-to-end tests start the other daemons) is not a version anybody resolves.
-# A publishable crate still names a version beside its path.
+# Unpublished crates depend on each other by path. A published one also names a version.
 allow-wildcard-paths = true
 
 [[bans.deny]]
-# The workspace promise is exact decimal arithmetic end to end. A crate whose
-# whole purpose is approximate decimal formatting has no business in the
-# dependency graph of an invoice.
+# Money and energy are exact decimals: nothing here compares floats approximately.
 name = "float-cmp"
 
 [advisories]
 yanked = "deny"
-# An ignored advisory is a decision, not a silence: each entry names the
-# exposure analysis, the upstream it waits on, and the date it is looked at
-# again. The reasoning in full is D334 in the decision log.
+# Each ignored advisory names its exposure, the upstream it waits on and a review date.
 ignore = [
-    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained (no known vulnerability), via cedar-policy, agentd's policy engine (D300); emob's own time types are time and jiff. Exposure: none beyond an unmaintained parser of policy-file dates the operator writes. Upstream: cedar-policy moving off chrono. Review 2027-03-01." },
-    { id = "RUSTSEC-2026-0542", reason = "humantime unmaintained (no known vulnerability), via object_store, the journal's shared-store backing (047). Exposure: duration strings in object_store's client options, which come from code or the operator's own environment, never from a request. Upstream: object_store replacing humantime. Review 2027-03-01." },
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained (no known vulnerability), via object_store, the journal's shared-store backing; emob's own time types are time and jiff. Exposure: the timestamps an object store answers with, never a request's. Upstream: object_store moving off chrono. Review 2027-03-01." },
+    { id = "RUSTSEC-2026-0542", reason = "humantime unmaintained (no known vulnerability), via object_store, the journal's shared-store backing. Exposure: duration strings in object_store's client options, which come from code or the operator's own environment, never from a request. Upstream: object_store replacing humantime. Review 2027-03-01." },
 ]
 
 [sources]

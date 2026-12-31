@@ -1,18 +1,15 @@
-//! The price, before the plug: `/p/{evse}` and `/p/{evse}.atom` (spec 015).
+//! The price, before the plug: `/p/{evse}` and `/p/{evse}.atom`.
 //!
-//! `[AFIR Art. 5(4)]` wants the ad-hoc price known before a session starts, in
-//! its own order of components, and `[PAngG §3]` fines a price not, not
-//! correctly or not completely shown from 01.01.2027. This page is that
-//! showing, and it computes nothing: every figure is `emob-tariff`'s — the
-//! description from [`emob_tariff::describe_gross`], the examples from
-//! [`emob_tariff::worked_total`], which rates them with the function that bills
-//! — taken from the very version a session starting now would be rated with.
+//! The ad-hoc price has to be known before a session starts, with its components in a fixed
+//! order `[AFIR Art. 5(4)]`, and a price that is missing, wrong or incomplete is fined from
+//! 01.01.2027 `[PAngG §3]`. This page shows it and computes nothing: the description is
+//! [`emob_tariff::describe_gross`]'s and the examples are [`emob_tariff::worked_total`]'s, for
+//! the version a session starting now is rated with.
 //!
-//! The **Preisstand** — the version's fingerprint, four characters — stands on
-//! the page, on the station's display and on the receipt. A driver who sees
-//! the same code three times has seen the price that applied; a sticker over
-//! the station's own code is what fake-QR fraud looks like, so the page says
-//! to scan the screen.
+//! The Preisstand, four characters of the version's fingerprint, stands on the page, on the
+//! station's display and on the receipt, so a driver can compare them. The page asks the driver
+//! to scan the code on the screen, because a sticker over the station's own code is a known
+//! fraud.
 //!
 //! Public, served fresh for every request, `noindex`, rate-limited. An EVSE id nobody runs is
 //! the shell's empty 404, never echoed.
@@ -79,8 +76,9 @@ struct Point {
     site: String,
     zone: TimeZone,
     history: TariffHistory,
-    /// `14:30` while the point is reserved — the time only, never for whom
-    /// (SR-176).
+    /// Whether a car that feeds back here is paid.
+    pays_feed_back: bool,
+    /// `14:30` while the point is reserved — the time only, never for whom.
     held_until: Option<String>,
     provider_links: Vec<(String, String)>,
 }
@@ -98,6 +96,7 @@ fn find<J: Journal>(csmsd: &Csmsd<J>, evse: &str) -> Option<Point> {
         held_until: csmsd
             .reservation(&station.identity)
             .map(|held| csmsd.held_until(&station.identity, held.until)),
+        pays_feed_back: csmsd.pays_feed_back(&station.identity),
         history: csmsd.tariff(&station.tariff)?.clone(),
         power_kw: station.rated_power_kw,
         site: station.location.name.clone(),
@@ -249,6 +248,16 @@ fn lines(tariff: &Tariff, at: time::OffsetDateTime, lang: Lang) -> Vec<String> {
     result
 }
 
+/// What a car that feeds back is paid: a component of the price of its own, for
+/// a point where it is paid.
+fn feed_back(tariff: &Tariff, pays: bool, lang: Lang) -> Option<String> {
+    let price = rate(tariff.feed_back.filter(|_| pays)?, tariff.currency, lang);
+    Some(match lang {
+        Lang::De => format!("Rückspeisung: {price} pro kWh für dich"),
+        Lang::En => format!("Feeding back: {price} per kWh to you"),
+    })
+}
+
 #[allow(clippy::too_many_lines)] // One page, top to bottom, in reading order.
 fn render(
     point: &Point,
@@ -361,6 +370,17 @@ fn render(
             body.push_str("</dl></section>");
         }
     }
+    if let Some(line) = feed_back(current, point.pays_feed_back, lang) {
+        let _ = write!(
+            body,
+            "<p class=\"feed-back\">{} <span class=\"muted\">{}</span></p>",
+            escape(&line),
+            lang.pick(
+                "Mit Vertrag dieses Betreibers und einem Auto, das zurückspeisen kann.",
+                "With a contract of this operator and a car that can feed back.",
+            ),
+        );
+    }
     // The code, and how to use it.
     let since = current.valid_from.map_or_else(String::new, |from| {
         format!(
@@ -393,17 +413,17 @@ fn render(
         let Some(from) = upcoming.valid_from else {
             continue;
         };
-        let next = lines(upcoming, from, lang);
+        let mut next = lines(upcoming, from, lang);
+        if next.is_empty() {
+            next.push(lang.pick("kostenlos", "free").to_owned());
+        }
+        next.extend(feed_back(upcoming, point.pays_feed_back, lang));
         let _ = write!(
             body,
             "<p class=\"next\"><strong>{ab} {at}:</strong> {prices} <span class=\"muted\">(Preisstand {code})</span></p>",
             ab = lang.pick("Ab", "From"),
             at = escape(&when(from, &point.zone, lang)),
-            prices = escape(&if next.is_empty() {
-                lang.pick("kostenlos", "free").to_owned()
-            } else {
-                next.join(" · ")
-            }),
+            prices = escape(&next.join(" · ")),
             code = escape(&preisstand(upcoming)),
         );
     }
@@ -488,7 +508,11 @@ fn atom(point: &Point, operator: &Operator, public: &str) -> String {
     );
     for version in point.history.versions().iter().rev() {
         let at = start(version);
-        let shown = lines(version, at, Lang::De);
+        let mut shown = lines(version, at, Lang::De);
+        if shown.is_empty() {
+            shown.push("kostenlos".to_owned());
+        }
+        shown.extend(feed_back(version, point.pays_feed_back, Lang::De));
         let _ = write!(
             feed,
             "<entry><id>urn:emob:tariff:{fingerprint}</id><title>Preisstand {code}: {first}</title>\
@@ -516,7 +540,12 @@ struct Shown {
     fingerprint: String,
 }
 
-fn shown(identity: &str, history: &TariffHistory, now: time::OffsetDateTime) -> Vec<Shown> {
+fn shown(
+    identity: &str,
+    history: &TariffHistory,
+    pays_feed_back: bool,
+    now: time::OffsetDateTime,
+) -> Vec<Shown> {
     history
         .versions()
         .iter()
@@ -524,13 +553,12 @@ fn shown(identity: &str, history: &TariffHistory, now: time::OffsetDateTime) -> 
         .map(|version| {
             let at = version.valid_from.filter(|from| *from > now).unwrap_or(now);
             // A station's display may not know a no-break space.
-            let components = lines(version, at, Lang::De);
-            let disclosure = if components.is_empty() {
-                "kostenlos".to_owned()
-            } else {
-                components.join(" · ")
-            };
-            let first = disclosure.replace('\u{a0}', " ");
+            let mut components = lines(version, at, Lang::De);
+            if components.is_empty() {
+                components.push("kostenlos".to_owned());
+            }
+            components.extend(feed_back(version, pays_feed_back, Lang::De));
+            let first = components.join(" · ").replace('\u{a0}', " ");
             let fingerprint = version.fingerprint().to_string();
             Shown {
                 id: crate::display::message_id(identity, &format!("price-{fingerprint}")),
@@ -571,7 +599,8 @@ pub fn messages_v201(
     now: time::OffsetDateTime,
 ) -> Vec<ocpp_kit::v2_0_1::SetDisplayMessageRequest> {
     use ocpp_kit::v2_0_1::{MessageContent, MessageFormat, MessageInfo, MessagePriority};
-    shown(identity, history, now)
+    // A car feeds back on OCPP 2.1 only.
+    shown(identity, history, false, now)
         .into_iter()
         .map(|message| {
             let mut info = MessageInfo::new(
@@ -597,11 +626,12 @@ pub fn messages_v201(
 pub fn messages_v21(
     identity: &str,
     history: &TariffHistory,
+    pays_feed_back: bool,
     url: &str,
     now: time::OffsetDateTime,
 ) -> Vec<ocpp_kit::v2_1::SetDisplayMessageRequest> {
     use ocpp_kit::v2_1::{MessageContent, MessageFormat, MessageInfo, MessagePriority};
-    shown(identity, history, now)
+    shown(identity, history, pays_feed_back, now)
         .into_iter()
         .flat_map(|message| {
             let text = MessageContent::new(
@@ -669,6 +699,7 @@ mod tests {
                 version("0.52", Some(change), None),
             ])
             .unwrap(),
+            pays_feed_back: false,
             held_until: None,
             provider_links: Vec::new(),
         }
@@ -684,6 +715,7 @@ mod tests {
     #[test]
     fn sr_176_a_held_point_says_until_when_and_nothing_about_whom() {
         let held = Point {
+            pays_feed_back: false,
             held_until: Some("14:30".to_owned()),
             ..point()
         };
@@ -751,7 +783,13 @@ mod tests {
                 .with_vat(Decimal::from(19)),
         );
         let history = TariffHistory::new(vec![tariff.clone()]).unwrap();
-        let shown = messages_v21("CP-2", &history, "https://example.test/p/DE*ABC*E1", now);
+        let shown = messages_v21(
+            "CP-2",
+            &history,
+            false,
+            "https://example.test/p/DE*ABC*E1",
+            now,
+        );
         let text = &shown[0].message.message.content;
         assert!(
             text.contains("0,59 € pro kWh") && text.contains("0,10 € pro Minute Belegung"),
@@ -777,7 +815,10 @@ mod tests {
                 .contains("0,10 € pro Minute Belegung")
         );
         assert!(!short[0].message.message.content.contains(&long_link));
-        assert_eq!(messages_v21("CP-2", &prices, &long_link, now).len(), 1);
+        assert_eq!(
+            messages_v21("CP-2", &prices, false, &long_link, now).len(),
+            1
+        );
         // Conditional rates must never be truncated into a partial price.
         let mut tiered = tariff.clone();
         let template = tiered.elements[0].clone();
@@ -795,7 +836,7 @@ mod tests {
             CHECK_SIGN
         );
         assert_eq!(
-            messages_v21("CP-2", &complex, "https://example.test", now)[0]
+            messages_v21("CP-2", &complex, false, "https://example.test", now)[0]
                 .message
                 .message
                 .content,
@@ -848,7 +889,7 @@ mod tests {
         assert!(current.start_date_time.is_none(), "in force now");
         assert!(current.end_date_time.is_some(), "until the change");
         assert!(v201[1].message.start_date_time.is_some(), "from the change");
-        let v21 = messages_v21("CP-3", &p.history, url, now);
+        let v21 = messages_v21("CP-3", &p.history, false, url, now);
         assert_eq!(v21.len(), 4);
         assert!(v21.iter().any(|m| m.message.message.content == url));
         let ids: std::collections::BTreeSet<i32> = v21.iter().map(|m| m.message.id).collect();

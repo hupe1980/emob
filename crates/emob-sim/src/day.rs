@@ -1,19 +1,8 @@
 //! A reference day: a fleet, its sessions, and what the chain made of them.
 //!
-//! # The demo that cannot lie
-//!
-//! A hundred posts charge cars all day. Some of the sessions go wrong in the
-//! ways sessions actually go wrong. At the end of it exactly one thing has to
-//! be true, and it is not "everything billed":
-//!
-//! > **Every kilowatt-hour a meter moved either reached a settled record or was
-//! > refused with a reason. Nothing is unaccounted for.**
-//!
-//! That is the metering identity `Σ allocated + residual = total` the rest of
-//! this workspace is built around, applied to a whole day rather than to one
-//! session — and it is the only assertion a fleet run can make that a silent
-//! failure cannot satisfy. A run that asserted "no errors" would pass by
-//! throwing sessions away.
+//! [`DayOutcome::reconciles`] is the check of a run: every kilowatt-hour a
+//! meter moved either reached a settled record or was refused with a reason.
+//! "No errors" would also hold for a run that threw sessions away.
 
 use emob_cdr::{Acceptance, Cdr, CdrBuilder, CdrLedger, EvidenceRef};
 use emob_core::{Currency, Direction, Energy, EvseId, PartyId, SessionId};
@@ -35,29 +24,16 @@ fn operator() -> PartyId {
     PartyId::new("DE", "SIM").expect("a valid party id")
 }
 
-/// The two tariff shapes a simulated fleet offers.
+/// The two tariff shapes of the fleet: energy only, and energy with the
+/// occupancy fee `[AFIR Art. 5(4)]` permits from 50 kW.
 ///
-/// One prices energy only; the other adds the occupancy fee `[AFIR Art. 5(4)]`
-/// permits at 50 kW and above. The difference is not decoration: an occupancy
-/// fee prices a **duration**, so half the fleet runs into the clock rules and
-/// half does not, and a run in which every tariff is the same shape exercises
-/// one gate out of two.
+/// A fee per minute prices a duration, so that half of the fleet runs into the
+/// clock rules. It is `6.00` an hour, `0.10` a minute.
 ///
-/// The occupancy fee is `6.00` an hour, which is `0.10` a minute exactly — the
-/// unit the article asks the station to show it in.
-///
-/// # Both shapes carry a night rate
-///
-/// So the fleet prices real sessions across a tariff boundary rather than always
-/// against a single element. It does **not** reach the rating engine's
-/// *subdivision*: every period here is a quarter-hour slot and `22:00` and
-/// `06:00` are on the quarter-hour grid, so a period never spans one. That is
-/// the split working — `[PTB-A 50.7 §3.1.7.2]` wants a price change on a
-/// measurement-period boundary anyway — and the subdivision is unit-tested in
-/// `emob_tariff::rating`, where a caller's periods can be any shape.
-///
-/// The night element is listed first because the unrestricted one shadows
-/// anything behind it.
+/// Both carry a night rate and so cross a tariff boundary. `22:00` and `06:00`
+/// lie on the quarter-hour grid, so no period spans one; the subdivision of a
+/// period is tested in `emob_tariff::rating`. The night element comes first,
+/// because the unrestricted one shadows what is behind it.
 fn tariff(prices_occupancy: bool) -> Tariff {
     let components = |energy_price: &str| {
         let mut components = vec![
@@ -104,15 +80,12 @@ fn tariff(prices_occupancy: bool) -> Tariff {
         max_price: None,
         valid_from: None,
         valid_until: None,
+        feed_back: None,
     }
 }
 
 /// The tariff `Fault::UnlawfulTariff` swaps in: an occupancy fee and no price
-/// per kWh.
-///
-/// Perfectly ordinary on a 22 kW post and unlawful on the 150 kW charger beside
-/// it, which is the whole point — the fault is a property of the *pairing*, not
-/// of the tariff, so a fleet of one power could never exercise it.
+/// per kWh. Lawful at a 22 kW post, unlawful at a 150 kW charger.
 fn per_minute_only() -> Tariff {
     Tariff::simple(
         "sim-ad-hoc-minute".parse().expect("a valid tariff id"),
@@ -158,18 +131,13 @@ impl ReferenceDay {
         self.stations * self.sessions_per_station
     }
 
-    /// Run the day through the whole chain.
-    ///
-    /// Meter → signed OCMF → evidence → session → quarter-hour split → CDR →
-    /// ledger, using the same code an operator's own backend would.
+    /// Run the day through the chain an operator's backend runs: meter, signed
+    /// OCMF, evidence, session, quarter-hour split, CDR, ledger.
     ///
     /// # Panics
     ///
-    /// Never, for a day this builder can produce: the identifiers are
-    /// assembled from indices and the simulated meter series never runs
-    /// backwards. A panic here is a bug in the generator rather than a fact
-    /// about the fleet, which is why it is an assertion rather than an error
-    /// variant callers would have to handle and could not act on.
+    /// Never, for a day this builder can produce: identifiers are assembled
+    /// from indices and the simulated series never runs backwards.
     #[must_use]
     pub fn run(&self) -> DayOutcome {
         let mut station_rng = Rng::stream(self.seed, "stations");
@@ -180,10 +148,9 @@ impl ReferenceDay {
             .map(|index| VirtualStation::new(index, &mut station_rng))
             .collect();
 
-        // The registry a provisioning run would have written. One station's
-        // entry is withheld per `Fault::UnregisteredStation`, which is decided
-        // per session so the same post can be reachable and then not — a
-        // provisioning gap that opens mid-day is the realistic version.
+        // The registry a provisioning run would have written.
+        // `Fault::UnregisteredStation` withholds an entry per session, so one
+        // post can be reachable and then not.
         let mut registry = KeyRegistry::new();
         for station in &fleet {
             registry
@@ -218,13 +185,9 @@ impl ReferenceDay {
                     reasons,
                 };
 
-                // ── The chain, exactly as a backend would run it ────────────
-                //
-                // Through the **OCPP seam**, not around it: what a CSMS holds
-                // is a stream of transaction events, and the session it bills
-                // is assembled from the signed values inside them. Nothing here
-                // touches a numeric meter value, because `emob-ocpp`'s input
-                // vocabulary has none.
+                // The session is assembled from OCPP transaction events and the
+                // signed values inside them, as in a CSMS; `emob-ocpp` has no
+                // numeric meter value.
                 let transaction = Transaction {
                     id: session_id.clone(),
                     evse_id: station.evse_id.clone(),
@@ -240,9 +203,8 @@ impl ReferenceDay {
                 };
                 let (session, records) = (assembled.session, assembled.records);
 
-                // The owned records outlive the borrowed view: a `Record` borrows
-                // the bytes its signature covers, which is the format's rule
-                // rather than an inconvenience.
+                // A `Record` borrows the bytes its signature covers, so the
+                // owned records outlive the view.
                 let borrowed: Vec<ocmf::Record<'_>> =
                     records.iter().filter_map(|r| r.record().ok()).collect();
                 let evidence = Evidence::assemble(
@@ -255,12 +217,8 @@ impl ReferenceDay {
                     charged.started_at,
                 );
 
-                // A tariff the operator may not offer at this power is refused
-                // before it prices anything. The energy is measured, every
-                // signature holds and the record must still not be built:
-                // `[AFIR Art. 5(4)]` is a rule about the *pairing* of a tariff
-                // and a charge point, and a backend that rates first and checks
-                // later has already produced the number it may not charge.
+                // Refused before it prices anything: `[AFIR Art. 5(4)]` judges
+                // a tariff together with the point it is offered at.
                 let offered = if faults.contains(&Fault::UnlawfulTariff) {
                     per_minute_only()
                 } else {
@@ -315,8 +273,7 @@ impl Default for ReferenceDayBuilder {
             seed: 0x00E4_0B15,
             stations: 100,
             sessions_per_station: 4,
-            // A fixed day, because a simulation that reads a clock is a
-            // simulation whose failures cannot be replayed.
+            // A fixed day: a run that reads a clock cannot be replayed.
             day_start: time::macros::datetime!(2026-01-02 00:00 +1),
             faults: FaultPlan::none(),
         }
@@ -379,8 +336,7 @@ pub struct Refused {
     pub evse_id: EvseId,
     /// Which session.
     pub session_id: SessionId,
-    /// How much energy its meter moved anyway — the number that has to be
-    /// accounted for even though nobody may bill it.
+    /// How much energy its meter moved, which nobody may bill.
     pub energy: Energy,
     /// What was injected.
     pub faults: Vec<Fault>,
@@ -403,37 +359,29 @@ pub struct DayOutcome {
     pub metered: Energy,
     /// How many records the ledger already held when they were offered.
     ///
-    /// Neither settled nor refused: the first offer counted the energy, and the
-    /// ledger absorbing the second is the idempotency working. Zero for a
-    /// reference day, because each session is offered once.
+    /// Neither settled nor refused, because the first offer counted the energy.
+    /// Zero for a reference day, which offers each session once.
     pub re_offered: u32,
     billed: Energy,
     unbilled: Energy,
 }
 
 impl DayOutcome {
-    /// Offer a record to the ledger, and count what the ledger answered.
+    /// Offer a record to the ledger, and count what it answered.
     ///
-    /// A settled record is one the ledger **accepted**, not one the builder
-    /// returned: the ledger is where a retransmission stops being a second
-    /// invoice line. The three answers are three different facts, and
-    /// collapsing them into "the ledger did not store it" would put a
-    /// **duplicate's** energy in the refused column — where it would be counted
-    /// a second time, having already been billed by the first offer, and
-    /// `billed + refused == metered` would stop holding for something that is
-    /// not a fault at all.
+    /// Only a record the ledger accepted is settled. A duplicate is neither
+    /// settled nor refused: counting its energy again would break
+    /// `billed + refused == metered`.
     fn offer(&mut self, cdr: Cdr, refusal: &dyn Fn(Vec<String>) -> Refused) {
         match self.ledger.accept(cdr.clone()) {
             Acceptance::Stored => self.settle(cdr),
-            // Already billed under this key. Counting it again, either way, is
-            // the double count the ledger exists to prevent.
+            // Billed by the first offer, so not counted again.
             Acceptance::Duplicate => self.re_offered += 1,
             Acceptance::Conflict { difference } => self.refuse(refusal(vec![format!(
                 "a different record is already settled under this key: {difference}"
             )])),
-            // `Acceptance` is `#[non_exhaustive]`. An answer this build does not
-            // know is not one it may read as success — the same rule the rating
-            // engine applies to a restriction it cannot evaluate.
+            // `Acceptance` is `#[non_exhaustive]`: an unknown answer is not
+            // read as success.
             other => self.refuse(refusal(vec![format!(
                 "the ledger answered {other:?}, which this build cannot interpret"
             )])),
@@ -456,22 +404,14 @@ impl DayOutcome {
         self.billed
     }
 
-    /// The energy a meter moved that no record billed.
-    ///
-    /// Not lost — *accounted for*. Every kilowatt-hour here belongs to a
-    /// [`Refused`] that names its reasons, which is the difference between a
-    /// residual and a leak.
+    /// The energy a meter moved that no record billed. All of it belongs to a
+    /// [`Refused`] that names its reasons.
     #[must_use]
     pub const fn unbilled(&self) -> Energy {
         self.unbilled
     }
 
-    /// **The identity the whole run exists to assert.**
-    ///
-    /// `billed + unbilled == metered`, exactly. It is `Σ allocated + residual =
-    /// total` over a day rather than a session, and it is the only assertion a
-    /// fleet run can make that a silent failure cannot satisfy: a run that
-    /// asserted "no errors" would pass by throwing sessions away.
+    /// Whether `billed + unbilled == metered`, exactly.
     #[must_use]
     pub fn reconciles(&self) -> bool {
         self.billed + self.unbilled == self.metered
@@ -486,10 +426,6 @@ impl DayOutcome {
     }
 
     /// Whether every refusal says why.
-    ///
-    /// A session that vanishes without a reason is the failure this whole crate
-    /// is shaped to make impossible: it looks like a clean run and is a lost
-    /// invoice.
     #[must_use]
     pub fn every_refusal_has_a_reason(&self) -> bool {
         self.refused
@@ -561,8 +497,6 @@ mod tests {
 
     #[test]
     fn a_day_is_a_function_of_its_seed() {
-        // A fleet run that fails once a month for reasons nobody can recreate
-        // is worse than no fleet run at all.
         let build = |seed: u64| {
             ReferenceDay::builder()
                 .seed(seed)
@@ -581,8 +515,6 @@ mod tests {
 
     #[test]
     fn a_faulty_day_still_accounts_for_every_kilowatt_hour() {
-        // The assertion the whole crate exists for. Not "everything billed" —
-        // *nothing is unaccounted for*.
         let day = ReferenceDay::builder()
             .stations(25)
             .sessions_per_station(4)

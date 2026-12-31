@@ -1,15 +1,11 @@
-//! `csmsd` — the CSMS a charging station connects to.
+//! `csmsd`: the CSMS a charging station connects to.
 //!
-//! Configuration only: the estate, the two addresses, the journal. Everything
-//! that runs is [`csmsd::daemon::run`], and everything that decides money is in
-//! the crates below it.
+//! Configuration only: the estate, the two addresses, the journal. Everything that runs is
+//! [`csmsd::daemon::run`].
 //!
-//! # Two listeners, and they stop in the right order
-//!
-//! On `SIGTERM` the shell stops reporting ready **first**, so no further station
-//! is routed here, and only then does the drain window run. Killing the process
-//! instead loses nothing the journal holds — every accepted event was recorded
-//! before the station heard back.
+//! On `SIGTERM` the shell stops reporting ready first, so no further station is routed here,
+//! and then the drain window runs. Killing the process loses nothing the journal holds: every
+//! accepted event was recorded before the station heard back.
 
 use anyhow::{Context as _, Result};
 use csmsd::daemon::{Options, run};
@@ -17,9 +13,9 @@ use emob_service::{Identity, Shutdown, estate, identity, journal};
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    // `csmsd hash-password <ocpp-version>` — the one subcommand: reads the
-    // password a station is configured with on stdin and prints the Argon2id
-    // hash its `[[stations]]` entry takes as `password_hash`.
+    // `csmsd hash-password <ocpp-version>`, the one subcommand: reads the password a station is
+    // configured with on stdin and prints the Argon2id hash its `[[stations]]` entry takes as
+    // `password_hash`.
     let mut args = std::env::args().skip(1);
     if args.next().as_deref() == Some("hash-password") {
         return hash_password(args.next().as_deref());
@@ -39,8 +35,7 @@ async fn main() -> Result<()> {
     tokio::spawn(async move { signal.on_signal().await });
 
     let running = run(Options {
-        // The default is loopback on purpose; inside a container it has to be
-        // told otherwise.
+        // The default is loopback; a container has to set another address.
         ocpp: emob_service::serve::bind_socket("CSMSD_BIND", "127.0.0.1:9000")?,
         http: emob_service::serve::bind_address("csmsd", "127.0.0.1:9001")?,
         ops: emob_service::serve::ops_address(

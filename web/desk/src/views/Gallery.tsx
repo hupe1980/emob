@@ -49,7 +49,8 @@ const reading = (read: { data?: string; problem?: Problem; stale?: boolean }): R
   ...read,
 });
 const act: Act<string, void> = {
-  run: async () => true,
+  run: async () => {},
+  repeat: nothing,
   reset: nothing,
   busy: false,
   sent: "",

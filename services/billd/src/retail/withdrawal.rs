@@ -11,6 +11,7 @@ use axum::{
 use emob_billing::handover;
 use emob_core::{Currency, PartyId};
 use emob_service::{Actor, Operators, authority::OperatorAccess, journal::Journal};
+use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 use super::adjustment::{Choice, Decision, Withdrawal, decide};
@@ -80,7 +81,8 @@ impl Selection {
             .lines
             .iter()
             .zip(ledger.standing(month))
-            .filter(|(_, (line, _))| line.contract == contract)
+            // Energy fed back is a credit already.
+            .filter(|(_, (line, _))| line.contract == contract && line.gross >= Decimal::ZERO)
             .peekable();
         if selected.peek().is_none() {
             return Err(StatusCode::NOT_FOUND);

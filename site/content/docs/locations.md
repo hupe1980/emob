@@ -1,210 +1,67 @@
 +++
-title = "Locations and the national access point"
-weight = 7
-description = "AFIR Art. 20 charge point data for the Mobilithek: one inventory feeds DATEX II and OCPI Locations, priced by the tariff that rates each EV charging session."
+title = "AFIR data for the Mobilithek in DATEX II"
+weight = 12
+description = "Publish charge point locations, availability and ad-hoc prices to the Mobilithek in DATEX II, as AFIR Art. 20 requires, from the data that bills."
 
 [extra]
-state = "built"
-nav = "Locations"
+nav = "AFIR data"
 +++
 
-`[AFIR Art. 20]` requires operators or owners, according to their arrangement,
-to publish static and dynamic data about publicly accessible charge points —
-location, connectors, power, availability, ad-hoc price — free of charge through the **national access
-point**. In Germany that is the **Mobilithek**, in the DATEX II *Recharging*
-profile, from **14 April 2026**. `emob-poi` builds that feed from one inventory
-(site · station · point · connector) and one tariff, so the access point, roaming
-partners and the charge point display all say the same thing. The documents are
-written by [`datex2`](https://crates.io/crates/datex2), whose Mobilithek writer
-refuses anything the profile's schemas would reject.
+Operators of public charge points must publish location, power, availability and ad-hoc price free of charge at the national access point, from 14 April 2026 `[AFIR Art. 20]`. In Germany that is the Mobilithek. emob's service `poid` sends the DATEX II feed for you, from the same stations and tariffs that charge and bill.
 
 ```mermaid
 flowchart LR
-    INV["one inventory<br/>site · station · point · connector"]
-    TAR["one tariff<br/>the object that rates"]
-    INV --> NAP["DATEX II<br/>national access point"]
-    INV --> OCPI["OCPI Locations<br/>roaming partner"]
-    TAR --> NAP
-    REG["register<br/>commissioned · removed"] -->|"gates what the feed may say"| NAP
-
-    classDef one fill:#b8410f22,stroke:#b8410f
-    class INV,TAR one
+    INV["stations"] --> NAP["DATEX II<br/>Mobilithek"]
+    INV --> OCPI["OCPI Locations<br/>roaming partners"]
+    TAR["tariff that bills"] --> NAP
+    TAR --> OCPI
+    ST["live status"] --> NAP
 ```
 
-Most stacks generate the feed from a different inventory than the roaming module
-publishes, so the two drift and nobody compares them. Here there is one
-inventory with two audiences.
+## Send the feed
 
-## Publishing the ad-hoc price from the tariff itself
+1. Register two linked offers at the Mobilithek, one static and one dynamic.
+2. Mark the stations that belong in the feed with `publicly_accessible = true`. `fully_renewable` states their supply.
+3. Fill `[mobilithek]`: `url` (static), `dynamic_url`, and the client certificate and key.
 
-`[AFIR Art. 5(2)]` makes the price shown before a session the price that may be
-charged; `[AFIR Art. 20(2)(f)]` makes that same ad-hoc price data an operator
-must publish. Computed twice — once in billing, once in an export job — the two
-drift, and nobody reconciles a feed against an invoice.
+`poid` sends the static table first, then status and price changes that refer to it. A status older than `status_max_age_secs` (default 86,400) is published as `unknown`. Attempts, answers and missed deadlines are on the desk and at `GET /v1/poid/dynamic`.
 
-`emob-poi` has no price model. It publishes the [tariff](@/docs/pricing.md)
-itself, exact from the object to the JSON number:
+When you retire the last public point, `poid` sends an empty dynamic snapshot. Withdraw the static offer at the Mobilithek yourself: the profile needs at least one site. The format is described in the [German publication guide](https://github.com/MobilithekDE/AFIR-DATEX-II-Recharging-Profil).
+
+## Check any feed
+
+```console
+cargo xtask check-feed feed.json
+```
+
+It reads a DATEX II AFIR file in XML or JSON, yours or another operator's, and lists where it breaks the Mobilithek profile.
+
+## Prices the profile cannot express
+
+The price is the [tariff](@/docs/pricing.md) that bills, to the last digit. The profile has fewer price types than real tariffs. emob publishes the closest true statement and notes the difference:
+
+| Tariff | Published as |
+|---|---|
+| a price per hour | per minute, if that is a whole number of cents; else `other` with the hourly price in words |
+| a fee for being connected without charging | `other` with a sentence |
+| a daily window, such as 22:00 to 06:00 | the UTC offset in force when published; the profile has no time zone |
+| a tier that starts at a fraction | rounded so that the published band lies inside the real one |
+| €0.589 per kWh | **refused**: the profile has two decimals, and any rounding is a price you do not charge |
+
+## What is refused
+
+- A retired point reported as available `[LSV26 §4(1)]`.
+- A status or price for an object the receiver has not been sent: it would drop it silently.
+- A station power below its largest point or above the sum of its points.
+- `iso15118` for a point that only speaks ISO 15118-2: in this profile the word means -20.
+
+## In Rust: `emob-poi`
+
+[`emob-poi`](https://crates.io/crates/emob-poi) builds the documents without I/O; [`datex2`](https://crates.io/crates/datex2) writes them and refuses what the profile's schemas would.
 
 ```rust
 let (rate, notes) = emob_poi::rate::publish(&tariff, "rate-1");
-// reaches the feed as `"value":0.49`, not 0.49000000000000000222
+// "value":0.49 in the feed; `notes` lists what the profile could not say
 ```
 
-`notes` is a list of `RateNote`s: everything the profile could not say exactly,
-described below.
-
-## Connector compliance from the same inventory
-
-A point's connectors go to the access point in `[DATEX-II-Profil Tab. A.88]`'s
-spelling, and they are also a legal duty: `[AFIR Art. 21(1)]` applies Annex II,
-which requires at least Type 2 on AC and at least CCS Combo 2 on DC
-`[AFIR Anh. II 1.1]`. `[LSV26 §5(3)]` — the German charging-station ordinance —
-lets the Bundesnetzagentur forbid operating a point that breaches it.
-
-`ChargingPoint::profile` builds the compliance profile the
-[obligation calendar](@/docs/compliance.md) judges from the inventory's own
-connector list, not from a flag somebody set:
-
-```rust
-let profile = point.profile(commissioned_on, Accessibility::Public);
-// A CHAdeMO-only DC post: ordinary hardware, and a closable breach.
-assert_eq!(
-    assess(&profile, on).status_of(ObligationId::AfirAnnexIiConnector),
-    Some(Status::Failing),
-);
-```
-
-It fills only what the inventory knows. Notice dates, metering posture and the
-ownership arrangement live in a register export, a type approval and a contract,
-and stay for the caller to state.
-
-## DATEX II profile gaps: what the feed cannot say exactly
-
-The profile offers six price types: `basePrice`, `flatRate`, `free`, `other`,
-`pricePerKWh` and `pricePerMinute`, and an amount of money with two places after
-the point. Six mismatches with real tariffs follow. Five are published as
-accurately as the profile allows and reported as a `RateNote`; one cannot be
-published at all:
-
-| Gap | What emob publishes |
-|---|---|
-| **No per-hour price type.** Tariffs are written per hour; the profile counts minutes. | The hourly price ÷ 60 under `pricePerMinute` — where that terminates (see below). |
-| **Per-minute price is not whole cents.** €2.50/h is €0.041666…/min and €0.30/h is €0.005/min; rounding to cents is a price the operator does not charge `[PAngV]`. | The hourly figure under `other`, with the unit in `additionalInformation`. OCPP 2.1 [refuses this tariff](@/docs/ocpp.md); a feed cannot refuse, because publishing is the duty. |
-| **No occupancy price type.** AFIR permits a per-minute fee for time connected and not charging at 50 kW and above; the profile only has a boolean saying whether charging and parking share one fee. | `other` with a sentence. |
-| **Delivery fee has no tax flag.** `minimumDeliveryFee`/`maximumDeliveryFee` are a bare `AmountOfMoney`, without `taxIncluded`/`taxRate`. | The fee in the basis the tariff states, and a note naming it. |
-| **A price with a fraction of a cent.** `AmountOfMoney` holds two places after the point, so €0.589/kWh has no spelling. | Nothing. The feed is refused with `PoiError::AmountNotInCents` naming the rate and the figure; rounding either way publishes a price the operator does not charge. |
-| **Tier bands are integers.** Energy and elapsed-time bands are non-negative integers; tariff thresholds need not be. | Lower bounds round **up**, upper bounds round **down**, so the published band is a subset of the real one and every published statement stays true. |
-
-### Time zone: the profile types it as a fixed offset
-
-`FacilityLocation.timeZone` is typed as an ISO 8601 offset (`"+01:00"`), and the
-Mobilithek's own reference instance writes `"+01:00"` for a site in Aachen. An
-offset cannot express summer time, so that value is wrong from late March to
-late October — for the field a consumer reads a `22:00` night rate against.
-
-emob publishes the offset **in force at the instant of publication**, the one
-reading true of the document when issued, and
-`RateNote::DailyWindowHasOnlyAnOffset` names the real IANA zone beside it.
-
-## The register gates the availability feed
-
-`[LSV26 §4(1)]` makes three events notifiable — commissioning, decommissioning
-and a change of operator — so an operator knows each point's lifecycle state.
-Decommissioned points still published as `available` are the commonest defect in
-European charging data, and no schema validator catches them.
-
-`ChargingPoint::report` is the only way to build a status `Report`, and it reads
-the lifecycle off the point rather than taking it as an argument:
-
-```rust
-point.lifecycle = Lifecycle::Decommissioned;
-point.report(PointStatus::Available)      // Err(StatusContradictsRegister)
-point.report(PointStatus::Removed)        // Ok — the register's own answer
-```
-
-## Status updates must resolve against the published table
-
-A DATEX II status message carries no infrastructure — every object in it is a
-reference (class, id, version) into a **table publication** sent separately. A
-reference that does not resolve is not an error at the consumer: the status is
-silently dropped and the point's availability vanishes from every map reading the
-feed.
-
-The consumer holds the last table **it was sent**, not the operator's current
-estate. So an update must resolve against both:
-
-- the **estate** — does the update describe a real point in a state the register
-  admits? (`emob_poi::feed::check`)
-- the **accepted table** — does the consumer have an object to attach it to?
-  (`emob_poi::feed::resolves`, against `TablePublication::published()`, the
-  manifest read off the document that was actually built)
-
-If not, publish the table first. Ad-hoc price changes are checked the same way:
-a dynamic rate update names the rate by the `idG` the table gave it, and one
-naming a rate no table carried is refused.
-
-## Two more checks a schema validator would pass
-
-- **A station's total power must lie between its largest point and the sum of
-  its points.** Below the largest point it turns traffic away; above the sum it
-  advertises capacity the sockets cannot deliver. Load management makes the
-  interval between them legitimate — two 150 kW points behind a 200 kW
-  connection is normal — so the check is the interval.
-- **`iso15118` in this profile means ISO 15118-20.** The dictionary says so and
-  has no literal for the 2016 generation (ISO 15118-2). A `-2`-only point
-  published as `iso15118` would claim readiness for the duty phasing in from 2027,
-  so it is published as `other` — and so is a DIN SPEC 70121 point, because
-  `none` means *"no communication between vehicle and the grid"*. A test asserts
-  the names emob emits are the names the `iso15118` crate defines.
-
-## Tested against the profile's reference instances
-
-The profile ships no XSD; its two published example instances are the only
-statement of what a conformant message looks like. The tests assert that **every
-JSON path emob emits is a path the reference instance also contains** (array
-indices collapsed). A misspelt key, a missing nesting level or an attribute on
-the wrong class fails there. The few attributes the examples do not exercise are
-attested from the profile's dictionary, each naming its class and multiplicity.
-
-## No I/O, no clock
-
-`emob-poi` opens no socket, reads no file and never asks the time. The
-publication time is an argument, so an export replayed two years later produces
-the same bytes.
-
-## The poid daemon
-
-Only stations marked `publicly_accessible = true` enter the feed. `poid` reads a
-revision-consistent page sequence from `csmsd`, with its own HTTP client and
-operator credential. A disconnected or unreported connector has no fresh
-availability claim.
-
-Register two linked offers with the Mobilithek and configure `[mobilithek]`:
-
-- `url` is the static endpoint, `dynamic_url` the dynamic one, plus the client
-  certificate and key.
-- `status_max_age_secs` is the oldest connector observation the operator accepts
-  (default 86,400). A missing or expired observation is published as the
-  profile's `unknown`; a price-only update keeps the current status and its
-  observation time.
-- `fully_renewable` per station states the supply; absent, the attribute stays
-  unspecified.
-
-The worker delivers the static table before referencing it, then complete
-dynamic snapshots and changes, keeping the station's reported time and the
-tariff's effective time. If the last public point retires, the dynamic feed sends
-an empty snapshot; the profile needs at least one site in a static table, so
-withdraw the static offer at the Mobilithek when the operator view prompts.
-Attempts, receiver acknowledgements, missed deadlines and missing data are at the
-operator-authenticated `GET /v1/poid/dynamic`. What reached a driver takes a real
-subscriber and a physical inspection to document.
-[German publication guide](https://github.com/MobilithekDE/AFIR-DATEX-II-Recharging-Profil)
-
-`cargo xtask check-feed <file>` reads any DATEX II AFIR file — XML or JSON, emob's or
-anyone's — lists what the reader tolerated, and holds every publication to the
-Mobilithek profile with the writer `poid` uses. See
-[Run the estate](@/docs/run-the-estate.md).
-
-**Related:** [Tariffs and price transparency](@/docs/pricing.md) ·
-[Roaming](@/docs/roaming.md) · [Compliance](@/docs/compliance.md) ·
-[Glossary](@/docs/glossary.md)
+**Related:** [Tariffs](@/docs/pricing.md) · [Roaming](@/docs/roaming.md) · [Compliance](@/docs/compliance.md)

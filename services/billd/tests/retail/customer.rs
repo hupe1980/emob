@@ -1,7 +1,7 @@
 //! Evidence for customer-invoice-access/SR-343 against the billing owner's HTTP boundary.
 use super::{
-    CustomerAccess, Scratch, WRITER, cdr, env, fixture, json_call, june, provider_with_customers,
-    run, signed_delivery,
+    CustomerAccess, Scratch, cdr, env, fixture, json_call, june, provider_with_customers, run,
+    signed_delivery, writer,
 };
 use axum::http::StatusCode;
 use serde_json::{Value, json};
@@ -84,7 +84,7 @@ async fn only_the_assigned_agreement_discovers_its_verified_receipts() {
     .await;
     let end = cdr(&offer, 1)
         .ended_at
-        .to_offset(time::UtcOffset::UTC)
+        .to_offset(time::macros::offset!(+2))
         .format(&time::format_description::well_known::Rfc3339)
         .unwrap();
     let expected = json!([{"agreement":agreement["agreement"],"source":key,"receipt":RECEIPT,"point":offer.terms.point,"kwh":"10","ended_at":end}]);
@@ -110,7 +110,8 @@ async fn only_the_assigned_agreement_discovers_its_verified_receipts() {
             .unwrap();
         assert_eq!(gone.status(), StatusCode::NOT_FOUND, "{route}");
     }
-    // Only this provider's access token for this audience reads a history (SR-434).
+    // 064-the-estate-among-others/SR-434
+    // Only this provider's access token for this audience reads a history.
     let claims = |change: &dyn Fn(&mut Value)| {
         let now = time::OffsetDateTime::now_utc().unix_timestamp();
         let mut claims = json!({
@@ -141,7 +142,7 @@ async fn only_the_assigned_agreement_discovers_its_verified_receipts() {
         ),
         ("an unknown key", access.idp.forge("at+jwt", &genuine)),
         ("an ID token", access.idp.sign("JWT", &genuine)),
-        ("a staff token", WRITER.to_owned()),
+        ("a staff token", writer().to_owned()),
     ] {
         assert_eq!(
             customer(&owner, "history", &bearer, &json!({}))

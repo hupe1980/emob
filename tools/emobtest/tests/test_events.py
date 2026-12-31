@@ -19,7 +19,7 @@ def test_the_sample_event_is_what_the_schema_says_and_a_broken_one_is_named():
     with pytest.raises(AssertionError, match="schema"):
         et.assert_event(broken)
     assert "de.emob.invoice.issued" in et.EVENT_TYPES
-    # Spec 045: the envelope's classification is part of the contract.
+    # The envelope's classification is part of the contract.
     unclassified = dict(event)
     del unclassified["dataclassification"]
     assert any("dataclassification" in p for p in et.event_problems(unclassified))
